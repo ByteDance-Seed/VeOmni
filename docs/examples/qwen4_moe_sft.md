@@ -29,9 +29,12 @@ and MoE layer. The trainer supplies those IDs through the
 [router replay hook](../../veomni/utils/moe_router_replay.py) during actor
 recomputation. Without an active replay hook the router selects its own experts.
 
-For an RL actor, pass `config_kwargs={"head_dtype": "float32"}` to
-`build_foundation_model` to compute the output projection in FP32 for logits,
-cross-entropy and token log probabilities. This option leaves parameter
-storage unchanged. With the default `head_dtype=None`, the projection follows
-the model's usual precision and autocast settings. For frozen n-gram tables,
-see [frozen PLE](qwen4_exp_frozen_ple.md).
+When `build_foundation_model` loads a config from a path, pass
+`config_kwargs={"head_dtype": "float32"}` to compute the output projection
+in FP32 for logits, cross-entropy and token log probabilities. If you pass
+a `PretrainedConfig` object instead, set `config.head_dtype = "float32"`
+before calling the builder. The builder only applies `config_kwargs` when
+loading from a path. This option leaves parameter storage unchanged. With
+the default `head_dtype=None`, the projection follows the model's usual
+precision and autocast settings. For frozen n-gram tables, see
+[frozen PLE](qwen4_exp_frozen_ple.md).

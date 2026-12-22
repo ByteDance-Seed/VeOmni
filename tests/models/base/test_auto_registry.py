@@ -1219,6 +1219,7 @@ def test_cpu_hf_reference_constructs_without_optional_attention_kernels(monkeypa
             assert module_config._attn_implementation in ("eager", "veomni_eager", "sdpa", "veomni_sdpa")
 
 
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_qwen4_moe_checkpoint_config_round_trips_native_registration(tmp_path):
     native = tiny_qwen4_moe_config()
     native._set_ops_implementation(eager_ops_config())
