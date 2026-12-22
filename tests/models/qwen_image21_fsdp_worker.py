@@ -55,7 +55,7 @@ from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_
 
 def tree_to(value, device):
     if torch.is_tensor(value):
-        return value.detach().clone().to(device)
+        return value.detach().to(device)
     if isinstance(value, dict):
         return {key: tree_to(item, device) for key, item in value.items()}
     if isinstance(value, list):

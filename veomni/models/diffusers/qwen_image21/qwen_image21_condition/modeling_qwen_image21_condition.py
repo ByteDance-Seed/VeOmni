@@ -630,6 +630,46 @@ def _build_training_schedule(steps):
     return sigmas, timesteps, weights
 
 
+def _batch_text_to_image(samples):
+    """Stack matching target grids after sampling noise and timesteps in the original order."""
+    grids = samples["img_shapes"]
+    if len(grids) < 2 or any(grid != grids[0] for grid in grids[1:]):
+        return samples
+
+    contexts = samples["encoder_hidden_states"]
+    lengths = [context.shape[1] for context in contexts]
+    width = max(lengths)
+    masks = samples["encoder_hidden_states_mask"]
+    keep = None
+    if min(lengths) != width or any(mask is not None for mask in masks):
+        keep = torch.cat(
+            [
+                F.pad(
+                    mask.bool() if mask is not None else context.new_ones((1, size), dtype=torch.bool),
+                    (0, width - size),
+                    value=False,
+                )
+                for context, size, mask in zip(contexts, lengths, masks, strict=True)
+            ]
+        )
+    return {
+        **samples,
+        "hidden_states": torch.cat(samples["hidden_states"]),
+        "timestep": torch.cat(samples["timestep"]),
+        "training_target": torch.cat(samples["training_target"]),
+        "loss_weight": torch.stack(samples["loss_weight"]),
+        "encoder_hidden_states": torch.cat(
+            [
+                F.pad(context, (0, 0, 0, width - size)) if size < width else context
+                for context, size in zip(contexts, lengths, strict=True)
+            ]
+        ),
+        "encoder_hidden_states_mask": keep,
+        "img_mask": np.repeat(samples["img_mask"][lengths.index(width)], len(grids), axis=0),
+        "prompt_lengths": lengths,
+    }
+
+
 class QwenImage21ConditionModel(VeOmniPreTrainedModel):
     """Frozen Qwen3-VL/RGBA VAE encoding and flow-matching input construction."""
 
@@ -647,6 +687,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         self.vae = None
         parallel = get_parallel_state()
         self._sp_size = parallel.sp_size
+        self._dp_enabled = parallel.dp_enabled
         seed = (config.seed or 0) + parallel.dp_rank
         self.generator = torch.Generator(device=get_device_type()).manual_seed(seed)
         self.timestep_generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -897,6 +938,9 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             # FSDP moves tensor arguments to its compute device, so keep the full layout on the host.
             target_slots = np.ones((1, math.prod(target_shape) // TOKENS_PER_SLOT), dtype=np.bool_)
             result["img_mask"].append(np.concatenate((image_mask, target_slots), axis=1))
+        # A rank-local decision on dynamic grids could desynchronize FSDP block calls.
+        if not self.config.enable_edit and (self.config.height is not None or not self._dp_enabled):
+            return _batch_text_to_image(result)
         return result
 
 

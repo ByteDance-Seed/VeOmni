@@ -67,6 +67,9 @@ class _RotaryTable:
 
     def __init__(self, values: torch.Tensor, op):
         self.op = op
+        self.batched = values.ndim == 4
+        if self.batched:
+            values = values.flatten(0, 1)
         if op is not None:
             self.tables = tuple(
                 t.repeat_interleave(2, dim=-1)[None, :, None, :].contiguous() for t in values.unbind(-1)
@@ -77,8 +80,12 @@ class _RotaryTable:
             self.tables = values[None, :, None].unbind(-1)
 
     def apply(self, x):
+        # Flatten only for the pointwise rotation. The fused kernel expects one sequence of angles.
+        shape = x.shape
+        if self.batched:
+            x = x.flatten(0, 1).unsqueeze(0)
         if self.op is not None:
-            return self.op(x, self.tables, head_dim=x.shape[-1], preinterleaved=True).reshape_as(x)
+            return self.op(x, self.tables, head_dim=x.shape[-1], preinterleaved=True).reshape(shape)
         pairs = x.float().unflatten(-1, (-1, 2))
         if isinstance(self.tables, torch.Tensor):
             rotated = torch.view_as_real(torch.view_as_complex(pairs) * self.tables)
@@ -86,7 +93,7 @@ class _RotaryTable:
             real, imaginary = pairs.unbind(-1)
             cos, sin = self.tables
             rotated = torch.stack((real * cos - imaginary * sin, real * sin + imaginary * cos), dim=-1)
-        return rotated.flatten(-2).to(x.dtype)
+        return rotated.flatten(-2).to(x.dtype).reshape(shape)
 
 
 class QwenImage21Rope(nn.Module):
@@ -113,7 +120,7 @@ class QwenImage21Rope(nn.Module):
             angles = torch.outer(positions, inverse)
             self.frequencies.append(torch.view_as_real(torch.polar(torch.ones_like(angles), angles)))
 
-    def forward(self, img_shapes, image_tokens, device):
+    def forward(self, img_shapes, image_tokens, device, prompt_lengths=None):
         frame, height, width = [], [], []
         cursor = position = 0
         for _, h, w in img_shapes:
@@ -144,7 +151,15 @@ class QwenImage21Rope(nn.Module):
         tables = [
             freq[torch.tensor(ids, device=table_device)] for freq, ids in zip(self.frequencies, (frame, height, width))
         ]
-        return torch.cat(tables, dim=-2).to(device)
+        rotary = torch.cat(tables, dim=-2)
+        if prompt_lengths is not None and min(prompt_lengths) != max(prompt_lengths):
+            # Padding must not shift the image's frame coordinate. Spatial axes are shared.
+            prefix = max(prompt_lengths)
+            frame_dim = tables[0].shape[-2]
+            frame = self.frequencies[0][torch.tensor(prompt_lengths, device=table_device)]
+            rotary = rotary.expand(len(prompt_lengths), -1, -1, -1).clone()
+            rotary[:, prefix:, :frame_dim] = frame[:, None]
+        return rotary.to(device)
 
 
 class QwenImage21TimestepEmbedding(nn.Module):
@@ -250,7 +265,9 @@ def _attention_segments(segments, key_valid, length, padded_length, device):
     return tuple(result)
 
 
-def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_shapes, img_mask, text_mask):
+def joint_forward(
+    model, hidden_states, encoder_hidden_states, timestep, img_shapes, img_mask, text_mask, prompt_lengths=None
+):
     """Use the same validated reference boundaries for interleaving, attention and RoPE."""
     shapes = img_shapes[0]
     segments = prompt_segments(img_mask[0, : encoder_hidden_states.shape[1]].tolist(), shapes[:-1])
@@ -277,7 +294,7 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
             latent += size
             slot += size // TOKENS_PER_SLOT
     joint = torch.cat(parts, dim=1)
-    rotary = model.pos_embed(img_shapes[0], image_tokens, device=hidden_states.device)
+    rotary = model.pos_embed(img_shapes[0], image_tokens, device=hidden_states.device, prompt_lengths=prompt_lengths)
     timestep = timestep.to(hidden_states.dtype)
     # As in Diffusers, causal_condition controls only the t=0 modulation of
     # the prefix. Text and reference attention always use the same block layout.
@@ -296,7 +313,7 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
         joint = slice_input_tensor(joint, dim=1, group=parallel.ulysses_group)
         if modulation_mask is not None:
             block_modulation_mask = slice_input_tensor(modulation_mask, dim=0, group=parallel.ulysses_group)
-    attention_segments = _attention_segments(segments, key_valid, length, rotary.shape[0], joint.device)
+    attention_segments = _attention_segments(segments, key_valid, length, rotary.shape[-3], joint.device)
     rotary_table = _RotaryTable(rotary, model.pos_embed.op)
     for block in model.transformer_blocks:
         joint = block(joint, modulation, rotary_table, block_modulation_mask, attention_segments)
@@ -466,8 +483,18 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         img_mask,
         encoder_hidden_states_mask=None,
         return_dict=True,
+        prompt_lengths=None,
     ):
         img_shapes = self._normalize_img_shapes(img_shapes)
+        if prompt_lengths is not None and (
+            len(img_shapes[0]) != 1
+            or len(prompt_lengths) != hidden_states.shape[0]
+            or not prompt_lengths
+            or min(prompt_lengths) < 0
+            or max(prompt_lengths) != encoder_hidden_states.shape[1]
+            or (min(prompt_lengths) != max(prompt_lengths) and encoder_hidden_states_mask is None)
+        ):
+            raise ValueError("Padded text-to-image batches require one prompt length per sample and a single grid.")
         target_tokens = prod(img_shapes[0][-1])
         if target_tokens % TOKENS_PER_SLOT:
             raise ValueError("The target grid must contain a multiple of four latent tokens.")
@@ -491,6 +518,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             img_shapes,
             img_mask,
             encoder_hidden_states_mask,
+            prompt_lengths,
         )
         return Transformer2DModelOutput(sample=output) if return_dict else (output,)
 
@@ -506,6 +534,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         encoder_hidden_states_mask=None,
         latents=None,
         return_dict=True,
+        prompt_lengths=None,
     ):
         if training_target is None:
             return self.predict_noise(
@@ -516,6 +545,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
                 img_mask,
                 encoder_hidden_states_mask,
                 return_dict=return_dict,
+                prompt_lengths=prompt_lengths,
             )
         fields = (hidden_states, timestep, encoder_hidden_states, img_shapes, img_mask, training_target)
         if isinstance(hidden_states, list):
@@ -536,10 +566,15 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             raise ValueError("loss_weight must match the training sample count.")
         predictions, losses = [], []
         for sample, step, embeddings, shapes, slots, target, mask, weight in zip(*fields, masks, weights):
-            prediction = self.predict_noise(sample, step, embeddings, shapes, slots, mask, return_dict=False)[0]
+            prediction = self.predict_noise(
+                sample, step, embeddings, shapes, slots, mask, return_dict=False, prompt_lengths=prompt_lengths
+            )[0]
             if prediction.shape != target.shape:
                 raise ValueError("Qwen-Image 2.1 prediction and training_target shapes must match exactly.")
-            predictions.append(prediction)
+            if prompt_lengths is None:
+                predictions.append(prediction)
+            else:
+                predictions.extend(prediction.split(1))
             _, height, width = self._normalize_img_shapes(shapes)[0][-1]
             prediction_bchw = prediction.transpose(1, 2).unflatten(2, (height, width)).float()
             target_bchw = target.transpose(1, 2).unflatten(2, (height, width)).float()
@@ -636,7 +671,9 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         if dtype is not None:
             dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
             kwargs["torch_dtype"] = dtype
-        loaded = Checkpoint.from_pretrained(path, **config.to_diffuser_dict(), **kwargs)
+        loaded = Checkpoint.from_pretrained(
+            path, **config.to_diffuser_dict(), ops_implementation=dict(config.ops_implementation), **kwargs
+        )
         source = loaded[0] if isinstance(loaded, tuple) else loaded
         model = super().from_pretrained(
             None, *args, config=config, state_dict=source.state_dict(), dtype=dtype or source.dtype, **dispatch

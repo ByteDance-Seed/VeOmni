@@ -486,6 +486,21 @@ def test_native_trainer_updates_only_dit(snapshot, tmp_path, edit, offline):
     model = QwenImage21Transformer2DModel(config).train()
     model.gradient_checkpointing_enable()
     optimizer = build_optimizer(model, lr=1e-3)
+    if not edit:
+        batch = dict(inputs=["a", "a red square a red square"], images=batch["images"] * 2)
+        state = condition.rng_state_dict()
+        encoded = condition.get_condition(**batch)
+        first, second = encoded["encoder_hidden_states"]
+        assert first.shape[1] != second.shape[1]
+        reference = [
+            model(**condition.process_condition(**{key: [value[i]] for key, value in encoded.items()}))
+            for i in range(2)
+        ]
+        expected = torch.stack([r.loss["mse_loss"] for r in reference]).mean()
+        expected.backward()
+        gradients = {name: p.grad for name, p in model.named_parameters()}
+        optimizer.zero_grad(set_to_none=True)
+        condition.load_rng_state_dict(state)
     original = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
     trainer = DiTTrainer.__new__(DiTTrainer)
     trainer.base = SimpleNamespace(
@@ -497,7 +512,18 @@ def test_native_trainer_updates_only_dit(snapshot, tmp_path, edit, offline):
         model_bwd_context=nullcontext(),
     )
     trainer.training_task = "offline_training" if offline else "online_training"
-    loss, losses = trainer.forward_backward_step(batch)
+    sizes, predictions = [], []
+    with (
+        model.img_in.register_forward_pre_hook(lambda _, args: sizes.append(args[0].shape[0])),
+        model.register_forward_hook(lambda _module, _args, output: predictions.extend(output.predictions)),
+    ):
+        loss, losses = trainer.forward_backward_step(batch)
+    assert sizes == ([1] if edit else [2])
+    if not edit:
+        torch.testing.assert_close(predictions, [r.predictions[0] for r in reference], atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(loss, expected, atol=2e-6, rtol=1e-5)
+        for name, param in model.named_parameters():
+            torch.testing.assert_close(param.grad, gradients[name], atol=3e-6, rtol=2e-5, msg=name)
     assert loss.ndim == 0 and torch.isfinite(loss)
     torch.testing.assert_close(loss, losses["mse_loss"])
     gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]

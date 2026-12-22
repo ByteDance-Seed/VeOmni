@@ -108,6 +108,20 @@ The example uses FSDP2, BF16 computation with FP32 gradient reduction, gradient
 checkpointing, micro batch size 1, and global batch size 8. Both the frozen
 encoders and training state consume accelerator memory in online mode.
 
+### Text-to-image micro batches
+
+Online and offline training automatically combine samples with matching target
+grids into one DiT forward pass. Short prompts are right-padded with masked
+keys. Each image keeps its original RoPE positions, timestep, noise and loss
+weight. The cache format stays the same. BF16 rounding may differ from
+per-sample execution.
+
+For data-parallel training, set both `height` and `width` under
+`model.condition_model_cfg` and use a micro batch size above one to batch
+images. Dynamic resolution across data-parallel ranks keeps per-sample
+execution so that every rank makes the same number of FSDP calls. Editing,
+mixed grids and single samples also use the per-sample path.
+
 ## Sequence parallelism
 
 The training examples default to complete sequences on each rank. For long

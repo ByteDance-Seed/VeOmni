@@ -238,6 +238,14 @@ def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, s
     config = tiny_config()
     model = QwenImage21Transformer2DModel(config).eval()
     model.save_pretrained(tmp_path, **save_options)
+    if load_options:
+        # Legacy Diffusers resolution must honor the caller's device-specific op overrides.
+        path = tmp_path / "config.json"
+        saved = json.loads(path.read_text())
+        saved["ops_implementation"].update(
+            rms_norm_implementation="torch_npu", rotary_pos_emb_implementation="torch_npu"
+        )
+        path.write_text(json.dumps(saved))
     reloaded = QwenImage21Transformer2DModel.from_pretrained(tmp_path, ops_implementation=tiny_ops(), **load_options)
     assert reloaded.config.model_type == "QwenImage21Transformer2DModel"
     assert reloaded.config.condition_model_type == "QwenImage21ConditionModel"
