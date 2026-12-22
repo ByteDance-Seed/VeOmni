@@ -375,7 +375,6 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("rope", "partial", "liger_kernel", "cuda"),
     ("rope", "partial", "liger_kernel", "mlu"),
     ("rope", "partial", "torch_npu", "npu"),
-    ("rope", "deepseek_v4", "torch_npu", "npu"),
     ("situ_and_mul", "kimi_k3", "triton", "npu"),
     ("gated_mlp", "standard", "liger_kernel", "cuda"),
     ("gated_mlp", "standard", "liger_kernel", "mlu"),

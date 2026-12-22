@@ -334,24 +334,27 @@ def wrapper(
 ) -> Tensor | tuple[Tensor, ...]:
     """Run CANN sparse FlashMLA over the window and compressed selection.
 
-    Layers without compressed rows, callers with explicit ``topk_idxs``, and any
-    call that carries an ``attention_mask`` run the eager row. The kernel encodes
-    visibility as mask modes, not as a per-key mask, so a caller-supplied mask
-    cannot be expressed, packed context-parallel shards included. The kernel needs
-    the query rows to end at the last KV row: a non-zero ``query_offset`` on a
-    context-parallel shard is served by narrowing ``ori_kv`` to that prefix, and a
-    packed shard hands the kernel separate query and KV segment boundaries so the
-    prefix rows survive its TND segmentation. A prefix that ends inside the first
-    compression window holds no compressed row at all; those queries run the eager
-    row, since the kernel has no mask mode for an empty compressed table. A shorter
-    query block that also ends at the last KV row is a decode layout, which the
-    kernel does
-    not implement and outside context parallelism the adapter refuses. It validates
-    its own dtype, window, ratio and head-size limits, and this adapter trims the
-    padding a context-parallel call inherits from the producer's global selection
-    width, rejecting a selection that neither spans the table nor is one of the
-    kernel widths, and one that names a row past it. Packed calls without CP take
-    the TND path, which needs batch size 1 and reads the slice boundaries on the host.
+    Callers with explicit ``topk_idxs`` dispatch to
+    ``npu_sparse_flash_mla_explicit_topk`` over ``cat(ori_kv, cmp_kv)`` unless an
+    ``attention_mask`` is present or ``topk_idxs`` / KV is empty, in which case
+    they run the eager row. Without explicit ``topk_idxs``, layers without
+    compressed rows and any call that carries an ``attention_mask`` run the eager
+    row. The kernel encodes visibility as mask modes, not as a per-key mask, so a
+    caller-supplied mask cannot be expressed, packed context-parallel shards
+    included. The kernel needs the query rows to end at the last KV row: a non-zero
+    ``query_offset`` on a context-parallel shard is served by narrowing ``ori_kv``
+    to that prefix, and a packed shard hands the kernel separate query and KV
+    segment boundaries so the prefix rows survive its TND segmentation. A prefix
+    that ends inside the first compression window holds no compressed row at all;
+    those queries run the eager row, since the kernel has no mask mode for an empty
+    compressed table. A shorter query block that also ends at the last KV row is a
+    decode layout, which the kernel does not implement and outside context
+    parallelism the adapter refuses. It validates its own dtype, window, ratio and
+    head-size limits, and this adapter trims the padding a context-parallel call
+    inherits from the producer's global selection width, rejecting a selection that
+    neither spans the table nor is one of the kernel widths, and one that names a
+    row past it. Packed calls without CP take the TND path, which needs batch size
+    1 and reads the slice boundaries on the host.
     """
     if dropout:
         raise ValueError("cann DeepSeek-V4 sparse attention requires dropout=0.")

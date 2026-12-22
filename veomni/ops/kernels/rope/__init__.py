@@ -180,7 +180,6 @@ register_op(
     description="Ascend CANN DeepSeek-V4 rotary embedding over a trailing interleaved slice",
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
-    default=True,
 )
 
 register_op(
