@@ -1,0 +1,63 @@
+# DuplexOmni Talker(+MTP)-only modules — Thinker frozen, Talker MoE + MTP trainable.
+duplexomni_audio:
+  model_path: duplexomni_audio
+  model_config:
+    freeze: true
+    slice_ms: 480
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_vision:
+  model_path: duplexomni_vision
+  model_config:
+    freeze: true
+    freeze_merger: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_text_encoder:
+  model_path: duplexomni_text_encoder
+  model_config:
+    freeze: true
+    add_speech_system_prompt: false
+    publish_talker_prompt: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_llm:
+  model_path: duplexomni_llm
+  model_config:
+    freeze: true
+    collect_thinker_states: true
+    use_top_hidden: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_talker:
+  model_path: duplexomni_talker
+  model_config:
+    real_codec_tokens_per_turn: 6
+    ar_loss_weight: 1.0
+    mtp_loss_weight: 1.0
+    mtp_mode: single_pass
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+
+duplexomni_codec:
+  model_path: duplexomni_codec
+  model_config:
+    allow_missing_mimi_encoder: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      mixed_precision:
+        enable: true
+        param_dtype: float32
+        reduce_dtype: float32

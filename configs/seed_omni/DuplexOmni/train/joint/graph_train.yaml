@@ -1,0 +1,12 @@
+# DuplexOmni Joint training DAG — Thinker CE + Talker AR + MTP in one backward.
+#
+# Thinker traces (`_duplex_input_embeds`, `_duplex_top_hidden`) are detached so
+# Talker gradients never retain Thinker activations across the boundary.
+- { from: duplexomni_audio,                to: duplexomni_llm }
+- { from: duplexomni_vision,               to: duplexomni_llm }
+- { from: duplexomni_text_encoder.encode,  to: duplexomni_llm }
+- { from: duplexomni_llm,                  to: duplexomni_text_encoder.decode }
+- { from: duplexomni_text_encoder.decode,  to: end }
+- { from: duplexomni_llm,                  to: duplexomni_talker }
+- { from: duplexomni_codec.encode,         to: duplexomni_talker }
+- { from: duplexomni_talker,               to: end }

@@ -1,0 +1,10 @@
+# DuplexOmni 480 ms time-sliced corpus (train_e2e_codec_*.parquet).
+# Replace `sources` with local parquet path(s) before launching training.
+sources:
+  - /path/to/MuyeHuang/DuplexOmni-Data/train_e2e_codec_000000.parquet
+names:
+  - duplexomni_time_slice
+schedule:
+  - schedule_type: const
+    weights:
+      - 1.0

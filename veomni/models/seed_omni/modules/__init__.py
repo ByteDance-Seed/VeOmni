@@ -128,6 +128,7 @@ from . import (  # noqa: F401  E402
     cosmos3,
     deepseek_v41,
     diffusion_gemma,
+    duplexomni,
     fake_model,
     janus,
     llada,

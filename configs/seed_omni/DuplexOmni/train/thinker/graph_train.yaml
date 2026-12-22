@@ -1,0 +1,9 @@
+# DuplexOmni Thinker-only training DAG — 480 ms time-sliced omni understanding & duplex control SFT.
+#
+# Talker and Codec are absent: trains Thinker (audio, vision, text_encoder, llm)
+# with standard causal text CE over duplex control + ASR + TTS turns.
+- { from: duplexomni_audio,                to: duplexomni_llm }
+- { from: duplexomni_vision,               to: duplexomni_llm }
+- { from: duplexomni_text_encoder.encode,  to: duplexomni_llm }
+- { from: duplexomni_llm,                  to: duplexomni_text_encoder.decode }
+- { from: duplexomni_text_encoder.decode,  to: end }

@@ -10,6 +10,7 @@ from __future__ import annotations
 from . import (  # noqa: F401
     audio_choice,
     cosmos3_droid,
+    duplex_time_slice,
     imagenet1k,
     llava_video,
     seed_edit,
@@ -25,6 +26,7 @@ from .audio_choice import (
 )
 from .cosmos3_bridge_data_v2 import cosmos3_bridge_data_v2_preprocess
 from .cosmos3_droid import cosmos3_droid_preprocess
+from .duplex_time_slice import duplexomni_time_slice_preprocess
 from .imagenet1k import imagenet1k_preprocess
 from .llava_video import llava_video_preprocess
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY, conv_preprocess
@@ -45,6 +47,7 @@ __all__ = [
     "cosmos3_droid_preprocess",
     "cota_choice_chat_preprocess",
     "cota_choice_preprocess",
+    "duplexomni_time_slice_preprocess",
     "esc50_choice_chat_preprocess",
     "esc50_choice_preprocess",
     "imagenet1k_preprocess",

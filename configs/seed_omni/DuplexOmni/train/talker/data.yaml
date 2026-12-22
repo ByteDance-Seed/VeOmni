@@ -1,0 +1,8 @@
+sources:
+  - /path/to/MuyeHuang/DuplexOmni-Data/train_e2e_codec_000000.parquet
+names:
+  - duplexomni_time_slice
+schedule:
+  - schedule_type: const
+    weights:
+      - 1.0

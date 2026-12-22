@@ -732,7 +732,7 @@ class OmniModel(PreTrainedModel):
         max_new_tokens = generation_kwargs.get("max_new_tokens", 2048)
         max_steps = max_new_tokens
         total_steps = 0
-        while not self.generation_graph.is_done() and total_steps < max_steps:
+        while not self.generation_graph.is_stopped() and total_steps < max_steps:
             self._emit_progress(total_steps)
             state_name = self.generation_graph.current_state_name
             emitted_before = len(self._generated)
@@ -757,17 +757,90 @@ class OmniModel(PreTrainedModel):
 
         self._emit_progress(total_steps)
 
-        # ``done``: the last state already finished and its artefacts are in;
+        # ``done`` / ``tick_yield``: the last state already finished cleanly;
         # do not finalize again. Still running means the safety cap aborted a
         # span mid-flight (often mid-image tokens, which cannot be finalized),
         # so this is a best-effort salvage, typically text-only.
-        if not self.generation_graph.is_done():
+        if not self.generation_graph.is_stopped():
             for name, module in self.named_omni_modules():
                 self._run_module_finalize(module, ctx)
                 # Drained per module for the same reason as the node loop above.
                 self._collect_generated(ctx, profiler, label=f"finalize:{name} | generated")
 
         return list(self._generated)
+
+    def step_tick(
+        self,
+        ctx: dict[str, Any],
+        tick_input: dict[str, Any] | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
+        *,
+        system2_callback: Any | None = None,
+        node_runner: Callable[[NodeDef, dict[str, Any], str, dict[str, Any]], None] | None = None,
+        profiler: GraphProfiler | None = None,
+    ) -> list[dict[str, Any]]:
+        """Advance a Tick-Driven full-duplex session by one clock tick (e.g. 480 ms).
+
+        Keeps every module's live KV-cache and global session state intact across
+        ticks (never calls :meth:`reset`). When the previous tick paused at the
+        built-in ``tick_yield`` state, this resumes at ``tick_entry``, resets
+        only per-tick local state, optionally injects ``tick_input`` and any
+        completed asynchronous System-2 thinking fragment, executes one FSM tick
+        cycle until ``tick_yield`` / ``done``, dispatches control signals to
+        ``system2_callback``, and returns ONLY the artefacts emitted during this
+        tick.
+
+        Parameters
+        ----------
+        ctx:
+            Persistent session context dict mutated across ticks.
+        tick_input:
+            Optional per-tick payload merged into ``ctx`` (e.g.
+            ``{"duplexomni_tick_input": {"audio_chunk": ..., "video_frame": ..., "async_thinking_chunk": ...}}``
+            or newly appended ``conversation_list`` items).
+        generation_kwargs:
+            Per-tick generation kwargs merged over :attr:`OmniConfig.generation_kwargs`.
+        system2_callback:
+            Optional pluggable async System-2 interface exposing any subset of:
+            - ``poll_thinking() -> str | None``: non-blocking check for completed
+              System-2 thought text to inject into ``ctx["duplexomni_pending_s2"]``.
+            - ``on_think(ctx, signals) -> None``: triggered when the Thinker emits
+              ``[THINK]``.
+            - ``on_wait(ctx, signals) -> None``: triggered when the Thinker emits
+              ``[WAIT]`` (e.g. abort / pause background System-2 task).
+        """
+        if self.generation_graph is None:
+            raise ValueError("OmniModel.step_tick: this model has no generation graph.")
+        self.generation_graph.validate_modules({name: self.get_module(name) for name in self._module_names})
+
+        if self.generation_graph.is_tick_yielded():
+            self.generation_graph.resume_tick()
+            for _, module in self.named_omni_modules():
+                module.reset_local_inference_state()
+
+        if tick_input:
+            ctx.update(tick_input)
+
+        # Pull any completed async System-2 thinking chunk into ctx before this tick runs.
+        if system2_callback is not None and hasattr(system2_callback, "poll_thinking"):
+            s2_chunk = system2_callback.poll_thinking()
+            if s2_chunk:
+                ctx["duplexomni_pending_s2"] = s2_chunk
+
+        emitted_before = len(self._generated)
+        resolved_kwargs = self.resolve_generation_kwargs(generation_kwargs)
+        with torch.no_grad():
+            self._generate_fsm(ctx, resolved_kwargs, node_runner=node_runner, profiler=profiler)
+
+        # Dispatch control signals to the pluggable System-2 callback after the tick completes.
+        signals = ctx.get("duplexomni_control_signals")
+        if system2_callback is not None and signals is not None:
+            if getattr(signals, "is_think", False) and hasattr(system2_callback, "on_think"):
+                system2_callback.on_think(ctx, signals)
+            if getattr(signals, "is_wait", False) and hasattr(system2_callback, "on_wait"):
+                system2_callback.on_wait(ctx, signals)
+
+        return list(self._generated[emitted_before:])
 
     def named_omni_modules(self) -> Iterator[tuple[str, PretrainedOmniModule]]:
         """Yield ``(name, module)`` for every graph participant."""

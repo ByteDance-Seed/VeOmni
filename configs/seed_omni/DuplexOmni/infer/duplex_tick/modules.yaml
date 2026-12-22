@@ -1,0 +1,49 @@
+# DuplexOmni Tick-Driven eager inference modules.
+duplexomni_audio:
+  model_path: duplexomni_audio
+  model_config:
+    slice_ms: 480
+  accelerator:
+    fsdp_config:
+      fsdp_mode: eager
+
+duplexomni_vision:
+  model_path: duplexomni_vision
+  accelerator:
+    fsdp_config:
+      fsdp_mode: eager
+
+duplexomni_text_encoder:
+  model_path: duplexomni_text_encoder
+  model_config:
+    add_speech_system_prompt: false
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+
+duplexomni_llm:
+  model_path: duplexomni_llm
+  model_config:
+    collect_thinker_states: true
+    use_top_hidden: true
+  accelerator:
+    fsdp_config:
+      fsdp_mode: eager
+
+duplexomni_talker:
+  model_path: duplexomni_talker
+  model_config:
+    real_codec_tokens_per_turn: 6
+  accelerator:
+    fsdp_config:
+      fsdp_mode: eager
+
+duplexomni_codec:
+  model_path: duplexomni_codec
+  model_config:
+    allow_missing_mimi_encoder: true
+  accelerator:
+    fsdp_config:
+      fsdp_mode: eager

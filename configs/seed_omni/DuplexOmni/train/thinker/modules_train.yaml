@@ -1,0 +1,23 @@
+# DuplexOmni Thinker-only training modules (Talker & Codec omitted).
+duplexomni_audio:
+  model_path: duplexomni_audio
+  model_config:
+    slice_ms: 480
+
+duplexomni_vision:
+  model_path: duplexomni_vision
+
+duplexomni_text_encoder:
+  model_path: duplexomni_text_encoder
+  model_config:
+    add_speech_system_prompt: false
+    publish_talker_prompt: false
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_llm:
+  model_path: duplexomni_llm
+  model_config:
+    collect_thinker_states: false
+    use_top_hidden: true

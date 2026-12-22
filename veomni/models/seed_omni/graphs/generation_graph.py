@@ -131,6 +131,13 @@ def _mermaid_id(name: str) -> str:
 # (``max_new_tokens``).
 DONE_STATE_NAME: str = "done"
 
+# Reserved name for the framework-injected tick-pause state used by full-duplex
+# Tick-Driven inference graphs (e.g., 480 ms TDM slices). Entering ``tick_yield``
+# pauses the FSM cleanly at the end of a tick while keeping every module's live
+# KV-cache intact until :meth:`GenerationGraph.resume_tick` re-enters
+# ``tick_entry`` on the next tick.
+TICK_YIELD_STATE_NAME: str = "tick_yield"
+
 # Single ctx slot for module-driven FSM transitions.  Modules set
 # ``ctx[FSM_SIGNAL_KEY] = "<signal_name>"``; YAML ``module_signal.key``
 # matches that string value (not a separate boolean flag per signal).
@@ -267,23 +274,24 @@ class GenerationGraph:
         # it; doing so silently lets a custom body/transitions override the
         # framework's terminal semantics, which is exactly the kind of magic
         # we are trying to avoid.
-        if DONE_STATE_NAME in generation_graph["states"]:
-            raise ValueError(
-                f"State name '{DONE_STATE_NAME}' is reserved and auto-injected by the framework. "
-                f"Do not declare a `{DONE_STATE_NAME}:` block; transitions with "
-                f"`next_state: {DONE_STATE_NAME}` land on the built-in terminal state."
-            )
+        for reserved in (DONE_STATE_NAME, TICK_YIELD_STATE_NAME):
+            if reserved in generation_graph["states"]:
+                raise ValueError(
+                    f"State name '{reserved}' is reserved and auto-injected by the framework. "
+                    f"Do not declare a `{reserved}:` block; transitions with "
+                    f"`next_state: {reserved}` land on the built-in sentinel state."
+                )
 
         self._initial: str = generation_graph["initial"]
+        self._tick_entry: str = generation_graph.get("tick_entry", self._initial)
         self._states: Dict[str, _State] = {
             name: _State(name, spec) for name, spec in generation_graph["states"].items()
         }
 
-        # Inject the built-in terminal state. Empty body, no outgoing
-        # transitions: the FSM rests here. The previous state's endpoints
-        # already flushed complete artefacts into ``ctx``; there is no
-        # extra finalize pass on entry.
+        # Inject the built-in terminal and tick-yield pause states. Empty body,
+        # no outgoing transitions: the FSM rests here.
         self._states[DONE_STATE_NAME] = _State(DONE_STATE_NAME, {"body": [], "transitions": []})
+        self._states[TICK_YIELD_STATE_NAME] = _State(TICK_YIELD_STATE_NAME, {"body": [], "transitions": []})
 
         # Derive the node pool from every state's body edges (canonical names).
         self._node_pool: Dict[str, NodeDef] = {}
@@ -297,6 +305,11 @@ class GenerationGraph:
             raise KeyError(
                 f"GenerationGraph initial state '{self._initial}' not in declared states {sorted(self._states)}."
             )
+        if self._tick_entry not in self._states or self._tick_entry in (DONE_STATE_NAME, TICK_YIELD_STATE_NAME):
+            raise KeyError(
+                f"GenerationGraph tick_entry '{self._tick_entry}' must be a declared non-sentinel state "
+                f"(known: {sorted(self._states)})."
+            )
         for name, state in self._states.items():
             for trans in state.transitions:
                 if trans.next_state not in self._states:
@@ -305,6 +318,7 @@ class GenerationGraph:
                         f"'{trans.next_state}' (known states: {sorted(self._states)})."
                     )
         self._done_sentinel: str = DONE_STATE_NAME
+        self._tick_yield_sentinel: str = TICK_YIELD_STATE_NAME
 
         # Runtime state — reset before each generate call.
         self._current: str = self._initial
@@ -320,6 +334,22 @@ class GenerationGraph:
     def is_done(self) -> bool:
         """Return True when the FSM has reached the framework-injected terminal state."""
         return self._current == self._done_sentinel
+
+    def is_tick_yielded(self) -> bool:
+        """Return True when a Tick-Driven FSM has paused at the end of a tick."""
+        return self._current == self._tick_yield_sentinel
+
+    def is_stopped(self) -> bool:
+        """Return True when the FSM has either terminated (``done``) or paused (``tick_yield``)."""
+        return self.is_done() or self.is_tick_yielded()
+
+    def resume_tick(self) -> None:
+        """Resume a yielded Tick-Driven FSM at ``tick_entry`` without resetting live module state."""
+        if not self.is_tick_yielded():
+            raise RuntimeError(
+                f"GenerationGraph.resume_tick: expected state '{self._tick_yield_sentinel}', got '{self._current}'."
+            )
+        self._current = self._tick_entry
 
     def iter_nodes(self, ctx: Dict[str, Any]) -> Iterator[NodeDef]:
         """Yield the nodes to run for ONE iteration of the current state body.
@@ -501,6 +531,7 @@ class GenerationGraph:
         lines.append("flowchart LR")
 
         done_name = self._done_sentinel
+        yield_name = self._tick_yield_sentinel
 
         # Entry / terminal markers (small circles).
         lines.append('    fsm_start(("▶")):::fsm_start')
@@ -509,11 +540,16 @@ class GenerationGraph:
         )
         if has_done_target:
             lines.append('    fsm_done(("⏹")):::fsm_terminal')
+        has_yield_target = yield_name is not None and any(
+            trans.next_state == yield_name for state in self._states.values() for trans in state.transitions
+        )
+        if has_yield_target:
+            lines.append('    fsm_tick_yield(("⏸")):::fsm_terminal')
 
-        # Skip the done state: empty body, no value.
+        # Skip built-in sentinel states: empty body, no value.
         drawn: List[str] = []
         for name, state in self._states.items():
-            if name == done_name:
+            if name in (done_name, yield_name):
                 continue
             drawn.append(name)
             lines.append(f"    subgraph state_{name} [{name}]")
@@ -530,7 +566,7 @@ class GenerationGraph:
                 lines.append(f"        {name}__{_mermaid_id(e.from_)} --> {name}__{_mermaid_id(e.to)}")
             lines.append("    end")
 
-        if self._initial in self._states and self._initial != done_name:
+        if self._initial in self._states and self._initial not in (done_name, yield_name):
             lines.append(f"    fsm_start ==> state_{self._initial}")
 
         # State transitions: thick ``==>`` arrows with quoted condition labels.
@@ -538,6 +574,8 @@ class GenerationGraph:
             for trans in self._states[name].transitions:
                 if trans.next_state == done_name:
                     target = "fsm_done"
+                elif trans.next_state == yield_name:
+                    target = "fsm_tick_yield"
                 else:
                     target = f"state_{trans.next_state}"
                 cond = trans.condition.describe()
@@ -563,4 +601,4 @@ class GenerationGraph:
         self._current = next_state
 
 
-__all__ = ["GenerationGraph", "FiredTransition"]
+__all__ = ["DONE_STATE_NAME", "FSM_SIGNAL_KEY", "TICK_YIELD_STATE_NAME", "GenerationGraph", "FiredTransition"]

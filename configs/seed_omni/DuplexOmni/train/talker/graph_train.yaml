@@ -1,0 +1,11 @@
+# DuplexOmni Talker(+MTP)-only training DAG (Thinker frozen, aligning with upstream 1:1 alternating training).
+#
+# `duplexomni_text_encoder.decode` is absent because Thinker is frozen.
+# `duplexomni_codec.encode` passes through precomputed Mimi RVQ codes from
+# `train_e2e_codec_*.parquet` (or encodes online via Mimi if raw assistant waveforms are given).
+- { from: duplexomni_audio,               to: duplexomni_llm }
+- { from: duplexomni_vision,              to: duplexomni_llm }
+- { from: duplexomni_text_encoder.encode, to: duplexomni_llm }
+- { from: duplexomni_llm,                 to: duplexomni_talker }
+- { from: duplexomni_codec.encode,        to: duplexomni_talker }
+- { from: duplexomni_talker,              to: end }

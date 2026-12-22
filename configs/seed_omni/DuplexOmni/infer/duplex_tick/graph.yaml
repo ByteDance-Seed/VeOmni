@@ -1,0 +1,49 @@
+# DuplexOmni Tick-Driven (480 ms) full-duplex inference FSM.
+#
+# Each 480 ms tick enters `tick_encode`, runs Thinker incremental prefill + AR
+# over the live Thinker KV-Cache, flushes the training-aligned current assistant
+# slice to the Talker, runs 6-frame Talker AR + MTP over the live Talker
+# KV-Cache, decodes 480 ms waveform via Code2Wav (or skips on `[STOP]`), and
+# pauses at the built-in `tick_yield` state until the caller feeds the next tick.
+initial: tick_encode
+tick_entry: tick_encode
+
+states:
+  tick_encode:
+    body:
+      - { from: duplexomni_audio,        to: duplexomni_llm }
+      - { from: duplexomni_vision,       to: duplexomni_llm }
+      - { from: duplexomni_text_encoder, to: duplexomni_llm }
+      - { from: duplexomni_llm,          to: duplexomni_text_encoder }
+      - { from: duplexomni_text_encoder, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: talker_bridge }
+      - { condition: { type: default }, next_state: text_ar }
+
+  text_ar:
+    body:
+      - { from: duplexomni_text_encoder, to: duplexomni_llm }
+      - { from: duplexomni_llm,          to: duplexomni_text_encoder }
+      - { from: duplexomni_text_encoder, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: talker_bridge }
+
+  talker_bridge:
+    body:
+      - { from: duplexomni_llm.flush_thinker_states,         to: end }
+      - { from: duplexomni_text_encoder.flush_talker_prompt, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: talker_ar }
+
+  talker_ar:
+    body:
+      - { from: duplexomni_talker, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: codes_done }, next_state: vocode }
+      - { condition: { type: module_signal, key: skip_vocode }, next_state: tick_yield }
+
+  vocode:
+    body:
+      - { from: duplexomni_codec, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: audio_done }, next_state: tick_yield }

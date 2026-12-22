@@ -1,0 +1,44 @@
+# DuplexOmni Joint training modules — Thinker + Talker trainable, Codec frozen.
+duplexomni_audio:
+  model_path: duplexomni_audio
+  model_config:
+    slice_ms: 480
+
+duplexomni_vision:
+  model_path: duplexomni_vision
+
+duplexomni_text_encoder:
+  model_path: duplexomni_text_encoder
+  model_config:
+    add_speech_system_prompt: false
+    publish_talker_prompt: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+duplexomni_llm:
+  model_path: duplexomni_llm
+  model_config:
+    collect_thinker_states: true
+    use_top_hidden: true
+
+duplexomni_talker:
+  model_path: duplexomni_talker
+  model_config:
+    real_codec_tokens_per_turn: 6
+    ar_loss_weight: 1.0
+    mtp_loss_weight: 1.0
+    mtp_mode: single_pass
+
+duplexomni_codec:
+  model_path: duplexomni_codec
+  model_config:
+    allow_missing_mimi_encoder: true
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      mixed_precision:
+        enable: true
+        param_dtype: float32
+        reduce_dtype: float32

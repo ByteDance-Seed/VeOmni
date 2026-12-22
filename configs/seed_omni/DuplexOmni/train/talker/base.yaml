@@ -1,0 +1,71 @@
+# VeOmni Talker(+MTP)-only training config for DuplexOmni (480 ms TDM).
+model:
+  model_path: DuplexOmni-split
+  model_config:
+    modules: configs/seed_omni/DuplexOmni/train/talker/modules_train.yaml
+    train_graph: configs/seed_omni/DuplexOmni/train/talker/graph_train.yaml
+    infer_graph:
+      duplex_tick: configs/seed_omni/DuplexOmni/infer/duplex_tick/graph.yaml
+    infer_type: duplex_tick
+  ops_implementation:
+    attn_implementation: flash_attention_2
+
+  accelerator:
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+      reshard_after_backward: true
+      forward_prefetch: true
+      offload: false
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+
+  optimizer:
+    type: adamw
+    lr: 1.0e-5
+    lr_min: 1.0e-6
+    lr_start: 0.0
+    lr_warmup_ratio: 0.03
+    lr_decay_style: cosine
+    lr_decay_ratio: 1.0
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+
+data:
+  data_type: seedomni
+  max_seq_len: 8192
+  train_path: configs/seed_omni/DuplexOmni/train/talker/data.yaml
+  datasets_type: iterable
+  multisource_datasets_type: veomni_weighted_multisource
+  dataloader:
+    type: native
+    num_workers: 4
+    drop_last: true
+    pin_memory: true
+    prefetch_factor: 2
+  mm_configs:
+    slice_ms: 480
+    mask_ghost_text: true
+
+train:
+  seed: 42
+  num_train_epochs: 1
+  global_batch_size: 32
+  micro_batch_size: 1
+  dyn_bsz: false
+  checkpoint:
+    output_dir: outputs/duplexomni_talker_sft
+    save_steps: 500
+    save_hf_weights: true
+    hf_save_steps: 500
+  wandb:
+    enable: true
+    project: VeOmni_omni
+    name: duplexomni_talker_sft

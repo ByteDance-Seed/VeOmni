@@ -1,0 +1,1 @@
+"""DuplexOmni Talker + MTP module."""

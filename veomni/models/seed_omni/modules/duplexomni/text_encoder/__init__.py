@@ -1,0 +1,1 @@
+"""DuplexOmni text encoder module."""
