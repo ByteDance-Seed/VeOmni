@@ -194,8 +194,9 @@ def test_explicit_npu_value_raises_off_npu(field_name: str, value: str, monkeypa
 
 def test_explicit_gpu_value_is_kept_on_mlu(monkeypatch: pytest.MonkeyPatch):
     _set_host(monkeypatch, "mlu", mlu_liger=True)
-    config = OpsImplementationConfig(rms_norm_implementation="liger_kernel")
+    config = OpsImplementationConfig(rms_norm_implementation="liger_kernel", mhc_implementation="ligerkernel_mlu")
     assert config.rms_norm_implementation == "liger_kernel"
+    assert config.mhc_implementation == "ligerkernel_mlu"
 
 
 def test_explicit_liger_without_mlu_build_raises_on_mlu(monkeypatch: pytest.MonkeyPatch):
@@ -203,6 +204,8 @@ def test_explicit_liger_without_mlu_build_raises_on_mlu(monkeypatch: pytest.Monk
     _set_host(monkeypatch, "mlu")
     with pytest.raises(ValueError, match="requires the Cambricon MLU liger_kernel build"):
         OpsImplementationConfig(rms_norm_implementation="liger_kernel")
+    with pytest.raises(ValueError, match="mhc_implementation='ligerkernel_mlu' requires the Cambricon MLU"):
+        OpsImplementationConfig(mhc_implementation="ligerkernel_mlu")
 
 
 def test_unset_fields_resolve_to_mlu_liger_defaults(monkeypatch: pytest.MonkeyPatch):

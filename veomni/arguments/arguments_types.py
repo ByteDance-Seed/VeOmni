@@ -1566,6 +1566,7 @@ _AITER_ATTENTION_IMPLEMENTATIONS = frozenset(
 # ``liger_kernel`` rows resolve against the Cambricon MLU liger build, which keeps
 # the upstream ``liger_kernel.ops.*`` API; ``is_liger_kernel_mlu_available`` gates it.
 _MLU_ALLOWED: Dict[str, frozenset] = {
+    "mhc_implementation": frozenset({"ligerkernel_mlu"}),
     "rms_norm_implementation": frozenset({"liger_kernel"}),
     "rotary_pos_emb_implementation": frozenset({"liger_kernel"}),
     "rotary_pos_emb_vision_implementation": frozenset({"liger_kernel"}),
@@ -2126,9 +2127,9 @@ class OpsImplementationConfig:
                         raise ValueError(
                             "moe_implementation='fused_mlu' requires apex_mlu installed on Cambricon MLU."
                         )
-                    if value == "liger_kernel" and not is_liger_kernel_mlu_available():
+                    if value in ("liger_kernel", "ligerkernel_mlu") and not is_liger_kernel_mlu_available():
                         raise ValueError(
-                            f"{field_name}='liger_kernel' requires the Cambricon MLU liger_kernel build on MLU "
+                            f"{field_name}={value!r} requires the Cambricon MLU liger_kernel build on MLU "
                             "(upstream GPU liger-kernel does not run on MLU). Install the MLU liger_kernel wheel, "
                             "set 'eager', or leave the field unset."
                         )
