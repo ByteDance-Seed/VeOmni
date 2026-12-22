@@ -12,7 +12,7 @@ train:
 
 `train.freeze_ple_embeddings` defaults to `false` and accepts YAML booleans
 (`true` or `false`), not quoted strings. It applies only to models
-with `model_type: qwen4_exp` that have
+with `model_type: qwen4_exp` or `model_type: qwen4_moe` that have
 `ple.ple_embedding.ngram_embedding.shard_<n>.weight` parameters. The forward
 pass still looks up values in these tables. Freezing disables gradients for
 the table weights and excludes them from optimizer parameter groups and Adam

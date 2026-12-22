@@ -122,6 +122,7 @@ from tests.models.tiny_configs import (
 from tests.models.tiny_configs import (
     tiny_qwen3_vl_moe_config as _tiny_qwen3_vl_moe_config,
 )
+from tests.models.tiny_configs import tiny_qwen4_moe_config
 from tests.models.tiny_configs import (
     tiny_qwen_image_config as _tiny_qwen_image_config,
 )
@@ -1216,3 +1217,19 @@ def test_cpu_hf_reference_constructs_without_optional_attention_kernels(monkeypa
         module_config = getattr(module, "config", None)
         if isinstance(module_config, PretrainedConfig):
             assert module_config._attn_implementation in ("eager", "veomni_eager", "sdpa", "veomni_sdpa")
+
+
+def test_qwen4_moe_checkpoint_config_round_trips_native_registration(tmp_path):
+    native = tiny_qwen4_moe_config()
+    native._set_ops_implementation(eager_ops_config())
+    native.save_pretrained(tmp_path)
+    config = build_config(str(tmp_path), ops_implementation=eager_ops_config())
+
+    for root in (native, config):
+        for component in (root, root.text_config, root.vision_config):
+            assert component.ops_config.moe_implementation == "eager"
+    assert config.model_type == "qwen4_moe"
+    assert config.text_config.model_type == "qwen4_moe_text"
+    assert config.vision_config.model_type == "qwen4_moe_vision"
+    assert config.text_config.indexer_head_dim == 8
+    assert MODELING_REGISTRY[config.model_type](config.architectures[0]).__name__ == "Qwen4MoeForConditionalGeneration"

@@ -1363,7 +1363,7 @@ def build_parallelize_model(
         low_precision_all_gather: Optional quantized FSDP2 parameter all-gather
             mode(s) (e.g. ``"fp8"``, ``"mxfp8"``, ``["fp8", "mxfp8"]``, or
             ``"auto"``). Ignored when the model contains no matching bound ops.
-        freeze_ple_embeddings: Freeze Qwen4-Exp PLE n-gram tables before parallelization.
+        freeze_ple_embeddings: Freeze Qwen4 PLE n-gram tables before parallelization.
         frozen_ple_dtype: Optional storage dtype (``"float32"`` or ``"bfloat16"``) applied
             to frozen PLE tables after parallelization and weight loading.
     """

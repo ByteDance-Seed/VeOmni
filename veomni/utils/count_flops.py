@@ -106,6 +106,7 @@ class VeomniFlopsCounter:
             "qwen3_5_moe": self._estimate_qwen3_5_family_flops,
             "qwen3_5_moe_text": self._estimate_qwen3_5_family_flops,
             "qwen4_exp": self._estimate_qwen4_exp_flops,
+            "qwen4_moe": self._estimate_qwen4_exp_flops,
             "gpt_oss": self._estimate_gpt_oss_flops,
             "gemma3": self._estimate_gemma3_flops,
             "gemma3_text": self._estimate_gemma3_flops,
