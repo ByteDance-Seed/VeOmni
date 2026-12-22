@@ -259,6 +259,48 @@ def test_wrapper_checks_the_latent_shape(fake_ops: _FakeOps, which: str, mutate,
         cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"q_nope_absorbed": torch.randn(2, 4, 2, 512, dtype=torch.float32)}, "requires q_nope_absorbed bf16/fp16"),
+        (
+            {
+                "q_nope_absorbed": torch.randn(2, 4, 2, 512, dtype=torch.bfloat16),
+                "kv_cache": torch.randn(2, 4, 1, 512, dtype=torch.float16),
+            },
+            "share a dtype",
+        ),
+        ({"kv_cache": torch.randn(2, 4, 512, dtype=torch.bfloat16)}, "expects kv_cache"),
+        ({"kv_cache": torch.randn(1, 4, 1, 512, dtype=torch.bfloat16)}, "expects kv_cache batch"),
+        ({"kv_cache": torch.randn(2, 4, 1, 256, dtype=torch.bfloat16)}, "expects kv_cache head dim"),
+        ({"q_pe": torch.empty(2, 2, 4, 0)}, "expects q_pe"),
+        ({"k_pe": torch.empty(2, 4, 2, 0)}, "expects k_pe"),
+    ],
+    ids=[
+        "q-dtype",
+        "dtype-mismatch",
+        "kv-rank",
+        "kv-batch",
+        "kv-head-dim",
+        "q-pe-shape",
+        "k-pe-shape",
+    ],
+)
+def test_wrapper_validates_dtypes_and_full_shapes(fake_ops: _FakeOps, overrides, match: str):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
+    call = dict(
+        q_pe=q_pe,
+        k_pe=k_pe,
+        kv_cache=kv_cache,
+        q_nope_absorbed=q_nope,
+        topk_indices=indices,
+    )
+    call.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        cann_attention.wrapper(**call)
+    assert fake_ops.calls == []
+
+
 def test_wrapper_accepts_a_four_dimensional_index_head(fake_ops: _FakeOps):
     q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
     cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices.unsqueeze(2))
@@ -299,28 +341,42 @@ def test_wrapper_rejects_cann_without_tnd_sparse_rows(fake_ops: _FakeOps, monkey
     assert fake_ops.calls == []
 
 
+def _parity_indices(batch: int, seq_len: int, topk: int, device) -> torch.Tensor:
+    """Causal, doc-local rows with leading ``-1`` holes and an unsorted live tail.
+
+    Each row keeps ``min(row + 1, topk - 1)`` live tokens so at least one
+    leading ``-1`` remains inside the first ``ori_topk_length`` entries. Live
+    values are descending and causal (``<= row``), so ``_canonical_indices``
+    must reorder them and push the ``-1`` holes to the tail; skipping the
+    rewrite makes the kernel read ``-1`` as an index and return NaN.
+    """
+    rows = torch.arange(seq_len, device=device).view(1, seq_len, 1)
+    columns = torch.arange(topk, device=device).view(1, 1, topk)
+    live_counts = torch.clamp(rows + 1, max=topk - 1)
+    live_start = topk - live_counts
+    pos = columns - live_start
+    values = rows - pos
+    indices = torch.where((pos >= 0) & (pos < live_counts), values, torch.full_like(columns, -1))
+    return indices.expand(batch, seq_len, topk).to(torch.int32).contiguous()
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not IS_NPU_AVAILABLE or not cann_attention.is_available(),
     reason="needs Ascend NPU and cann_ops_transformer TND sparse FlashMLA (ori_mask_mode=0)",
 )
+@pytest.mark.parametrize("batch", [1, 2], ids=["b1", "b2"])
 @pytest.mark.parametrize("seq_len", [256, 512], ids=["below_two_pools", "two_pools"])
 @pytest.mark.parametrize("topk", [8, 64], ids=["topk8", "topk64"])
-def test_cann_matches_eager(seq_len: int, topk: int):
+def test_cann_matches_eager(batch, seq_len: int, topk: int):
     device = get_device_type()
     torch.manual_seed(0)
-    heads, batch = 4, 1
+    heads = 4
     q_nope = torch.randn(batch, seq_len, heads, _DIM, dtype=torch.bfloat16, device=device)
     kv_cache = torch.randn(batch, seq_len, 1, _DIM, dtype=torch.bfloat16, device=device)
     q_pe = torch.empty(batch, seq_len, heads, 0, dtype=torch.bfloat16, device=device)
     k_pe = torch.empty(batch, seq_len, 1, 0, dtype=torch.bfloat16, device=device)
-
-    # Causal, document-local selection with ``-1`` padding, in score order.
-    rows = torch.arange(seq_len, device=device).view(1, seq_len, 1)
-    columns = torch.arange(topk, device=device).view(1, 1, topk)
-    indices = torch.where(columns <= rows, columns, torch.full_like(columns, -1)).to(torch.int32)
-    indices = torch.clamp(indices + (rows % 3), max=seq_len - 1)
-    indices = torch.where(columns <= rows, indices, torch.full_like(indices, -1)).to(torch.int32)
+    indices = _parity_indices(batch, seq_len, topk, device)
 
     kv_eager = kv_cache.detach().clone().requires_grad_(True)
     q_eager = q_nope.detach().clone().requires_grad_(True)

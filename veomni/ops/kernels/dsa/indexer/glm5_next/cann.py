@@ -43,6 +43,11 @@ Not every call is expressible: the kernel pools from token 0 and maps query row
 valid token, so left padding, a non-empty indexer cache and other out-of-contract
 shapes raise an explicit ``ValueError`` pointing at
 ``dsa_indexer_implementation='eager'`` instead of silently falling back.
+
+When ``seq_len < index_topk`` (fewer complete pools than the top-k capacity) the
+fused contract selects every visible complete pool unconditionally. That case is
+handled host-side in ``O(S * K)`` by building the causal ``{0..row}`` token sets
+directly, without quadratic scoring or calling the kernel.
 """
 
 from __future__ import annotations
@@ -151,7 +156,11 @@ def _fallback_reason(
         return f"index_head_dim={q.shape[-1]} is not in {sorted(_SUPPORTED_HEAD_DIMS)}"
     if abs(sm_scale - q.shape[-1] ** -0.5) > 1e-12:
         return f"sm_scale={sm_scale} is not head_dim**-0.5; the kernel hard-codes it"
-    if index_kpool < 2 or index_topk % index_kpool:
+    if index_kpool < 2:
+        return "index_kpool must be at least 2"
+    if index_topk <= 0:
+        return "index_topk must be positive"
+    if index_topk % index_kpool:
         return "index_topk is not a multiple of index_kpool"
     if q.dtype not in _SUPPORTED_DTYPES:
         return f"q dtype {q.dtype} is not bf16/fp16"
@@ -164,8 +173,8 @@ def _fallback_reason(
     elif not attention_mask_is_all_ones:
         return "sequence has padding"
     usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)
-    if usable_pools < index_topk // index_kpool:
-        return f"only {usable_pools} complete pools, need {index_topk // index_kpool}"
+    if usable_pools != seq_len // index_kpool:
+        return f"only {usable_pools} complete pools for {seq_len} tokens, expected {seq_len // index_kpool}"
     if pool_layout_is_canonical is not True:
         if not bool(pool_valid[:, :usable_pools].all()):
             return "an incomplete pool survived pooling"
@@ -221,6 +230,18 @@ def wrapper(
 
     batch_size, seq_len = q.shape[:2]
     usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)
+    output_width = index_topk + index_kpool - 1
+    if usable_pools < index_topk // index_kpool:
+        # Every visible complete pool is selected when the sequence is shorter
+        # than the top-k capacity; the causal token set is {0..row} under the
+        # fused unpadded/uncached/always-tail contract, so no scoring or kernel
+        # call is needed.
+        tokens = torch.arange(seq_len, dtype=torch.int32, device=q.device).view(1, 1, seq_len)
+        rows = torch.arange(seq_len, dtype=torch.int32, device=q.device).view(1, seq_len, 1)
+        out = torch.full((batch_size, seq_len, output_width), -1, dtype=torch.int32, device=q.device)
+        out[:, :, :seq_len] = tokens.masked_fill(tokens > rows, -1)
+        return out.masked_fill(~attention_mask[..., None], -1)
+
     tail = torch.full(
         (batch_size,),
         seq_len % index_kpool,
@@ -233,9 +254,9 @@ def wrapper(
     # k_norm's dtype while q follows wq_b's.
     pool_keys_k = pool_keys[:, :usable_pools].to(q.dtype).clone(memory_format=torch.contiguous_format).unsqueeze(2)
     indices, _ = _pool_key_indexer()(
-        q,
+        q.contiguous(),
         pool_keys_k,
-        weights_raw.to(q.dtype),
+        weights_raw.to(q.dtype).contiguous(),
         tail,
         layout_q="BSND",
         layout_k="BSND",
@@ -252,7 +273,6 @@ def wrapper(
     # sequence's last incomplete pool. So keep the pool half and rebuild the
     # tail with the eager helper to stay identical to the reference.
     pools = indices[..., :index_topk].to(torch.int64)
-    output_width = index_topk + index_kpool - 1 if always_tail else index_topk
     out = eager._append_visible_tail(pools, visible_tokens, valid_keys, index_kpool)
     out = out[..., :output_width]
     return out.masked_fill(~attention_mask[..., None], -1).to(torch.int32)

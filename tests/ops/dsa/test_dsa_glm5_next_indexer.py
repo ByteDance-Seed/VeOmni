@@ -146,13 +146,22 @@ def test_eager_row_selects_whole_pools_and_appends_the_tail():
         assert bool((out[0, row][out[0, row] >= 0] <= row).all())
 
 
+def _duplicate_one_pool(kwargs):
+    """Give the row more pools than the sequence layout allows."""
+    for key in ("pool_keys", "pool_indices", "pool_valid"):
+        kwargs[key] = torch.cat([kwargs[key], kwargs[key][:, :1]], dim=1)
+
+
 @pytest.mark.parametrize(
     ("overrides", "mutate", "reason"),
     [
         ({"padded": True}, None, "sequence has padding"),
         ({"cache_len": 4}, None, "indexer cache is non-empty (kv_len != q_len)"),
         ({"head_dim": 64}, None, "index_head_dim=64 is not in"),
+        ({"index_kpool": 1}, None, "index_kpool must be at least 2"),
         ({"index_kpool": 3}, None, "index_topk is not a multiple of index_kpool"),
+        ({}, lambda kwargs: kwargs.__setitem__("index_topk", 0), "index_topk must be positive"),
+        ({}, _duplicate_one_pool, "complete pools for"),
         (
             {},
             lambda kwargs: kwargs["pool_valid"].__setitem__((0, -1), False),
@@ -170,7 +179,10 @@ def test_eager_row_selects_whole_pools_and_appends_the_tail():
         "padding",
         "cache",
         "head-dim",
+        "kpool-too-small",
         "topk-multiple",
+        "topk-nonpositive",
+        "pool-count-mismatch",
         "incomplete-pool",
         "non-contiguous-pools",
         "tail-disabled",
@@ -191,6 +203,37 @@ def test_cann_row_rejects_out_of_contract_calls(overrides, mutate, reason):
     assert cann_indexer._fallback_reason(**kwargs) is not None
     with pytest.raises(ValueError, match=re.escape(reason)):
         cann_indexer.wrapper(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("batch", "seq_len", "index_kpool", "index_topk", "model_pools"),
+    [
+        (2, 10, 4, 32, True),
+        (1, 8, 4, 16, False),
+        (2, 2, 4, 8, True),
+    ],
+    ids=["partial-tail", "complete-pools", "shorter-than-one-pool"],
+)
+def test_cann_row_handles_short_sequences_without_kernel(
+    monkeypatch, batch, seq_len, index_kpool, index_topk, model_pools
+):
+    kwargs = _inputs(batch=batch, seq_len=seq_len, index_kpool=index_kpool, model_pools=model_pools)
+    kwargs["index_topk"] = index_topk
+    assert cann_indexer._fallback_reason(**kwargs) is None
+
+    def _unexpected_kernel():
+        raise AssertionError("short-sequence path must not call pool_key_indexer")
+
+    monkeypatch.setattr(cann_indexer, "_pool_key_indexer", _unexpected_kernel)
+    expected = eager_indexer.wrapper(**kwargs)
+    actual = cann_indexer.wrapper(**kwargs)
+    assert actual.dtype == expected.dtype == torch.int32
+    assert tuple(actual.shape) == tuple(expected.shape)
+    for row_idx in range(seq_len):
+        for batch_idx in range(batch):
+            got = {int(token) for token in actual[batch_idx, row_idx].tolist() if token >= 0}
+            want = {int(token) for token in expected[batch_idx, row_idx].tolist() if token >= 0}
+            assert got == want == set(range(row_idx + 1))
 
 
 def test_cann_row_accepts_the_structural_trailing_partial_pool():

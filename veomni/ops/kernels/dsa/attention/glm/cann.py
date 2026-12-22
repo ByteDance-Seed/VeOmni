@@ -24,7 +24,7 @@ The operator instead reads the **first** ``ori_topk_length`` entries as the
 live set, so ``_canonical_indices`` rewrites each row to ascending live indices
 with ``-1`` in the tail. Skipping that rewrite is not a small numerical
 deviation: it makes the operator read ``-1`` as an index and return NaN
-(measured at S=512; see ``docs/SMLA_ACCURACY.md``).
+(measured at S=512).
 
 Why packed TND and not BSND
 ---------------------------
@@ -49,7 +49,8 @@ Contract requirements, checked instead of silently degraded:
 * single shared KV head, head dim 512.
 
 Backward is a ``torch.autograd.Function`` over ``sparse_flash_mla_grad``, the
-same wiring E2 validated; the operator registers no autograd kernel itself.
+same TND wiring validated against the eager golden; the operator registers no
+autograd kernel itself.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ from torch import Tensor
 _HEAD_DIM = 512  # kv_lora_rank; the operator rejects anything else
 _ORI_MASK_MODE = 0  # no window, no implicit causality: the index list decides
 _NO_BOUNDARY = -1
+_SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16})
 
 _CANN = None
 
@@ -161,13 +163,6 @@ class _SparseFlashMla(torch.autograd.Function):
     ) -> Tensor:
         """Run the forward kernel over canonical TND inputs and keep its context."""
         ops = _cann()
-        if not _supports_sparse_index_rows():
-            raise RuntimeError(
-                "cann GLM sparse attention requires a CANN build with TND sparse FlashMLA "
-                "(ori_mask_mode=0 + ori_topk_length; validated on CANN 9.3.0 weekly B086). "
-                "CANN 9.1 only supports ori_mask_mode=4 on A2/A3; "
-                "use dsa_attention_implementation='eager' or upgrade CANN."
-            )
         heads = q.shape[1]
         meta = ops.sparse_flash_mla_metadata(
             heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, idx.shape[-1], max_len)
@@ -193,9 +188,7 @@ class _SparseFlashMla(torch.autograd.Function):
             topk_value_mode=1,
             return_softmax_lse=True,
         )
-        ctx.save_for_backward(q, kv, idx, lengths, out, lse)
-        ctx.sinks = sinks
-        ctx.cu = cu
+        ctx.save_for_backward(q, kv, idx, lengths, out, lse, sinks, cu)
         ctx.max_len = max_len
         ctx.scale = scale
         return out
@@ -204,10 +197,10 @@ class _SparseFlashMla(torch.autograd.Function):
     def backward(ctx, dout: Tensor):
         """Run the gradient kernel against the saved forward context."""
         ops = _cann()
-        q, kv, idx, lengths, out, lse = ctx.saved_tensors
+        q, kv, idx, lengths, out, lse, sinks, cu = ctx.saved_tensors
         heads = q.shape[1]
         grad_meta = ops.sparse_flash_mla_grad_metadata(
-            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, ctx.cu, idx.shape[-1], ctx.max_len)
+            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, idx.shape[-1], ctx.max_len)
         )
         dq, dkv, *_ = ops.sparse_flash_mla_grad(
             q,
@@ -217,9 +210,9 @@ class _SparseFlashMla(torch.autograd.Function):
             ori_kv=kv,
             ori_sparse_indices=idx,
             ori_topk_length=lengths,
-            sinks=ctx.sinks,
-            cu_seqlens_q=ctx.cu,
-            cu_seqlens_ori_kv=ctx.cu,
+            sinks=sinks,
+            cu_seqlens_q=cu,
+            cu_seqlens_ori_kv=cu,
             metadata=grad_meta,
             softmax_scale=ctx.scale,
             cmp_ratio=1,
@@ -266,7 +259,7 @@ def _canonical_indices(indices: Tensor) -> Tensor:
 
     Softmax over the selected set does not depend on its order, so sorting the
     live indices and pushing ``-1`` to the tail is a pure relabelling -- and it
-    is the exact layout E0/E1/E2 validated the kernel against.
+    is the layout validated against the eager golden on CANN 9.3.0 / 910B3.
 
     The sort runs in **float32, not in the index dtype**. On Ascend, ``sort`` over
     int32/int64 is two orders of magnitude slower than over float32: measured on
@@ -276,16 +269,14 @@ def _canonical_indices(indices: Tensor) -> Tensor:
     took 52.6 ms of which 48.4 ms was this sort, against 3.4 ms of kernel.
     Sorting in float32 made the same call 3.7 ms. Every index is below
     ``2**24`` (``seq_len`` is far smaller), so the round trip is exact, and the
-    sentinel is ``inf`` -- above every index and a value an index cannot take.
+    sentinel is ``finfo(float32).max`` -- above every index and a value an index
+    cannot take. ``-1.0`` is exactly representable in float32, so the sorted
+    sentinels become ``-1`` in the same pass as the int32 cast.
     """
     sentinel = torch.finfo(torch.float32).max
-    keyed = torch.where(
-        indices >= 0, indices.to(torch.float32), torch.full_like(indices, sentinel, dtype=torch.float32)
-    )
+    keyed = indices.to(torch.float32).masked_fill(indices < 0, sentinel)
     keyed = keyed.sort(dim=-1).values
-    live = keyed < sentinel
-    packed = torch.where(live, keyed, torch.zeros_like(keyed)).to(torch.int32)
-    return torch.where(live, packed, torch.full_like(packed, -1))
+    return keyed.masked_fill(keyed >= sentinel, -1.0).to(torch.int32)
 
 
 def wrapper(
@@ -333,15 +324,51 @@ def wrapper(
     if training and attention_dropout:
         raise ValueError("cann GLM sparse attention requires attention_dropout=0.")
 
+    if not isinstance(q_nope_absorbed, Tensor) or q_nope_absorbed.dim() != 4:
+        raise ValueError(
+            "cann GLM sparse attention expects q_nope_absorbed [B, S, H, 512]; "
+            f"got shape {tuple(q_nope_absorbed.shape) if isinstance(q_nope_absorbed, Tensor) else type(q_nope_absorbed).__name__}."
+        )
+    if not isinstance(kv_cache, Tensor) or kv_cache.dim() != 4:
+        raise ValueError(
+            "cann GLM sparse attention expects kv_cache [B, S, 1, 512]; "
+            f"got shape {tuple(kv_cache.shape) if isinstance(kv_cache, Tensor) else type(kv_cache).__name__}."
+        )
     batch, seq_len, heads, head_dim = q_nope_absorbed.shape
     if head_dim != _HEAD_DIM:
         raise ValueError(f"cann GLM sparse attention expects head dim {_HEAD_DIM}, got {head_dim}.")
-    if kv_cache.shape[2] != 1:
-        raise ValueError(f"cann GLM sparse attention expects a single shared KV head, got {kv_cache.shape[2]}.")
+    if kv_cache.shape[0] != batch:
+        raise ValueError(f"cann GLM sparse attention expects kv_cache batch {batch}, got {kv_cache.shape[0]}.")
     if kv_cache.shape[1] != seq_len:
         raise ValueError(
             "cann GLM sparse attention requires one KV row per query row; "
             f"got {seq_len} queries over {kv_cache.shape[1]} rows."
+        )
+    if kv_cache.shape[2] != 1:
+        raise ValueError(f"cann GLM sparse attention expects a single shared KV head, got {kv_cache.shape[2]}.")
+    if kv_cache.shape[3] != _HEAD_DIM:
+        raise ValueError(f"cann GLM sparse attention expects kv_cache head dim {_HEAD_DIM}, got {kv_cache.shape[3]}.")
+    if q_nope_absorbed.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"cann GLM sparse attention requires q_nope_absorbed bf16/fp16, got {q_nope_absorbed.dtype}.")
+    if kv_cache.dtype != q_nope_absorbed.dtype:
+        raise ValueError(
+            "cann GLM sparse attention requires q_nope_absorbed and kv_cache to share a dtype; "
+            f"got {q_nope_absorbed.dtype} and {kv_cache.dtype}."
+        )
+    if q_pe.dim() != 4 or tuple(q_pe.shape) != (batch, seq_len, heads, rope_q):
+        raise ValueError(
+            f"cann GLM sparse attention expects q_pe [{batch}, {seq_len}, {heads}, {rope_q}], got {tuple(q_pe.shape)}."
+        )
+    if k_pe.dim() != 4 or tuple(k_pe.shape) != (batch, seq_len, 1, rope_k):
+        raise ValueError(
+            f"cann GLM sparse attention expects k_pe [{batch}, {seq_len}, 1, {rope_k}], got {tuple(k_pe.shape)}."
+        )
+    if not _supports_sparse_index_rows():
+        raise RuntimeError(
+            "cann GLM sparse attention requires a CANN build with TND sparse FlashMLA "
+            "(ori_mask_mode=0 + ori_topk_length; validated on CANN 9.3.0 weekly B086). "
+            "CANN 9.1 only supports ori_mask_mode=4 on A2/A3; "
+            "use dsa_attention_implementation='eager' or upgrade CANN."
         )
 
     indices = topk_indices
