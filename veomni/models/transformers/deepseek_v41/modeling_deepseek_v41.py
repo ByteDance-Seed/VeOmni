@@ -98,15 +98,35 @@ class DeepseekV41VisionTower(DeepseekV41VisionEncoder):
         self,
         pixel_values: torch.Tensor,
         image_grid_hw: torch.Tensor,
+        *,
+        patches_pre_sharded: bool | None = None,
     ) -> torch.Tensor:
         grids = [[int(h), int(w)] for h, w in image_grid_hw.detach().cpu().tolist()]
-        vit_metadata = build_deepseek_v41_vit_metadata(
-            grids, self.config.rope_dim, self.config.rope_theta, pixel_values.device
-        )
+        total_patches = sum(h * w for h, w in grids)
         patches = pixel_values.to(dtype=self.dtype)
         sp_enabled = is_parallel_state_initialized() and get_parallel_state().sp_enabled
+        padded_total: int | None = None
         if sp_enabled:
-            patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+            sp_size = get_parallel_state().sp_size
+            if patches_pre_sharded is None:
+                patches_pre_sharded = patches.shape[0] != total_patches
+            if patches_pre_sharded:
+                padded_total = patches.shape[0] * sp_size
+                if padded_total < total_patches:
+                    raise ValueError(
+                        f"Pre-sharded pixel_values has {patches.shape[0]} local patches "
+                        f"({padded_total} across sp_size={sp_size}), fewer than grid total {total_patches}."
+                    )
+            else:
+                patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+
+        vit_metadata = build_deepseek_v41_vit_metadata(
+            grids,
+            self.config.rope_dim,
+            self.config.rope_theta,
+            pixel_values.device,
+            padded_total=padded_total,
+        )
 
         ratio = self.config.downsample_ratio
         token_types = [
@@ -121,7 +141,7 @@ class DeepseekV41VisionTower(DeepseekV41VisionEncoder):
         patch = self.config.patch_size
         pixel_values = torch.zeros(ratio * ratio, 3, patch, patch, device=self.device, dtype=self.dtype)
         image_grid_hw = torch.tensor([[ratio, ratio]], device=self.device, dtype=torch.long)
-        return self.forward(pixel_values, image_grid_hw)
+        return self.forward(pixel_values, image_grid_hw, patches_pre_sharded=False)
 
 
 class DeepseekV41PreTrainedModel(VeOmniPreTrainedModel):
@@ -268,12 +288,17 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
         ps = get_parallel_state() if is_parallel_state_initialized() else None
         cp_size = ps.cp_size if ps is not None else 1
         cp_rank = ps.cp_rank if ps is not None else 0
+        sp_size = ps.sp_size if (ps is not None and ps.sp_enabled) else 1
 
         packed_slices = kwargs.get("packed_sequence_slices")
         # VeOmni MainCollator / SequenceParallelCollator already slices sequence
-        # tensors when sp_enabled (which CP turns on), while retaining full-length
+        # and vision tensors when sp_enabled, while retaining full-length
         # packed_sequence_slices and attention_mask. verl / direct CP callers pass
-        # the full un-sliced packed row so shard_packed_row slices it once below.
+        # full un-sliced tensors so we slice once below.
+        sp_inputs_pre_sharded = sp_size > 1 and (
+            (packed_slices is not None and len(packed_slices) > 0 and packed_slices[-1][1] == seq_len * sp_size)
+            or (attention_mask is not None and attention_mask.shape[-1] == seq_len * sp_size)
+        )
         inputs_pre_sharded = cp_size > 1 and (
             (packed_slices is not None and len(packed_slices) > 0 and packed_slices[-1][1] == seq_len * cp_size)
             or (attention_mask is not None and attention_mask.shape[-1] == seq_len * cp_size)
@@ -286,9 +311,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
             if has_images:
                 if image_grid_hw is None:
                     raise ValueError("`image_grid_hw` must be provided alongside `pixel_values`.")
-                image_embeds = self.visual(pixel_values, image_grid_hw).to(
-                    device=inputs_embeds.device, dtype=inputs_embeds.dtype
-                )
+                image_embeds = self.visual(
+                    pixel_values,
+                    image_grid_hw,
+                    patches_pre_sharded=True if sp_inputs_pre_sharded else None,
+                ).to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
                 if image_mask is None:
                     if input_ids is None:
                         raise ValueError("Either `input_ids` or `image_mask` must be provided when passing images.")
