@@ -45,11 +45,16 @@ def test_qwen4_moe_rollout_replay_and_fp32_head(tmp_path):
             routes[module] = (selected + 1) % scores.size(-1)
             return routes[module]
 
+    model.eval()
+    ids = torch.tensor([[1, 7, 8, 9]])
+    inputs = dict(input_ids=ids, position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
+    with torch.no_grad():
+        baseline = model(**inputs).logits
     previous = get_active_replay()
     set_active_replay(Replay())
     try:
-        ids = torch.tensor([[1, 7, 8, 9]])
-        output = model(input_ids=ids, position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
+        output = model(**inputs)
+        assert not torch.equal(output.logits, baseline)
         output.logits.square().mean().backward()
     finally:
         set_active_replay(previous)
@@ -67,8 +72,6 @@ def test_qwen4_moe_rollout_replay_and_fp32_head(tmp_path):
         logits = head(hidden)
     torch.testing.assert_close(logits, torch.nn.functional.linear(hidden.float(), head.weight.float()))
 
-    model.eval()
-    inputs = dict(input_ids=ids, position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
         scores = model(**inputs).logits
         ce = model(**inputs, labels=ids).loss

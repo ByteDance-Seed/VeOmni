@@ -20,3 +20,10 @@ bash train.sh tasks/train_vlm.py configs/text/qwen4_moe_sft.yaml \
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen4_moe/qwen4_moe_coco_sft.yaml \
     --model.model_path ./Qwen4-35B-A3B --data.train_path ./coco.jsonl
 ```
+
+For an RL actor, pass `config_kwargs={"head_dtype": "float32"}` to
+`build_foundation_model` to compute the output projection in FP32 for logits,
+cross-entropy and token log probabilities. This option leaves parameter
+storage unchanged. With the default `head_dtype=None`, the projection follows
+the model's usual precision and autocast settings. For frozen n-gram tables,
+see [frozen PLE](qwen4_exp_frozen_ple.md).
