@@ -44,8 +44,10 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
 {"id":"dog-0001","task_id":"esc10","split":"train","request":{"task":"choice","question":"Which sound is most prominent in audio_0?","criteria":["chainsaw","dog","rain"],"audio":["audio/dog.wav"]},"target":"dog"}
 ```
 
-- `request.task` is `choice`, `noul` or `score`. Choice `criteria` accepts an option list or `{name: description}`
-  mapping; Noul accepts `[0, 1]` or `{"true": ..., "false": ...}`; Score accepts 2–10 ordered level strings.
+- `request.task` is `choice`, `noul` or `score`. Choice `criteria` accepts a list of option names, a list of
+  `{name, description}` records, or a JSON-encoded string; a raw `{name: description}` mapping is rejected because
+  Arrow unifies object keys across JSONL rows before the transform sees them. Noul accepts `[0, 1]` or
+  `{"true": ..., "false": ...}`; Score accepts 2–10 ordered level strings.
 - `request.audio` holds one or two 16 kHz-friendly local audio paths. Relative paths resolve against
   `data.mm_configs.audio_root` (default: current working directory). Decoding uses `librosa`/`soundfile`; the
   released FunASR frontend uses FFmpeg, so resampled (non-16 kHz) clips can differ by resampling rounding.
@@ -57,9 +59,9 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
   together under one `data.train_path` are still combined by a single `load_dataset` call and cast to one schema. The
   default `interleave` multisource type requires aligned schemas, so mixed-schema sources need
   `data.multisource_datasets_type: veomni_weighted_multisource` with `data.datasets_type: iterable`. For
-  Choice requests whose option sets differ between rows, encode `criteria` as a list of names /
-  `{name, description}` records or as a JSON-encoded string (both are parsed per row); a dict-form `criteria` shares
-  one key set across the load because Arrow fills keys missing from a row with `null` descriptions.
+  Choice requests, encode `criteria` as a list of names / `{name, description}` records or as a JSON-encoded string
+  (both are parsed per row); a raw dict-form `criteria` is rejected because Arrow shares one key set across the load
+  and fills keys missing from a row with `null` descriptions.
 - The transform reproduces the upstream prompt exactly: system message `You are an audio decision model. Base each
   answer on the supplied audio.` plus the compact request JSON, then the user turn with
   `<|audio_start|><|FUNAUDIO:i|><|audio_end|>` spans tokenized into audio placeholder tokens and a trailing `<decide>`
