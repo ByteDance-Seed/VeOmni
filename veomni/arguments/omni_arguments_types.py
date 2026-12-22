@@ -361,6 +361,13 @@ def build_omni_module_runtime_args(
         merged_acc = merged.setdefault("accelerator", {})
         if isinstance(merged_acc, dict):
             merged_acc["skip_sp_gather_between_modules"] = global_skip_sp_gather
+            fsdp_cfg = merged_acc.get("fsdp_config")
+            if (
+                isinstance(fsdp_cfg, dict)
+                and fsdp_cfg.get("fsdp_mode") == "fsdp2"
+                and fsdp_cfg.get("extra_parallel_only")
+            ):
+                fsdp_cfg["offload"] = False
         runtime_modules[name] = _instantiate_recursive(OmniModuleRuntimeArguments, merged)
     return runtime_modules
 
