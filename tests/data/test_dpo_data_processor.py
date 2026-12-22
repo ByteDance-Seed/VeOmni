@@ -241,6 +241,129 @@ def test_dpo_plaintext_slow_tokenizer_keeps_response_special_token_supervision()
     assert sample["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 9, IGNORE_INDEX, IGNORE_INDEX, 4]
 
 
+def test_dpo_plaintext_slow_tokenizer_allows_prompt_special_token_literal():
+    """A prompt containing a registered special-token literal still round-trips."""
+    pieces = {
+        "ab<think>": [1, 2, 9],
+        "ab<think>c": [1, 2, 9, 3],
+        "ab<think>z": [1, 2, 9, 4],
+    }
+    texts = {1: "a", 2: "b", 3: "c", 4: "z"}
+
+    class _PromptSpecialTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return pieces[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            parts = []
+            for token_id in ids:
+                if token_id == 9:
+                    if not skip_special_tokens:
+                        parts.append("<think>")
+                else:
+                    parts.append(texts[token_id])
+            return "".join(parts)
+
+    sample = process_dpo_example(
+        {"prompt": "ab<think>", "chosen": "c", "rejected": "z"},
+        tokenizer=_PromptSpecialTokenizer(),
+        max_seq_len=4,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [1, 2, 9, 3, 1, 2, 9, 4]
+    assert sample["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, 3] + [
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        4,
+    ]
+
+
+def test_dpo_plaintext_slow_tokenizer_masks_incomplete_prompt_byte():
+    """Consecutive incomplete prompt-byte prefixes that both decode to U+FFFD stay masked."""
+    byte_map = {1: b"\xe2", 2: b"\x82\xac", 3: b"\x82", 4: b"\xac", 5: b"x"}
+
+    class _ByteMergeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return {"\u20ac": [1, 2], "\u20acx": [1, 3, 4, 5]}[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return b"".join(byte_map[token_id] for token_id in ids).decode("utf-8", errors="replace")
+
+    sample = process_dpo_example(
+        {"prompt": "\u20ac", "chosen": "x", "rejected": "x"},
+        tokenizer=_ByteMergeTokenizer(),
+        max_seq_len=2,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [1, 3, 1, 3]
+    assert sample["labels"].tolist() == [IGNORE_INDEX] * 4
+
+
+def test_dpo_plaintext_slow_tokenizer_empty_prompt_masks_full_auto_prefix():
+    """An automatic [BOS, LANG] prefix for an empty prompt is fully masked."""
+    content = {"": [], "ab": [10, 11], "cd": [12, 13]}
+    texts = {1: "<bos>", 2: "<lang>", 3: "<eos>", 10: "a", 11: "b", 12: "c", 13: "d"}
+
+    class _MultiPrefixTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            ids = content[text]
+            return [1, 2, *ids, 3] if add_special_tokens else list(ids)
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            if skip_special_tokens:
+                return "".join(texts[token_id] for token_id in ids if token_id not in (1, 2, 3))
+            return "".join(texts[token_id] for token_id in ids)
+
+    sample = process_dpo_example(
+        {"prompt": "", "chosen": "ab", "rejected": "cd"},
+        tokenizer=_MultiPrefixTokenizer(),
+        max_seq_len=5,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [1, 2, 10, 11, 3, 1, 2, 12, 13, 3]
+    assert sample["labels"].tolist() == [
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        10,
+        11,
+        3,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        12,
+        13,
+        3,
+    ]
+
+
+def test_dpo_plaintext_slow_tokenizer_empty_prompt_without_prefix_supervises_special():
+    """Without an automatic prefix, a response-initial special literal stays supervised."""
+    pieces = {"": [], "<think>c": [9, 3], "<think>d": [9, 4]}
+
+    class _NoPrefixTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return pieces[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            parts = []
+            for token_id in ids:
+                if token_id == 9:
+                    if not skip_special_tokens:
+                        parts.append("<think>")
+                else:
+                    parts.append({3: "c", 4: "d"}[token_id])
+            return "".join(parts)
+
+    sample = process_dpo_example(
+        {"prompt": "", "chosen": "<think>c", "rejected": "<think>d"},
+        tokenizer=_NoPrefixTokenizer(),
+        max_seq_len=2,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [9, 3, 9, 4]
+    assert sample["labels"].tolist() == [9, 3, 9, 4]
+
+
 def test_dpo_plaintext_slow_tokenizer_preserves_literal_prompt_replacement_char():
     """A literal U+FFFD in the prompt must not hide an incomplete response byte."""
     byte_map = {

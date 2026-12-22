@@ -247,10 +247,65 @@ def process_dpo_example(
 
         chosen_ids, chosen_offsets = _encode_with_offsets(tokenizer, chosen_text)
         rejected_ids, rejected_offsets = _encode_with_offsets(tokenizer, rejected_text)
+        chosen_raw_ids = rejected_raw_ids = None
         if chosen_ids is None:
-            chosen_ids = tokenizer.encode(chosen_text, add_special_tokens=True)
+            chosen_raw_ids = tokenizer.encode(chosen_text, add_special_tokens=True)
+            chosen_ids = chosen_raw_ids
         if rejected_ids is None:
-            rejected_ids = tokenizer.encode(rejected_text, add_special_tokens=True)
+            rejected_raw_ids = tokenizer.encode(rejected_text, add_special_tokens=True)
+            rejected_ids = rejected_raw_ids
+
+        def decode_ids(ids, keep_specials=False):
+            decode = getattr(tokenizer, "decode", None)
+            if not callable(decode):
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or decode() to locate the response boundary"
+                )
+            skip_special_tokens = not keep_specials
+            try:
+                try:
+                    return decode(
+                        ids,
+                        skip_special_tokens=skip_special_tokens,
+                        clean_up_tokenization_spaces=False,
+                    )
+                except TypeError:
+                    try:
+                        return decode(ids, skip_special_tokens=skip_special_tokens)
+                    except TypeError:
+                        return decode(ids)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or a decodable tokenizer"
+                ) from exc
+
+        def encode_without_specials(text):
+            try:
+                return tokenizer.encode(text, add_special_tokens=False)
+            except TypeError:
+                return None
+
+        def automatic_prefix_len(text, raw_ids):
+            content_ids = encode_without_specials(text)
+            if not content_ids or len(content_ids) > len(raw_ids):
+                return 0
+            for start in range(len(raw_ids) - len(content_ids) + 1):
+                if list(raw_ids[start : start + len(content_ids)]) == list(content_ids):
+                    return start
+            return 0
+
+        prompt_content_ids = []
+        chosen_auto_prefix = rejected_auto_prefix = 0
+        if chosen_offsets is None or rejected_offsets is None:
+            prompt_content_ids = encode_without_specials(prompt) if prompt else []
+            if prompt_content_ids is None:
+                prompt_content_ids = []
+            if chosen_offsets is None:
+                chosen_auto_prefix = automatic_prefix_len(chosen_text, chosen_raw_ids)
+            if rejected_offsets is None:
+                rejected_auto_prefix = automatic_prefix_len(rejected_text, rejected_raw_ids)
         chosen_ids = chosen_ids[:max_seq_len]
         rejected_ids = rejected_ids[:max_seq_len]
         chosen_offsets = chosen_offsets[:max_seq_len] if chosen_offsets is not None else None
@@ -261,26 +316,14 @@ def process_dpo_example(
             prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
         eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
-        def decode_ids(ids):
-            decode = getattr(tokenizer, "decode", None)
-            if not callable(decode):
-                raise ValueError(
-                    "plaintext DPO tokenization requires a tokenizer supporting "
-                    "return_offsets_mapping=True or decode() to locate the response boundary"
-                )
-            try:
-                try:
-                    return decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-                except TypeError:
-                    try:
-                        return decode(ids, skip_special_tokens=True)
-                    except TypeError:
-                        return decode(ids)
-            except (TypeError, ValueError, KeyError) as exc:
-                raise ValueError(
-                    "plaintext DPO tokenization requires a tokenizer supporting "
-                    "return_offsets_mapping=True or a decodable tokenizer"
-                ) from exc
+        special_token_cache = {}
+
+        def token_is_skipped_special(token_id):
+            if token_id not in special_token_cache:
+                kept = decode_ids([token_id], keep_specials=True)
+                skipped = decode_ids([token_id], keep_specials=False)
+                special_token_cache[token_id] = skipped == "" and bool(kept)
+            return special_token_cache[token_id]
 
         def prompt_prefix_len(ids):
             # The separately encoded prompt can carry trailing special tokens
@@ -309,7 +352,7 @@ def process_dpo_example(
             # prompt character; keep masking while the prompt has more text.
             return not all(char == "\ufffd" for char in decoded[common:])
 
-        def labels_for(ids, offsets, full_text):
+        def labels_for(ids, offsets, full_text, auto_prefix_len):
             if offsets is not None:
                 has_response = len(full_text) > len(prompt)
                 labels = []
@@ -329,29 +372,25 @@ def process_dpo_example(
                         is_response = True
                     labels.append(token_id if is_response else IGNORE_INDEX)
                 return labels
-            boundary = prompt_prefix_len(ids)
+            if len(full_text) <= len(prompt):
+                return [IGNORE_INDEX] * len(ids)
             # Decoded-prefix alignment is only valid when decoding reproduces
-            # the source text. A tokenizer that lowercases or otherwise
-            # normalizes text still decodes a character prefix that no longer
-            # matches ``prompt``, which could expose prompt-only tokens.
-            if decode_ids(prompt_ids) != prompt:
+            # the source text. Keep special-token literals in the round trip
+            # and encode the prompt without auto-added BOS/EOS.
+            if decode_ids(prompt_content_ids, keep_specials=True) != prompt:
                 raise ValueError(
                     "plaintext DPO tokenization requires a tokenizer supporting return_offsets_mapping=True "
                     "or a reversible decode() that reproduces the prompt text for response-boundary alignment"
                 )
-            previous_decoded = decode_ids(ids[:boundary])
+            boundary = prompt_prefix_len(ids)
+            boundary = max(boundary, min(auto_prefix_len, len(ids)))
             for index in range(boundary, len(ids)):
-                decoded = decode_ids(ids[: index + 1])
-                if decoded == previous_decoded:
-                    # decode(skip_special_tokens=True) omits special tokens.
-                    # A leading BOS for an empty prompt is not response text,
-                    # but response special-token literals and inserted EOS are.
-                    if index == 0 and not prompt:
-                        previous_decoded = decoded
-                        continue
+                if token_is_skipped_special(ids[index]):
+                    # Automatic prefix tokens were skipped above; any further
+                    # skipped special token is a response literal or inserted EOS.
                     boundary = index
                     break
-                previous_decoded = decoded
+                decoded = decode_ids(ids[: index + 1])
                 if decoded_reaches_response(decoded, prompt):
                     boundary = index
                     break
@@ -362,12 +401,12 @@ def process_dpo_example(
         chosen_tok = {
             "input_ids": chosen_ids,
             "attention_mask": [1] * len(chosen_ids),
-            "labels": labels_for(chosen_ids, chosen_offsets, chosen_text),
+            "labels": labels_for(chosen_ids, chosen_offsets, chosen_text, chosen_auto_prefix),
         }
         rejected_tok = {
             "input_ids": rejected_ids,
             "attention_mask": [1] * len(rejected_ids),
-            "labels": labels_for(rejected_ids, rejected_offsets, rejected_text),
+            "labels": labels_for(rejected_ids, rejected_offsets, rejected_text, rejected_auto_prefix),
         }
 
     def _to_tensor(v):
