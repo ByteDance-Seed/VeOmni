@@ -293,6 +293,8 @@ def build_deepseek_v41_vit_metadata(
     rope_dim: int,
     rope_theta: float,
     device: torch.device,
+    *,
+    padded_total: int | None = None,
 ) -> dict[str, Any]:
     """``cu_seqlens`` at the image boundaries plus the concatenated 2D RoPE tables."""
     cu: list[int] = [0]
@@ -305,9 +307,22 @@ def build_deepseek_v41_vit_metadata(
     cos = torch.cat(cos_parts, dim=0).to(device)
     sin = torch.cat(sin_parts, dim=0).to(device)
     if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
-        pad = -cu[-1] % get_parallel_state().sp_size
+        sp_size = get_parallel_state().sp_size
+        if padded_total is not None:
+            if padded_total < cu[-1] or padded_total % sp_size != 0:
+                raise ValueError(
+                    f"padded_total={padded_total} must be >= {cu[-1]} and divisible by sp_size={sp_size}."
+                )
+            pad = padded_total - cu[-1]
+        else:
+            pad = -cu[-1] % sp_size
         if pad:
             cu.append(cu[-1] + pad)
+            if padded_total is not None:
+                pad_shape = list(cos.shape)
+                pad_shape[0] = pad
+                cos = torch.cat((cos, cos.new_zeros(pad_shape)), dim=0)
+                sin = torch.cat((sin, sin.new_zeros(pad_shape)), dim=0)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
     return {

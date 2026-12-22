@@ -1856,7 +1856,7 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
-            "'tilelang' (TileKernels fused clamped SwiGLU; NVIDIA SM90+, Ascend NPU) | "
+            "'tilelang' (TileKernels fused clamped SwiGLU; Ascend NPU) | "
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
@@ -2035,14 +2035,14 @@ class OpsImplementationConfig:
         default="eager",
         metadata={
             "help": "DeepSeek-V4.1 Engram residual-stream gate implementation. 'tilelang' uses "
-            "TileKernels fused Engram gate on NVIDIA SM90+ and Ascend NPU; 'eager' uses PyTorch."
+            "TileKernels fused Engram gate on Ascend NPU; 'eager' uses PyTorch."
         },
     )
     moe_router_implementation: Literal["eager", "tilelang"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek-V4.1 MoE top-k router implementation. 'tilelang' uses TileKernels "
-            "fused sqrtsoftplus top-k routing on NVIDIA SM90+ and Ascend NPU; 'eager' uses PyTorch."
+            "fused sqrtsoftplus top-k routing on Ascend NPU; 'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
