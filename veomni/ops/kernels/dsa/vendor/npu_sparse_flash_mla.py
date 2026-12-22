@@ -779,7 +779,7 @@ class _ExplicitTopkSparseFlashMlaFn(torch.autograd.Function):
         )
         dq, dori_kv, _dcmp_kv, dsinks, _ori_l1, _cmp_l1 = ops.sparse_flash_mla_grad(
             q,
-            grad_out.contiguous(),
+            _standard_layout(grad_out),
             out,
             softmax_lse,
             ori_kv=ori_kv,
@@ -799,6 +799,26 @@ class _ExplicitTopkSparseFlashMlaFn(torch.autograd.Function):
         return dq, dori_kv, None, None, dsinks, None
 
 
+def _standard_layout(x: torch.Tensor) -> torch.Tensor:
+    """Return ``x`` with canonical row-major strides and a zero storage offset.
+
+    ``contiguous()`` is a no-op on narrowed size-1 batch slices (e.g. CP-gathered
+    KV windows ``kv[:, win_start:shard.end]`` with ``B=1``): PyTorch ignores
+    strides of size-1 dimensions, leaving the parent buffer's leading stride and
+    storage offset intact. CANN ``aclnnSparseFlashMla`` checks strides numerically
+    and rejects such views with EZ0037.
+    """
+    expected_stride = 1
+    for size, actual in zip(reversed(x.shape), reversed(x.stride())):
+        if actual != expected_stride:
+            break
+        expected_stride *= size
+    else:
+        if x.storage_offset() == 0:
+            return x
+    return x.clone(memory_format=torch.contiguous_format)
+
+
 def npu_sparse_flash_mla_explicit_topk(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -815,10 +835,10 @@ def npu_sparse_flash_mla_explicit_topk(
         softmax_scale = q.shape[-1] ** -0.5
 
     orig_dtype = q.dtype
-    q_in = q.to(torch.bfloat16).contiguous()
-    ori_kv_in = kv.to(torch.bfloat16).unsqueeze(2).contiguous()
+    q_in = _standard_layout(q.to(torch.bfloat16))
+    ori_kv_in = _standard_layout(kv.to(torch.bfloat16).unsqueeze(2))
     packed_indices, ori_topk_length = _left_pack_explicit_topk(topk_idxs, kv.shape[1])
-    sinks_in = sinks.to(torch.float32).contiguous()
+    sinks_in = _standard_layout(sinks.to(torch.float32))
 
     out, lse_base2 = _ExplicitTopkSparseFlashMlaFn.apply(
         q_in,
