@@ -258,6 +258,7 @@ class DeepseekV41ReleaseSourceConverter:
         exact_map: dict[str, str] | None = None,
         expert_prefixes: tuple[tuple[str, str], ...] | None = None,
         source_path: str | None = None,
+        expert_scoped: bool = False,
     ) -> None:
         self.config = config
         self.inner = inner
@@ -273,6 +274,7 @@ class DeepseekV41ReleaseSourceConverter:
         self._local_engram_layers = {int(i) for i in (getattr(text_cfg, "engram_layer_ids", []) or [])}
         self._skipped = 0
         self._saw_token_map = False
+        self._expert_scoped = expert_scoped
         self._saw_bare_normalized = False
         self._source_path = source_path if source_path is not None else (getattr(config, "_name_or_path", "") or "")
 
@@ -395,7 +397,7 @@ class DeepseekV41ReleaseSourceConverter:
         )
 
     def generated_tensors(self) -> list[ConvertedCheckpointTensor]:
-        if self._saw_token_map:
+        if self._saw_token_map or self._expert_scoped:
             return []
         ngram_cfg = getattr(self.config, "ngram_config", None)
         if not getattr(self.config, "enable_engram", False) or ngram_cfg is None:
@@ -420,6 +422,7 @@ class DeepseekV41ReleaseSourceConverter:
         return self.inner.fused_expert_target(target)
 
     def for_expert_range(self, start: int, num_local: int) -> DeepseekV41ReleaseSourceConverter:
+        """Return a range-restricted copy that emits no whole-tensor generated outputs."""
         scoped_inner = self.inner.for_expert_range(start, num_local) if self.inner is not None else None
         return DeepseekV41ReleaseSourceConverter(
             self.config,
@@ -428,6 +431,7 @@ class DeepseekV41ReleaseSourceConverter:
             exact_map=self._exact_map,
             expert_prefixes=self._expert_prefixes,
             source_path=self._source_path,
+            expert_scoped=True,
         )
 
 
