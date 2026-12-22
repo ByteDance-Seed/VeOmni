@@ -28,6 +28,7 @@ from veomni.data.data_collator import MainCollator
 from veomni.models import build_foundation_model
 from veomni.models.checkpoint import resolve_fqn_to_index_mapping_for_save
 from veomni.models.checkpoint.weights import rename_checkpoint_keys
+from veomni.trainer.vlm_trainer import VLMTrainer
 from veomni.utils.constants import IGNORE_INDEX
 from veomni.utils.save_safetensor_utils import get_model_save_state
 
@@ -72,19 +73,26 @@ def test_qwen4_moe_sft_keeps_qwen4_exp_packing_and_gradients(tmp_path):
     reference = build_foundation_model(str(reference_path), **options).eval()
     reference.load_state_dict(model.state_dict(), strict=True)
 
-    transform = build_data_transform(
-        "qwen4_moe",
-        chat_template=build_chat_template("qwen4", TinyQwen4Tokenizer()),
-        position_id_func=model.get_position_id_func(),
-        max_seq_len=4,
+    trainer = object.__new__(VLMTrainer)
+    trainer.base = SimpleNamespace(
+        args=SimpleNamespace(data=SimpleNamespace(max_seq_len=4, text_keys="dialog", mm_configs={})),
+        model=SimpleNamespace(
+            model_config=model.config,
+            processor=None,
+            chat_template=build_chat_template("qwen4", TinyQwen4Tokenizer()),
+            unwrapped_module=model,
+        ),
     )
-    sample = {
-        "messages": [
-            {"role": "user", "content": "What is two plus two?"},
-            {"role": "assistant", "content": "Four."},
-        ]
-    }
-    (example,) = transform(sample)
+    trainer._build_data_transform()
+    messages = [
+        {"role": "user", "content": "What is two plus two?"},
+        {"role": "assistant", "content": "Four."},
+    ]
+    (example,) = trainer.base.data_transform({"dialog": messages})
+    trainer.base.args.data.text_keys = "messages"
+    trainer._build_data_transform()
+    (standard,) = trainer.base.data_transform({"messages": messages})
+    torch.testing.assert_close(example, standard)
     assert example["input_ids"].tolist() == [7, 8, 9, 2]
     assert example["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 9, 2]
     assert example["position_ids"].shape == (3, 4)
@@ -104,6 +112,14 @@ def test_qwen4_moe_sft_keeps_qwen4_exp_packing_and_gradients(tmp_path):
     index = {ple_key: 0, "mtp.layers.0.weight": 1}
     assert model._convert_fqn_to_index_mapping(index) == {ple_key: 0}
     assert model._create_checkpoint_tensor_converter(model).should_skip_without_loading("mtp.layers.0.weight")
+
+
+def test_qwen4_template_masks_the_first_token_of_a_truncated_reply():
+    template = build_chat_template("qwen4", TinyQwen4Tokenizer())
+    messages = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Reply"}]
+    encoded = template.encode_messages(messages, max_seq_len=2)
+    assert encoded["input_ids"] == [9, 2]
+    assert encoded["labels"] == [IGNORE_INDEX, 2]
 
 
 @pytest.mark.parametrize("content", ["Before <image> after", [{"type": "image"}]])

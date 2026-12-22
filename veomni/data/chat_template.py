@@ -240,9 +240,11 @@ class Qwen4Template(ChatTemplate):
                     f"Qwen4 image conversation has {len(input_ids)} tokens after image expansion, "
                     f"exceeding max_seq_len={max_seq_len}. Use a smaller image or a shorter conversation."
                 )
-        else:
+        elif len(input_ids) > max_seq_len:
             input_ids = input_ids[-max_seq_len:]
             labels = labels[-max_seq_len:]
+            # The first retained token has no preceding logit after left truncation.
+            labels[0] = IGNORE_INDEX
         return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
 
     def _expand_image_tokens(self, input_ids, labels, image_token_counts):

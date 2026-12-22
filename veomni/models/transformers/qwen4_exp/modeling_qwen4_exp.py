@@ -3591,6 +3591,18 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                 past_key_values=past_key_values,
                 mm_token_type_ids=mm_token_type_ids,
             )
+            if position_ids is None:
+                # Only a single plain text row has unambiguous positions without collator metadata.
+                if (
+                    inputs_embeds.shape[0] != 1
+                    or attention_mask is not None
+                    or past_key_values is not None
+                    or image_grid_thw is not None
+                    or video_grid_thw is not None
+                    or lm_kwargs.get("cu_seq_lens_q") is not None
+                ):
+                    raise ValueError("Pass explicit position_ids for masked, packed, cached or batched Qwen4 inputs.")
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
         # --- Patch.5: Accept VeOmni batch-first precomputed position ids. ---
         elif position_ids_layout == "batch_first":
             if (

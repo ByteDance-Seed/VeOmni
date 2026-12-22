@@ -76,6 +76,8 @@ def test_qwen4_moe_rollout_replay_and_fp32_head(tmp_path):
         scores = model(**inputs).logits
         ce = model(**inputs, labels=ids).loss
         log_probs = model(**inputs, labels=ids, return_log_probs=True).fused_linear_aux.log_probs
+        implicit = model(input_ids=ids, labels=ids, return_log_probs=True, use_cache=False)
+    torch.testing.assert_close(implicit.fused_linear_aux.log_probs, log_probs)
     expected = scores[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
     torch.testing.assert_close(ce, -expected.mean())
     torch.testing.assert_close(log_probs[:, :-1], expected)
