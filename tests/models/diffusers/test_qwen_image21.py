@@ -93,13 +93,17 @@ def clone_sample(sample):
     }
 
 
-@pytest.mark.parametrize("attention", ["eager", "sdpa", "veomni_sdpa"])
+@pytest.mark.parametrize(
+    "attention, causal_condition",
+    [("eager", True), ("sdpa", True), ("veomni_sdpa", True), ("veomni_sdpa", False)],
+)
 @pytest.mark.parametrize("edit", [False, True], ids=["text-to-image", "two-reference-edit"])
 @pytest.mark.parametrize("training", [False, True], ids=["prediction", "supervised"])
 @requires_upstream
-def test_upstream_predictions_input_and_parameter_gradients(attention, edit, training):
+def test_upstream_predictions_input_and_parameter_gradients(attention, causal_condition, edit, training):
     torch.manual_seed(41)
     config = tiny_config(attention)
+    config.causal_condition = causal_condition
     official = OfficialTransformer(**config.to_diffuser_dict())
     ours = QwenImage21Transformer2DModel(config)
     original_state, candidate_state = official.state_dict(), ours.state_dict()
@@ -287,12 +291,19 @@ def test_async_offload_preserves_block_recomputation_and_gradients():
     sample = sample_inputs(requires_grad=False)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     apply_async_activation_offload(model, [])
-    calls = []
-    with model.transformer_blocks[0].attn.register_forward_pre_hook(lambda *_: calls.append(1)):
+    layouts = []
+
+    def record_layout(module, args):
+        _, rotary, segments = args
+        layouts.append((rotary, segments[0][-1]))
+
+    with model.transformer_blocks[0].attn.register_forward_pre_hook(record_layout):
         prediction = model(**sample).sample
-        assert len(calls) == 1
+        assert len(layouts) == 1
         prediction.square().mean().backward()
-        assert len(calls) == 2
+        assert len(layouts) == 2
+        assert layouts[0][0] is layouts[1][0]
+        assert layouts[0][1] is layouts[1][1]
     expected = reference(**sample).sample
     expected.square().mean().backward()
     torch.testing.assert_close(prediction, expected)
@@ -317,7 +328,11 @@ def test_masked_first_prompt_query_has_finite_native_gradients():
 @pytest.mark.parametrize("shard_size", [8_192, 5_000_000_000], ids=["sharded", "single-file"])
 @pytest.mark.parametrize("safe_serialization", [True, False], ids=["safetensors", "pytorch-bin"])
 def test_trainer_export_converts_to_diffusers(tmp_path, shard_size, safe_serialization):
-    model = QwenImage21Transformer2DModel(tiny_config()).to(torch.bfloat16)
+    source = tmp_path / "diffusers"
+    original = QwenImage21Transformer2DModel(tiny_config()).to(torch.bfloat16)
+    original.save_pretrained(source, max_shard_size=shard_size)
+    model, _ = QwenImage21Transformer2DModel.from_pretrained(source, dtype="auto", output_loading_info=True)
+    assert not hasattr(model.config, "transformers_weights")
     export_dir = tmp_path / "hf_export"
     save_model_weights(
         str(export_dir),
@@ -326,6 +341,13 @@ def test_trainer_export_converts_to_diffusers(tmp_path, shard_size, safe_seriali
         safe_serialization=safe_serialization,
         model_assets=[model.config],
     )
+    assert "transformers_weights" not in json.loads((export_dir / "config.json").read_text())
+    # Older configs can contain a Diffusers filename that would override HF discovery.
+    model.config.transformers_weights = "diffusion_pytorch_model.safetensors"
+    assert "transformers_weights" not in model.config.to_dict()
+    reused = QwenImage21Transformer2DModel.from_pretrained(export_dir, config=model.config, dtype="auto")
+    assert model.config.transformers_weights == "diffusion_pytorch_model.safetensors"
+    torch.testing.assert_close(reused.state_dict(), original.state_dict(), atol=0, rtol=0)
     loaded = QwenImage21Transformer2DModel.from_pretrained(export_dir, dtype="auto", attn_implementation="sdpa")
     component_dir = tmp_path / "transformer"
     loaded.save_pretrained(component_dir)

@@ -65,8 +65,28 @@ _SUPPORTED_ATTENTION = frozenset({"eager", "veomni_eager", "sdpa", "veomni_sdpa"
 class _RotaryTable:
     """Keep per-forward FP32 frequencies outside FSDP's input dtype conversion."""
 
-    def __init__(self, values: torch.Tensor):
-        self.values = values
+    def __init__(self, values: torch.Tensor, op):
+        self.op = op
+        if op is not None:
+            self.tables = tuple(
+                t.repeat_interleave(2, dim=-1)[None, :, None, :].contiguous() for t in values.unbind(-1)
+            )
+        elif values.is_cpu or values.is_cuda:
+            self.tables = torch.view_as_complex(values).unsqueeze(1)
+        else:
+            self.tables = values[None, :, None].unbind(-1)
+
+    def apply(self, x):
+        if self.op is not None:
+            return self.op(x, self.tables, head_dim=x.shape[-1], preinterleaved=True).reshape_as(x)
+        pairs = x.float().unflatten(-1, (-1, 2))
+        if isinstance(self.tables, torch.Tensor):
+            rotated = torch.view_as_real(torch.view_as_complex(pairs) * self.tables)
+        else:
+            real, imaginary = pairs.unbind(-1)
+            cos, sin = self.tables
+            rotated = torch.stack((real * cos - imaginary * sin, real * sin + imaginary * cos), dim=-1)
+        return rotated.flatten(-2).to(x.dtype)
 
 
 class QwenImage21Rope(nn.Module):
@@ -75,8 +95,11 @@ class QwenImage21Rope(nn.Module):
     positive_positions = 8192
     negative_positions = 1024
 
-    def __init__(self, axes_dims):
+    def __init__(self, axes_dims, implementation=None):
         super().__init__()
+        if implementation not in (None, "eager", "torch_npu"):
+            raise ValueError(f"Unsupported Qwen-Image 2.1 RoPE implementation: {implementation!r}")
+        self.op = VeomniOp("rope", "wan", implementation) if implementation == "torch_npu" else None
         # Keep deterministic tables outside the state dict and meta/FSDP buffers.
         positions = torch.cat(
             [
@@ -124,17 +147,6 @@ class QwenImage21Rope(nn.Module):
         return torch.cat(tables, dim=-2).to(device)
 
 
-def apply_rotary(hidden_states, frequencies):
-    pairs = hidden_states.float().unflatten(-1, (-1, 2))
-    if hidden_states.is_cpu or hidden_states.is_cuda:
-        rotated = torch.view_as_complex(pairs) * torch.view_as_complex(frequencies).unsqueeze(1)
-        return torch.view_as_real(rotated).flatten(-2).to(hidden_states.dtype)
-    real, imaginary = pairs.unbind(-1)
-    cos, sin = frequencies[None, :, None].unbind(-1)
-    rotated = torch.stack((real * cos - imaginary * sin, real * sin + imaginary * cos), dim=-1)
-    return rotated.flatten(-2).to(hidden_states.dtype)
-
-
 class QwenImage21TimestepEmbedding(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -152,19 +164,26 @@ class QwenImage21TimeProjection(nn.Module):
         self.frequencies = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device="cpu") / 128)
 
     def forward(self, timestep, hidden_states):
-        angles = (1000.0 * timestep.float())[:, None] * self.frequencies.to(timestep.device)
+        if self.frequencies.device != timestep.device:
+            self.frequencies = self.frequencies.to(timestep.device)
+        angles = (1000.0 * timestep.float())[:, None] * self.frequencies
         features = torch.cat((angles.cos(), angles.sin()), dim=-1)
         return self.timestep_embedder(features.to(hidden_states.dtype))
 
 
 class QwenImage21RMSNorm(nn.Module):
-    def __init__(self, dim, eps, *, zero_centered=False):
+    def __init__(self, dim, eps, *, zero_centered=False, implementation=None):
         super().__init__()
+        if implementation not in (None, "eager", "torch_npu"):
+            raise ValueError(f"Unsupported Qwen-Image 2.1 RMSNorm implementation: {implementation!r}")
+        self.op = VeomniOp("rms_norm", "standard", implementation) if implementation == "torch_npu" else None
         self.eps = eps
         self.zero_centered = zero_centered
         self.weight = nn.Parameter(torch.zeros(dim) if zero_centered else torch.ones(dim))
 
     def forward(self, hidden_states):
+        if self.op is not None:
+            return self.op(hidden_states, self.weight.to(hidden_states.dtype), eps=self.eps)
         values = hidden_states.float()
         inverse_rms = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
         if self.zero_centered:
@@ -212,6 +231,25 @@ class QwenImage21OutputNorm(nn.Module):
         return self.norm(hidden_states) * (1 + select_modulation(scale, target_mask))
 
 
+def _attention_segments(segments, key_valid, length, padded_length, device):
+    """Build the block-causal masks once for all layers and their recomputation."""
+    prefix_length = segments[-1][1] if segments else 0
+    result = []
+    for start, end, is_text in [*segments, (prefix_length, padded_length, False)]:
+        # Padded queries are discarded after the SP gather. Never expose padded keys.
+        key_end = min(end, length)
+        mask = None if key_valid is None else key_valid[:, None, None, :key_end]
+        if is_text:
+            positions = torch.arange(end, device=device)
+            causal = (positions[None, :] <= positions[start:, None])[None, None]
+            mask = causal if mask is None else mask & causal
+        elif mask is not None and device.type == "npu":
+            # Ascend SDPA requires the query dimension to be explicit.
+            mask = mask.expand(-1, -1, end - start, -1).contiguous()
+        result.append((start, end, key_end, mask))
+    return tuple(result)
+
+
 def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_shapes, img_mask, text_mask):
     """Use the same validated reference boundaries for interleaving, attention and RoPE."""
     shapes = img_shapes[0]
@@ -241,6 +279,8 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
     joint = torch.cat(parts, dim=1)
     rotary = model.pos_embed(img_shapes[0], image_tokens, device=hidden_states.device)
     timestep = timestep.to(hidden_states.dtype)
+    # As in Diffusers, causal_condition controls only the t=0 modulation of
+    # the prefix. Text and reference attention always use the same block layout.
     modulation_mask = None
     if model.config.causal_condition:
         timestep = torch.cat([timestep, timestep.new_zeros(1)], dim=0)
@@ -256,31 +296,16 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
         joint = slice_input_tensor(joint, dim=1, group=parallel.ulysses_group)
         if modulation_mask is not None:
             block_modulation_mask = slice_input_tensor(modulation_mask, dim=0, group=parallel.ulysses_group)
-    rotary_table = _RotaryTable(rotary)
+    attention_segments = _attention_segments(segments, key_valid, length, rotary.shape[0], joint.device)
+    rotary_table = _RotaryTable(rotary, model.pos_embed.op)
     for block in model.transformer_blocks:
-        joint = block(joint, modulation, rotary_table, block_modulation_mask, segments, key_valid, length)
+        joint = block(joint, modulation, rotary_table, block_modulation_mask, attention_segments)
     if parallel.ulysses_enabled:
         # Every SP rank computes the full loss. Gather backward sums its
         # replicated gradients before FSDP averages over DP and SP ranks.
         joint = gather_outputs(joint, gather_dim=1, group=parallel.ulysses_group)[:, :length]
     output = model.proj_out(model.norm_out(joint, temb, modulation_mask))
     return output[:, prefix_length:length]
-
-
-def eager_attention_forward(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
-    """Small-tensor reference for the model-local attention handle."""
-    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    scores = torch.matmul(query.float(), key.float().transpose(-1, -2)) * scale
-    if attention_mask is not None:
-        if attention_mask.dtype == torch.bool:
-            scores = scores.masked_fill(~attention_mask, float("-inf"))
-        else:
-            scores = scores + attention_mask.float()
-    fully_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
-    scores = scores.masked_fill(fully_masked, 0.0)
-    weights = torch.softmax(scores, dim=-1).masked_fill(fully_masked, 0.0).to(value.dtype)
-    weights = F.dropout(weights, p=dropout, training=module.training)
-    return torch.matmul(weights, value).transpose(1, 2).contiguous(), None
 
 
 class QwenImage21Attention(nn.Module):
@@ -295,14 +320,12 @@ class QwenImage21Attention(nn.Module):
         self.to_k = nn.Linear(dim, dim, bias=False)
         self.to_v = nn.Linear(dim, dim, bias=False)
         self.to_out = nn.ModuleList([nn.Linear(dim, dim, bias=False), nn.Dropout(0.0)])
-        self.norm_q = QwenImage21RMSNorm(config.attention_head_dim, config.eps)
-        self.norm_k = QwenImage21RMSNorm(config.attention_head_dim, config.eps)
+        rms_impl = config.ops_config.rms_norm_implementation
+        self.norm_q = QwenImage21RMSNorm(config.attention_head_dim, config.eps, implementation=rms_impl)
+        self.norm_k = QwenImage21RMSNorm(config.attention_head_dim, config.eps, implementation=rms_impl)
         self.attention = VeomniOp("attention", "standard", config.ops_config.attn_implementation)
 
     def _attend(self, query, key, value, mask):
-        if mask is not None and query.device.type == "npu" and mask.shape[-2] == 1:
-            # Ascend SDPA requires the query dimension to be explicit in a dense mask.
-            mask = mask.expand(*mask.shape[:-2], query.shape[1], -1).contiguous()
         return self.attention(
             self,
             query.transpose(1, 2),
@@ -314,7 +337,7 @@ class QwenImage21Attention(nn.Module):
             skip_ulysses=True,
         )[0]
 
-    def forward(self, hidden_states, rotary, segments, key_valid, sequence_length):
+    def forward(self, hidden_states, rotary, segments):
         query = self.to_q(hidden_states).unflatten(-1, (self.heads, -1))
         key = self.to_k(hidden_states).unflatten(-1, (self.heads, -1))
         value = self.to_v(hidden_states).unflatten(-1, (self.heads, -1))
@@ -326,21 +349,12 @@ class QwenImage21Attention(nn.Module):
             query = gather_seq_scatter_heads(query, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
             key = gather_seq_scatter_heads(key, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
             value = gather_seq_scatter_heads(value, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
-        query = apply_rotary(query, rotary.values)
-        key = apply_rotary(key, rotary.values)
-        prefix_length = segments[-1][1] if segments else 0
-        outputs = []
-        for start, end, is_text in [*segments, (prefix_length, key.shape[1], False)]:
-            # Padded keys must never be attended to; padded query outputs are
-            # removed after the final sequence gather.
-            key_end = min(end, sequence_length)
-            mask = None if key_valid is None else key_valid[:, None, None, :key_end]
-            if is_text:
-                queries = torch.arange(start, end, device=query.device)
-                keys = torch.arange(key_end, device=query.device)
-                causal = (keys[None, :] <= queries[:, None])[None, None]
-                mask = causal if mask is None else mask & causal
-            outputs.append(self._attend(query[:, start:end], key[:, :key_end], value[:, :key_end], mask))
+        query = rotary.apply(query)
+        key = rotary.apply(key)
+        outputs = [
+            self._attend(query[:, start:end], key[:, :key_end], value[:, :key_end], mask)
+            for start, end, key_end, mask in segments
+        ]
         output = torch.cat(outputs, dim=1)
         if parallel.ulysses_enabled:
             output = gather_heads_scatter_seq(output, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
@@ -355,14 +369,12 @@ class QwenImage21TransformerBlock(GradientCheckpointingLayer):
         self.img_norm2 = nn.LayerNorm(dim, eps=config.eps, elementwise_affine=False)
         self.img_mlp = QwenImage21SwiGLU(dim, dim * config.mlp_ratio)
 
-    def forward(self, hidden_states, modulation, rotary, target_mask, segments, key_valid, sequence_length):
+    def forward(self, hidden_states, modulation, rotary, target_mask, segments):
         scale_attn, gate_attn, scale_mlp, gate_mlp = (
             select_modulation(chunk, target_mask) for chunk in modulation.chunk(4, dim=-1)
         )
         attention_input = self.img_norm1(hidden_states) * (1 + scale_attn)
-        hidden_states = hidden_states + gate_attn.tanh() * self.attn(
-            attention_input, rotary, segments, key_valid, sequence_length
-        )
+        hidden_states = hidden_states + gate_attn.tanh() * self.attn(attention_input, rotary, segments)
         mlp_input = self.img_norm2(hidden_states) * (1 + scale_mlp)
         hidden_states = hidden_states + gate_mlp.tanh() * self.img_mlp(mlp_input)
         if hidden_states.dtype == torch.float16:
@@ -400,7 +412,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         super().__init__(config, **kwargs)
         self.config.tie_word_embeddings = False
         dim = config.num_attention_heads * config.attention_head_dim
-        self.pos_embed = QwenImage21Rope(config.axes_dims_rope)
+        self.pos_embed = QwenImage21Rope(config.axes_dims_rope, config.ops_config.rotary_pos_emb_implementation)
         self.time_text_embed = QwenImage21TimeProjection(dim)
         self.txt_in = QwenImage21TextProjection(config.context_in_dim, dim, config.eps)
         self.img_in = nn.Linear(config.in_channels, dim, bias=False)
@@ -573,6 +585,8 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         else:
             raise TypeError("config must be a QwenImage21Transformer2DConfig or a mapping.")
 
+        # A filename from an older Diffusers load would override HF checkpoint discovery.
+        vars(config).pop("transformers_weights", None)
         if path is None or "state_dict" in kwargs:
             return super().from_pretrained(path, *args, config=config, **kwargs)
 
@@ -591,7 +605,14 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
                 for filename in (DIFFUSERS_SAFE_WEIGHTS_NAME, DIFFUSERS_SAFE_WEIGHTS_INDEX_NAME):
                     if cached_file(path, filename, **lookup_kwargs) is not None:
                         config.transformers_weights = filename
-                        return super().from_pretrained(path, *args, config=config, **kwargs)
+                        try:
+                            loaded = super().from_pretrained(path, *args, config=config, **kwargs)
+                        finally:
+                            vars(config).pop("transformers_weights", None)
+                        # Transformers deep-copies the config during loading.
+                        model = loaded[0] if isinstance(loaded, tuple) else loaded
+                        vars(model.config).pop("transformers_weights", None)
+                        return loaded
         if use_safetensors is not True:
             for filename in (WEIGHTS_NAME, WEIGHTS_INDEX_NAME):
                 if cached_file(path, _add_variant(filename, variant), **lookup_kwargs) is not None:

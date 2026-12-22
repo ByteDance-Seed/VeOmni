@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -392,6 +393,21 @@ def test_offline_needs_only_component_metadata(snapshot, tmp_path):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_offline_manifest_drops_replaced_shards(snapshot, tmp_path):
+    local = shutil.copytree(snapshot, tmp_path / "model")
+    previous = json.loads((local / MANIFEST_NAME).read_text())["files"]
+    weights = next((local / "text_encoder").glob("*.safetensors"))
+    weights.rename(weights.with_name("replacement.safetensors"))
+    assert snapshot_manifest(local, previous=previous, metadata_only=True) == snapshot_manifest(local)
+    (local / "processor").rename(tmp_path / "processor")
+    partial = snapshot_manifest(local, previous=previous, metadata_only=True)
+    assert {k: v for k, v in partial.items() if k.startswith("processor/")} == {
+        k: v for k, v in previous.items() if k.startswith("processor/")
+    }
+    assert weights.relative_to(local).as_posix() not in partial
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_force_rehash_detects_same_size_replacement(snapshot, tmp_path):
     local = shutil.copytree(snapshot, tmp_path / "model")
     weights = next((local / "vae").glob("*.safetensors"))
@@ -585,6 +601,39 @@ def launch_qwen_image21_worker(tmp_path, mode, launch):
         timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend for fused Qwen-Image 2.1 ops")
+@pytest.mark.launch_plan(provider=LaunchSpec())
+@pytest.mark.parametrize("fused_norm", [False, True])
+def test_npu_rotary_and_qk_norm(fused_norm):
+    torch.manual_seed(21)
+    config = tiny_config()
+    config.attention_head_dim = 128
+    config.axes_dims_rope = (16, 56, 56)
+    reference = QwenImage21Transformer2DModel(deepcopy(config)).to("npu", dtype=torch.bfloat16)
+    config.ops_implementation["rotary_pos_emb_implementation"] = "torch_npu"
+    if fused_norm:
+        config.ops_implementation["rms_norm_implementation"] = "torch_npu"
+    model = QwenImage21Transformer2DModel(config).to("npu", dtype=torch.bfloat16)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    assert model.pos_embed.op.impl == "torch_npu"
+    assert model.txt_in.text_norm.op is None
+    attention = model.transformer_blocks[0].attn
+    for norm in (attention.norm_q, attention.norm_k):
+        assert (norm.op.impl if norm.op else "eager") == ("torch_npu" if fused_norm else "eager")
+    sample = sample_inputs(edit=True, requires_grad=False)
+    inputs = {k: v.to("npu") if torch.is_tensor(v) and k != "img_mask" else v for k, v in sample.items()}
+    target_tokens = math.prod(sample["img_shapes"][0][-1])
+    inputs["training_target"] = torch.randn_like(sample["hidden_states"][:, -target_tokens:]).to("npu")
+    reference.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        eager_loss = reference(**inputs).loss["mse_loss"]
+    loss = model(**inputs).loss["mse_loss"]
+    torch.testing.assert_close(loss.detach(), eager_loss, rtol=0.03, atol=0)
+    loss.backward()
+    for param in model.parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all()
 
 
 @pytest.mark.launch_plan(provider=_SP_CPU)

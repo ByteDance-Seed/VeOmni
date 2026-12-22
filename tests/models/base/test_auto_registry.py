@@ -845,7 +845,9 @@ def test_build_foundation_model_requires_ops_config():
 
 @pytest.mark.launch_plan(
     provider=lambda context: (
-        _CPU_LAUNCH if context.params["model_case"].model_type == "HunyuanVideo15Model" else _ACCELERATOR_LAUNCH
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
     )
 )
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)
@@ -947,7 +949,9 @@ def test_model_registry_entries(model_case: _ModelCase):
 
 @pytest.mark.launch_plan(
     provider=lambda context: (
-        _CPU_LAUNCH if context.params["model_case"].model_type == "HunyuanVideo15Model" else _ACCELERATOR_LAUNCH
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
     )
 )
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)

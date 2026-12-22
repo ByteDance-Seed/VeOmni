@@ -40,6 +40,10 @@ from veomni.distributed.parallel_state import (
 )
 from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models import build_foundation_model
+from veomni.models.diffusers.qwen_image21.qwen_image21_condition import cache_metadata
+from veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition import (
+    QwenImage21ConditionModelConfig,
+)
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
     QwenImage21Transformer2DModel,
 )
@@ -90,6 +94,22 @@ def parallel_config(world_size, ulysses):
     )
 
 
+def check_shared_fingerprint(root):
+    config = QwenImage21ConditionModelConfig(base_model_path=str(root), force_rehash=True)
+    vae = {"latents_mean": [0.0], "latents_std": [1.0]}
+    rank = torch.distributed.get_rank()
+    with patch.object(
+        cache_metadata, "snapshot_manifest", return_value={"vae/config.json": [1, 2, str(rank)]}
+    ) as scan:
+        fingerprint = cache_metadata.condition_fingerprint(config, vae, None, metadata_only=True)
+        assert scan.call_count == int(rank == 0)
+        fingerprints = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(fingerprints, fingerprint)
+        assert len(set(fingerprints)) == 1
+    with pytest.raises(RuntimeError, match="Missing Qwen-Image 2.1 condition files"):
+        cache_metadata.condition_fingerprint(config, vae, None, metadata_only=False)
+
+
 def check_offline_sp_epoch(cache):
     if torch.distributed.get_rank() == 0:
         saver = OfflineEmbeddingSaver(str(cache), dataset_length=4)
@@ -138,6 +158,7 @@ def run_cpu_sp(output_dir):
     world = torch.distributed.get_world_size()
     assert world == 4
     try:
+        check_shared_fingerprint(Path(output_dir) / "conditions")
         init_parallel_state_from_config(AcceleratorConfig(cp_size=2), name="cp")
         with use_parallel_state("cp"), pytest.raises(NotImplementedError, match="cp_size=1"):
             QwenImage21Transformer2DModel(tiny_config())

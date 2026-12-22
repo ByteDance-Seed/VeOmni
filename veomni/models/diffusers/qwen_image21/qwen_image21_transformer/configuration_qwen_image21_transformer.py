@@ -79,4 +79,5 @@ class QwenImage21Transformer2DConfig(VeOmniPretrainedConfig):
         result["_class_name"] = "QwenImage21Transformer2DModel"
         result["_diffusers_version"] = diffusers.__version__
         result.pop("dtype", None)
+        result.pop("transformers_weights", None)
         return result

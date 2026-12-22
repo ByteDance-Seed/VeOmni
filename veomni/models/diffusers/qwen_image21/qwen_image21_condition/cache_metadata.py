@@ -6,6 +6,7 @@ import json
 import shlex
 from pathlib import Path
 
+import torch.distributed as dist
 from transformers.utils.hub import extract_commit_hash
 
 from veomni.utils import logging
@@ -19,10 +20,10 @@ DEFAULT_SUBFOLDERS = ("processor", "text_encoder", "vae")
 def snapshot_manifest(root, subfolders=DEFAULT_SUBFOLDERS, *, previous=None, metadata_only=False):
     """Record file digests once so later jobs can identify unchanged local checkpoints."""
     previous = previous or {}
-    # An offline snapshot can contain just the manifest and the VAE config.
-    files = dict(previous) if metadata_only else {}
+    files = {}
     for name in subfolders:
         folder = root / name
+        component = {}
         for path in folder.rglob("*"):
             if (
                 path.suffix not in {".bin", ".safetensors", ".json", ".txt", ".model", ".jinja", ".tiktoken"}
@@ -34,18 +35,49 @@ def snapshot_manifest(root, subfolders=DEFAULT_SUBFOLDERS, *, previous=None, met
             stamp = [stat.st_size, stat.st_mtime_ns]
             cached = previous.get(key)
             if cached and cached[:2] == stamp:
-                files[key] = cached
+                component[key] = cached
             else:
                 with path.open("rb") as stream:
-                    files[key] = [*stamp, hashlib.file_digest(stream, "sha256").hexdigest()]
-        if not any(key.startswith(f"{name}/") for key in files):
+                    component[key] = [*stamp, hashlib.file_digest(stream, "sha256").hexdigest()]
+        # The documented thin copy has only vae/config.json and the manifest.
+        prefix = folder.relative_to(root).as_posix() + "/"
+        thin_vae = (
+            name == subfolders[-1]
+            and component.keys() == {prefix + "config.json"}
+            and all(not (root / other).exists() for other in subfolders[:-1])
+        )
+        if metadata_only and (not folder.exists() or thin_vae):
+            for key, entry in previous.items():
+                if key.startswith(prefix):
+                    component.setdefault(key, entry)
+        if not component:
             raise ValueError(
                 f"Missing Qwen-Image 2.1 condition files for {name}. Copy {MANIFEST_NAME} from the encoder snapshot for offline training."
             )
+        files.update(component)
     return files
 
 
 def condition_fingerprint(config, vae_config, commit, *, metadata_only):
+    """Hash a shared local snapshot once, propagating failures to all ranks."""
+    if commit is not None or not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
+        return _condition_fingerprint(config, vae_config, commit, metadata_only=metadata_only)
+
+    result = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            result[0] = _condition_fingerprint(config, vae_config, commit, metadata_only=metadata_only)
+        except Exception as exc:
+            # Let peers finish the collective even if a component is unreadable.
+            result[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(result, src=0)
+    fingerprint, error = result
+    if error is not None:
+        raise RuntimeError(f"Qwen-Image 2.1 condition fingerprint failed on rank 0: {error}")
+    return fingerprint
+
+
+def _condition_fingerprint(config, vae_config, commit, *, metadata_only):
     root = Path(config.base_model_path)
     subfolders = (config.processor_subfolder, config.text_encoder_subfolder, config.vae_subfolder)
     manifest = root / MANIFEST_NAME
@@ -73,7 +105,7 @@ def condition_fingerprint(config, vae_config, commit, *, metadata_only):
             if subfolders != DEFAULT_SUBFOLDERS:
                 command.extend(["--subfolders", *subfolders])
             logger.warning_once(
-                "No cached Qwen-Image 2.1 component hashes found in %s. Each rank hashes the component files "
+                "No cached Qwen-Image 2.1 component hashes found in %s. Rank 0 hashes the component files "
                 "at every startup. To reuse the hashes, run `%s` once before launching the job.",
                 root,
                 shlex.join(command),

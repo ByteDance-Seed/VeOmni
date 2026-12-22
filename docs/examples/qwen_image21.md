@@ -191,12 +191,16 @@ The command recomputes all local component hashes and writes
 path reuses a digest when file size and modification time in nanoseconds match.
 It can miss a replacement that preserves both. For a mutable local snapshot,
 set `force_rehash: true` under `model.condition_model_cfg` to read all component
-files on every rank without reading or updating the manifest. This requires a
+files again without reading or updating the manifest. This requires a
 complete local copy outside the Hub cache. A metadata-only directory cannot be
 rehashed. Rerun the command above to refresh the manifest once instead.
 
-Without a manifest, a job using a complete local model hashes the component
-files at startup. To run offline with only condition metadata, copy the manifest
+For a shared local model, rank 0 computes the fingerprint at startup and
+broadcasts it to all ranks. Without a manifest it reads every component file.
+Each component directory present on disk replaces its old file list, so removed
+shards no longer contribute to the fingerprint.
+
+To run offline with only condition metadata, copy the manifest
 and `vae/config.json` from the same snapshot to your offline condition model
 directory, preserving the paths. The DiT weights are still supplied separately.
 If you copy a complete Hub snapshot to a mutable local model directory, generate
@@ -231,11 +235,21 @@ Only load caches you produced or trust because the format serializes tensors wit
 - `max_sequence_length` in the condition config is an optional encoded-prompt
   limit. Exceeding it raises an error; it never truncates image slots. Generic
   `data.max_seq_len` does not resize images or truncate the DiT joint sequence.
+- As in Diffusers, `causal_condition` selects the timestep for text and reference
+  tokens. They use zero by default or the sampled timestep when set to `false`.
+  Both settings keep the same block-causal attention layout.
 - Supported attention selections are `eager`, `veomni_eager`, `sdpa`, and `veomni_sdpa`.
   The training YAMLs use `veomni_sdpa`, whose adapter selects a mask-compatible
   PyTorch backend for dense masks. To exercise native SDPA directly, pass
   `attn_implementation="sdpa"` when loading the transformer. Eager materializes
   attention scores. NPU rotary uses real positional tables.
+- The training presets use `eager` for RoPE and RMSNorm. On Ascend, set
+  `model.ops_implementation.rotary_pos_emb_implementation` to `torch_npu` to
+  reuse one FP32 interleaved cos/sin pair across Q, K and all layers.
+  Independently, `model.ops_implementation.rms_norm_implementation: torch_npu`
+  fuses Q/K RMSNorm. The zero-centered text norm stays in FP32. Fused Q/K
+  normalization can change BF16 rounding and gradients. Compare fixed-input
+  predictions and gradients before enabling it for a training run.
 - Tensor batches must share a layout. List samples are processed separately.
 
 ## Load a trained transformer
