@@ -27,17 +27,14 @@ from ..distributed.torch_compile import mark_compile_step_begin
 from ..utils import helper
 from ..utils.device import synchronize
 from ..utils.loss_utils import count_loss_token, reduce_global_loss_token
-from .base import BaseTrainer, VeOmniIter, close_base_on_error, create_base_trainer, mean_aux_metrics
+from .base import ComposedTrainer, VeOmniIter, mean_aux_metrics
 
 
 logger = helper.create_logger(__name__)
 
 
-class TextTrainer:
-    base: BaseTrainer
-
-    @close_base_on_error
-    def __init__(self, args: VeOmniArguments):
+class TextTrainer(ComposedTrainer):
+    def _initialize(self, args: VeOmniArguments):
         if (
             args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
             or args.model.optimizer.type == "hyper_muon"
@@ -52,8 +49,6 @@ class TextTrainer:
                     "HyperParallel is required for the selected backend. Add `--extra hyper` to your uv sync command."
                 ) from exc
             apply_hyper_parallel_patch(args.model)
-        self.base = create_base_trainer(args)
-
         self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
         self.base.model = self.base._build_model_runtime()
 
@@ -150,8 +145,7 @@ class TextTrainer:
             aux_metrics=mean_aux_metrics(total_aux_metrics, num_micro_steps),
         )
 
-    @close_base_on_error
-    def train(self):
+    def _train(self):
         args: VeOmniArguments = self.base.args
         self.on_train_begin()
         logger.info(
@@ -194,5 +188,3 @@ class TextTrainer:
             self.base.data_iterator.stop()
 
         synchronize()
-
-        self.base.destroy_distributed()

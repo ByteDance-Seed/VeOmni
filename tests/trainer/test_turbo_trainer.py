@@ -26,9 +26,12 @@ from torch import nn
 from veomni.arguments import ModelArguments
 from veomni.arguments.parser import _instantiate_recursive
 from veomni.models import model_runtime
+from veomni.trainer import base as trainer_base
 from veomni.trainer import text_trainer, turbo_trainer
 from veomni.trainer.base import BaseTrainer, create_base_trainer
+from veomni.trainer.dit_trainer import DiTTrainer
 from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+from veomni.trainer.vlm_trainer import VLMTrainer
 
 
 def _args(**features):
@@ -160,9 +163,10 @@ def test_checkpoint_only_no_swap_and_policy_isolation(runtime):
     assert not policy.args.accelerator.gradient_checkpointing.enable
     assert gc.enable and gc.debug
     assert base.swap_manager is None
+    checkpoint = policy.model.block.proj.forward
     assert "forward" in vars(policy.model.block.proj)
     base.close()
-    assert "forward" not in vars(policy.model.block.proj)
+    assert policy.model.block.proj.forward is checkpoint
 
 
 @pytest.mark.parametrize("swap_inputs", [False, True])
@@ -198,8 +202,6 @@ def test_swap_and_replay_gradients_and_step_boundary(cpu, runtime, monkeypatch, 
         assert cache.stats["put_cnt"] == cache.stats["pop_cnt"] == (4 if swap_inputs else 2)
     finally:
         base.close()
-    assert "forward" not in vars(model.block.proj)
-    assert "forward" not in vars(model.block)
     clear.assert_called_once_with()
 
 
@@ -227,7 +229,6 @@ def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, 
         (expert,) = experts
         assert "forward" not in vars(expert)
         expert.forward = lambda x: torch.mm(x, expert.weight.t()) * 2
-        return [(expert, False, None)]
 
     monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
     monkeypatch.setattr(expert_parallel, "install_ep_forwards", install)
@@ -251,27 +252,21 @@ def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, 
         assert stats["put_cnt"] == stats["pop_cnt"] == 1
     finally:
         base.close()
-    assert "forward" not in vars(model.block.proj)
 
 
-def test_failed_builder_restores_existing_method_and_device(cpu, runtime):
+def test_failed_builder_closes_swap_manager_and_restores_device(cpu, runtime):
     cls, _ = runtime
-    model = _model()
-    previous = model.block.proj.forward
-    model.block.proj.forward = previous
+    previous = torch.accelerator
 
     class Broken(cls):
-        def _build_model(self):
-            self.model = model
-
         def _build_parallelized_model(self):
             raise RuntimeError("shard failed")
 
     base = create_base_trainer(_args(memory=_memory()))
     with pytest.raises(RuntimeError, match="shard failed"):
         base._build_model_runtime(runtime_cls=Broken)
-    assert model.block.proj.forward is previous
-    assert "forward" not in vars(model.block)
+    assert base.swap_manager is None
+    assert torch.accelerator is previous
     base.close()
 
 
@@ -299,7 +294,7 @@ def test_invalid_config(runtime, raw, error):
 
 
 @pytest.mark.parametrize("with_replay", [False, True])
-def test_module_stash_shares_cache_and_restores_forward(cpu, runtime, monkeypatch, with_replay):
+def test_module_stash_shares_cache(cpu, runtime, monkeypatch, with_replay):
     from fsdp_turbo.memory.act_stash import act_stash
 
     monkeypatch.setattr(act_stash, "_stashable", lambda t: type(t) is torch.Tensor and t.numel() > 0)
@@ -332,7 +327,6 @@ def test_module_stash_shares_cache_and_restores_forward(cpu, runtime, monkeypatc
         assert cache.stats["put_cnt"] > int(with_replay)
     finally:
         base.close()
-    assert "forward" not in vars(built.model.block)
 
 
 def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
@@ -379,24 +373,27 @@ def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
         assert stats["put_cnt"] == stats["pop_cnt"] == 1
     finally:
         base.close()
-    assert "forward" not in vars(model.block.proj)
 
 
 @pytest.mark.parametrize("phase", ["setup", "train", "save"])
-def test_outer_trainer_failure_releases_wrappers(cpu, runtime, monkeypatch, phase):
+def test_outer_trainer_failure_releases_cache_and_device(cpu, runtime, monkeypatch, phase):
     from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
 
     cls, _ = runtime
     args = _args(memory=_memory())
+    previous = torch.accelerator
     base = create_base_trainer(args)
     built = base._build_model_runtime(runtime_cls=cls)
+    cache = base.swap_manager.get_cache("op_replay")
+    barrier = Mock()
+    monkeypatch.setattr(BaseTrainer, "destroy_distributed", barrier)
 
     def fail(*args):
         raise RuntimeError("job failed")
 
     with pytest.raises(RuntimeError, match="job failed"):
         if phase == "setup":
-            monkeypatch.setattr(text_trainer, "create_base_trainer", lambda args: base)
+            monkeypatch.setattr(trainer_base, "create_base_trainer", lambda args: base)
             monkeypatch.setattr(base, "_setup", lambda args: torch.device("cpu"))
             monkeypatch.setattr(base, "_build_model_runtime", lambda: built)
             monkeypatch.setattr(text_trainer, "use_parallel_state", lambda _: nullcontext())
@@ -405,14 +402,68 @@ def test_outer_trainer_failure_releases_wrappers(cpu, runtime, monkeypatch, phas
         elif phase == "train":
             job = text_trainer.TextTrainer.__new__(text_trainer.TextTrainer)
             job.base = base
-            job.on_train_begin = fail
+
+            def interrupted_step():
+                built.model.block(torch.randn(2, 4, requires_grad=True))
+                assert cache.handles
+                fail()
+
+            job.on_train_begin = interrupted_step
             job.train()
         else:
             monkeypatch.setattr(DistributedCheckpointer, "wait_for_pending_save", fail)
             base.destroy_distributed()
     assert base.swap_manager is None
-    assert "forward" not in vars(built.model.block)
-    assert "forward" not in vars(built.model.block.proj)
+    assert not cache.handles
+    assert torch.accelerator is previous
+    barrier.assert_not_called()
+
+
+@pytest.mark.parametrize("trainer_cls", [text_trainer.TextTrainer, VLMTrainer, DiTTrainer, TextDPOTrainer])
+def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, monkeypatch, trainer_cls):
+    from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+    cls, _ = runtime
+    previous = torch.accelerator
+    events = []
+
+    def initialize(job, args):
+        job.base._build_model_runtime(runtime_cls=cls)
+        events.append("setup")
+
+    def wait_for_save():
+        assert job.base.swap_manager is not None
+        events.append("save")
+
+    def teardown(base):
+        assert torch.accelerator is previous
+        assert base.swap_manager is None
+        events.append("destroy")
+
+    monkeypatch.setattr(trainer_cls, "_initialize", initialize)
+    monkeypatch.setattr(trainer_cls, "_train", lambda job: events.append("train"))
+    monkeypatch.setattr(DistributedCheckpointer, "wait_for_pending_save", wait_for_save)
+    monkeypatch.setattr(BaseTrainer, "destroy_distributed", teardown)
+    job = trainer_cls(_args(memory=_memory()))
+    assert torch.accelerator is not previous
+    job.train()
+    assert events == ["setup", "train", "save", "destroy"]
+
+
+def test_cleanup_failure_preserves_training_error_and_restores_device(cpu, runtime, monkeypatch):
+    cls, _ = runtime
+    previous = torch.accelerator
+    job = text_trainer.TextTrainer.__new__(text_trainer.TextTrainer)
+    job.base = create_base_trainer(_args(memory=_memory()))
+    job.base._build_model_runtime(runtime_cls=cls)
+    cache = job.base.swap_manager.get_cache("op_replay")
+    monkeypatch.setattr(cache, "release_empty_slabs", Mock(side_effect=RuntimeError("close failed")))
+    monkeypatch.setattr(job, "_train", Mock(side_effect=ValueError("train failed")))
+    with pytest.raises(ValueError, match="train failed"):
+        job.train()
+    cache.release_empty_slabs.assert_called_once_with()
+    assert job.base.swap_manager is None
+    assert torch.accelerator is previous
 
 
 def test_mx_linear_rejects_empty_match(runtime, monkeypatch):

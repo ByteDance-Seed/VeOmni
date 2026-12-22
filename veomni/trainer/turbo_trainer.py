@@ -181,7 +181,7 @@ class TurboBaseTrainer(BaseTrainer):
             and any(name.startswith("quantize.moe.") for name in self.quantization_plan.converters or ())
         ):
             raise ValueError("Turbo MoE replaces the expert dispatcher and cannot use train.moe_ep_load_balance.")
-        self._cleanup = ExitStack()
+        self._resources = ExitStack()
         self._experts = []
         self.swap_manager = None
         self._model_args = args.model
@@ -223,20 +223,19 @@ class TurboBaseTrainer(BaseTrainer):
         """Use the final expert dispatcher as the inner forward of any replay zone."""
         if not self._experts:
             return
-        from fsdp_turbo.distributed.expert_parallel.expert_parallel import install_ep_forwards, restore_ep_forwards
+        from fsdp_turbo.distributed.expert_parallel.expert_parallel import install_ep_forwards
         from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 
         state = get_parallel_state()
         # CPU offload can put the parameters on the host between FSDP forwards.
         device = getattr(self, "device", self._experts[0].gate_up_proj.device)
-        saved = install_ep_forwards(
+        install_ep_forwards(
             self._experts,
             ep_group=state.ep_group if state.ep_enabled else None,
             device=device,
             plan=EPPlanConfig(dispatcher="all2all", use_fused_ops=device.type == "npu", use_swiglu=True),
             quantization_options={"enable_lp_all_gather": False, "fsdp_world_size": 1, "weight_quant_fn": None},
         )
-        self._cleanup.callback(restore_ep_forwards, saved)
         if self.memory.recompute or self.memory.swap_activation:
             self._apply_memory(model)
 
@@ -263,18 +262,6 @@ class TurboBaseTrainer(BaseTrainer):
         if not self._experts:
             raise ValueError("MoE quantization matched no expert modules. Check quant_apply_modules.")
 
-    def _set_method(self, module, name, wrapper):
-        previous = vars(module).get(name)
-        setattr(module, name, wrapper)
-
-        @self._cleanup.callback
-        def restore():
-            if vars(module).get(name) is wrapper:
-                if previous is None:
-                    delattr(module, name)
-                else:
-                    setattr(module, name, previous)
-
     def _apply_memory(self, model: nn.Module) -> None:
         from fsdp_turbo.memory.act_stash.act_stash import ActStashHooks, apply_act_stash_modules
         from fsdp_turbo.memory.op_replay.op_replay import build_op_replay_context_fn
@@ -285,9 +272,9 @@ class TurboBaseTrainer(BaseTrainer):
         plan = self.memory.recompute_plan
         scopes = self.memory.op_replay_scopes
         if scopes or self.memory.swap_activation or (self.memory.recompute and plan.swap_inputs):
-            self._cleanup.enter_context(accelerator_scope(get_torch_device()))
+            self._resources.enter_context(accelerator_scope(get_torch_device()))
             self.swap_manager = SwapManager(self.memory.swap_plan)
-            self._cleanup.callback(self.swap_manager.close)
+            self._resources.callback(self.swap_manager.close)
         context_fn = None
         if scopes:
             context_fn = build_op_replay_context_fn(
@@ -296,7 +283,6 @@ class TurboBaseTrainer(BaseTrainer):
                 use_reentrant=False,
                 op_cache=self.swap_manager.get_cache("op_replay"),
                 candidates=_replay_candidates(model, plan),
-                set_method=self._set_method,
             )
         if self.memory.recompute:
             input_context = nullcontext
@@ -308,14 +294,12 @@ class TurboBaseTrainer(BaseTrainer):
                 context_fn_factory=lambda _: context_fn,
                 reject_nested=True,
                 input_context=input_context,
-                set_method=self._set_method,
             )
         if self.memory.swap_activation:
             apply_act_stash_modules(
                 model,
                 self.memory.swap_activation_plan.apply_modules,
                 self.swap_manager.get_cache("act_stash"),
-                set_method=self._set_method,
             )
 
     def on_step_end(self, *args, **kwargs):
@@ -325,10 +309,10 @@ class TurboBaseTrainer(BaseTrainer):
         super().on_step_end(*args, **kwargs)
 
     def close(self) -> None:
-        """Undo method replacements in reverse order before releasing the device scope."""
-        self._cleanup.close()
+        """Release SwapCore resources and restore the process accelerator."""
         self._experts.clear()
         self.swap_manager = None
+        self._resources.close()
 
     def destroy_distributed(self):
         from ..checkpoint.dcp_checkpointer import DistributedCheckpointer

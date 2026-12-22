@@ -106,6 +106,10 @@ model:
   share one SwapCore cache. It advances once per optimizer step. Recompute
   alone allocates no cache. Swapping temporarily installs FSDPTurbo's
   process-wide accelerator proxy. Run one such trainer per process.
+- On normal exit the trainer waits for pending saves before releasing the cache.
+  Setup and training failures release local resources without a distributed
+  barrier. Both paths restore the process accelerator. Forward wrappers stay
+  on the training model for its lifetime. Build a fresh model for another job.
 - Disable HyperParallel and torch.compile. Turbo memory requires VeOmni
   activation offload to be off. Low precision requires meta initialization
   and FSDP2 with LoRA, native low-precision communication and
