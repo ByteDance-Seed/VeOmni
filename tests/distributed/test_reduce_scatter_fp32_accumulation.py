@@ -1233,8 +1233,9 @@ def _run_fsdp2_hccl_optimizer_step(replicas=1):
 
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     device = f"npu:{local_rank}"
-    # The two-rank shard sum 256 + 1 would round in BF16. Vary both microsteps by rank
-    # to expose missing replica reductions, and weight rows to check shard ownership.
+    # Defer (256 + 1) / 4 in the four-rank HSDP case so a BF16 cast loses precision.
+    # Vary both microsteps by rank to expose missing replica reductions, and weight
+    # rows to check shard ownership.
     inputs = torch.full((8, 32), 32.0 if rank == 0 else rank / 8, dtype=torch.bfloat16, device=device)
     loss_weights = torch.arange(1, shard_size + 1, dtype=torch.float32, device=device).repeat_interleave(
         16 // shard_size
@@ -1243,9 +1244,12 @@ def _run_fsdp2_hccl_optimizer_step(replicas=1):
     def step(model):
         if replicas > 1:
             model.set_requires_all_reduce(False)
-            (model(torch.full_like(inputs, (rank + 1) / 8)).float() * loss_weights).sum().backward()
+            (model(inputs).float() * loss_weights).sum().backward()
             model.set_requires_all_reduce(True)
-        (model(inputs).float() * loss_weights).sum().backward()
+            sync_inputs = torch.full_like(inputs, (rank + 1) / 8)
+        else:
+            sync_inputs = inputs
+        (model(sync_inputs).float() * loss_weights).sum().backward()
         grad = model.weight.grad.to_local()
         assert grad.dtype == torch.float32
         mean = (256 + sum(range(1, world_size))) / world_size + ((world_size + 1) / 2 if replicas > 1 else 0)
