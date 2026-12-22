@@ -22,16 +22,18 @@ sparse MQA contract. The ``deepseek_v4`` ``cann`` rows call the Ascend CANN
 Lightning Indexer and sparse FlashMLA.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .attention.deepseek_v4 import cann as dsv4_attn_cann
 from .attention.deepseek_v4 import eager as dsv4_attn_eager
+from .attention.deepseek_v4 import flashmla_mlu as dsv4_attn_mlu
 from .attention.deepseek_v4 import tilelang as dsv4_attn_tilelang
 from .attention.deepseek_v4 import triton as dsv4_attn_triton
 from .attention.glm import eager as glm_attn_eager
 from .attention.glm import flashmla_cudnn as glm_attn_flashmla
 from .indexer.deepseek_v4 import cann as dsv4_indexer_cann
 from .indexer.deepseek_v4 import eager as dsv4_indexer_eager
+from .indexer.deepseek_v4 import flashmla_mlu as dsv4_indexer_mlu
 from .indexer.deepseek_v4 import tilelang as dsv4_indexer_tilelang
 from .indexer.deepseek_v4 import triton as dsv4_indexer_triton
 from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
@@ -80,6 +82,16 @@ register_op(
     wrapper=dsv4_attn_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_attention",
+    "deepseek_v4",
+    "flashmla_mlu",
+    description="FlashMLA DeepSeek-V4 attention on MLU",
+    wrapper=dsv4_attn_mlu.wrapper,
+    requirement=MluKernelRequirement(),
+    requires=("flash_mla",),
 )
 
 register_op(
@@ -136,6 +148,16 @@ register_op(
     wrapper=dsv4_indexer_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v4",
+    "flashmla_mlu",
+    description="FlashMLA DeepSeek-V4 indexer on MLU",
+    wrapper=dsv4_indexer_mlu.wrapper,
+    requirement=MluKernelRequirement(),
+    requires=("flash_mla",),
 )
 
 register_op(

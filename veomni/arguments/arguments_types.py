@@ -1842,21 +1842,23 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton", "flashmla_mlu"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "'tilelang', 'triton', or 'flashmla_mlu' (MLU). 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
             "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
-    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
-        default="eager",
-        metadata={
-            "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
-        },
+    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "flashmla_mlu"] = (
+        field(
+            default="eager",
+            metadata={
+                "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
+                "'tilelang', 'triton', or 'flashmla_mlu' (MLU). 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
+                "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            },
+        )
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
         default="eager",

@@ -64,7 +64,7 @@ from veomni.ops.kernels.dsa.mask import (
 )
 from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
 from veomni.ops.kernels.dsa.topk import mask_unselectable_topk_indices
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
 
 
 # Installed Transformers implementations provide the DeepSeek-V4 and GLM eager references.
@@ -1269,12 +1269,25 @@ def test_dsa_attention_glm_eager_matches_official_hf_causal_plus_scatter():
         torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
-@pytest.mark.skipif(not _TILELANG_AVAILABLE, reason="DeepSeek V4 TileLang requires SM90+ NVIDIA CUDA")
-def test_dsa_attention_tilelang_matches_eager():
-    """TileLang sparse MQA matches eager, including repeated candidate slots."""
+_DSA_BACKENDS = [
+    pytest.param(
+        "tilelang", "cuda", marks=pytest.mark.skipif(not _TILELANG_AVAILABLE, reason="requires TileLang on SM90+")
+    ),
+    pytest.param(
+        "flashmla_mlu",
+        "mlu",
+        marks=pytest.mark.skipif(
+            not IS_MLU_AVAILABLE or importlib.util.find_spec("flash_mla") is None, reason="requires FlashMLA on MLU"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("impl,device", _DSA_BACKENDS)
+def test_dsa_attention_matches_eager(impl, device):
+    """Fused sparse MQA matches eager, including repeated candidate slots."""
     torch.manual_seed(4)
-    device = torch.device("cuda")
-    batch, seq_len, heads, dim, kv_len, topk = 1, 32, 8, 512, 48, 64
+    batch, seq_len, heads, dim, kv_len, topk = 1, 32, 64 if impl == "flashmla_mlu" else 8, 512, 48, 64
     q = torch.randn(batch, seq_len, heads, dim, device=device, dtype=torch.bfloat16)
     kv = torch.randn(batch, kv_len, dim, device=device, dtype=torch.bfloat16)
     sink = torch.randn(heads, device=device)
@@ -1284,7 +1297,7 @@ def test_dsa_attention_tilelang_matches_eager():
     q_e, kv_e, sink_e = make_grad_leaves(q, kv, sink)
     q_t, kv_t, sink_t = make_grad_leaves(q, kv, sink)
     eager = resolve_op("dsa_attention", "deepseek_v4", "eager").wrapper
-    fused = resolve_op("dsa_attention", "deepseek_v4", "tilelang").wrapper
+    fused = resolve_op("dsa_attention", "deepseek_v4", impl).wrapper
     expected = _dsv4_attention_over(eager, q_e, kv_e, sink_e, indices, sm_scale=scale)
     actual = _dsv4_attention_over(fused, q_t, kv_t, sink_t, indices, sm_scale=scale)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
@@ -1300,23 +1313,36 @@ def test_dsa_attention_tilelang_matches_eager():
     torch.testing.assert_close(sink_t.grad, sink_e.grad, rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.skipif(not _TILELANG_AVAILABLE, reason="DeepSeek V4 TileLang requires SM90+ NVIDIA CUDA")
-def test_dsa_indexer_tilelang_matches_eager():
-    """TileLang indexer matches the HF-aligned eager row."""
+@pytest.mark.parametrize("impl,device", _DSA_BACKENDS)
+def test_dsa_indexer_matches_eager(impl, device):
+    """Fused indexer matches the HF-aligned eager row."""
     torch.manual_seed(5)
-    device = torch.device("cuda")
-    seq_len, batch, heads, dim, compress, topk = 64, 2, 8, 128, 4, 7
+    seq_len, batch, heads, dim, compress, topk = (
+        (768, 1, 64, 128, 4, 96) if impl == "flashmla_mlu" else (64, 2, 8, 128, 4, 7)
+    )
     q = torch.randn(seq_len, batch, heads, dim, device=device, dtype=torch.bfloat16)
     k = torch.randn(seq_len // compress, batch, dim, device=device, dtype=torch.bfloat16)
-    weights = torch.randn(seq_len, batch, heads, device=device) * 0.01
+    weights = torch.randn(seq_len, batch, heads, device=device)
+    weights = weights.bfloat16().float() * (heads * dim) ** -0.5 if impl == "flashmla_mlu" else weights * 0.01
     q_e, k_e, w_e = make_grad_leaves(q, k, weights)
     q_t, k_t, w_t = make_grad_leaves(q, k, weights)
     eager = resolve_op("dsa_indexer", "deepseek_v4", "eager").wrapper
-    fused = resolve_op("dsa_indexer", "deepseek_v4", "tilelang").wrapper
+    fused = resolve_op("dsa_indexer", "deepseek_v4", impl).wrapper
     expected_scores, expected_indices = eager(q_e, k_e, w_e, compress, topk)
     actual_scores, actual_indices = fused(q_t, k_t, w_t, compress, topk)
+    if impl == "flashmla_mlu":
+        with pytest.raises(ValueError, match="compressed causal ranges"):
+            fused(q_t, k_t, w_t, compress, topk, packed_sequence_slices=((0, 256), (256, seq_len)))
+        # FlashMLA returns unsorted top-k pairs and does not train the indexer.
+        actual_indices, order = actual_indices.sort()
+        actual_scores = actual_scores.gather(-1, order)
+        expected_indices, order = expected_indices.sort()
+        expected_scores = expected_scores.gather(-1, order)
     torch.testing.assert_close(actual_scores, expected_scores, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual_indices, expected_indices)
+    if impl == "flashmla_mlu":
+        assert not actual_scores.requires_grad
+        return
     valid = actual_indices >= 0
     grad = torch.randn_like(actual_scores).masked_fill(~valid, 0)
     expected_scores.backward(grad)

@@ -20,7 +20,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
-| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann`, `ligerkernel_mlu` | `eager` |
+| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann`, `flashmla_mlu`, `ligerkernel_mlu` | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -43,7 +43,13 @@ coefficients stay in FP32. The backend supports `hc_mult` values 1, 2, 4, 8, and
 16 and first-order gradients only. DeepSeek-V4.1 staggered mHC is not supported.
 This setting is independent of the DSA indexer and attention implementations.
 
-## DeepSeek-V4 mHC on MLU
+## DeepSeek-V4 DSA and mHC on MLU
+
+Set `dsa_indexer_implementation` and `dsa_attention_implementation` to
+`flashmla_mlu` under `model.ops_implementation` for BF16 prefill with the
+MLU build of FlashMLA. Use batch size 1, 64 local attention heads and
+32 or 64 local indexer heads. Keep `dsa_indexer_loss` disabled. The default
+GPU and NPU CI jobs do not exercise these MLU kernels.
 
 Set `model.ops_implementation.mhc_implementation: ligerkernel_mlu`
 to use the Cambricon Liger Kernel backend for DeepSeek-V4 `pre`,
