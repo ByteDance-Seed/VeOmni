@@ -1660,15 +1660,23 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
 class DeepseekV41Backbone(nn.Module):
     """The 40-layer decoder stack, separated from the OmniModule wrapper around it."""
 
-    def __init__(self, config: DeepseekV41LlmConfig) -> None:
+    def __init__(self, config: DeepseekV41LlmConfig | None = None) -> None:
         super().__init__()
-        self.config = config
+        if config is not None:
+            self.config = config
+            self._init_backbone_modules(config)
+
+    def _init_backbone_modules(self, config: DeepseekV41LlmConfig) -> None:
         self.layers = nn.ModuleList(
             [DeepseekV41DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
         self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
+
+    @property
+    def _backbone_config(self) -> DeepseekV41LlmConfig:
+        return self.config
 
     @property
     def has_engram(self) -> bool:
@@ -1683,26 +1691,25 @@ class DeepseekV41Backbone(nn.Module):
         return_draft_hiddens: bool = False,
         shard: SequenceShard | None = None,
     ) -> dict[str, Any]:
+        cfg = self._backbone_config
         if ngram_embeds is None and self.has_engram:
             raise ValueError(
-                f"this backbone has Engram connections at layers {list(self.config.engram_layer_ids)} but no "
+                f"this backbone has Engram connections at layers {list(cfg.engram_layer_ids)} but no "
                 "ngram_embeds were passed. The deepseek_v41_ngram node must run before this one in the graph; "
                 "its absence would train the connections' wkv on nothing while the loss still fell."
             )
-        if ngram_embeds is not None and len(ngram_embeds) != len(self.config.engram_layer_ids):
+        if ngram_embeds is not None and len(ngram_embeds) != len(cfg.engram_layer_ids):
             raise ValueError(
                 f"ngram_embeds has {len(ngram_embeds)} entries but engram_layer_ids names "
-                f"{len(self.config.engram_layer_ids)} layers. They are positional -- entry i belongs to "
-                f"layer {list(self.config.engram_layer_ids)[:1]}... -- so a length mismatch silently "
+                f"{len(cfg.engram_layer_ids)} layers. They are positional -- entry i belongs to "
+                f"layer {list(cfg.engram_layer_ids)[:1]}... -- so a length mismatch silently "
                 "pairs a layer with another layer's table."
             )
 
         token_mask = None if image_mask is None else ~image_mask
 
         row_position_ids = position_ids if shard is None else shard.position_ids
-        plans = build_compression_plans(
-            self.config, row_position_ids, sequence_slices_from_positions(row_position_ids)
-        )
+        plans = build_compression_plans(cfg, row_position_ids, sequence_slices_from_positions(row_position_ids))
         shared = SharedAttentionState()
         if len(self.layers) > 0:
             first_attn = self.layers[0].self_attn
@@ -1713,12 +1720,12 @@ class DeepseekV41Backbone(nn.Module):
             shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
             shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
 
-        hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
-        pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
+        hidden_streams = expand_to_streams(inputs_embeds, cfg.hc_mult)
+        pre_mix = identity_pre_mix(hidden_streams, cfg.hc_mult)
 
         router_logits: list[torch.Tensor] = []
         indexer_terms: list[IndexerLossTerms] = []
-        draft_targets = set(self.config.dspark_target_layer_ids)
+        draft_targets = set(cfg.dspark_target_layer_ids)
         draft_inputs: dict[int, torch.Tensor] = {}
 
         for layer_idx, layer in enumerate(self.layers):
@@ -1745,10 +1752,10 @@ class DeepseekV41Backbone(nn.Module):
             if indexer_loss is not None:
                 indexer_terms.append(indexer_loss)
 
-        if self.config.dsa_indexer_loss and not indexer_terms:
+        if cfg.dsa_indexer_loss and not indexer_terms:
             raise RuntimeError(
                 "dsa_indexer_loss is enabled but no layer built an indexer KL: index_source_layer_ids="
-                f"{list(self.config.index_source_layer_ids)} selects no layer that owns an indexer, or "
+                f"{list(cfg.index_source_layer_ids)} selects no layer that owns an indexer, or "
                 "dsa_indexer_loss_coef is non-positive. The flag would be accepted and train nothing."
             )
 
@@ -1771,7 +1778,7 @@ class DeepseekV41Backbone(nn.Module):
             outputs["indexer_kl_layers"] = len(indexer_terms)
             outputs["indexer_query_tokens"] = query_tokens
         if return_draft_hiddens:
-            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in self.config.dspark_target_layer_ids]
+            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in cfg.dspark_target_layer_ids]
         return outputs
 
 

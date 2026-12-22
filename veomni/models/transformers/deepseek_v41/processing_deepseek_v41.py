@@ -199,6 +199,7 @@ class DeepseekV41Processor(ProcessorMixin):
             downsample_ratio=int(vision_cfg.get("downsample_ratio", 3)),
             max_image_tokens=int(vision_cfg.get("max_image_tokens", 1024)),
             min_pixels=int(vision_cfg.get("min_pixels", 295936)),
+            max_wh_ratio=vision_cfg.get("max_wh_ratio"),
         )
         return cls(
             image_processor=image_processor,
@@ -250,6 +251,7 @@ class DeepseekV41Processor(ProcessorMixin):
 
         pixel_values: torch.Tensor | None = None
         image_grid_hw: torch.Tensor | None = None
+        expected_image_tokens = 0
         if images is not None:
             image_list = [images] if isinstance(images, Image.Image) else list(images)
             if image_list:
@@ -263,6 +265,7 @@ class DeepseekV41Processor(ProcessorMixin):
                     grids_list.append([int(n_vit_h), int(n_vit_w)])
                     span_lengths.append(num_image_tokens(n_llm_h, n_llm_w))
                 texts = self._expand_image_tokens(texts, span_lengths)
+                expected_image_tokens = sum(span_lengths)
                 pixel_values = torch.cat(patches_list, dim=0)
                 image_grid_hw = torch.tensor(grids_list, dtype=torch.long)
 
@@ -275,6 +278,19 @@ class DeepseekV41Processor(ProcessorMixin):
             add_special_tokens=add_special_tokens,
             return_tensors=return_tensors,
         )
+        if pixel_values is not None and truncation:
+            ids = encoded["input_ids"]
+            if isinstance(ids, torch.Tensor):
+                actual_image_tokens = int((ids == self.image_token_id).sum().item())
+            elif ids and isinstance(ids[0], list):
+                actual_image_tokens = sum(seq.count(self.image_token_id) for seq in ids)
+            else:
+                actual_image_tokens = list(ids).count(self.image_token_id)
+            if actual_image_tokens != expected_image_tokens:
+                raise ValueError(
+                    f"Truncation cut image token spans ({actual_image_tokens} image tokens kept out of "
+                    f"{expected_image_tokens}); disable truncation or increase max_length."
+                )
         data = dict(encoded)
         if pixel_values is not None and image_grid_hw is not None:
             data["pixel_values"] = pixel_values

@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engram residual-stream gate TileKernels adapter (SM90+ and Ascend NPU)."""
+"""Engram residual-stream gate TileKernels adapter (Ascend NPU)."""
 
 from __future__ import annotations
 
 import torch
 from torch import Tensor
-
-from veomni.utils.device import get_device_type
 
 from . import eager as _eager
 
@@ -37,7 +35,7 @@ def wrapper(
     """Fuse DeepSeek-V4.1 Engram gating via ``tile_kernels.modeling.engram.engram_gate``."""
     hc_mult, hidden_size = hidden_streams.shape[-2], hidden_streams.shape[-1]
     if not (
-        hidden_streams.device.type == get_device_type()
+        hidden_streams.device.type == "npu"
         and hidden_streams.dtype in (torch.bfloat16, torch.float32)
         and kv.dtype == torch.bfloat16
         and q_weight.dtype in (torch.bfloat16, torch.float32)

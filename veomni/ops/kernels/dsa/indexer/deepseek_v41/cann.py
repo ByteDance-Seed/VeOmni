@@ -33,6 +33,7 @@ from itertools import accumulate
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from . import eager as _eager
 
@@ -255,22 +256,38 @@ def _compute_student_scores(
     weights: Tensor,
     topk_idxs: Tensor,
 ) -> Tensor:
-    """Compute differentiable student logits over the CANN-selected ``topk_idxs``."""
-    batch, seq_len, width = topk_idxs.shape
+    """Compute differentiable student logits over the CANN-selected ``topk_idxs``.
+
+    Checkpoints each query chunk when gradients are enabled so gathered keys and
+    per-head score intermediates stay bounded to ``_STUDENT_QUERY_CHUNK`` queries.
+    """
+    seq_len = topk_idxs.shape[1]
     reachable = topk_idxs >= 0
     safe = topk_idxs.clamp(min=0).long()
+    grad_enabled = torch.is_grad_enabled()
+    index_k_student = index_k.float() if grad_enabled and index_k.dtype != torch.float32 else index_k
     student_chunks = []
     for begin in range(0, seq_len, _STUDENT_QUERY_CHUNK):
         end = min(begin + _STUDENT_QUERY_CHUNK, seq_len)
-        sel_chunk = safe[:, begin:end]
-        k_sel = index_k.gather(1, sel_chunk.reshape(batch, -1, 1).expand(-1, -1, index_k.size(-1))).unflatten(
-            1, (end - begin, width)
-        )
         q_chunk = query[:, begin:end]
-        w_chunk = weights[:, begin:end].float().unsqueeze(-1)
-        s_chunk = (torch.einsum("bshd,bskd->bshk", q_chunk, k_sel).float().relu() * w_chunk).sum(dim=2)
+        w_chunk = weights[:, begin:end]
+        sel_chunk = safe[:, begin:end]
+        reach_chunk = reachable[:, begin:end]
+        if grad_enabled:
+            s_chunk = checkpoint(
+                _eager._selected_student_scores,
+                q_chunk,
+                index_k_student,
+                w_chunk,
+                sel_chunk,
+                reach_chunk,
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
+        else:
+            s_chunk = _eager._selected_student_scores(q_chunk, index_k_student, w_chunk, sel_chunk, reach_chunk)
         student_chunks.append(s_chunk)
-    return torch.cat(student_chunks, dim=1).masked_fill(~reachable, -torch.inf)
+    return torch.cat(student_chunks, dim=1)
 
 
 def wrapper(

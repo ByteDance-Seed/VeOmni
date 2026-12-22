@@ -14,13 +14,12 @@
 
 """Engram residual-stream gating kernel family used by DeepSeek-V4.1."""
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NpuKernelRequirement
 from ...registry import register_op
 from .gate import eager as gate_eager
 from .gate import tilelang as gate_tilelang
 
 
-_TILELANG_GPU = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 _TILELANG_NPU = NpuKernelRequirement()
 
 register_op(
@@ -29,16 +28,6 @@ register_op(
     "eager",
     description="PyTorch DeepSeek-V4.1 Engram RMSNorm-dot signed-sqrt residual gate",
     wrapper=gate_eager.wrapper,
-)
-
-register_op(
-    "engram",
-    "gate",
-    "tilelang",
-    description="TileKernels DeepSeek-V4.1 Engram fused residual gate on NVIDIA SM90+",
-    wrapper=gate_tilelang.wrapper,
-    requirement=_TILELANG_GPU,
-    requires=("tile_kernels",),
 )
 
 register_op(

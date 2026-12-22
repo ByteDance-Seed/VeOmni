@@ -28,24 +28,30 @@ is intentionally not mounted here: set ``return_draft_hiddens=False`` and omit
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Optional
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributed.tensor import Shard
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from ....distributed.parallel_plan import ParallelPlan
 from ....distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
-from ....distributed.sequence_parallel import sp_pad_and_slice
+from ....distributed.sequence_parallel import gather_outputs, reduce_sequence_parallel_loss, sp_pad_and_slice
 from ....ops import VeomniOp
+from ....utils.constants import IGNORE_INDEX
 from ....utils.model_outputs import CausalLMOutputWithLogProbs
 from ...loss_utils import ForCausalLMLoss
 from ...modeling_base import VeOmniPreTrainedModel
 from ...seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import quantized_storage_dtype
 from ...seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41Backbone,
+    SequenceShard,
+    fold_indexer_kl_loss,
     init_deepseek_v41_module_weights,
     shard_packed_row,
 )
@@ -58,7 +64,17 @@ from ...seed_omni.modules.deepseek_v41.vision.modeling import (
     build_deepseek_v41_vit_metadata,
 )
 from ...seed_omni.modules.deepseek_v41.vision.processing import image_token_types
+from ..deepseek_v4.packed_utils import ensure_unmasked_packed_attention
 from .configuration_deepseek_v41 import DeepseekV41Config
+
+
+@dataclass
+class DeepseekV41ModelOutput(BaseModelOutputWithPast):
+    """Backbone output carrying optional indexer KL loss terms and CP shard metadata."""
+
+    indexer_kl_total: Optional[torch.Tensor] = None
+    indexer_query_tokens: Optional[int] = None
+    _cp_shard: Optional[SequenceShard] = None
 
 
 class DeepseekV41VisionTower(DeepseekV41VisionEncoder):
@@ -151,17 +167,20 @@ class DeepseekV41PreTrainedModel(VeOmniPreTrainedModel):
         super().gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs, **kwargs)
 
 
-class DeepseekV41Model(DeepseekV41Backbone):
+class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
     """DeepSeek-V4.1 backbone with token embeddings and optional vision tower.
 
-    Inheriting from :class:`DeepseekV41Backbone` keeps decoder layer FQNs at
-    ``model.layers.{i}.*`` and final norm at ``model.norm.weight``, matching
+    Inheriting from :class:`DeepseekV41PreTrainedModel` and
+    :class:`DeepseekV41Backbone` provides the full ``PreTrainedModel`` loader
+    interface while keeping decoder layer FQNs at ``layers.{i}.*`` (and
+    ``model.layers.{i}.*`` inside :class:`DeepseekV41ForCausalLM`), matching
     :class:`DeepseekV41LlmConverter` with zero key rewriting.
     """
 
     def __init__(self, config: DeepseekV41Config) -> None:
-        super().__init__(config.text_config)
+        DeepseekV41PreTrainedModel.__init__(self, config)
         self.root_config = config
+        self._init_backbone_modules(config.text_config)
         self.embed_tokens = nn.Embedding(
             config.text_config.vocab_size,
             config.text_config.hidden_size,
@@ -184,12 +203,30 @@ class DeepseekV41Model(DeepseekV41Backbone):
         )
         if self.ngram is not None and config.freeze_engram:
             self.ngram.freeze_model()
+        self.post_init()
+
+    @property
+    def _backbone_config(self):
+        return self.config.text_config
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
 
     def set_input_embeddings(self, value: nn.Embedding) -> None:
         self.embed_tokens = value
+
+    def get_parallel_plan(self) -> ParallelPlan:
+        extra_plan: dict[str, dict[str, Shard]] = {
+            "ep": {
+                "layers.*.mlp.experts.gate_up_proj": Shard(0),
+                "layers.*.mlp.experts.down_proj": Shard(0),
+            }
+        }
+        if self.ngram is not None:
+            ngram_plan = self.ngram.get_parallel_plan().extra_parallel_plan.get("emb", {})
+            if ngram_plan:
+                extra_plan["emb"] = {f"ngram.{k}": v for k, v in ngram_plan.items()}
+        return ParallelPlan(extra_parallel_plan=extra_plan)
 
     def forward(
         self,
@@ -201,8 +238,11 @@ class DeepseekV41Model(DeepseekV41Backbone):
         image_grid_hw: Optional[torch.Tensor] = None,
         image_mask: Optional[torch.Tensor] = None,
         **kwargs: Any,
-    ) -> BaseModelOutputWithPast:
-        del attention_mask, kwargs
+    ) -> DeepseekV41ModelOutput:
+        ensure_unmasked_packed_attention(
+            attention_mask,
+            attention_mask_is_all_ones=kwargs.get("attention_mask_is_all_ones"),
+        )
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("Either `input_ids` or `inputs_embeds` must be provided.")
@@ -225,6 +265,20 @@ class DeepseekV41Model(DeepseekV41Backbone):
         elif position_ids.ndim == 3:
             position_ids = position_ids[0]
 
+        ps = get_parallel_state() if is_parallel_state_initialized() else None
+        cp_size = ps.cp_size if ps is not None else 1
+        cp_rank = ps.cp_rank if ps is not None else 0
+
+        packed_slices = kwargs.get("packed_sequence_slices")
+        # VeOmni MainCollator / SequenceParallelCollator already slices sequence
+        # tensors when sp_enabled (which CP turns on), while retaining full-length
+        # packed_sequence_slices and attention_mask. verl / direct CP callers pass
+        # the full un-sliced packed row so shard_packed_row slices it once below.
+        inputs_pre_sharded = cp_size > 1 and (
+            (packed_slices is not None and len(packed_slices) > 0 and packed_slices[-1][1] == seq_len * cp_size)
+            or (attention_mask is not None and attention_mask.shape[-1] == seq_len * cp_size)
+        )
+
         has_images = pixel_values is not None and pixel_values.numel() > 0
         resolved_image_mask: Optional[torch.Tensor] = None
 
@@ -238,21 +292,41 @@ class DeepseekV41Model(DeepseekV41Backbone):
                 if image_mask is None:
                     if input_ids is None:
                         raise ValueError("Either `input_ids` or `image_mask` must be provided when passing images.")
-                    resolved_image_mask = input_ids == self.root_config.image_token_id
+                    resolved_image_mask = input_ids == self.config.image_token_id
                 else:
                     resolved_image_mask = image_mask.to(device=inputs_embeds.device, dtype=torch.bool)
                     if resolved_image_mask.ndim == 1:
                         resolved_image_mask = resolved_image_mask.unsqueeze(0)
 
+                if inputs_pre_sharded:
+                    full_img_mask = gather_outputs(resolved_image_mask, gather_dim=-1, group=ps.cp_group)
+                    full_idx = full_img_mask.reshape(-1).to(torch.long).cumsum(0).reshape(full_img_mask.shape) - 1
+                    local_img_indices = full_idx[:, cp_rank * seq_len : (cp_rank + 1) * seq_len][resolved_image_mask]
+                    local_image_embeds = image_embeds.index_select(0, local_img_indices)
+                else:
+                    local_image_embeds = image_embeds
+
                 inputs_embeds = inputs_embeds.clone()
-                inputs_embeds[resolved_image_mask] = image_embeds
+                inputs_embeds[resolved_image_mask] = local_image_embeds
             elif self.training and any(p.requires_grad for p in self.visual.parameters()):
                 dummy_embeds = self.visual.dummy_forward()
                 inputs_embeds = inputs_embeds + dummy_embeds.sum().to(inputs_embeds.dtype) * 0.0
 
-        ps = get_parallel_state() if is_parallel_state_initialized() else None
-        cp_size = ps.cp_size if ps is not None else 1
-        cp_rank = ps.cp_rank if ps is not None else 0
+        shard: Optional[SequenceShard] = None
+        full_position_ids = position_ids
+        if inputs_pre_sharded:
+            full_position_ids = gather_outputs(position_ids, gather_dim=-1, group=ps.cp_group)
+            if packed_slices is not None:
+                full_position_ids._sequence_slices = tuple((int(s), int(e)) for s, e in packed_slices)
+            tail_pad = int(kwargs.get("tail_padding_length_host", 0))
+            valid_len = max(full_position_ids.shape[1] - tail_pad, 0)
+            shard = SequenceShard(
+                group=ps.cp_group,
+                rank=cp_rank,
+                size=cp_size,
+                position_ids=full_position_ids,
+                valid_len=valid_len,
+            )
 
         ngram_embeds = None
         if self.ngram is not None:
@@ -261,21 +335,23 @@ class DeepseekV41Model(DeepseekV41Backbone):
             if resolved_image_mask is not None:
                 token_mask = ~resolved_image_mask
             else:
-                token_mask = input_ids != self.root_config.image_token_id
+                token_mask = input_ids != self.config.image_token_id
+            ngram_input_ids = (
+                gather_outputs(input_ids, gather_dim=-1, group=ps.cp_group) if inputs_pre_sharded else input_ids
+            )
+            ngram_token_mask = (
+                gather_outputs(token_mask, gather_dim=-1, group=ps.cp_group) if inputs_pre_sharded else token_mask
+            )
             ngram_out = self.ngram(
-                input_ids=input_ids,
-                token_mask=token_mask,
-                position_ids=position_ids,
+                input_ids=ngram_input_ids,
+                token_mask=ngram_token_mask,
+                position_ids=full_position_ids,
                 cp_size=cp_size,
                 cp_rank=cp_rank,
             )
             ngram_embeds = ngram_out["ngram_embeds"]
 
-        # VeOmni MainCollator already slices sequences when Ulysses SP is on.
-        # Internal CP sharding only runs for DSA context-parallel (cp_size > 1)
-        # where the collator intentionally leaves the full packed row intact.
-        shard = None
-        if cp_size > 1:
+        if cp_size > 1 and not inputs_pre_sharded:
             inputs_embeds, position_ids, ngram_embeds, resolved_image_mask, shard = shard_packed_row(
                 inputs_embeds,
                 position_ids,
@@ -287,7 +363,8 @@ class DeepseekV41Model(DeepseekV41Backbone):
             )
 
         # MTP / DSpark is not mounted on this CausalLM wrapper; draft hiddens stay off.
-        backbone_outputs = super().forward(
+        backbone_outputs = DeepseekV41Backbone.forward(
+            self,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             ngram_embeds=ngram_embeds,
@@ -295,7 +372,12 @@ class DeepseekV41Model(DeepseekV41Backbone):
             return_draft_hiddens=False,
             shard=shard,
         )
-        return BaseModelOutputWithPast(last_hidden_state=backbone_outputs["hidden_states"])
+        return DeepseekV41ModelOutput(
+            last_hidden_state=backbone_outputs["hidden_states"],
+            indexer_kl_total=backbone_outputs.get("indexer_kl_total"),
+            indexer_query_tokens=backbone_outputs.get("indexer_query_tokens"),
+            _cp_shard=shard,
+        )
 
 
 class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
@@ -378,14 +460,48 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         loss = None
         logits = None
         fused_linear_aux = None
+        shard = outputs._cp_shard
         if labels is not None or kwargs.get("return_log_probs", False):
+            loss_labels = labels
+            if (
+                loss_labels is not None
+                and kwargs.get("shift_labels") is None
+                and shard is not None
+                and loss_labels.shape[-1] != hidden_states.shape[1]
+            ):
+                shifted = F.pad(loss_labels[..., 1:], (0, 1), value=IGNORE_INDEX)
+                pad = shard.full_len - shifted.shape[-1]
+                if pad > 0:
+                    shifted = F.pad(shifted, (0, pad), value=IGNORE_INDEX)
+                loss_labels = shifted[..., shard.start : shard.end].contiguous()
+
             loss, logits, fused_linear_aux = self.loss_function(
-                labels=labels,
+                labels=loss_labels,
                 hidden_states=hidden_states,
                 weights=self.lm_head.weight,
                 vocab_size=self.vocab_size,
                 **kwargs,
             )
+            if loss is not None and outputs.indexer_kl_total is not None:
+                coef = float(getattr(self.config.text_config, "dsa_indexer_loss_coef", 0.0))
+                if coef > 0:
+                    if shard is not None and dist.is_available() and dist.is_initialized():
+                        batch = max((outputs.indexer_query_tokens or 0) // max(shard.valid_len, 1), 1)
+                        local_kl = outputs.indexer_kl_total / shard.size
+                        local_tokens = batch * max(0, min(shard.end, shard.valid_len) - shard.start)
+                        local_tokens_t = torch.tensor(local_tokens, device=local_kl.device, dtype=torch.int64)
+                        local_mean = coef * (local_kl / local_tokens_t.clamp_min(1))
+                        kl_loss = reduce_sequence_parallel_loss(local_mean, local_tokens_t, group=shard.group)
+                    else:
+                        kl_loss = fold_indexer_kl_loss(
+                            {
+                                "indexer_kl_total": outputs.indexer_kl_total,
+                                "indexer_query_tokens": outputs.indexer_query_tokens,
+                            },
+                            coef,
+                        )
+                    if kl_loss is not None:
+                        loss = loss + kl_loss.to(loss.device)
         else:
             logits = self.lm_head(hidden_states)
 
@@ -395,6 +511,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 __all__ = [
     "DeepseekV41ForCausalLM",
     "DeepseekV41Model",
+    "DeepseekV41ModelOutput",
     "DeepseekV41PreTrainedModel",
     "DeepseekV41VisionTower",
 ]

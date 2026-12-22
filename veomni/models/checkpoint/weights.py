@@ -496,6 +496,8 @@ def load_model_weights(
     converter = get_checkpoint_tensor_converter(model)
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
+    if converter is not None and hasattr(converter, "set_source_path"):
+        converter.set_source_path(weights_path)
     state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
 
     def _dispatch_kv(name: str, tensor: "torch.Tensor") -> None:
@@ -1426,6 +1428,8 @@ def rank0_load_and_broadcast_weights(
     converter = get_checkpoint_tensor_converter(model)
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
+    if converter is not None and hasattr(converter, "set_source_path"):
+        converter.set_source_path(weights_path)
     global_rank = get_parallel_state().global_rank
     torch_device = _get_communication_device(init_device)
 

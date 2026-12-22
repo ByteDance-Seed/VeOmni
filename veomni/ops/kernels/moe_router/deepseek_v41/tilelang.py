@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4.1 MoE top-k router TileKernels adapter (SM90+ and Ascend NPU)."""
+"""DeepSeek-V4.1 MoE top-k router TileKernels adapter (Ascend NPU)."""
 
 from __future__ import annotations
 
 import torch
 from torch import Tensor
-
-from veomni.utils.device import get_device_type
 
 from . import eager as _eager
 
@@ -101,7 +99,7 @@ def wrapper(
 ) -> tuple[Tensor, Tensor]:
     """Compute DeepSeek-V4.1 top-k routing via ``tile_kernels.moe.moe_topk_gate``."""
     if not (
-        logits.device.type == get_device_type()
+        logits.device.type == "npu"
         and logits.ndim == 2
         and logits.shape[0] > 0
         and logits.shape[-1] >= 128
