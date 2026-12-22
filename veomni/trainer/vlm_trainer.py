@@ -33,7 +33,7 @@ from ..utils import helper
 from ..utils.device import get_device_type, synchronize
 from ..utils.loss_utils import count_loss_token, reduce_global_loss_token
 from ..utils.model_utils import pretty_print_trainable_parameters
-from .base import BaseTrainer, VeOmniIter, mean_aux_metrics
+from .base import VeOmniIter, close_base_on_error, create_base_trainer, mean_aux_metrics
 
 
 logger = helper.create_logger(__name__)
@@ -264,6 +264,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
 
 class VLMTrainer:
+    @close_base_on_error
     def __init__(self, args: VeOmniVLMArguments):
         if (
             args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
@@ -279,10 +280,7 @@ class VLMTrainer:
                     "HyperParallel is required for the selected backend. Add `--extra hyper` to your uv sync command."
                 ) from exc
             apply_hyper_parallel_patch(args.model)
-        # BaseTrainer.__init__ is NOT called here; we call its private
-        # helpers one-by-one so the sequence is explicit.
-        self.base = BaseTrainer.__new__(BaseTrainer)
-        self.base.args = args
+        self.base = create_base_trainer(args)
 
         self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
         self.base.model = self._build_model_runtime()
@@ -300,11 +298,7 @@ class VLMTrainer:
 
     def _build_model_runtime(self) -> VLMModelRuntime:
         """Build (and own) this job's VLM. Override to swap in another runtime."""
-        return VLMModelRuntime(
-            self.base.args.model,
-            "base",
-            train=self.base.args.train,
-        )
+        return self.base._build_model_runtime(runtime_cls=VLMModelRuntime)
 
     def _build_data_transform(self):
         args: VeOmniVLMArguments = self.base.args
@@ -416,6 +410,7 @@ class VLMTrainer:
             aux_metrics=mean_aux_metrics(total_aux_metrics, num_micro_steps),
         )
 
+    @close_base_on_error
     def train(self):
         args: VeOmniVLMArguments = self.base.args
         self.on_train_begin()

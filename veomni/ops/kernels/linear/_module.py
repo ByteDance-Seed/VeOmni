@@ -72,7 +72,7 @@ def resolve_projection(
             and calling the fallback would train at full precision under a
             low-precision config.
     """
-    if type(module) is nn.Linear:
+    if type(module) is nn.Linear and "forward" not in module.__dict__:
         return module.weight, None
     if allow_linear_subclass and isinstance(module, nn.Linear):
         return module.weight, None

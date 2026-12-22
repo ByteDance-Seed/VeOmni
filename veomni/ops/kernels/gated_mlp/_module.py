@@ -87,7 +87,10 @@ def plain_projections(mlp: nn.Module) -> bool:
     as ``FSDPLinear`` from ``basic_modules``) does extra work inside ``forward``,
     so reading its ``weight`` directly would bypass it.
     """
-    return all(type(getattr(mlp, name)) is nn.Linear for name in ("gate_proj", "up_proj", "down_proj"))
+    return all(
+        type(proj := getattr(mlp, name)) is nn.Linear and "forward" not in proj.__dict__
+        for name in ("gate_proj", "up_proj", "down_proj")
+    )
 
 
 class Rendered:

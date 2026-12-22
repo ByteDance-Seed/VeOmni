@@ -1,0 +1,114 @@
+# FSDPTurbo low precision and SwapCore
+
+Text, VLM, DiT and Text DPO use `create_base_trainer(args)`. With an empty
+or absent `model.fsdp_turbo`, they keep the standard VeOmni trainer and do
+not import FSDPTurbo. A non-empty section selects `TurboBaseTrainer` for
+the training model. In DPO this is the policy only. DiT's condition model
+and offline embedding path do not receive these features. The standalone
+OmniTrainer has a separate lifecycle.
+
+## Source setup
+
+Use matching VeOmni and FSDPTurbo checkouts from `feature/turbo-base-trainer`.
+Start from a working [Ascend environment](../hardware_support/ascend_npu.md)
+with the runtime dependencies of both projects. The quantization converters
+also require compatible `torchao` and `torchao-ascend` builds. For source
+integration, expose the two repository roots to the usual VeOmni launcher.
+
+```bash
+export PYTHONPATH="/path/to/VeOmni:/path/to/FSDPTurbo:${PYTHONPATH}"
+```
+
+VeOmni's default dependency group pins Transformers 5.24.1. FSDPTurbo's
+package metadata caps it at 5.22.2. The two default dependency sets cannot
+be resolved together. The source setup above is for testing the integration
+and has no joint package compatibility guarantee.
+
+## Configure a training model
+
+Merge the following fields into a Qwen3.5 MoE job. Check the layer paths
+against the model's `named_modules()` and the operator names against the
+installed backend. The example assumes the NPU grouped matmul operator is
+registered and runs inside the selected expert module.
+
+```yaml
+model:
+  accelerator:
+    init_device: meta
+    fsdp_config:
+      fsdp_mode: fsdp2
+  ops_implementation:
+    linear_implementation: eager
+    gated_mlp_implementation: eager
+    moe_implementation: fused_npu
+  fsdp_turbo:
+    quantization_plan:
+      quant_recipe: mxfp8
+      quant_format: E4M3
+      block_size: 32
+      converters: [quantize.linear.mx, quantize.moe.mx]
+      quant_apply_modules: ["model.language_model.layers.{*}"]
+      quant_ignored_modules: ["*.mlp.gate", "*.mlp.shared_expert_gate"]
+    memory:
+      recompute_plan:
+        apply_modules: ["model.language_model.layers.{*}.mlp"]
+        early_stop: false
+        flatten_inputs: true
+        swap_inputs: true
+      op_replay_scopes:
+        - name: moe_experts
+          apply_modules: ["model.language_model.layers.{*}.mlp.experts"]
+          cache_ops: ["npu.npu_grouped_matmul.default"]
+      swap_plan:
+        capacity_mb: 1024
+        keep_rate: 0.0
+        enable_prefetch: true
+```
+
+- **Low precision only** — omit `memory`. For a dense model keep only
+  `quantize.linear.mx`. The MX filter compares `quant_apply_modules` with
+  the prefix ending in `layers.N`. Use full paths for exclusions. The
+  trainer rejects an MX Linear plan with no converted projections and a
+  MoE plan with no converted experts.
+- **Replay or checkpoint input swapping only** — omit `quantization_plan`.
+  Replay requires a checkpoint region. Choose scopes inside that region.
+  Omit `op_replay_scopes` to swap just the checkpoint inputs. Set
+  `flatten_inputs` for tensors passed in nested arguments. Use
+  `early_stop: false` when recomputing collectives.
+- **Activation swapping without Turbo recomputation** — use the following
+  section. ActStash handles tensors saved for backward inside these modules.
+  It can also wrap a Turbo checkpoint region. Select distinct targets when
+  the checkpoint inputs are already covered by `swap_inputs`.
+
+```yaml
+model:
+  fsdp_turbo:
+    memory:
+      swap_activation_plan:
+        impl: stash
+        apply_modules: ["model.language_model.layers.{*}.mlp"]
+      swap_plan:
+        capacity_mb: 1024
+```
+
+## Execution and constraints
+
+- The trainer applies quantization after model freezing and before sharding.
+  VeOmni owns weight loading, sharding, optimization and checkpointing.
+  MX uses on-demand compute quantization (`jit_quant`) with the framework
+  weight cache and low-precision all-gather disabled.
+- Quantized experts use the final local or all-to-all dispatcher after
+  sharding. For these models the trainer installs memory wrappers after the
+  dispatcher so replay covers the actual expert computation. Other models
+  receive memory wrappers before sharding.
+- Only `recompute_plan` turns off native gradient checkpointing and selective
+  recomputation for the training model. Replay, checkpoint inputs and ActStash
+  share one SwapCore cache. It advances once per optimizer step. Recompute
+  alone allocates no cache. Swapping temporarily installs FSDPTurbo's
+  process-wide accelerator proxy. Run one such trainer per process.
+- Disable HyperParallel and torch.compile. Turbo memory requires VeOmni
+  activation offload to be off. Low precision requires meta initialization
+  and FSDP2 with LoRA, native low-precision communication and
+  `extra_parallel_only` disabled. Avoid a second quantizing kernel for the
+  same projections. Turbo MoE requires merged expert weights and does not
+  use VeOmni's temporary expert replicas.

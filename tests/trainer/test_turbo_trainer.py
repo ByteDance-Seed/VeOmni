@@ -1,0 +1,478 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU tests for direct Turbo feature application on VeOmni's training runtime."""
+
+from contextlib import nullcontext
+from functools import partial
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from torch import nn
+
+from veomni.arguments import ModelArguments
+from veomni.arguments.parser import _instantiate_recursive
+from veomni.models import model_runtime
+from veomni.trainer import text_trainer, turbo_trainer
+from veomni.trainer.base import BaseTrainer, create_base_trainer
+from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+
+
+def _args(**features):
+    model = _instantiate_recursive(ModelArguments, {"model_path": "unused", "fsdp_turbo": features})
+    return SimpleNamespace(model=model, train=SimpleNamespace())
+
+
+def _memory(*, swap_inputs=False):
+    return {
+        "recompute_plan": {"apply_modules": ["block"], "early_stop": False, "swap_inputs": swap_inputs},
+        "op_replay_scopes": [{"apply_modules": ["block.proj"], "cache_ops": ["aten.mm.default"]}],
+        "swap_plan": {"capacity_mb": 0, "pin_memory": False, "cpu_arena_slab_size_mb": None},
+    }
+
+
+def _quant(target="linear"):
+    return {"quant_recipe": "mxfp8", "quant_format": "E4M3", "converters": [f"quantize.{target}.mx"]}
+
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(4, 4, bias=False)
+        self.out = nn.Linear(4, 4, bias=False)
+
+    def forward(self, x):
+        return self.out(self.proj(x).sin()).cos()
+
+
+def _model():
+    model = nn.Module()
+    model.block = Block()
+    return model
+
+
+def test_optional_backend_default():
+    base = create_base_trainer(_args())
+    assert type(base) is BaseTrainer
+    assert not hasattr(base, "_model")
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    pytest.importorskip("fsdp_turbo")
+    monkeypatch.setattr(model_runtime, "use_parallel_state", lambda *_: nullcontext())
+    monkeypatch.setattr(model_runtime, "get_parallel_state_by_name", lambda _: None)
+    events = []
+
+    class Runtime(model_runtime.VeOmniModelRuntime):
+        def setup(self):
+            pass
+
+        def _build_model(self):
+            self.model = _model()
+
+        def _freeze_model_module(self):
+            events.append("freeze")
+
+        def _build_parallelized_model(self):
+            events.append("shard")
+
+        def _build_optimizer(self):
+            events.append("optimizer")
+
+        def _build_model_assets(self):
+            pass
+
+        def build_checkpoint(self):
+            pass
+
+    return Runtime, events
+
+
+@pytest.fixture
+def cpu(monkeypatch):
+    pytest.importorskip("fsdp_turbo")
+    from fsdp_turbo.utils import device
+
+    previous = torch.accelerator
+    backend = ModuleType("cpu_test_streams")
+    backend.is_available = lambda: True
+    backend.Stream = Mock
+    backend.Event = Mock
+    backend.stream = nullcontext
+    backend.current_stream = Mock()
+    monkeypatch.setattr(device, "_explicit_backend", lambda module: "test")
+    monkeypatch.setattr(turbo_trainer, "get_torch_device", lambda: backend)
+    yield
+    assert torch.accelerator is previous
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_linear_only_retains_native_checkpointing(runtime, monkeypatch, nested):
+    from fsdp_turbo import quantization
+
+    cls, events = runtime
+    args = _args(quantization={"quantization_plan": _quant()}) if nested else _args(quantization_plan=_quant())
+    args.model.accelerator.gradient_checkpointing.enable = True
+    base = create_base_trainer(args)
+    assert isinstance(base, turbo_trainer.TurboBaseTrainer)
+
+    def convert(model, plan, **kwargs):
+        assert plan.quant_recipe == "mxfp8"
+        assert not plan.enable_fsdp_low_precision_all_gather
+        assert kwargs == {"efsdp_size": 1, "weight_quant_fn": None}
+        model.block.proj._quant_config = plan
+        events.append("quantize")
+
+    monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
+    built = base._build_model_runtime(runtime_cls=cls)
+    assert built.args.accelerator.gradient_checkpointing.enable
+    assert events == ["freeze", "quantize", "shard", "optimizer"]
+    assert base.swap_manager is None
+    base.close()
+
+
+def test_checkpoint_only_no_swap_and_policy_isolation(runtime):
+    cls, _ = runtime
+    args = _args(memory={"recompute_plan": ["block.proj"]})
+    gc = args.model.accelerator.gradient_checkpointing
+    gc.enable = gc.debug = True
+    base = create_base_trainer(args)
+    job = TextDPOTrainer.__new__(TextDPOTrainer)
+    job.base = base
+    original = base._build_model_runtime
+    base._build_model_runtime = partial(original, runtime_cls=cls)
+    policy = job._build_policy_model_runtime()
+    assert policy.model_name == "policy"
+    assert not policy.args.accelerator.gradient_checkpointing.enable
+    assert gc.enable and gc.debug
+    assert base.swap_manager is None
+    assert "forward" in vars(policy.model.block.proj)
+    base.close()
+    assert "forward" not in vars(policy.model.block.proj)
+
+
+@pytest.mark.parametrize("swap_inputs", [False, True])
+def test_swap_and_replay_gradients_and_step_boundary(cpu, runtime, monkeypatch, swap_inputs):
+    from fsdp_turbo.memory.act_stash import act_stash
+
+    monkeypatch.setattr(act_stash, "_stashable", lambda t: type(t) is torch.Tensor and t.numel() > 0)
+    cls, _ = runtime
+    base = create_base_trainer(_args(memory=_memory(swap_inputs=swap_inputs)))
+    model = base._build_model_runtime(runtime_cls=cls).model
+    cache = base.swap_manager.get_cache("op_replay")
+    clear = Mock(wraps=cache.clear)
+    monkeypatch.setattr(cache, "clear", clear)
+    base._callbacks, base.state = [Mock()], object()
+    try:
+        if swap_inputs:
+            assert base.swap_manager.get_cache("act_stash") is cache
+        ref = _model()
+        ref.load_state_dict(model.state_dict())
+        for _ in range(2):
+            x = torch.randn(3, 4, requires_grad=True)
+            actual = model.block(x)
+            expected = ref.block(x)
+            torch.testing.assert_close(actual, expected)
+            grads = torch.autograd.grad(actual.sum(), (x, *model.parameters()))
+            reference = torch.autograd.grad(expected.sum(), (x, *ref.parameters()))
+            for a, b in zip(grads, reference, strict=True):
+                torch.testing.assert_close(a, b)
+        clear.assert_not_called()
+        base.on_step_end()
+        clear.assert_called_once_with()
+        base._callbacks[0].on_step_end.assert_called_once()
+        assert cache.stats["put_cnt"] == cache.stats["pop_cnt"] == (4 if swap_inputs else 2)
+    finally:
+        base.close()
+    assert "forward" not in vars(model.block.proj)
+    assert "forward" not in vars(model.block)
+    clear.assert_called_once_with()
+
+
+@pytest.mark.parametrize("ep_enabled", [False, True])
+def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, ep_enabled):
+    from fsdp_turbo import quantization
+    from fsdp_turbo.distributed.expert_parallel import expert_parallel
+    from fsdp_turbo.memory.op_replay.op_replay import OpReplayPatcher
+
+    cls, events = runtime
+    state = SimpleNamespace(ep_enabled=ep_enabled, ep_group=object())
+    monkeypatch.setattr(turbo_trainer, "get_parallel_state", lambda: state)
+
+    def convert(model, plan, **kwargs):
+        events.append("convert")
+        module = model.block.proj
+        module._quant_config = object()
+        module.experts_forward = Mock()
+        module.gate_up_proj = torch.empty(2, 4, 4)
+        module.down_proj = torch.empty(2, 4, 4)
+
+    def install(experts, *, ep_group, **kwargs):
+        assert ep_group is (state.ep_group if ep_enabled else None)
+        events.append("bind")
+        (expert,) = experts
+        assert "forward" not in vars(expert)
+        expert.forward = lambda x: torch.mm(x, expert.weight.t()) * 2
+        return [(expert, False, None)]
+
+    monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
+    monkeypatch.setattr(expert_parallel, "install_ep_forwards", install)
+    base = create_base_trainer(_args(memory=_memory(), quantization_plan=_quant("moe")))
+    base._callbacks = []
+    model = base._build_model_runtime(runtime_cls=cls).model
+    try:
+        assert events == ["freeze", "convert", "shard", "bind", "optimizer"]
+        assert isinstance(model.block.proj.forward, OpReplayPatcher)
+        x = torch.randn(3, 4, requires_grad=True)
+        actual = model.block(x)
+        expected = model.block.out((torch.mm(x, model.block.proj.weight.t()) * 2).sin()).cos()
+        torch.testing.assert_close(actual, expected)
+        params = (x, *model.parameters())
+        for a, b in zip(
+            torch.autograd.grad(actual.sum(), params), torch.autograd.grad(expected.sum(), params), strict=True
+        ):
+            torch.testing.assert_close(a, b)
+        base.on_step_end()
+        stats = base.swap_manager.get_cache("op_replay").stats
+        assert stats["put_cnt"] == stats["pop_cnt"] == 1
+    finally:
+        base.close()
+    assert "forward" not in vars(model.block.proj)
+
+
+def test_failed_builder_restores_existing_method_and_device(cpu, runtime):
+    cls, _ = runtime
+    model = _model()
+    previous = model.block.proj.forward
+    model.block.proj.forward = previous
+
+    class Broken(cls):
+        def _build_model(self):
+            self.model = model
+
+        def _build_parallelized_model(self):
+            raise RuntimeError("shard failed")
+
+    base = create_base_trainer(_args(memory=_memory()))
+    with pytest.raises(RuntimeError, match="shard failed"):
+        base._build_model_runtime(runtime_cls=Broken)
+    assert model.block.proj.forward is previous
+    assert "forward" not in vars(model.block)
+    base.close()
+
+
+def test_scope_outside_checkpoint_is_rejected(cpu, runtime):
+    cls, _ = runtime
+    config = _memory()
+    config["recompute_plan"]["apply_modules"] = ["block.out"]
+    base = create_base_trainer(_args(memory=config))
+    with pytest.raises(ValueError, match="No modules matched"):
+        base._build_model_runtime(runtime_cls=cls)
+
+
+@pytest.mark.parametrize(
+    "raw,error",
+    [
+        ({"memory": {"swap_plan": {}}}, "recompute_plan"),
+        ({"memory": {"recompute_plan": ["block"], "swap_plan": {"keep_rate": 2}}}, "keep_rate"),
+        ({"quantization_plan": {**_quant(), "fsdp_world_size": 8}}, "Unsupported"),
+        ({"quantization_plan": _quant(), "quantization": {"quantization_plan": _quant()}}, "only once"),
+    ],
+)
+def test_invalid_config(runtime, raw, error):
+    with pytest.raises(ValueError, match=error):
+        create_base_trainer(_args(**raw))
+
+
+@pytest.mark.parametrize("with_replay", [False, True])
+def test_module_stash_shares_cache_and_restores_forward(cpu, runtime, monkeypatch, with_replay):
+    from fsdp_turbo.memory.act_stash import act_stash
+
+    monkeypatch.setattr(act_stash, "_stashable", lambda t: type(t) is torch.Tensor and t.numel() > 0)
+    cls, _ = runtime
+    memory = _memory() if with_replay else {"swap_plan": _memory()["swap_plan"]}
+    memory["swap_activation_plan"] = {"apply_modules": ["block"]}
+    args = _args(memory=memory)
+    args.model.accelerator.gradient_checkpointing.enable = True
+    base = create_base_trainer(args)
+    built = base._build_model_runtime(runtime_cls=cls)
+    try:
+        assert built.args.accelerator.gradient_checkpointing.enable == (not with_replay)
+        inputs = torch.randn(2, 4, requires_grad=True)
+        ref = _model()
+        ref.load_state_dict(built.model.state_dict())
+        actual = built.model.block(inputs)
+        expected = ref.block(inputs)
+        torch.testing.assert_close(actual, expected)
+        for a, b in zip(
+            torch.autograd.grad(actual.sum(), (inputs, *built.model.parameters())),
+            torch.autograd.grad(expected.sum(), (inputs, *ref.parameters())),
+            strict=True,
+        ):
+            torch.testing.assert_close(a, b)
+        cache = base.swap_manager.get_cache("act_stash")
+        if with_replay:
+            assert cache is base.swap_manager.get_cache("op_replay")
+        base._callbacks = []
+        base.on_step_end()
+        assert cache.stats["put_cnt"] > int(with_replay)
+    finally:
+        base.close()
+    assert "forward" not in vars(built.model.block)
+
+
+def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
+    from fsdp_turbo import quantization
+
+    cls, _ = runtime
+
+    class RoutedBlock(Block):
+        def forward(self, x):
+            indices = x.new_tensor([[1], [0], [1]], dtype=torch.long)
+            weights = x.new_tensor([[0.5], [1.0], [0.25]])
+            return self.out(self.proj(x, indices, weights).sin()).cos()
+
+    class LocalRuntime(cls):
+        def _build_model(self):
+            self.model = nn.Module()
+            self.model.block = RoutedBlock()
+
+    def convert(model, plan, **kwargs):
+        proj = model.block.proj
+        proj._quant_config = object()
+        proj.gate_up_proj = torch.empty(2, 8, 4)
+        proj.down_proj = torch.empty(2, 4, 4)
+        proj.experts_forward = lambda tokens, counts, **kw: torch.mm(tokens, proj.weight.t())
+
+    monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
+    monkeypatch.setattr(turbo_trainer, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
+    base = create_base_trainer(_args(memory=_memory(), quantization_plan=_quant("moe")))
+    model = base._build_model_runtime(runtime_cls=LocalRuntime).model
+    try:
+        x = torch.randn(3, 4, requires_grad=True)
+        actual = model.block(x)
+        scaled = torch.mm(x, model.block.proj.weight.t()) * x.new_tensor([[0.5], [1.0], [0.25]])
+        expected = model.block.out(scaled.sin()).cos()
+        torch.testing.assert_close(actual, expected)
+        params = (x, *model.parameters())
+        for a, b in zip(
+            torch.autograd.grad(actual.sum(), params), torch.autograd.grad(expected.sum(), params), strict=True
+        ):
+            torch.testing.assert_close(a, b)
+        base._callbacks = []
+        base.on_step_end()
+        stats = base.swap_manager.get_cache("op_replay").stats
+        assert stats["put_cnt"] == stats["pop_cnt"] == 1
+    finally:
+        base.close()
+    assert "forward" not in vars(model.block.proj)
+
+
+@pytest.mark.parametrize("phase", ["setup", "train", "save"])
+def test_outer_trainer_failure_releases_wrappers(cpu, runtime, monkeypatch, phase):
+    from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+    cls, _ = runtime
+    args = _args(memory=_memory())
+    base = create_base_trainer(args)
+    built = base._build_model_runtime(runtime_cls=cls)
+
+    def fail(*args):
+        raise RuntimeError("job failed")
+
+    with pytest.raises(RuntimeError, match="job failed"):
+        if phase == "setup":
+            monkeypatch.setattr(text_trainer, "create_base_trainer", lambda args: base)
+            monkeypatch.setattr(base, "_setup", lambda args: torch.device("cpu"))
+            monkeypatch.setattr(base, "_build_model_runtime", lambda: built)
+            monkeypatch.setattr(text_trainer, "use_parallel_state", lambda _: nullcontext())
+            monkeypatch.setattr(text_trainer.TextTrainer, "_build_data_transform", fail)
+            text_trainer.TextTrainer(args)
+        elif phase == "train":
+            job = text_trainer.TextTrainer.__new__(text_trainer.TextTrainer)
+            job.base = base
+            job.on_train_begin = fail
+            job.train()
+        else:
+            monkeypatch.setattr(DistributedCheckpointer, "wait_for_pending_save", fail)
+            base.destroy_distributed()
+    assert base.swap_manager is None
+    assert "forward" not in vars(built.model.block)
+    assert "forward" not in vars(built.model.block.proj)
+
+
+def test_mx_linear_rejects_empty_match(runtime, monkeypatch):
+    from fsdp_turbo import quantization
+
+    cls, _ = runtime
+    monkeypatch.setattr(quantization, "apply_quantization_plan", Mock())
+    base = create_base_trainer(_args(quantization_plan=_quant()))
+    with pytest.raises(ValueError, match="matched no projections"):
+        base._build_model_runtime(runtime_cls=cls)
+
+
+def test_meta_model_converts_before_native_parallelization(cpu, runtime, monkeypatch):
+    from fsdp_turbo import quantization
+
+    from veomni.distributed import torch_parallelize
+    from veomni.ops.kernels.gated_mlp._module import plain_projections
+
+    cls, events = runtime
+
+    class MetaRuntime(cls):
+        _build_parallelized_model = model_runtime.VeOmniModelRuntime._build_parallelized_model
+
+        def _build_model(self):
+            with torch.device("meta"):
+                self.model = _model()
+                self.model.block.gate_proj = nn.Linear(4, 4)
+                self.model.block.up_proj = nn.Linear(4, 4)
+                self.model.block.down_proj = nn.Linear(4, 4)
+
+    def convert(model, config, filter_fn):
+        assert config.quant_mode == "jit_quant"
+        assert config.weight_quant_fn is None
+        assert not config.enable_fsdp_low_precision_all_gather
+        assert model.block.gate_proj.weight.is_meta
+        assert plain_projections(model.block)
+        model.block.gate_proj._quant_config = config
+        model.block.gate_proj.forward = lambda x: x
+        events.append("convert")
+
+    def parallelize(model, **kwargs):
+        assert kwargs["init_device"] == "meta"
+        assert not kwargs["enable_gradient_checkpointing"]
+        assert not kwargs["recompute_policy"].enabled
+        assert not plain_projections(model.block)
+        assert "forward" in vars(model.block)
+        events.append("native")
+        return model
+
+    monkeypatch.setattr(quantization, "_TORCHAO_AVAILABLE", True)
+    monkeypatch.setattr(quantization, "MXFP8LinearConfig", SimpleNamespace)
+    monkeypatch.setattr(quantization, "mxfp8_module_filter_fn", lambda config: Mock())
+    monkeypatch.setattr(quantization, "quantize_", convert)
+    monkeypatch.setattr(torch_parallelize, "build_parallelize_model", parallelize)
+    args = _args(quantization_plan=_quant(), memory=_memory())
+    args.train.checkpoint = SimpleNamespace(load_path=None)
+    args.model.accelerator.gradient_checkpointing.enable = True
+    base = create_base_trainer(args)
+    try:
+        base._build_model_runtime(runtime_cls=MetaRuntime)
+        assert events == ["freeze", "convert", "native", "optimizer"]
+    finally:
+        base.close()

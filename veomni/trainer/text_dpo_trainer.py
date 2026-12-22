@@ -33,7 +33,7 @@ from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
-from .base import BaseTrainer, VeOmniIter
+from .base import BaseTrainer, VeOmniIter, close_base_on_error, create_base_trainer
 
 
 logger = logging.get_logger(__name__)
@@ -209,9 +209,9 @@ class TextDPOTrainer:
     policy_model: VeOmniModelRuntime
     reference_model: DPOReferenceModelRuntime
 
+    @close_base_on_error
     def __init__(self, args: VeOmniDPOArguments):
-        self.base = BaseTrainer.__new__(BaseTrainer)
-        self.base.args = args
+        self.base = create_base_trainer(args)
 
         self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
         self.policy_model = self._build_policy_model_runtime()
@@ -493,6 +493,7 @@ class TextDPOTrainer:
 
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
+    @close_base_on_error
     def train(self):
         args: VeOmniDPOArguments = self.base.args
         self.on_train_begin()
