@@ -66,6 +66,9 @@ def to_empty_preserving_spec_info(model: nn.Module, device: str | torch.device) 
         name: spec_info for name, param in model.named_parameters() if (spec_info := getattr(param, "spec_info", None))
     }
     model.to_empty(device=device)
+    for module in model.modules():
+        if hasattr(module, "_lora_fresh_reset_done"):
+            module._lora_fresh_reset_done = False
     if not spec_infos:
         return
     for name, param in model.named_parameters():

@@ -111,8 +111,10 @@ def _setup_lora(self):
     cfg = VeOmniLoraConfig.from_yaml(lora_config)
     lora_adapter_path = lora_config.get("lora_adapter", None)
     if lora_adapter_path is not None:
-        # Resume: rebuild dense + MoE wrappers from the on-disk adapter_config.json
-        # (MoE mode lives in its `veomni_lora` block). Weights load later.
+        # Resume: rebuild dense + MoE wrappers from adapter_config.json
+        # (MoE mode lives in its `veomni_lora` block). Materialized models load
+        # adapter weights immediately; meta-device models stream them during
+        # parallelization.
         self.model = VeOmniLoraModel.from_pretrained(
             self.model,
             lora_adapter_path,
@@ -705,7 +707,7 @@ Suite layout:
 
 | Test | Coverage |
 |------|----------|
-| `test_veomni_lora_native.py` | CPU, single-process: `VeOmniLoraConfig` round-trips, dense injection structure / no-op-at-init, `get_lora_state_dict` PEFT key format, save→`from_pretrained`→load parity, `merge_and_unload`, rank/alpha patterns, exclude_modules, rslora scaling, and **bidirectional PEFT interop** (gated on `peft`). |
+| `test_veomni_lora_native.py` | CPU, single-process: `VeOmniLoraConfig` round-trips, dense injection structure / no-op-at-init, `get_lora_state_dict` PEFT key format, `save_pretrained`→`from_pretrained` materialized reload (plus meta-device deferral, atomic corrupt-adapter rejection, and dense init guards), `merge_and_unload`, rank/alpha patterns, exclude_modules, rslora scaling, and **bidirectional PEFT interop** (gated on `peft`). |
 | `test_veomni_lora_moe_native.py` | CPU, single-process: native MoE injection (independent/shared), MoE metadata embedded in `adapter_config.json` (no sidecar), state-dict key format/rank, save→reload param round-trip, and MoE-mode inference when the `veomni_lora` block is absent. |
 | `test_moe_lora_eager.py` | Wrapper layout + autograd parity for both Mode 1 (independent) and Mode 2 (shared); covers all v5 MoE configs (qwen3_moe / qwen3_5_moe / qwen3_vl_moe / qwen3_omni_moe / deepseek_v3). |
 | `tests/ops/moe_experts_lora/test_moe_experts_lora.py` | `moe_experts_lora` registry rows plus Triton/NPU fused-vs-eager and single-rank EP math. |

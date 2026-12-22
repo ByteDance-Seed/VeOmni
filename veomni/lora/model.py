@@ -171,10 +171,12 @@ class VeOmniLoraModel(nn.Module):
         """Install LoRA wrappers described by ``adapter_path`` onto ``model``.
 
         Reads ``adapter_config.json`` (PEFT- or VeOmni-written) and rebuilds the
-        matching dense + MoE wrappers. Adapter *weights* are NOT loaded here —
-        under FSDP2 meta-device init they are streamed in later during
-        parallelization (``build_parallelize_model`` with ``adapter_path``),
-        mirroring the historical ``PeftModel.from_pretrained`` flow.
+        matching dense + MoE wrappers. When ``model`` is already materialized
+        (no ``meta`` parameters), adapter weights are loaded immediately from
+        ``adapter_path`` so single-GPU training, non-meta DDP, inference, and
+        :meth:`merge_and_unload` work directly. Under meta-device init (FSDP2 /
+        meta DDP), weight loading is deferred to ``build_parallelize_model``
+        with ``adapter_path``.
 
         When the config lacks a ``veomni_lora`` MoE block (stock PEFT adapter),
         MoE mode is inferred from the on-disk adapter tensor shapes.
@@ -186,7 +188,19 @@ class VeOmniLoraModel(nn.Module):
 
                 config = config.replace(moe_mode=infer_moe_mode_from_adapter(adapter_path))
 
+        meta_flags = [p.is_meta for p in model.parameters()]
+        if any(meta_flags) and not all(meta_flags):
+            raise ValueError(
+                "VeOmniLoraModel.from_pretrained does not support partially materialized models "
+                "(mixed meta and non-meta parameters). Materialize the full base model first, "
+                "or use full meta-device init with build_parallelize_model."
+            )
+
         obj = cls(model, config, adapter_name=adapter_name, inject=True)
+        if not any(meta_flags):
+            from .weight_loading import load_lora_weights
+
+            load_lora_weights(obj, adapter_path, init_device="cpu", adapter_name=adapter_name)
         if not is_trainable:
             for p in obj.parameters():
                 p.requires_grad = False

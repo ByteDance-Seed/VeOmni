@@ -30,17 +30,23 @@ All adapter files are read natively (safetensors / torch), never via ``peft``.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from ..distributed.parallel_state import get_parallel_state
-from ..models.checkpoint.weights import BroadcastMetadata, _dispatch_parameter
+from ..distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ..models.checkpoint.weights import _dispatch_parameter
 from ..utils import logging
 from ..utils.device import get_device_type
-from .state_dict import insert_adapter_name, load_adapter_state_dict
+from .state_dict import (
+    collect_lora_adapter_parameters,
+    insert_adapter_name,
+    is_adapter_lora_key,
+    load_adapter_state_dict,
+)
 
 
 if TYPE_CHECKING:
@@ -119,6 +125,67 @@ def make_peft_key_mapper(model: nn.Module, is_peft_model: bool) -> Callable[[str
     return lambda bare_name: overrides.get(bare_name, "base_model.model." + bare_name)
 
 
+def _expected_on_disk_shape(
+    model: nn.Module,
+    name: str,
+    param: nn.Parameter,
+    parallel_plan: ParallelPlan | None,
+) -> tuple[int, ...]:
+    """Return the exact on-disk shape expected for ``name`` (accounting for EP dim-0 sharding)."""
+    orig_shape = tuple(param.data.shape)
+    if parallel_plan is None:
+        return orig_shape
+    shard_group = parallel_plan._get_shard_parameter_groupname(name)
+    if not shard_group or parallel_plan.is_persistent_parameter(name) or not orig_shape:
+        return orig_shape
+
+    para_size = 1
+    spec_info = getattr(param, "spec_info", None) or (getattr(model, "_fqn2spec_info", None) or {}).get(name)
+    if spec_info is not None and getattr(spec_info, "para_name", None) == shard_group:
+        from torch.distributed.tensor import Shard
+
+        if (
+            isinstance(getattr(spec_info, "placement", None), Shard)
+            and getattr(spec_info, "para_mesh", None) is not None
+        ):
+            para_size = int(spec_info.para_mesh.size(-1))
+    elif is_parallel_state_initialized():
+        ps = get_parallel_state()
+        if ps.extra_parallel_enabled(shard_group):
+            para_size = int(ps.extra_parallel_sizes[shard_group])
+    return (orig_shape[0] * para_size, *orig_shape[1:])
+
+
+def validate_lora_adapter_state_dict(
+    model: nn.Module,
+    remapped_sd: Mapping[str, torch.Tensor | tuple[int, ...] | torch.Size],
+    *,
+    adapter_name: str = _DEFAULT_ADAPTER,
+    parallel_plan: ParallelPlan | None = None,
+) -> None:
+    """Validate remapped adapter keys and shapes before mutating ``model``."""
+    expected = collect_lora_adapter_parameters(model, adapter_name=adapter_name)
+    unexpected = sorted(set(remapped_sd) - set(expected))
+    missing = sorted(set(expected) - set(remapped_sd))
+    if unexpected or missing:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing {len(missing)} key(s) (e.g. {missing[0]!r})")
+        if unexpected:
+            details.append(f"unexpected {len(unexpected)} key(s) (e.g. {unexpected[0]!r})")
+        raise ValueError(
+            f"Adapter state dict for {adapter_name!r} does not match model LoRA parameters: "
+            + "; ".join(details)
+            + "."
+        )
+
+    for name, value in remapped_sd.items():
+        actual_shape = tuple(value.shape) if isinstance(value, torch.Tensor) else tuple(value)
+        expected_shape = _expected_on_disk_shape(model, name, expected[name], parallel_plan)
+        if actual_shape != expected_shape:
+            raise ValueError(f"Adapter tensor {name!r} shape mismatch: got {actual_shape}, expected {expected_shape}.")
+
+
 @torch.no_grad()
 def load_lora_weights(
     model: nn.Module | PreTrainedModel,
@@ -133,12 +200,14 @@ def load_lora_weights(
 
     Reads the PEFT-format adapter file natively, remaps on-disk keys
     (``...lora_A.weight``) to live-model keys (``...lora_A.<adapter>.weight``),
-    and dispatches tensors into the (possibly sharded) model.
+    validates keys and tensor shapes before mutating ``model``, and dispatches
+    tensors into the (possibly sharded) model.
     """
     init_device = init_device or get_device_type()
     raw_sd = load_adapter_state_dict(adapter_path, device=init_device)
-    for name, tensor in raw_sd.items():
-        name = insert_adapter_name(name, adapter_name)
+    remapped_sd = {insert_adapter_name(name, adapter_name): tensor for name, tensor in raw_sd.items()}
+    validate_lora_adapter_state_dict(model, remapped_sd, adapter_name=adapter_name, parallel_plan=parallel_plan)
+    for name, tensor in remapped_sd.items():
         _dispatch_parameter(model, name, tensor, dtensor_factory, parallel_plan=parallel_plan)
         if parameter_names_to_load is not None:
             parameter_names_to_load.discard(name)
@@ -156,57 +225,73 @@ def rank0_load_and_broadcast_lora_weights(
 ) -> None:
     """Rank-0 reads the adapter file, then broadcasts each tensor to all ranks."""
     init_device = init_device or get_device_type()
-    global_rank = dist.get_rank() if dist.is_initialized() else 0
+    dist_active = dist.is_available() and dist.is_initialized()
+    global_rank = (
+        get_parallel_state().global_rank
+        if dist_active and is_parallel_state_initialized()
+        else (dist.get_rank() if dist_active else 0)
+    )
 
     adapter_sd: dict[str, torch.Tensor] = {}
+    rank0_error: Exception | None = None
+    rank0_error_info: tuple[str, str] | None = None
     if global_rank == 0:
-        raw_sd = load_adapter_state_dict(adapter_path, device="cpu")
-        adapter_sd = {insert_adapter_name(k, adapter_name): v for k, v in raw_sd.items()}
-        if adapter_sd:
-            first_raw = next(iter(raw_sd))
-            first_remapped = next(iter(adapter_sd))
-            logger.info_rank0(
-                f"Loaded {len(adapter_sd)} adapter weight(s) from {adapter_path}, "
-                f"key remap example: {first_raw} -> {first_remapped}"
-            )
+        try:
+            raw_sd = load_adapter_state_dict(adapter_path, device="cpu")
+            adapter_sd = {insert_adapter_name(k, adapter_name): v for k, v in raw_sd.items()}
+            if adapter_sd:
+                first_raw = next(iter(raw_sd))
+                first_remapped = next(iter(adapter_sd))
+                logger.info_rank0(
+                    f"Loaded {len(adapter_sd)} adapter weight(s) from {adapter_path}, "
+                    f"key remap example: {first_raw} -> {first_remapped}"
+                )
+        except Exception as exc:
+            if not dist_active:
+                raise
+            rank0_error = exc
+            rank0_error_info = (type(exc).__name__, str(exc))
 
-    if not dist.is_available() or not dist.is_initialized():
+    if not dist_active:
+        validate_lora_adapter_state_dict(model, adapter_sd, adapter_name=adapter_name, parallel_plan=parallel_plan)
         for name, tensor in adapter_sd.items():
             _dispatch_parameter(model, name, tensor, dtensor_factory, parallel_plan=parallel_plan)
+            if parameter_names_to_load is not None:
+                parameter_names_to_load.discard(name)
         return
 
-    global_rank = get_parallel_state().global_rank
     torch_device = torch.device(init_device)
 
-    count_tensor = torch.tensor(
-        [len(adapter_sd)],
-        dtype=torch.int64,
-        device=torch_device if torch_device.type != "cpu" else torch.device("cpu"),
+    manifest: list[tuple[str, tuple[int, ...], torch.dtype]] = (
+        [(name, tuple(adapter_sd[name].shape), adapter_sd[name].dtype) for name in sorted(adapter_sd)]
+        if global_rank == 0 and rank0_error_info is None
+        else []
     )
-    dist.broadcast(count_tensor, src=0)
-    num_keys = int(count_tensor.item())
-    if num_keys == 0:
+    payload_box: list[tuple[list[tuple[str, tuple[int, ...], torch.dtype]], tuple[str, str] | None]] = [
+        (manifest, rank0_error_info)
+    ]
+    dist.broadcast_object_list(payload_box, src=0)
+    manifest, broadcast_error = payload_box[0]
+    if broadcast_error is not None:
+        if rank0_error is not None:
+            raise rank0_error
+        err_type, err_msg = broadcast_error
+        raise RuntimeError(f"Rank 0 failed to load LoRA adapter from {adapter_path!r} ({err_type}): {err_msg}")
+
+    # Every rank validates the manifest before any tensor broadcast or mutation.
+    validate_lora_adapter_state_dict(
+        model,
+        {name: shape for name, shape, _ in manifest},
+        adapter_name=adapter_name,
+        parallel_plan=parallel_plan,
+    )
+    if not manifest:
         return
 
-    sorted_keys = sorted(adapter_sd.keys()) if global_rank == 0 else [None] * num_keys
-
-    for i in range(num_keys):
+    for name, shape, dtype in manifest:
         if global_rank == 0:
-            name = sorted_keys[i]
             tensor = adapter_sd[name].to(torch_device, non_blocking=True)
-            metadata = BroadcastMetadata(False, name, tensor.shape, tensor.dtype)
         else:
-            metadata = BroadcastMetadata(False, None, None, None)
-
-        metadata_list = [metadata]
-        dist.broadcast_object_list(metadata_list, src=0)
-        metadata = metadata_list[0]
-
-        name = metadata.name
-        shape = metadata.shape
-        dtype = metadata.dtype
-
-        if global_rank != 0:
             tensor = torch.empty(shape, dtype=dtype, device=torch_device)
 
         start_time = time.perf_counter()
@@ -219,7 +304,7 @@ def rank0_load_and_broadcast_lora_weights(
             parameter_names_to_load.discard(name)
         del tensor
 
-    logger.info_rank0(f"rank0_load_and_broadcast_lora_weights: loaded {num_keys} adapter param(s)")
+    logger.info_rank0(f"rank0_load_and_broadcast_lora_weights: loaded {len(manifest)} adapter param(s)")
 
 
 def init_lora_parameter(
@@ -252,8 +337,55 @@ def init_lora_parameter(
         _reset_moe_wrapper(module, ".".join(prefix_parts), parameter_names_left)
         return
 
-    if "lora_A" in name and hasattr(module, "reset_lora_parameters"):
-        for adapter in getattr(module, "lora_A", {}).keys():
+    if hasattr(module, "reset_lora_parameters"):
+        _reset_dense_wrapper(module, ".".join(prefix_parts), name, parameter_names_left)
+
+
+def _reset_dense_wrapper(
+    module: nn.Module,
+    wrapper_prefix: str,
+    name: str,
+    parameter_names_left: set[str] | None,
+) -> None:
+    """Fresh-init a dense LoRA wrapper's params with the same fail-closed guard as MoE.
+
+    Stateless so repeated ``to_empty()`` / subsequent loads never hit stale flags:
+    * **all** LoRA tensors for the adapter missing -> reset once (on the canonical first key);
+    * **none** missing -> no-op;
+    * **subset** missing -> raise (never clobber loaded weights or leave uninitialized ``B``).
+    """
+    lora_a = getattr(module, "lora_A", {})
+    parts = name.split(".")
+    adapters = [adapter for adapter in lora_a if is_adapter_lora_key(parts, adapter)] or list(lora_a)
+
+    if parameter_names_left is None:
+        if "lora_A" in parts:
+            for adapter in adapters:
+                module.reset_lora_parameters(adapter, init_lora_weights=True)
+        return
+
+    for adapter in adapters:
+        lora_names = sorted(
+            f"{wrapper_prefix}.{local_name}" if wrapper_prefix else local_name
+            for local_name, _ in module.named_parameters()
+            if is_adapter_lora_key(local_name.split("."), adapter)
+        )
+        if not lora_names:
+            continue
+        missing = [n for n in lora_names if n in parameter_names_left]
+        if not missing:
+            continue
+        if len(missing) != len(lora_names):
+            loaded = sorted(set(lora_names) - set(missing))
+            raise RuntimeError(
+                f"Dense LoRA wrapper {wrapper_prefix!r} (adapter {adapter!r}) is only partially loaded: "
+                f"{len(missing)}/{len(lora_names)} LoRA tensor(s) missing "
+                f"(e.g. {missing[0]!r}). Refusing to reset the wrapper because that "
+                f"would clobber already-loaded weights "
+                f"(e.g. {loaded[0]!r}). Provide a complete adapter or omit "
+                f"adapter_path for a fresh init."
+            )
+        if name == lora_names[0]:
             module.reset_lora_parameters(adapter, init_lora_weights=True)
 
 

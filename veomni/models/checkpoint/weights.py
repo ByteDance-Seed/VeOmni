@@ -1336,13 +1336,16 @@ def _stream_lora_adapter_ep_sharded(
         )
         return
 
+    from veomni.lora.weight_loading import validate_lora_adapter_state_dict
+
     n_ep = n_rep = 0
     with safe_open(file_path, framework="pt", device="cpu") as f:
+        key_shapes = {
+            insert_adapter_name(raw_key, adapter_name): tuple(f.get_slice(raw_key).get_shape()) for raw_key in f.keys()
+        }
+        validate_lora_adapter_state_dict(model, key_shapes, adapter_name=adapter_name, parallel_plan=parallel_plan)
         for raw_key in f.keys():
             name = insert_adapter_name(raw_key, adapter_name)
-            if name not in parameter_names_to_load:
-                logger.info_rank0(f"ep_sharded adapter: unexpected key {name}.")
-                continue
             shard_group = parallel_plan._get_shard_parameter_groupname(name)
             if shard_group is not None:
                 # independent per-expert LoRA -> read only this rank's dim-0 slice.

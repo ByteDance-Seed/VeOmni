@@ -53,6 +53,53 @@ def _is_lora_key(key: str) -> bool:
     return any(seg in parts for seg in _LORA_SEGMENTS)
 
 
+def is_adapter_lora_key(parts: list[str], adapter_name: str) -> bool:
+    """True when ``parts`` names a LoRA tensor belonging to ``adapter_name``."""
+    return any(
+        i + 1 < len(parts) and parts[i] in _LORA_SEGMENTS and parts[i + 1] == adapter_name for i in range(len(parts))
+    )
+
+
+def collect_lora_adapter_parameters(
+    model: nn.Module,
+    adapter_name: str = "default",
+    config: VeOmniLoraConfig | None = None,
+) -> dict[str, nn.Parameter]:
+    """Return live-model parameters belonging to ``adapter_name`` (independent of ``requires_grad``)."""
+    if config is None:
+        get_cfg = getattr(model, "get_lora_config", None)
+        if callable(get_cfg):
+            try:
+                config = get_cfg(adapter_name)
+            except KeyError:
+                config = None
+
+    bias_policy = config.bias if config is not None else "none"
+    modules_to_save = list(config.modules_to_save) if (config and config.modules_to_save) else []
+
+    lora_bias_param_ids: set[int] = set()
+    if bias_policy == "lora_only":
+        from .layers import LoraLinear
+
+        for module in model.modules():
+            if isinstance(module, LoraLinear) and getattr(module.base_layer, "bias", None) is not None:
+                lora_bias_param_ids.add(id(module.base_layer.bias))
+
+    out: dict[str, nn.Parameter] = {}
+    for name, param in model.named_parameters():
+        parts = name.split(".")
+        keep = is_adapter_lora_key(parts, adapter_name)
+        if not keep and bias_policy == "all" and (name.endswith("bias") or ".bias" in name):
+            keep = True
+        if not keep and bias_policy == "lora_only" and id(param) in lora_bias_param_ids:
+            keep = True
+        if not keep and modules_to_save and ".modules_to_save." in name:
+            keep = True
+        if keep:
+            out[name] = param
+    return out
+
+
 def strip_adapter_name(key: str, adapter_name: str) -> str:
     """``...lora_A.<adapter>.weight`` -> ``...lora_A.weight`` (PEFT on-disk form)."""
     return key.replace(f".{adapter_name}.", ".", 1) if f".{adapter_name}." in key else key
@@ -81,24 +128,12 @@ def get_lora_state_dict(
     """Collect the adapter-only state dict in PEFT on-disk key format.
 
     Replaces ``peft.get_peft_model_state_dict``: returns ``lora_A`` / ``lora_B``
-    weights (plus, per ``bias`` policy, trainable biases and, if configured,
+    weights (plus, per ``bias`` policy, adapter biases and, if configured,
     ``modules_to_save`` copies), with the adapter-name infix stripped so the
     keys match a stock PEFT ``adapter_model`` file.
     """
-    full = dict(model.named_parameters())
-    bias_policy = config.bias if config is not None else "none"
-    modules_to_save = list(config.modules_to_save) if (config and config.modules_to_save) else []
-
-    out: dict[str, torch.Tensor] = {}
-    for name, param in full.items():
-        keep = _is_lora_key(name)
-        if not keep and bias_policy != "none" and name.endswith("bias") and param.requires_grad:
-            keep = True
-        if not keep and modules_to_save and ".modules_to_save." in name:
-            keep = True
-        if keep:
-            out[strip_adapter_name(name, adapter_name)] = param
-    return out
+    params = collect_lora_adapter_parameters(model, adapter_name=adapter_name, config=config)
+    return {strip_adapter_name(name, adapter_name): param for name, param in params.items()}
 
 
 def _find_adapter_file(adapter_path: str) -> tuple[str, bool]:
@@ -119,7 +154,15 @@ def load_adapter_state_dict(adapter_path: str, device: str = "cpu") -> dict[str,
         from safetensors.torch import load_file
 
         return load_file(file_path, device=device)
-    return torch.load(file_path, map_location=device, weights_only=True)
+    loaded = torch.load(file_path, map_location=device, weights_only=True)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected adapter checkpoint {file_path!r} to be a state dict, got {type(loaded).__name__}.")
+    for key, value in loaded.items():
+        if not isinstance(key, str) or not isinstance(value, torch.Tensor) or value.is_meta:
+            raise ValueError(
+                f"Expected materialized tensor for adapter key {key!r} in {file_path!r}, got {type(value).__name__}."
+            )
+    return loaded
 
 
 def save_adapter_file(

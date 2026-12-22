@@ -85,6 +85,7 @@ class LoraLayer:
         self.use_rslora[adapter_name] = use_rslora
         self.scaling[adapter_name] = lora_alpha / (math.sqrt(r) if use_rslora else r)
         self.lora_dropout[adapter_name] = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
+        self.lora_dropout[adapter_name].train(self.base_layer.training)
         self.lora_A[adapter_name] = nn.Linear(self.in_features, r, bias=False, **factory_kwargs)
         self.lora_B[adapter_name] = nn.Linear(r, self.out_features, bias=False, **factory_kwargs)
 

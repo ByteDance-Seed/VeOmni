@@ -51,8 +51,8 @@ from veomni.lora.moe_layers import (
     is_lora_moe_experts,
     is_lora_shared_experts,
 )
-from veomni.lora.state_dict import get_lora_state_dict, load_adapter_state_dict
-from veomni.lora.weight_loading import init_lora_parameter, load_lora_weights
+from veomni.lora.state_dict import get_lora_state_dict, load_adapter_state_dict, save_adapter_file
+from veomni.lora.weight_loading import init_lora_parameter, validate_lora_adapter_state_dict
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -292,7 +292,6 @@ def test_moe_save_reload_param_roundtrip(tmp_path, mode):
     model.save_pretrained(str(tmp_path), safe_serialization=True)
 
     reloaded = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path))
-    load_lora_weights(reloaded, str(tmp_path), init_device="cpu")
 
     got = get_lora_state_dict(reloaded, config=reloaded.get_lora_config())
     assert set(got) == set(saved)
@@ -318,11 +317,162 @@ def test_moe_mode_inferred_when_config_lacks_block(tmp_path, mode):
 
     reloaded = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path))
     assert reloaded.get_lora_config().moe_mode == mode
-    # And weights still load into the rebuilt wrappers.
-    load_lora_weights(reloaded, str(tmp_path), init_device="cpu")
     on_disk = load_adapter_state_dict(str(tmp_path), device="cpu")
     live = get_lora_state_dict(reloaded, config=reloaded.get_lora_config())
     assert set(on_disk) == set(live)
+    for k in on_disk:
+        torch.testing.assert_close(live[k], on_disk[k])
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared"])
+def test_moe_from_pretrained_defers_loading_on_meta_device(tmp_path, mode):
+    _moe_config(mode).save_pretrained(str(tmp_path))
+    with torch.device("meta"):
+        meta_base = ToyMoE()
+
+    wrapped = VeOmniLoraModel.from_pretrained(meta_base, str(tmp_path), is_trainable=True)
+    assert wrapped.get_lora_config().moe_mode == mode
+    assert all(p.is_meta for p in wrapped.parameters())
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared"])
+@pytest.mark.parametrize("corruption", ["missing", "shape_mismatch"])
+def test_moe_from_pretrained_rejects_corrupt_adapter(tmp_path, mode, corruption):
+    base = ToyMoE()
+    model = VeOmniLoraModel(copy.deepcopy(base), _moe_config(mode))
+    _randomize_lora_b(model)
+    model.save_pretrained(str(tmp_path), safe_serialization=True)
+
+    sd = load_adapter_state_dict(str(tmp_path), device="cpu")
+    key = sorted(sd)[0]
+    if corruption == "missing":
+        sd.pop(key)
+    else:
+        bad_shape = list(sd[key].shape)
+        bad_shape[-1] += 1
+        sd[key] = torch.zeros(bad_shape, dtype=sd[key].dtype)
+    save_adapter_file(sd, str(tmp_path), safe_serialization=True)
+
+    with pytest.raises(ValueError):
+        VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "disk_experts", "should_pass"),
+    [
+        (1, NUM_EXPERTS, True),
+        (1, NUM_EXPERTS * 2, False),
+        (2, NUM_EXPERTS * 2, True),
+        (2, NUM_EXPERTS, False),
+        (2, NUM_EXPERTS * 3, False),
+    ],
+    ids=["ep1-exact", "ep1-double", "ep2-exact", "ep2-unsharded-dup", "ep2-extra-experts"],
+)
+def test_validate_lora_adapter_enforces_exact_ep_expert_count(ep_size, disk_experts, should_pass):
+    """EP validation must require exactly E_local * ep_size experts, not any multiple."""
+    from torch.distributed.tensor import Replicate, Shard
+
+    from veomni.distributed.parallel_plan import ParallelPlan
+
+    model = VeOmniLoraModel(ToyMoE(), _moe_config("independent"))
+    plan = ParallelPlan({"ep": {"base_model.model.layers.*.mlp.experts.*.lora_*": Shard(0)}})
+    fake_mesh = SimpleNamespace(size=lambda dim=-1: ep_size)
+    for name, param in model.named_parameters():
+        if ".lora_" in name:
+            param.spec_info = SimpleNamespace(
+                para_name="ep",
+                placement=Shard(0) if ep_size > 1 else Replicate(),
+                para_mesh=fake_mesh,
+            )
+
+    shapes = {}
+    for name, param in model.named_parameters():
+        if ".lora_" in name:
+            shapes[name] = (disk_experts, *param.shape[1:])
+
+    if should_pass:
+        validate_lora_adapter_state_dict(model, shapes, parallel_plan=plan)
+    else:
+        with pytest.raises(ValueError, match="shape mismatch"):
+            validate_lora_adapter_state_dict(model, shapes, parallel_plan=plan)
+
+
+def test_validate_lora_adapter_ignores_replicated_other_parallel_spec_info():
+    """Replicated SpecInfo from another ExtraParallel dim (e.g. PLE=8 with EP=1) must not scale EP dim 0."""
+    from torch.distributed.tensor import Replicate, Shard
+
+    from veomni.distributed.parallel_plan import ParallelPlan
+
+    model = VeOmniLoraModel(ToyMoE(), _moe_config("independent"))
+    plan = ParallelPlan({"ep": {"base_model.model.layers.*.mlp.experts.*.lora_*": Shard(0)}})
+    ple_mesh = SimpleNamespace(size=lambda dim=-1: 8)
+    for name, param in model.named_parameters():
+        if ".lora_" in name:
+            param.spec_info = SimpleNamespace(para_name="ple", placement=Replicate(), para_mesh=ple_mesh)
+
+    shapes = {name: tuple(param.shape) for name, param in model.named_parameters() if ".lora_" in name}
+    validate_lora_adapter_state_dict(model, shapes, parallel_plan=plan)
+
+
+def test_stream_lora_adapter_ep_sharded_validates_and_loads_biases(tmp_path):
+    """EP safetensors streaming must fail closed on corrupt adapters and still load trained biases."""
+    from veomni.distributed.parallel_plan import ParallelPlan
+    from veomni.models.checkpoint.weights import _stream_lora_adapter_ep_sharded
+
+    class BiasedToy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 8, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x)
+
+    base = BiasedToy()
+    cfg = VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=["lin"], bias="lora_only")
+    trained = VeOmniLoraModel(copy.deepcopy(base), cfg)
+    with torch.no_grad():
+        trained.base_model.model.lin.lora_B["default"].weight.fill_(0.5)
+        trained.base_model.model.lin.base_layer.bias.fill_(1.25)
+    good_dir = tmp_path / "good"
+    trained.save_pretrained(str(good_dir), safe_serialization=True)
+
+    target = VeOmniLoraModel(copy.deepcopy(base), cfg)
+    plan = ParallelPlan({"ep": {}})
+    # Simulate base checkpoint already having loaded and discarded base_layer.bias.
+    remaining = {n for n, _ in target.named_parameters() if ".lora_" in n}
+    param_shapes = {n: p.shape for n, p in target.named_parameters()}
+    _stream_lora_adapter_ep_sharded(
+        target,
+        str(good_dir),
+        init_device="cpu",
+        dtensor_factory=None,
+        dtensor_to_cpu=False,
+        parameter_names_to_load=remaining,
+        parallel_plan=plan,
+        parallel_state=SimpleNamespace(),
+        param_shapes=param_shapes,
+    )
+    assert remaining == set()
+    torch.testing.assert_close(target.base_model.model.lin.lora_B["default"].weight, torch.full((8, 4), 0.5))
+    torch.testing.assert_close(target.base_model.model.lin.base_layer.bias, torch.full((8,), 1.25))
+
+    # Corrupt safetensors (missing one key) must fail before mutating target.
+    bad_dir = tmp_path / "bad"
+    sd = load_adapter_state_dict(str(good_dir), device="cpu")
+    sd.pop(sorted(sd)[0])
+    save_adapter_file(sd, str(bad_dir), safe_serialization=True)
+    with pytest.raises(ValueError, match="missing"):
+        _stream_lora_adapter_ep_sharded(
+            target,
+            str(bad_dir),
+            init_device="cpu",
+            dtensor_factory=None,
+            dtensor_to_cpu=False,
+            parameter_names_to_load=set(),
+            parallel_plan=plan,
+            parallel_state=SimpleNamespace(),
+            param_shapes=param_shapes,
+        )
 
 
 @pytest.mark.parametrize("mode", ["independent", "shared"])
