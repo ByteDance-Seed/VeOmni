@@ -663,7 +663,7 @@ class Gemma4TextDecoderLayer(GradientCheckpointingLayer):
             hidden_states = self.post_per_layer_input_norm(hidden_states)
             hidden_states = residual + hidden_states
 
-        hidden_states = hidden_states * self.layer_scalar
+        hidden_states = hidden_states * self.layer_scalar.to(hidden_states.dtype)
         return hidden_states
 
 
@@ -1663,7 +1663,9 @@ class Gemma4MultimodalEmbedder(nn.Module):
         self.eps = multimodal_config.rms_norm_eps
         self.text_hidden_size = text_config.hidden_size
         self.embedding_projection = nn.Linear(self.multimodal_hidden_size, self.text_hidden_size, bias=False)
-        self.embedding_pre_projection_norm = Gemma4RMSNorm(self.multimodal_hidden_size, eps=self.eps, with_scale=False)
+        self.embedding_pre_projection_norm = Gemma4RMSNorm(
+            self.multimodal_hidden_size, eps=self.eps, config=multimodal_config, with_scale=False
+        )
 
     def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         """Embeds token ids or soft tokens for multimodal content into language model space.
@@ -1752,6 +1754,7 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     starts = ~visual
     if (cu := kwargs.get("cu_seq_lens_q")) is not None:
         # cu can describe either one layout shared by every row or the flattened batch.
+        cu = cu.to(device=visual.device, non_blocking=True)
         boundaries = torch.zeros_like(visual).flatten().index_fill_(0, cu[:-1].long(), True).view_as(visual)
         if visual.shape[0] > 1:
             boundaries = torch.where(cu[-1:] == visual.shape[1], boundaries[:1], boundaries)
@@ -1957,7 +1960,10 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         self.veomni_ce = VeomniOp(
             "cross_entropy_loss", "standard", config.ops_config.cross_entropy_loss_implementation
         )
-        if self.veomni_ce.impl in ("chunk_loss", "liger_kernel"):
+        if config.text_config.final_logit_softcapping is not None and self.veomni_ce.impl in (
+            "chunk_loss",
+            "liger_kernel",
+        ):
             raise ValueError("Gemma 4 multimodal training requires eager cross entropy for softcapped logits.")
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
         self.post_init()
@@ -2062,8 +2068,14 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     **kwargs,
                 )
             else:
-                logits = self.lm_head(hidden)
-                loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs)
+                loss, logits, fused_linear_aux = self.loss_function(
+                    logits=None,
+                    labels=labels,
+                    vocab_size=self.config.text_config.vocab_size,
+                    hidden_states=hidden,
+                    weights=self.lm_head.weight,
+                    **kwargs,
+                )
         else:
             logits = self.lm_head(hidden)
             if cap is not None:

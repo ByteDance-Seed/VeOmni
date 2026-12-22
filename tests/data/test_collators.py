@@ -90,6 +90,66 @@ def test_fixed_batch_wrappers_skip_empty_transform_results():
     assert list(NonEmptyIterableDataset(_Iterable())) == [[{"index": 1}], [{"index": 2}]]
 
 
+def test_fixed_batch_iterable_wrapper_preserves_stateful_resume():
+    from collections.abc import Sized
+
+    from torch.utils.data import IterableDataset
+    from torchdata.stateful_dataloader import Stateful, StatefulDataLoader
+
+    from veomni.data.dataset import NonEmptyIterableDataset
+
+    class _StatefulIterable(IterableDataset):
+        def __init__(self):
+            self.cursor = 0
+            self.load_calls = 0
+
+        def __iter__(self):
+            for index in range(self.cursor, 5):
+                self.cursor = index + 1
+                yield [] if index == 0 else [{"index": index}]
+
+        def __len__(self):
+            return 5
+
+        def state_dict(self):
+            return {"cursor": self.cursor}
+
+        def load_state_dict(self, state_dict):
+            self.load_calls += 1
+            self.cursor = state_dict["cursor"]
+
+    dataset = _StatefulIterable()
+    wrapped = NonEmptyIterableDataset(dataset)
+    assert isinstance(wrapped, Stateful)
+    assert isinstance(wrapped, Sized)
+    assert len(wrapped) == 5
+    loader = StatefulDataLoader(wrapped, batch_size=None, num_workers=0)
+    iterator = iter(loader)
+    assert next(iterator) == [{"index": 1}]
+    state = loader.state_dict()
+    assert state["dataset_state"] == {"cursor": 2}
+
+    resumed_dataset = _StatefulIterable()
+    resumed_loader = StatefulDataLoader(NonEmptyIterableDataset(resumed_dataset), batch_size=None, num_workers=0)
+    resumed_loader.load_state_dict(state)
+    resumed_iterator = iter(resumed_loader)
+    assert next(resumed_iterator) == [{"index": 2}]
+    assert resumed_dataset.load_calls == 1
+
+    class _UnsizedIterable(IterableDataset):
+        def __iter__(self):
+            yield [{"index": 3}]
+
+    unsized = NonEmptyIterableDataset(_UnsizedIterable())
+    assert not isinstance(unsized, Sized)
+    assert not hasattr(unsized, "__len__")
+    assert list(unsized) == [[{"index": 3}]]
+
+    stateless = NonEmptyIterableDataset(_UnsizedIterable())
+    assert not isinstance(stateless, Stateful)
+    assert not hasattr(stateless, "state_dict")
+
+
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
     import veomni.data.data_collator as m
 

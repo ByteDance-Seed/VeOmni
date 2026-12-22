@@ -1872,6 +1872,9 @@ def rank0_load_and_broadcast_weights(
             dtype = metadata.dtype
             if name is None or shape is None or dtype is None:
                 raise RuntimeError("Received incomplete broadcast metadata from finalize.")
+            if name in broadcast_names:
+                raise ValueError(f"Duplicate checkpoint key maps to '{name}'.")
+            broadcast_names.add(name)
             _broadcast_and_dispatch(name, shape, dtype, tensor)
 
     if is_peft_model and adapter_path:

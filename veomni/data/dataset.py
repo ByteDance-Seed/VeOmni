@@ -17,6 +17,7 @@ import math
 import os
 import random
 import traceback
+from collections.abc import Sized
 from functools import partial
 from itertools import islice
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
@@ -27,6 +28,7 @@ from datasets import IterableDataset as HFIterableDataset
 from datasets import interleave_datasets, load_dataset
 from huggingface_hub import hf_hub_download
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
+from torchdata.stateful_dataloader import Stateful
 
 from ..utils.registry import Registry
 
@@ -362,7 +364,25 @@ class NonEmptyMappingDataset(Dataset):
 
 
 class NonEmptyIterableDataset(IterableDataset):
-    """Skip empty transform results for fixed-size batching of iterable datasets."""
+    """Skip empty transform results for fixed-size batching of iterable datasets.
+
+    Preserve the wrapped dataset's ``Stateful`` protocol and ``Sized`` capability
+    only when the underlying dataset provides them. Defining ``state_dict`` on
+    every wrapper would make stateless iterables look stateful to
+    ``StatefulDataLoader`` and skip its fast-forward resume path.
+    """
+
+    def __new__(cls, dataset: IterableDataset):
+        if cls is NonEmptyIterableDataset:
+            stateful = isinstance(dataset, Stateful)
+            sized = isinstance(dataset, Sized)
+            if stateful and sized:
+                return super().__new__(_StatefulSizedNonEmptyIterableDataset)
+            if stateful:
+                return super().__new__(_StatefulNonEmptyIterableDataset)
+            if sized:
+                return super().__new__(_SizedNonEmptyIterableDataset)
+        return super().__new__(cls)
 
     def __init__(self, dataset: IterableDataset):
         self.dataset = dataset
@@ -372,13 +392,28 @@ class NonEmptyIterableDataset(IterableDataset):
             if features:
                 yield features
 
-    def __len__(self) -> int:
-        return len(self.dataset)
-
     def __getattr__(self, name):
         if name == "dataset":
             raise AttributeError(name)
         return getattr(self.dataset, name)
+
+
+class _SizedNonEmptyIterableDataset(NonEmptyIterableDataset):
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+
+class _StatefulNonEmptyIterableDataset(NonEmptyIterableDataset):
+    def state_dict(self):
+        return self.dataset.state_dict()
+
+    def load_state_dict(self, state_dict):
+        self.dataset.load_state_dict(state_dict)
+
+
+class _StatefulSizedNonEmptyIterableDataset(_StatefulNonEmptyIterableDataset):
+    def __len__(self) -> int:
+        return len(self.dataset)
 
 
 class EnergonDataset(IterativeDataset):

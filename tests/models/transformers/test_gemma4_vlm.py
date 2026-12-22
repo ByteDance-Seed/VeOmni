@@ -110,6 +110,87 @@ def test_gemma4_vlm_parity(kind):
         )
 
 
+def test_gemma4_vlm_bf16_layer_scalar_keeps_hidden_dtype():
+    """FSDP2 BF16 mixed precision leaves the persistent layer_scalar buffer in fp32."""
+    torch.manual_seed(75)
+    model = _model().eval().to(get_device_type())
+    model.to(torch.bfloat16)
+    for layer in model.model.language_model.layers:
+        layer.layer_scalar = layer.layer_scalar.float()
+    inputs = _on_device(_sample("image"))
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    out = model(**inputs, labels=labels, use_cache=False)
+    assert torch.isfinite(out.loss)
+    assert torch.isfinite(out.logits).all()
+
+
+def test_gemma4_vlm_softcap_none_uses_fused_loss_path():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    torch.manual_seed(76)
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "final_logit_softcapping": None}
+    cfg = HFConfig.from_dict(payload)
+    cfg._attn_implementation = "eager"
+    hf = Reference(cfg).train()
+    config = VGemma4Config.from_dict(payload)
+    config._set_ops_implementation(make_eager_ops_config())
+    ours = get_model_class(config)(config).train()
+    ours.load_state_dict(hf.state_dict(), strict=True)
+    hf.to(get_device_type())
+    ours.to(get_device_type())
+    inputs = _on_device(_sample("image"))
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    ref = hf(**inputs, labels=labels, use_cache=False)
+    out = ours(**inputs, labels=labels, use_cache=False)
+    assert out.logits is None
+    assert out.fused_linear_aux is None
+    torch.testing.assert_close(out.loss, ref.loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+def test_gemma4_vlm_softcap_none_accepts_chunk_loss():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "final_logit_softcapping": None}
+    config = VGemma4Config.from_dict(payload)
+    ops = make_eager_ops_config()
+    ops.cross_entropy_loss_implementation = "chunk_loss"
+    config._set_ops_implementation(ops)
+    model = get_model_class(config)(config).eval().to(get_device_type())
+    assert model.veomni_ce.impl == "chunk_loss"
+    inputs = _on_device(_sample("text"))
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    out = model(**inputs, labels=labels, use_cache=False)
+    assert out.logits is None
+    assert torch.isfinite(out.loss)
+
+
+@_CPU
+def test_gemma4_multimodal_embedder_passes_config_to_rmsnorm(monkeypatch):
+    import veomni.models.transformers.gemma4.modeling_gemma4 as m
+
+    seen = {}
+    real_rms_norm = m.Gemma4RMSNorm
+
+    def capture(*args, **kwargs):
+        seen["config"] = kwargs.get("config")
+        return real_rms_norm(*args, **kwargs)
+
+    monkeypatch.setattr(m, "Gemma4RMSNorm", capture)
+    config = tiny_gemma4_config()
+    config._set_ops_implementation(make_eager_ops_config())
+    embedder = m.Gemma4MultimodalEmbedder(config.vision_config, config.text_config)
+    assert seen["config"] is config.vision_config
+    assert (
+        embedder.embedding_pre_projection_norm.veomni_rms_norm.impl
+        == config.vision_config.ops_config.rms_norm_implementation
+    )
+
+
 def _feature(batch):
     ids = batch["input_ids"]
     return {
@@ -143,6 +224,20 @@ def test_gemma4_visual_mask_packed_rows(boundaries):
     else:
         assert local[1, :2, 2:].lt(0).all()
     assert masks["full_attention"][:, 0, 0, 1].lt(0).all()
+
+
+@pytest.mark.parametrize("boundaries", [[0, 2, 4, 8], [0, 2, 4]])
+def test_gemma4_visual_mask_accepts_cpu_packed_boundaries(boundaries):
+    from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
+
+    device = get_device_type()
+    config = _model().config.text_config
+    embeds = torch.zeros(2, 4, config.hidden_size, device=device)
+    types = torch.ones(2, 4, dtype=torch.long, device=device)
+    positions = torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3] if boundaries[-1] == 8 else [0, 1, 0, 1]], device=device)
+    masks = _vision_masks(config, embeds, None, None, positions, types, {"cu_seq_lens_q": torch.tensor(boundaries)})
+    assert masks["full_attention"].shape == (2, 1, 4, 4)
+    assert masks["sliding_attention"].shape == (2, 1, 4, 4)
 
 
 @_CPU
@@ -519,7 +614,10 @@ def test_gemma4_vlm_return_log_probs(softcap):
     assert torch.isfinite(out.fused_linear_aux.log_probs).all()
     plain = model(**data, labels=labels, use_cache=False)
     assert plain.fused_linear_aux is None
-    assert plain.logits is not None
+    if softcap is None:
+        assert plain.logits is None
+    else:
+        assert plain.logits is not None
 
 
 def test_gemma4_media_beam_order():

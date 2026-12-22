@@ -65,10 +65,14 @@ _FULL_ATTENTION_PERIOD = 6
 
 def derive_layer_types(num_hidden_layers: int) -> list[str]:
     """Return Gemma 4's 5:1 attention layout for ``num_hidden_layers`` layers."""
-    return [
+    layer_types = [
         "sliding_attention" if (index + 1) % _FULL_ATTENTION_PERIOD else "full_attention"
         for index in range(num_hidden_layers)
     ]
+    if layer_types:
+        # Match HF's post-init invariant: the final layer always uses full attention.
+        layer_types[-1] = "full_attention"
+    return layer_types
 
 
 class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):

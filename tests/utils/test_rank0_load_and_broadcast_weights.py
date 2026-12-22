@@ -610,7 +610,7 @@ def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
             mock.patch.object(weights_mod, "get_device_type", return_value="cpu"),
             use_parallel_state(SimpleNamespace(global_rank=rank)),
         ):
-            for mode in ("validate", "finalize"):
+            for mode in ("validate", "finalize", "duplicate_finalize"):
 
                 class _Converter:
                     def can_handle(self, name):
@@ -622,6 +622,11 @@ def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
                     def finalize(self, _mode=mode):
                         if _mode == "finalize":
                             raise ValueError("finalize failure")
+                        if _mode == "duplicate_finalize":
+                            return [
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                            ]
                         return []
 
                     def validate_full_tensor(self, name, tensor, _mode=mode):
@@ -653,10 +658,14 @@ def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
 def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -> None:
     import torch.multiprocessing as torch_mp
 
-    for mode, tensor in (("validate", torch.ones(2, 1)), ("finalize", torch.ones(2, 4))):
+    for mode, tensors in (
+        ("validate", {"weight": torch.ones(2, 1)}),
+        ("finalize", {"weight": torch.ones(2, 4)}),
+        ("duplicate_finalize", {"seed": torch.ones(2, 4)}),
+    ):
         path = tmp_path / mode
         path.mkdir()
-        save_file({"weight": tensor}, str(path / "model.safetensors"))
+        save_file(tensors, str(path / "model.safetensors"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -686,6 +695,8 @@ def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -
         assert "shape mismatch" in results[rank][0]
         assert results[rank][1].startswith("ValueError:"), results[rank]
         assert "finalize failure" in results[rank][1]
+        assert results[rank][2].startswith("ValueError:"), results[rank]
+        assert "Duplicate checkpoint key" in results[rank][2]
 
 
 if __name__ == "__main__":

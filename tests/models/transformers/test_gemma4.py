@@ -115,6 +115,21 @@ def test_gemma4_eager_matches_hf_softcap():
     _assert_softcap_parity(hf, ours)
 
 
+def test_gemma4_bf16_layer_scalar_keeps_hidden_dtype():
+    """FSDP2 BF16 mixed precision leaves the persistent layer_scalar buffer in fp32."""
+    torch.manual_seed(4)
+    config = _tiny_config(final_logit_softcapping=None)
+    device = get_device_type()
+    model = _build_ours(config).eval().to(device)
+    model.to(torch.bfloat16)
+    for layer in model.model.layers:
+        layer.layer_scalar = layer.layer_scalar.float()
+    input_ids = torch.randint(3, config.vocab_size, (2, 8), device=device)
+    out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+    assert out.logits is None
+    assert torch.isfinite(out.loss)
+
+
 def _assert_softcap_parity(hf, ours):
     device = next(hf.parameters()).device
     input_ids = torch.randint(3, hf.config.vocab_size, (2, 8), device=device)
@@ -344,6 +359,19 @@ def test_gemma4_derive_layer_types_matches_released_layout():
     assert [index for index, kind in enumerate(released) if kind == "full_attention"] == [5, 11, 17, 23, 29]
     # 6 layers keeps exactly one full-attention layer, the last one.
     assert derive_layer_types(6) == ["sliding_attention"] * 5 + ["full_attention"]
+    # Depths that are not a multiple of 6 still force the final layer to full attention.
+    assert derive_layer_types(4) == ["sliding_attention"] * 3 + ["full_attention"]
+    assert derive_layer_types(8) == [
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "full_attention",
+    ]
+    assert derive_layer_types(0) == []
 
 
 def _registered_config_class():
