@@ -261,6 +261,27 @@ def process_dpo_example(
             prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
         eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
+        def decode_ids(ids):
+            decode = getattr(tokenizer, "decode", None)
+            if not callable(decode):
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or decode() to locate the response boundary"
+                )
+            try:
+                try:
+                    return decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                except TypeError:
+                    try:
+                        return decode(ids, skip_special_tokens=True)
+                    except TypeError:
+                        return decode(ids)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or a decodable tokenizer"
+                ) from exc
+
         def prompt_prefix_len(ids):
             # The separately encoded prompt can carry trailing special tokens
             # (e.g. EOS) that the full prompt+response encoding only places at
@@ -289,41 +310,30 @@ def process_dpo_example(
                     labels.append(token_id if is_response else IGNORE_INDEX)
                 return labels
             boundary = prompt_prefix_len(ids)
-            decode = getattr(tokenizer, "decode", None)
-            if not callable(decode):
+            # Decoded-prefix alignment is only valid when decoding reproduces
+            # the source text. A tokenizer that lowercases or otherwise
+            # normalizes text still decodes a character prefix that no longer
+            # matches ``prompt``, which could expose prompt-only tokens.
+            if decode_ids(prompt_ids) != prompt:
                 raise ValueError(
-                    "plaintext DPO tokenization requires a tokenizer supporting "
-                    "return_offsets_mapping=True or decode() to locate the response boundary"
+                    "plaintext DPO tokenization requires a tokenizer supporting return_offsets_mapping=True "
+                    "or a reversible decode() that reproduces the prompt text for response-boundary alignment"
                 )
-            try:
-                for index in range(boundary, len(ids)):
-                    try:
-                        decoded = decode(
-                            ids[: index + 1], skip_special_tokens=True, clean_up_tokenization_spaces=False
-                        )
-                    except TypeError:
-                        try:
-                            decoded = decode(ids[: index + 1], skip_special_tokens=True)
-                        except TypeError:
-                            decoded = decode(ids[: index + 1])
-                    # A prefix ending inside a multi-byte character decodes to a
-                    # trailing replacement character. If the complete prompt is
-                    # already decoded, those trailing bytes belong to the
-                    # response; otherwise defer the boundary check.
-                    stripped = decoded.rstrip("\ufffd")
-                    if not prompt.startswith(stripped):
-                        boundary = index
-                        break
-                    if stripped == prompt and stripped != decoded:
-                        boundary = index
-                        break
-                else:
-                    boundary = len(ids)
-            except (TypeError, ValueError, KeyError) as exc:
-                raise ValueError(
-                    "plaintext DPO tokenization requires a tokenizer supporting "
-                    "return_offsets_mapping=True or a decodable tokenizer"
-                ) from exc
+            for index in range(boundary, len(ids)):
+                decoded = decode_ids(ids[: index + 1])
+                # A prefix ending inside a multi-byte character decodes to a
+                # trailing replacement character. If the complete prompt is
+                # already decoded, those trailing bytes belong to the
+                # response; otherwise defer the boundary check.
+                stripped = decoded.rstrip("\ufffd")
+                if not prompt.startswith(stripped):
+                    boundary = index
+                    break
+                if stripped == prompt and stripped != decoded:
+                    boundary = index
+                    break
+            else:
+                boundary = len(ids)
             return [IGNORE_INDEX] * boundary + ids[boundary:]
 
         chosen_tok = {

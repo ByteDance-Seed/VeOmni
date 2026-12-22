@@ -170,6 +170,30 @@ def test_dpo_plaintext_slow_tokenizer_fallback_uses_decoded_boundary():
     assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
 
 
+def test_dpo_plaintext_rejects_normalizing_tokenizer_without_offsets():
+    """A lowercase-normalizing tokenizer cannot align decoded prefixes to the prompt."""
+    pieces = {
+        "Xabc": [1, 2],
+        "Xabcd": [1, 3, 4],
+        "Xabcd!": [1, 3, 4, 5],
+    }
+    texts = {1: "x", 2: "abc", 3: "ab", 4: "cd", 5: "!"}
+
+    class _LowercasingTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return pieces[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return "".join(texts[token_id] for token_id in ids)
+
+    with pytest.raises(ValueError, match="return_offsets_mapping"):
+        process_dpo_example(
+            {"prompt": "Xabc", "chosen": "d", "rejected": "d!"},
+            tokenizer=_LowercasingTokenizer(),
+            max_seq_len=2,
+        )
+
+
 def test_dpo_plaintext_slow_tokenizer_partial_utf8_response_is_supervised():
     """A multi-byte response token split across byte-level tokens stays supervised."""
     byte_map = {1: b"a", 2: b"b", 3: b"\xe2", 4: b"\x82", 5: b"\xac"}
