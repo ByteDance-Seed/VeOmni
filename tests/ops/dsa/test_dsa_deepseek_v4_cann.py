@@ -1542,3 +1542,24 @@ def test_attention_explicit_topk_idxs_with_attention_mask_falls_back_to_eager(
 
     torch.testing.assert_close(actual, expected)
     assert flash_mla.calls == []
+
+
+def test_explicit_topk_standard_layout_materializes_narrowed_batch1_slice():
+    from veomni.ops.kernels.dsa.vendor.npu_sparse_flash_mla import _standard_layout
+
+    base = torch.randn(1, 16, 8, dtype=torch.bfloat16)
+    canonical = base.unsqueeze(2)
+    assert _standard_layout(canonical) is canonical
+
+    # Narrowed size-1 batch views stay ``is_contiguous() == True`` in PyTorch while
+    # retaining the parent's leading stride and non-zero storage offset.
+    narrowed = base[:, 3:11].unsqueeze(2)
+    assert narrowed.is_contiguous()
+    assert narrowed.stride() != (8 * 8, 8, 8, 1)
+    assert narrowed.storage_offset() == 3 * 8
+
+    fixed = _standard_layout(narrowed)
+    assert fixed.stride() == (8 * 8, 8, 8, 1)
+    assert fixed.storage_offset() == 0
+    torch.testing.assert_close(fixed, narrowed)
+
