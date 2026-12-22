@@ -276,6 +276,13 @@ def test_qwen_audio_jev_transform_handles_arrow_nulls_and_per_row_criteria(audio
     assert encoded_string["choice_labels"].tolist() == [0]
     assert encoded_string["choice_counts"].tolist() == [2]
 
+    # A raw mapping-form criteria can gain keys from other Arrow rows; reject it
+    # and require a per-row representation (list or JSON-encoded string).
+    dict_row = _choice_row(audio)
+    dict_row["request"]["criteria"] = {"dog": "Dog", "rain": "Rain"}
+    with pytest.raises(ValueError, match="Raw mapping-form Choice criteria"):
+        _run_transform(audio_env, dict_row)
+
     conflict_row = _choice_row(audio)
     conflict_row["request"]["type"] = "noul"
     with pytest.raises(ValueError, match="Conflicting"):

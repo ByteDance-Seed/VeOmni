@@ -928,7 +928,16 @@ def _jev_parse_if_json_text(value: Any) -> Any:
 
 
 def _jev_criteria(task: str, value: Any) -> Any:
+    raw_json_string = isinstance(value, str)
+    if raw_json_string:
+        value = _jev_parse_if_json_text(value)
+
     if task == "choice":
+        if isinstance(value, dict) and not raw_json_string:
+            raise ValueError(
+                "Raw mapping-form Choice criteria are not supported because Arrow unifies object keys across JSONL "
+                "rows; use a list of option names, a list of {name, description} records, or a JSON-encoded string."
+            )
         if isinstance(value, list):
             if all(isinstance(option, str) for option in value):
                 pairs = [(name, name) for name in value]
@@ -996,7 +1005,7 @@ def _jev_mel_filters(filters_path: str) -> torch.Tensor:
 def _jev_normalize_request(request: Dict[str, Any], audio_root: str) -> tuple[str, Dict[str, Any], List[str]]:
     """Validate a Jev request and return ``(task, normalized_request, audio_paths)``."""
     request = {
-        key: _jev_parse_if_json_text(value) if key in {"criteria", "range", "audio", "audio_roles"} else value
+        key: _jev_parse_if_json_text(value) if key in {"audio", "audio_roles"} else value
         for key, value in request.items()
     }
     unknown = set(request) - _JEV_REQUEST_FIELDS
@@ -1081,9 +1090,9 @@ def process_sample_qwen_audio_jev(
 
     VeOmni loads JSONL through ``datasets``/Arrow, which unifies the schema of a
     file across its rows. A file must therefore keep one uniform field layout;
-    for Choice requests whose option sets differ between rows, encode
-    ``criteria`` as a list of names/``{name, description}`` records or as a
-    JSON-encoded string so Arrow cannot merge option keys across rows.
+    for Choice requests, encode ``criteria`` as a list of names/``{name,
+    description}`` records or as a JSON-encoded string so Arrow cannot merge
+    option keys across rows (raw mapping-form Choice criteria are rejected).
     """
     from .multimodal.audio_utils import load_audio_from_path, whisper_log_mel_spectrogram
 
