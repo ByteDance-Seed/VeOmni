@@ -372,8 +372,8 @@ class NonEmptyIterableDataset(IterableDataset):
     ``StatefulDataLoader`` and skip its fast-forward resume path.
     """
 
-    def __new__(cls, dataset: IterableDataset):
-        if cls is NonEmptyIterableDataset:
+    def __new__(cls, dataset: Optional[IterableDataset] = None):
+        if cls is NonEmptyIterableDataset and dataset is not None:
             stateful = isinstance(dataset, Stateful)
             sized = isinstance(dataset, Sized)
             if stateful and sized:

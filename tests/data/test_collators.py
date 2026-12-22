@@ -2,6 +2,7 @@ import types
 
 import pytest
 import torch
+from torch.utils.data import IterableDataset
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.chat_template import add_mtp_labels
@@ -10,6 +11,32 @@ from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+class _PickleUnsizedIterable(IterableDataset):
+    def __iter__(self):
+        yield [{"index": 1}]
+
+
+class _PickleSizedIterable(_PickleUnsizedIterable):
+    def __len__(self):
+        return 1
+
+
+class _PickleStatefulUnsizedIterable(_PickleUnsizedIterable):
+    def __init__(self):
+        self.cursor = 0
+
+    def state_dict(self):
+        return {"cursor": self.cursor}
+
+    def load_state_dict(self, state_dict):
+        self.cursor = state_dict["cursor"]
+
+
+class _PickleStatefulSizedIterable(_PickleStatefulUnsizedIterable):
+    def __len__(self):
+        return 1
 
 
 def _assert_host_packed_metadata(out, slices):
@@ -148,6 +175,23 @@ def test_fixed_batch_iterable_wrapper_preserves_stateful_resume():
     stateless = NonEmptyIterableDataset(_UnsizedIterable())
     assert not isinstance(stateless, Stateful)
     assert not hasattr(stateless, "state_dict")
+
+
+def test_fixed_batch_iterable_wrapper_pickle_round_trip():
+    import pickle
+
+    from veomni.data.dataset import NonEmptyIterableDataset
+
+    for dataset in (
+        _PickleUnsizedIterable(),
+        _PickleSizedIterable(),
+        _PickleStatefulUnsizedIterable(),
+        _PickleStatefulSizedIterable(),
+    ):
+        wrapped = NonEmptyIterableDataset(dataset)
+        restored = pickle.loads(pickle.dumps(wrapped))
+        assert type(restored) is type(wrapped)
+        assert list(restored) == [[{"index": 1}]]
 
 
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
