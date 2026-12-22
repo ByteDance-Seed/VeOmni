@@ -34,7 +34,10 @@ recomputation. Without an active replay hook the router selects its own experts.
 
 For a single unpadded text sequence without a cache or sequence parallelism,
 the actor can omit `position_ids` and `attention_mask` to use sequential positions.
-Pass positions explicitly for packed inputs and sequence-parallel training.
+Pass explicit `position_ids` for packed inputs. With Ulysses or context
+parallelism, the collator must also supply `cu_seq_lens_q`, the cumulative
+sequence lengths before splitting the batch across ranks. For two packed
+sequences of lengths 3 and 5, each rank receives `[0, 3, 8]`.
 
 When `build_foundation_model` loads a config from a path, pass
 `config_kwargs={"head_dtype": "float32"}` to compute the output projection
