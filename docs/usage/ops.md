@@ -20,7 +20,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
-| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
+| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann`, `ligerkernel_mlu` (mHC only) | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -42,6 +42,33 @@ from AMD Primus. The mix projection stays in FP32 `F.linear`, and the mix
 coefficients stay in FP32. The backend supports `hc_mult` values 1, 2, 4, 8, and
 16 and first-order gradients only. DeepSeek-V4.1 staggered mHC is not supported.
 This setting is independent of the DSA indexer and attention implementations.
+
+## DeepSeek-V4 mHC on MLU
+
+The MLU backend supports DeepSeek-V4 mHC `pre`, `post`, and `head` with BF16
+residual streams and `hc_mult=4`. Set `mhc_implementation` in your training config.
+
+```yaml
+model:
+  ops_implementation:
+    mhc_implementation: ligerkernel_mlu
+```
+
+Install the [Cambricon MLU build of Liger Kernel](../hardware_support/mlu.md)
+(`+mlu` wheel) with `liger_kernel.ops.mhc` support. The standard PyPI wheel can
+expose the same Python classes without the MLU kernels. In your training
+environment, check that the imports succeed and the code prints `True`.
+
+```python
+from liger_kernel.ops.mhc import LigerMHCCoeffsFunction, LigerMHCPostResFunction, LigerMHCPreFunction
+from veomni.utils.import_utils import is_liger_kernel_mlu_available
+
+print(is_liger_kernel_mlu_available())
+```
+
+Keep the default `eager` setting if the check fails or if you use DeepSeek-V4.1
+staggered mHC. This option leaves DSA indexer and attention settings unchanged.
+The default GPU and NPU CI jobs do not exercise the MLU kernels.
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
