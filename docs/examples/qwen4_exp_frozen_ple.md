@@ -1,8 +1,8 @@
-# Freeze Qwen4-Exp PLE embeddings
+# Freeze PLE embeddings for Qwen4-Exp and Qwen4 MoE
 
-Use these VLM-only options with `tasks/train_vlm.py` to freeze Qwen4-Exp
-per-layer embedding (PLE) n-gram tables. The plain-text training entry point
-rejects these options as unknown fields.
+Use `tasks/train_vlm.py` to freeze per-layer embedding (PLE) n-gram tables
+for Qwen4-Exp and Qwen4 MoE, including text-only batches. The separate
+plain-text training entry point rejects these options as unknown fields.
 
 ```yaml
 train:
@@ -51,6 +51,8 @@ keep the dtype they have after model parallelization.
   Rollout synchronization can call `export_weights(model, skip_frozen_ple=True)`
   to omit only PLE tables whose parameters have `requires_grad=False`, before
   unsharding their `DTensor` shards. Trainable PLE tables remain included.
+  When skipping frozen tables, the rollout worker must load them from the
+  same checkpoint and keep or restore them when it wakes up.
 - **Distributed Hugging Face checkpoint save (`save_hf_safetensor`).**
   Saves all model parameters (including frozen PLE tables) directly from `DTensor`
   shards at their logical row counts via `RowCropSavePlanner`.

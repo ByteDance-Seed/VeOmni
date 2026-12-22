@@ -21,6 +21,14 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen4_moe/qwen4_moe_coco_sft
     --model.model_path ./Qwen4-35B-A3B --data.train_path ./coco.jsonl
 ```
 
+## Reusing the checkpoint for an RL actor
+
+Router replay and PLE freezing are independent. For rollout routing replay
+(R3), the rollout engine must return the selected expert IDs for each token
+and MoE layer. The trainer supplies those IDs through the
+[router replay hook](../../veomni/utils/moe_router_replay.py) during actor
+recomputation. Without an active replay hook the router selects its own experts.
+
 For an RL actor, pass `config_kwargs={"head_dtype": "float32"}` to
 `build_foundation_model` to compute the output projection in FP32 for logits,
 cross-entropy and token log probabilities. This option leaves parameter
