@@ -14,13 +14,12 @@
 
 """MoE top-k router kernel family used by DeepSeek-V4.1."""
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NpuKernelRequirement
 from ...registry import register_op
 from .deepseek_v41 import eager as dsv41_eager
 from .deepseek_v41 import tilelang as dsv41_tilelang
 
 
-_TILELANG_GPU = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 _TILELANG_NPU = NpuKernelRequirement()
 
 register_op(
@@ -29,16 +28,6 @@ register_op(
     "eager",
     description="PyTorch DeepSeek-V4.1 MoE top-k router with bias, normalization, and scaling",
     wrapper=dsv41_eager.wrapper,
-)
-
-register_op(
-    "moe_router",
-    "deepseek_v41",
-    "tilelang",
-    description="TileKernels DeepSeek-V4.1 fused sqrtsoftplus MoE top-k router on NVIDIA SM90+",
-    wrapper=dsv41_tilelang.wrapper,
-    requirement=_TILELANG_GPU,
-    requires=("tile_kernels",),
 )
 
 register_op(

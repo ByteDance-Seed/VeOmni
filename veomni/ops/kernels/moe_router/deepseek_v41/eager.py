@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from transformers.activations import ACT2FN
 
 
 _TOPK_NORM_EPS = 1e-20
@@ -32,6 +33,8 @@ def _score_logits(logits: Tensor, scoring_func: str) -> Tensor:
         return torch.sigmoid(logits)
     if scoring_func == "softmax":
         return F.softmax(logits, dim=-1)
+    if scoring_func in ACT2FN:
+        return ACT2FN[scoring_func](logits)
     raise ValueError(f"Unsupported MoE router scoring_func: {scoring_func!r}")
 
 

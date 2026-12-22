@@ -196,12 +196,13 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         # when callers construct tiny synthetic configs without explicit compress_ratios.
         if "compress_ratios" not in text_dict and "num_hidden_layers" in text_dict:
             n_layers = int(text_dict["num_hidden_layers"])
-            n_draft = int(text_dict.get("num_nextn_predict_layers", 0))
+            n_draft = int(text_dict.get("num_nextn_predict_layers", 3))
             if n_layers != 40:
                 text_dict["compress_ratios"] = [0] * (n_layers + n_draft)
                 text_dict.setdefault("kv_source_layer_ids", [])
                 text_dict.setdefault("index_source_layer_ids", [])
-                text_dict.setdefault("candidate_source_layer_id", -1)
+                if n_layers > 0:
+                    text_dict.setdefault("candidate_source_layer_id", 0)
                 text_dict.setdefault("dspark_target_layer_ids", [])
 
         self.text_config = DeepseekV41LlmConfig(**text_dict)

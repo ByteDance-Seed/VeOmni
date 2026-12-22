@@ -19,8 +19,6 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from veomni.utils.device import get_device_type
-
 from .._tile_kernels_bridge import tile_kernels_collapse
 from . import eager as _eager
 
@@ -43,10 +41,9 @@ def wrapper(hidden_streams: Tensor, pre: Tensor) -> Tensor:
             return _eager.wrapper(hidden_streams, pre)
         return tile_kernels_collapse(hidden_streams, pre)
 
-    device_type = get_device_type()
     if not (
-        hidden_streams.device.type == device_type
-        and pre.device.type == device_type
+        hidden_streams.is_cuda
+        and pre.is_cuda
         and hidden_streams.dtype == torch.bfloat16
         and hidden_streams.ndim >= 3
         and hidden_streams.numel() > 0

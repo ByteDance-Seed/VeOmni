@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""standard SwiGLU MLP TileKernels adapter (SM90+ and Ascend NPU)."""
+"""standard SwiGLU MLP TileKernels adapter (Ascend NPU)."""
 
 from __future__ import annotations
 
 import torch
 from torch import Tensor, nn
-
-from veomni.utils.device import get_device_type
 
 from . import eager as _eager
 
@@ -66,26 +64,32 @@ def wrapper(
     *,
     swiglu_limit: float | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "fp32",
 ) -> Tensor:
     """Run standard SwiGLU MLP using ``tile_kernels.quant.swiglu`` for clamped SiLU-mul.
 
     Preserves projection module calls (``gate_proj``, ``up_proj``, ``down_proj``)
     so LoRA wrappers, FSDP2 module hooks, and activation offloading work unchanged.
     """
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
+    # ``tile_kernels.quant.swiglu_forward`` clamps in FP32; when the caller requests
+    # projection-dtype clamping on a non-FP32 input, delegate to eager.
+    clamp_width_mismatch = swiglu_limit is not None and clamp_dtype != "fp32" and x.dtype != torch.float32
     if (
         activation not in ("silu", "swish")
-        or x.device.type != get_device_type()
+        or x.device.type != "npu"
         or x.dtype not in (torch.bfloat16, torch.float32)
         or x.numel() == 0
+        or clamp_width_mismatch
     ):
-        return _eager.wrapper(mlp, x, swiglu_limit=swiglu_limit, activation=activation)
+        return _eager.wrapper(mlp, x, swiglu_limit=swiglu_limit, activation=activation, clamp_dtype=clamp_dtype)
 
     gate = mlp.gate_proj(x)
     up = mlp.up_proj(x)
     hidden_dim = gate.shape[-1]
-    hidden_align = 128 if x.device.type == "npu" else 64
-    if hidden_dim % hidden_align != 0 or gate.dtype != up.dtype or gate.dtype not in (torch.bfloat16, torch.float32):
-        gate_c, up_c = _eager.clamp_gate_up_in_fp32(gate, up, swiglu_limit)
+    if hidden_dim % 128 != 0 or gate.dtype != up.dtype or gate.dtype not in (torch.bfloat16, torch.float32):
+        gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
         hidden = torch.nn.functional.silu(gate_c) * up_c
         if hidden.dtype != x.dtype:
             hidden = hidden.to(dtype=x.dtype)
