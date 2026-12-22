@@ -141,8 +141,9 @@ You can enhance the basic command with the following optional configurations:
 
 ### Example: Complete Advanced Command
 
-This example assumes your job has NPUs 0–7. Adjust the device mappings to match
-your allocation. By default, `train.sh` starts one process per visible NPU so
+This example assumes your job has NPUs 0–7. If your allocation differs, adjust
+the device mappings and the [batch size in Step 4](#step-4-run-training-inside-the-container).
+By default, `train.sh` starts one process per visible NPU so
 FSDP can shard the model, gradients and optimizer state across the devices.
 
 ```bash
@@ -177,6 +178,13 @@ docker run --runtime=runc -it \
 The examples use the mounts in the advanced command. Keep the input checkpoints
 and data read-only and mount a writable host directory at `/app/outputs`.
 Use paths inside the container for the images referenced in the dataset.
+
+If you change the number of NPUs, set `--train.global_batch_size` to a multiple
+of `micro_batch_size × dp_size`, where `dp_size` is the data-parallel size.
+Both examples use a micro-batch size of 1. For three data-parallel ranks,
+replace `--train.global_batch_size 8` with `--train.global_batch_size 6` for
+Qwen3-VL and add `--train.global_batch_size 6` to the Qwen3.5 command to
+override its YAML default of 16.
 
 ### General Qwen3-VL Smoke Test
 

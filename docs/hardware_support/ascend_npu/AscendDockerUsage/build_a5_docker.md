@@ -211,6 +211,13 @@ The examples use the mounts in the advanced command. Keep the input checkpoints
 and data read-only and mount a writable host directory at `/app/outputs`.
 Use paths inside the container for the images referenced in the dataset.
 
+If you change the number of NPUs, set `--train.global_batch_size` to a multiple
+of `micro_batch_size × dp_size`, where `dp_size` is the data-parallel size.
+Both examples use a micro-batch size of 1. For three data-parallel ranks,
+replace `--train.global_batch_size 8` with `--train.global_batch_size 6` for
+Qwen3-VL and add `--train.global_batch_size 6` to the Qwen3.5 command to
+override its YAML default of 16.
+
 Initialize CANN before running Python or training:
 
 ```bash
