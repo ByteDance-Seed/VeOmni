@@ -359,21 +359,49 @@ class DeepseekV41ReleaseSourceConverter:
         out.extend(self.generated_tensors())
         return out
 
+    def _resolve_tokenizer_source(self) -> str:
+        source_path = self._source_path or getattr(self.config, "_name_or_path", "") or ""
+        if not source_path:
+            raise FileNotFoundError(
+                "Cannot generate DeepSeek-V4.1 Engram `token_map`: checkpoint does not contain "
+                f"`{self._ngram_prefix}token_map` and no source_path / `_name_or_path` was provided."
+            )
+        if os.path.isdir(source_path):
+            if os.path.exists(os.path.join(source_path, "tokenizer.json")) or os.path.exists(
+                os.path.join(source_path, "tokenizer_config.json")
+            ):
+                return source_path
+            raise FileNotFoundError(
+                f"Cannot generate DeepSeek-V4.1 Engram `token_map`: local directory '{source_path}' "
+                "contains neither 'tokenizer.json' nor 'tokenizer_config.json'."
+            )
+
+        from transformers.utils.hub import cached_file
+
+        for filename in ("tokenizer.json", "tokenizer_config.json"):
+            resolved = cached_file(
+                source_path,
+                filename,
+                _raise_exceptions_for_gated_repo=False,
+                _raise_exceptions_for_missing_entries=False,
+                _raise_exceptions_for_connection_errors=False,
+            )
+            if resolved is not None:
+                return os.path.dirname(resolved)
+
+        raise FileNotFoundError(
+            f"Cannot generate DeepSeek-V4.1 Engram `token_map`: could not resolve tokenizer files "
+            f"('tokenizer.json' or 'tokenizer_config.json') from '{source_path}'."
+        )
+
     def generated_tensors(self) -> list[ConvertedCheckpointTensor]:
         if self._saw_token_map:
             return []
         ngram_cfg = getattr(self.config, "ngram_config", None)
         if not getattr(self.config, "enable_engram", False) or ngram_cfg is None:
             return []
-        source_path = self._source_path or getattr(self.config, "_name_or_path", "") or ""
-        if not source_path or not os.path.isdir(source_path):
-            return []
-        if not (
-            os.path.exists(os.path.join(source_path, "tokenizer.json"))
-            or os.path.exists(os.path.join(source_path, "tokenizer_config.json"))
-        ):
-            return []
-        token_map = hf_layout.build_ngram_token_map(source_path, ngram_cfg)
+        tokenizer_dir = self._resolve_tokenizer_source()
+        token_map = hf_layout.build_ngram_token_map(tokenizer_dir, ngram_cfg)
         return [ConvertedCheckpointTensor(name=f"{self._ngram_prefix}token_map", tensor=token_map)]
 
     def is_dim0_zero_pad(self, name: str) -> bool:

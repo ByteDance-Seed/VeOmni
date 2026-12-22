@@ -326,7 +326,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
                         resolved_image_mask = resolved_image_mask.unsqueeze(0)
 
                 if inputs_pre_sharded:
-                    full_img_mask = gather_outputs(resolved_image_mask, gather_dim=-1, group=ps.cp_group)
+                    if resolved_image_mask.shape[-1] == seq_len * cp_size:
+                        full_img_mask = resolved_image_mask
+                        resolved_image_mask = full_img_mask[:, cp_rank * seq_len : (cp_rank + 1) * seq_len]
+                    elif resolved_image_mask.shape[-1] == seq_len:
+                        full_img_mask = gather_outputs(resolved_image_mask, gather_dim=-1, group=ps.cp_group)
+                    else:
+                        raise ValueError(
+                            f"`image_mask` length ({resolved_image_mask.shape[-1]}) must match either "
+                            f"local sequence length ({seq_len}) or full CP sequence length ({seq_len * cp_size})."
+                        )
                     full_idx = full_img_mask.reshape(-1).to(torch.long).cumsum(0).reshape(full_img_mask.shape) - 1
                     local_img_indices = full_idx[:, cp_rank * seq_len : (cp_rank + 1) * seq_len][resolved_image_mask]
                     local_image_embeds = image_embeds.index_select(0, local_img_indices)
