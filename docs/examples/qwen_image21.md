@@ -183,7 +183,7 @@ multiple ranks. Run this command against the full model directory and rerun it
 after replacing component files:
 
 ```bash
-python -m veomni.models.diffusers.qwen_image21.qwen_image21_condition.cache_metadata "$MODEL"
+python -m veomni.models.diffusers.qwen_image21.qwen_image21_condition.modeling_qwen_image21_condition "$MODEL"
 ```
 
 The command recomputes all local component hashes and writes

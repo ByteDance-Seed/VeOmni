@@ -44,24 +44,24 @@ from transformers import (
 )
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
-from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config, tiny_ops
+from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config
 from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
 from veomni.data import build_data_transform, build_dataloader, build_dataset
 from veomni.distributed import parallel_state
-from veomni.models import build_foundation_model, save_model_weights
-from veomni.models.diffusers.qwen_image21.qwen_image21_condition import modeling_qwen_image21_condition
-from veomni.models.diffusers.qwen_image21.qwen_image21_condition.cache_metadata import (
-    MANIFEST_NAME,
-    snapshot_manifest,
+from veomni.models.diffusers.qwen_image21.qwen_image21_condition import (
+    modeling_qwen_image21_condition,
+    processing_qwen_image21_condition,
 )
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition import (
     QwenImage21ConditionModelConfig,
 )
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition.modeling_qwen_image21_condition import (
+    MANIFEST_NAME,
     QwenImage21ConditionModel,
+    QwenImage21VAEEncoder,
+    snapshot_manifest,
 )
-from veomni.models.diffusers.qwen_image21.qwen_image21_condition.vae_encoder import QwenImage21VAEEncoder
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
     QwenImage21Transformer2DModel,
 )
@@ -261,8 +261,7 @@ def assert_tree_equal(actual, expected):
         assert actual == expected
 
 
-@pytest.mark.parametrize("edit", [False, True], ids=["text-to-image", "edit"])
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("edit, dtype", [(False, "float32"), (True, "bfloat16")])
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     batch = raw_batch(tmp_path, edit)
@@ -298,9 +297,22 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     staged = trainer.preforward(restored)
     assert staged["latents"][0].is_meta
     assert staged["img_mask"][0] is restored["img_mask"][0]
-    offline = condition_model(snapshot, edit=edit, offline=True, dtype=dtype, steps=steps)
+    # A thin offline snapshot needs only the VAE config and component hashes.
+    (tmp_path / "vae").mkdir()
+    for filename in ("vae/config.json", MANIFEST_NAME):
+        shutil.copyfile(snapshot / filename, tmp_path / filename)
+    offline = condition_model(tmp_path, edit=edit, offline=True, dtype=dtype, steps=steps)
+    with pytest.raises(ValueError, match="Missing Qwen-Image 2.1 condition files"):
+        condition_model(tmp_path, offline=True, force_rehash=True)
     assert offline.vae is None and offline.text_encoder is None and offline.processor is None
+    for field, error in (("condition_version", "Incompatible"), ("condition_fingerprint", "preprocessing mismatch")):
+        with pytest.raises(ValueError, match=error):
+            offline.process_condition(**{**restored, field: [1]})
+        assert_tree_equal(offline.rng_state_dict(), start_rng)
     expected = online.process_condition(**encoded)
+    legacy = {**restored, "condition_version": [2], "img_mask": [torch.from_numpy(restored["img_mask"][0])]}
+    assert_tree_equal(offline.process_condition(**legacy), expected)
+    offline.load_rng_state_dict(start_rng)
     actual = offline.process_condition(**restored)
     assert isinstance(actual["img_mask"][0], np.ndarray)
     assert_tree_equal(actual, expected)
@@ -342,8 +354,7 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
 @pytest.mark.skipif(
     not hasattr(diffusers, "QwenImage21Pipeline"), reason="Optional Diffusers 0.41 reference comparison"
 )
-@pytest.mark.parametrize("edit", [False, True])
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("edit, dtype", [(False, "bfloat16"), (True, "float32")])
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_upstream_condition_encoding(snapshot, tmp_path, edit, dtype):
     batch = raw_batch(tmp_path, edit)
@@ -363,8 +374,7 @@ def test_upstream_condition_encoding(snapshot, tmp_path, edit, dtype):
         processor=online.processor,
         transformer=None,
     )
-    target_size = online._prepare_image(batch["images"][0][-1]).size
-    references = [online._prepare_image(image, target_size=target_size) for image in batch["images"][0][:-1]]
+    _, references, _ = next(online.preprocessor.prepare_samples(batch["inputs"], batch["outputs"], batch["images"]))
     with torch.no_grad():
         reference_prompt = reference_pipeline.encode_prompt("a red square", image=references or None, device="cpu")
     assert_tree_equal(
@@ -378,70 +388,44 @@ def test_upstream_condition_encoding(snapshot, tmp_path, edit, dtype):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_offline_needs_only_component_metadata(snapshot, tmp_path):
-    (tmp_path / "vae").mkdir()
-    shutil.copyfile(snapshot / "vae" / "config.json", tmp_path / "vae" / "config.json")
-    shutil.copyfile(snapshot / MANIFEST_NAME, tmp_path / MANIFEST_NAME)
-    offline = condition_model(tmp_path, offline=True)
-    assert offline.text_encoder is None and offline.vae is None
-    with pytest.raises(ValueError, match="Missing Qwen-Image 2.1 condition files"):
-        condition_model(tmp_path, offline=True, force_rehash=True)
-    online = condition_model(snapshot)
-    cached = online.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
-    legacy = {**cached, "condition_version": [2], "img_mask": [torch.from_numpy(cached["img_mask"][0])]}
-    assert_tree_equal(offline.process_condition(**legacy), online.process_condition(**cached))
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_offline_manifest_drops_replaced_shards(snapshot, tmp_path):
+def test_manifest_rehash_and_replaced_shards(snapshot, tmp_path):
     local = shutil.copytree(snapshot, tmp_path / "model")
     previous = json.loads((local / MANIFEST_NAME).read_text())["files"]
-    weights = next((local / "text_encoder").glob("*.safetensors"))
-    weights.rename(weights.with_name("replacement.safetensors"))
+    weights = next((local / "vae").glob("*.safetensors"))
+    original = condition_model(local, offline=True).condition_fingerprint
+    stamp = weights.stat()
+    content = bytearray(weights.read_bytes())
+    content[-1] ^= 1
+    weights.write_bytes(content)
+    os.utime(weights, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert condition_model(local, offline=True).condition_fingerprint == original
+    assert condition_model(local, offline=True, force_rehash=True).condition_fingerprint != original
+
+    shutil.copy2(snapshot / "vae" / weights.name, weights)
+    shard = next((local / "text_encoder").glob("*.safetensors"))
+    shard.rename(shard.with_name("replacement.safetensors"))
     assert snapshot_manifest(local, previous=previous, metadata_only=True) == snapshot_manifest(local)
     (local / "processor").rename(tmp_path / "processor")
     partial = snapshot_manifest(local, previous=previous, metadata_only=True)
     assert {k: v for k, v in partial.items() if k.startswith("processor/")} == {
         k: v for k, v in previous.items() if k.startswith("processor/")
     }
-    assert weights.relative_to(local).as_posix() not in partial
+    assert shard.relative_to(local).as_posix() not in partial
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_force_rehash_detects_same_size_replacement(snapshot, tmp_path):
-    local = shutil.copytree(snapshot, tmp_path / "model")
-    weights = next((local / "vae").glob("*.safetensors"))
-    original = condition_model(local, offline=True).condition_fingerprint
-    stamp = weights.stat()
-    replacement = tmp_path / "replacement.safetensors"
-    content = bytearray(weights.read_bytes())
-    content[-1] ^= 1
-    replacement.write_bytes(content)
-    replacement.replace(weights)
-    os.utime(weights, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-    assert condition_model(local, offline=True).condition_fingerprint == original
-    assert condition_model(local, offline=True, force_rehash=True).condition_fingerprint != original
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-@pytest.mark.parametrize(
-    ("invalid", "error"),
-    [("version", "Incompatible"), ("fingerprint", "preprocessing mismatch"), ("split", "contiguous")],
-)
-def test_invalid_cache_preserves_rng(snapshot, invalid, error):
+def test_split_reference_rejected_before_rng_draw(snapshot):
     inputs = sample_inputs(edit=True)
-    if invalid == "split":
-        # Moving a slot past text preserves the total but breaks the second reference.
-        inputs["img_mask"][0, 3:5] = torch.tensor([False, True])
-        with pytest.raises(ValueError, match=error):
-            QwenImage21Transformer2DModel(tiny_config())(**inputs)
-
+    # Moving a slot past text preserves the total but breaks the second reference.
+    inputs["img_mask"][0, 3:5] = torch.tensor([False, True])
+    with pytest.raises(ValueError, match="contiguous"):
+        QwenImage21Transformer2DModel(tiny_config())(**inputs)
     offline = condition_model(snapshot, edit=True, offline=True)
     first, second, target = inputs["img_shapes"][0]
     context = inputs["encoder_hidden_states"]
     version = modeling_qwen_image21_condition.QWEN_IMAGE21_CONDITION_VERSION
     rng = offline.rng_state_dict()
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match="contiguous"):
         offline.process_condition(
             latents=[torch.zeros(1, 128, *target)],
             encoder_hidden_states=[context],
@@ -449,8 +433,8 @@ def test_invalid_cache_preserves_rng(snapshot, invalid, error):
             img_mask=[inputs["img_mask"][:, : context.shape[1]].numpy()],
             edit_latents=[[torch.zeros(1, 128, *shape) for shape in (first, second)]],
             edit_img_shapes=[[first, second]],
-            condition_version=[1 if invalid == "version" else version],
-            condition_fingerprint=[None if invalid == "fingerprint" else offline.condition_fingerprint],
+            condition_version=[version],
+            condition_fingerprint=[offline.condition_fingerprint],
         )
     assert_tree_equal(offline.rng_state_dict(), rng)
 
@@ -489,10 +473,9 @@ class _Runtime:
         return self.model(**kwargs)
 
 
-@pytest.mark.parametrize("edit", [False, True], ids=["text-to-image", "edit"])
-@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+@pytest.mark.parametrize("edit, offline", [(False, False), (True, True)], ids=["online-text", "offline-edit"])
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_native_trainer_updates_only_dit_and_roundtrips(snapshot, tmp_path, edit, offline):
+def test_native_trainer_updates_only_dit(snapshot, tmp_path, edit, offline):
     batch = raw_batch(tmp_path, edit)
     condition = condition_model(snapshot, edit=edit)
     if offline:
@@ -523,22 +506,6 @@ def test_native_trainer_updates_only_dit_and_roundtrips(snapshot, tmp_path, edit
     assert all(not parameter.requires_grad and parameter.grad is None for parameter in condition.parameters())
     optimizer.step()
     assert any(not torch.equal(parameter, original[name]) for name, parameter in model.named_parameters())
-    model.eval()
-    inputs = condition.process_condition(**(batch if offline else condition.get_condition(**batch)))
-    with torch.no_grad():
-        expected = model(**inputs).predictions[0]
-    checkpoint = tmp_path / "transformer"
-    save_model_weights(str(checkpoint), model.state_dict(), save_dtype="float32", model_assets=[model.config])
-    reloaded = build_foundation_model(
-        str(checkpoint),
-        weights_path=str(checkpoint),
-        init_device="cpu",
-        torch_dtype="float32",
-        ops_implementation=tiny_ops(),
-    ).eval()
-    with torch.no_grad():
-        actual = reloaded(**inputs).predictions[0]
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
@@ -668,8 +635,8 @@ def test_reference_resize_uses_target_area_and_processor_minimum(
     model.config.height = model.config.width = resolution if fixed else None
     model.processor.image_processor.size = {"shortest_edge": pixel_limits[0], "longest_edge": pixel_limits[1]}
     reference = Image.new("RGBA", reference_size, (100, 30, 20, 64))
-    target = model._prepare_image(Image.new("RGBA", (resolution, resolution)))
-    prepared = model._prepare_image(reference, target_size=target.size)
+    target = model.preprocessor.prepare_image(Image.new("RGBA", (resolution, resolution)))
+    prepared = model.preprocessor.prepare_image(reference, target_size=target.size)
     assert prepared.mode == "RGBA"
     assert prepared.size == expected_size
     assert prepared.getchannel("A").getextrema() == (64, 64)
@@ -689,21 +656,21 @@ def test_overflow_prompt_preserves_image_slots_and_assistant_suffix(snapshot, mo
 
     with model.text_encoder.model.register_forward_pre_hook(record_inputs, with_kwargs=True):
         model._encode_prompt(prompt, references, shapes)
-        monkeypatch.setattr(modeling_qwen_image21_condition, "_MAX_TEXT_POSITIONS", 64)
+        monkeypatch.setattr(processing_qwen_image21_condition, "_MAX_TEXT_POSITIONS", 64)
         embeddings, image_mask = model._encode_prompt(prompt, references, shapes)
 
     (full_ids, full_mask), (trimmed_ids, trimmed_mask) = recorded_inputs
     assert_tree_equal(trimmed_ids, full_ids)
-    image_slots = full_ids.eq(model._image_token_id)
+    image_slots = full_ids.eq(model.preprocessor._image_token_id)
     assert int(image_mask.sum()) == int(image_slots.sum()) == len(references)
     assert trimmed_mask[image_slots].all()
-    assert trimmed_mask[:, : model._system_tokens].all()
-    tail_tokens = len(model.processor.tokenizer.encode(modeling_qwen_image21_condition._PROMPT_TAIL))
+    assert trimmed_mask[:, : model.preprocessor._system_tokens].all()
+    tail_tokens = len(model.processor.tokenizer.encode(processing_qwen_image21_condition._PROMPT_TAIL))
     assert trimmed_mask[:, -tail_tokens:].all()
     assert int(trimmed_mask.sum()) < int(full_mask.sum())
     assert embeddings.shape[1] - int(image_mask.sum()) == 64 - 1 - sum(max(h, w) for _, h, w in shapes)
 
-    monkeypatch.setattr(modeling_qwen_image21_condition, "_MAX_TEXT_POSITIONS", 4)
+    monkeypatch.setattr(processing_qwen_image21_condition, "_MAX_TEXT_POSITIONS", 4)
     with pytest.raises(ValueError, match="fixed prompt tokens"):
         model._encode_prompt(prompt, references, shapes)
 

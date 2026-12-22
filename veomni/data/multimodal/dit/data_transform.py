@@ -6,10 +6,9 @@ import PIL
 import PIL.Image
 
 from ...data_transform import DATA_TRANSFORM_REGISTRY
-from ..image_utils import fetch_images, load_image
+from ..image_utils import fetch_images, load_image, resize_and_center_crop
 from ..preprocess import conv_preprocess
 from ..video_utils import fetch_videos
-from .qwen_image21 import load_qwen_image21_rgba
 
 
 @DATA_TRANSFORM_REGISTRY.register("dit_online")
@@ -40,7 +39,7 @@ def process_qwen_image21_online_example(example, source_name, **kwargs):
             f"Qwen-Image 2.1 sample needs {len(images)} images including the target; max_image_nums={limit}."
         )
     videos, _ = fetch_videos(videos, use_audio_in_video=False, **kwargs)
-    images = [load_qwen_image21_rgba(image) for image in images]
+    images = [load_image(image, mode="RGBA") for image in images]
     return [{"inputs": inputs, "outputs": outputs, "images": images, "videos": videos}]
 
 
@@ -92,7 +91,6 @@ def process_minimax_h3_online_example(example, source_name, **kwargs):
     import imageio
     import numpy as np
     import torch
-    import torchvision.transforms.functional as TF
 
     prompt, audios, _, videos = conv_preprocess(source=source_name, conversations=example, **kwargs)
 
@@ -134,30 +132,13 @@ def process_minimax_h3_online_example(example, source_name, **kwargs):
             for j, raw_frame in enumerate(reader.iter_data()):
                 while ptr < n_frames and desired[ptr] <= j:
                     img = PIL.Image.fromarray(raw_frame)
-                    # ImageCropAndResize(height, width)
-                    w, h = img.size
-                    scale = max(width / w, height / h)
-                    img = TF.resize(
-                        img,
-                        (round(h * scale), round(w * scale)),
-                        interpolation=TF.InterpolationMode.BILINEAR,
-                    )
-                    img = TF.center_crop(img, (height, width))
-                    frames.append(img)
+                    frames.append(resize_and_center_crop(img, height, width))
                     ptr += 1
                 last_raw_frame = raw_frame
             # Indices beyond the stream end clamp to the last decoded frame.
             while frames and ptr < n_frames:
                 img = PIL.Image.fromarray(last_raw_frame)
-                w, h = img.size
-                scale = max(width / w, height / h)
-                img = TF.resize(
-                    img,
-                    (round(h * scale), round(w * scale)),
-                    interpolation=TF.InterpolationMode.BILINEAR,
-                )
-                img = TF.center_crop(img, (height, width))
-                frames.append(img)
+                frames.append(resize_and_center_crop(img, height, width))
                 ptr += 1
         finally:
             reader.close()

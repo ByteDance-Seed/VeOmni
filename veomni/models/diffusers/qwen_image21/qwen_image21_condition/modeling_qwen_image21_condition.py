@@ -1,35 +1,616 @@
+"""Encode Qwen-Image 2.1 conditions or generate a manifest of the frozen component files."""
+
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import math
+import shlex
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from PIL import Image
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from diffusers import ConfigMixin, ModelMixin
+from diffusers.configuration_utils import register_to_config
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from transformers.utils.hub import extract_commit_hash
 
-from veomni.data.multimodal.dit.qwen_image21 import (
-    resize_qwen_image21_reference_image,
-    resize_qwen_image21_training_image,
-)
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.modeling_base import VeOmniPreTrainedModel
+from veomni.utils import logging
 from veomni.utils.device import get_device_type
 
 from ..layout import TOKENS_PER_SLOT, prompt_segments
-from .cache_metadata import condition_fingerprint
 from .configuration_qwen_image21_condition import QwenImage21ConditionModelConfig
-from .vae_encoder import QwenImage21VAEEncoder
+from .processing_qwen_image21_condition import QwenImage21ConditionProcessor, as_list
+
+
+logger = logging.get_logger(__name__)
+MANIFEST_NAME = "qwen_image21_condition_manifest.json"
+DEFAULT_SUBFOLDERS = ("processor", "text_encoder", "vae")
+
+
+def snapshot_manifest(root, subfolders=DEFAULT_SUBFOLDERS, *, previous=None, metadata_only=False):
+    """Record file digests once so later jobs can identify unchanged local checkpoints."""
+    previous = previous or {}
+    files = {}
+    for name in subfolders:
+        folder = root / name
+        component = {}
+        for path in folder.rglob("*"):
+            if (
+                path.suffix not in {".bin", ".safetensors", ".json", ".txt", ".model", ".jinja", ".tiktoken"}
+                or not path.is_file()
+            ):
+                continue
+            key = path.relative_to(root).as_posix()
+            stat = path.stat()
+            stamp = [stat.st_size, stat.st_mtime_ns]
+            cached = previous.get(key)
+            if cached and cached[:2] == stamp:
+                component[key] = cached
+            else:
+                with path.open("rb") as stream:
+                    component[key] = [*stamp, hashlib.file_digest(stream, "sha256").hexdigest()]
+        # The documented thin copy has only vae/config.json and the manifest.
+        prefix = folder.relative_to(root).as_posix() + "/"
+        thin_vae = (
+            name == subfolders[-1]
+            and component.keys() == {prefix + "config.json"}
+            and all(not (root / other).exists() for other in subfolders[:-1])
+        )
+        if metadata_only and (not folder.exists() or thin_vae):
+            for key, entry in previous.items():
+                if key.startswith(prefix):
+                    component.setdefault(key, entry)
+        if not component:
+            raise ValueError(
+                f"Missing Qwen-Image 2.1 condition files for {name}. Copy {MANIFEST_NAME} from the encoder snapshot for offline training."
+            )
+        files.update(component)
+    return files
+
+
+def condition_fingerprint(config, vae_config, commit, *, metadata_only):
+    """Hash a shared local snapshot once, propagating failures to all ranks."""
+    if commit is not None or not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
+        return _condition_fingerprint(config, vae_config, commit, metadata_only=metadata_only)
+
+    result = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            result[0] = _condition_fingerprint(config, vae_config, commit, metadata_only=metadata_only)
+        except Exception as exc:
+            # Let peers finish the collective even if a component is unreadable.
+            result[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(result, src=0)
+    fingerprint, error = result
+    if error is not None:
+        raise RuntimeError(f"Qwen-Image 2.1 condition fingerprint failed on rank 0: {error}")
+    return fingerprint
+
+
+def _condition_fingerprint(config, vae_config, commit, *, metadata_only):
+    root = Path(config.base_model_path)
+    subfolders = (config.processor_subfolder, config.text_encoder_subfolder, config.vae_subfolder)
+    manifest = root / MANIFEST_NAME
+    if config.force_rehash and commit is not None:
+        raise ValueError("force_rehash requires a complete local snapshot outside the Hub cache.")
+    stored = {}
+    if not config.force_rehash and manifest.is_file():
+        stored = json.loads(manifest.read_text(encoding="utf-8"))
+    source = commit
+    if source is None and stored.get("hub_commit"):
+        # Only a thin offline copy can use a commit without checking local encoder files.
+        vae_metadata = root / config.vae_subfolder / "config.json"
+        if not metadata_only or any(
+            path.is_file() and path != vae_metadata for name in subfolders for path in (root / name).rglob("*")
+        ):
+            raise ValueError(
+                "A Hub commit manifest identifies a metadata-only copy. Generate a local condition manifest "
+                "for this model directory before using its component files."
+            )
+        source = stored["hub_commit"]
+    if source is None:
+        previous = stored.get("files")
+        if not previous and not config.force_rehash:
+            command = ["python", "-m", __name__, str(root)]
+            if subfolders != DEFAULT_SUBFOLDERS:
+                command.extend(["--subfolders", *subfolders])
+            logger.warning_once(
+                "No cached Qwen-Image 2.1 component hashes found in %s. Rank 0 hashes the component files "
+                "at every startup. To reuse the hashes, run `%s` once before launching the job.",
+                root,
+                shlex.join(command),
+            )
+        files = snapshot_manifest(root, subfolders, previous=previous, metadata_only=metadata_only)
+        source = {name: entry[2] for name, entry in files.items()}
+    identity = {
+        "source": source,
+        "subfolders": subfolders,
+        "mean": vae_config["latents_mean"],
+        "std": vae_config["latents_std"],
+        "preprocessing": {
+            key: getattr(config, key)
+            for key in (
+                "height",
+                "width",
+                "max_pixels",
+                "enable_edit",
+                "max_sequence_length",
+                "text_encoder_dtype",
+                "vae_dtype",
+                "text_encoder_attn_implementation",
+            )
+        },
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+# Single-frame encoder adapted from DiffSynth-Studio (Apache-2.0).
+# Source: https://github.com/modelscope/DiffSynth-Studio/blob/08fdc0da8f41426885d9432e9007e6e460a4c30d/diffsynth/models/qwen_image_21_vae.py
+# The decoder and tiling paths are omitted. Return raw moments for VeOmni caches.
+def get_activation(name: str) -> nn.Module:
+    if name == "silu":
+        return nn.SiLU()
+    raise ValueError(f"Unsupported activation: {name}")
+
+
+class QwenImage21AvgDown3D(nn.Module):
+    def __init__(self, in_channels, out_channels, factor_t, factor_s=1):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.factor_t = factor_t
+        self.factor_s = factor_s
+        self.factor = self.factor_t * self.factor_s * self.factor_s
+
+        assert in_channels * self.factor % out_channels == 0
+        self.group_size = in_channels * self.factor // out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
+        pad = (0, 0, 0, 0, pad_t, 0)
+        x = F.pad(x, pad)
+        B, C, T, H, W = x.shape
+        x = x.view(
+            B,
+            C,
+            T // self.factor_t,
+            self.factor_t,
+            H // self.factor_s,
+            self.factor_s,
+            W // self.factor_s,
+            self.factor_s,
+        )
+        x = x.permute(0, 1, 3, 5, 7, 2, 4, 6).contiguous()
+        x = x.view(
+            B,
+            C * self.factor,
+            T // self.factor_t,
+            H // self.factor_s,
+            W // self.factor_s,
+        )
+        x = x.view(
+            B,
+            self.out_channels,
+            self.group_size,
+            T // self.factor_t,
+            H // self.factor_s,
+            W // self.factor_s,
+        )
+        x = x.mean(dim=2)
+        return x
+
+
+class QwenImage21CausalConv3d(nn.Conv2d):
+    """Single-frame spatial convolution with the released checkpoint layout."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int | tuple[int | int | int],
+        stride: int | tuple[int | int | int] = 1,
+        padding: int | tuple[int | int | int] = 0,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels, out_channels=out_channels, kernel_size=kernel_size, stride=stride, padding=padding
+        )
+
+        # Set up causal padding
+        self._padding = (self.padding[1], self.padding[1], self.padding[0], self.padding[0])
+        self.padding = (0, 0)
+
+    def forward(self, x):
+        padding = list(self._padding)
+        x = x.squeeze(2)  # Remove the temporal dimension
+        x = F.pad(x, padding)
+        x = super().forward(x)
+        x = x.unsqueeze(2)  # Add the temporal dimension back
+        return x
+
+
+class QwenImage21RMS_norm(nn.Module):
+    r"""
+    A custom RMS normalization layer.
+
+    Args:
+        dim (int): The number of dimensions to normalize over.
+        channel_first (bool, optional): Whether the input tensor has channels as the first dimension.
+            Default is True.
+        images (bool, optional): Whether the input represents image data. Default is True.
+        bias (bool, optional): Whether to include a learnable bias term. Default is False.
+    """
+
+    def __init__(self, dim: int, channel_first: bool = True, images: bool = True, bias: bool = False) -> None:
+        super().__init__()
+        broadcastable_dims = (1, 1, 1) if not images else (1, 1)
+        shape = (dim, *broadcastable_dims) if channel_first else (dim,)
+
+        self.channel_first = channel_first
+        self.scale = dim**0.5
+        self.gamma = nn.Parameter(torch.ones(shape))
+        self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
+
+    def forward(self, x):
+        needs_fp32_normalize = x.dtype in (torch.float16, torch.bfloat16) or any(
+            t in str(x.dtype) for t in ("float4_", "float8_")
+        )
+        normalized = F.normalize(x.float() if needs_fp32_normalize else x, dim=(1 if self.channel_first else -1)).to(
+            x.dtype
+        )
+        return normalized * self.scale * self.gamma + self.bias
+
+
+class QwenImage21Resample(nn.Module):
+    def __init__(self, dim, mode):
+        super().__init__()
+        self.resample = nn.Sequential(nn.ZeroPad2d((0, 1, 0, 1)), nn.Conv2d(dim, dim, 3, stride=2))
+        if mode == "downsample3d":
+            # Present in the released encoder checkpoint; single images have no temporal history.
+            self.time_conv = QwenImage21CausalConv3d(dim, dim, (1, 1), stride=(1, 1), padding=(0, 0))
+
+    def forward(self, x):
+        return self.resample(x.squeeze(2)).unsqueeze(2)
+
+
+class QwenImage21ResidualBlock(nn.Module):
+    r"""
+    A custom residual block module.
+
+    Args:
+        in_dim (int): Number of input channels.
+        out_dim (int): Number of output channels.
+        dropout (float, optional): Dropout rate for the dropout layer. Default is 0.0.
+        non_linearity (str, optional): Type of non-linearity to use. Default is "silu".
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, dropout: float = 0.0, non_linearity: str = "silu") -> None:
+        super().__init__()
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.nonlinearity = get_activation(non_linearity)
+
+        # layers
+        self.norm1 = QwenImage21RMS_norm(in_dim, images=False)
+        self.conv1 = QwenImage21CausalConv3d(in_dim, out_dim, 3, padding=1)
+        self.norm2 = QwenImage21RMS_norm(out_dim, images=False)
+        self.dropout = nn.Dropout(dropout)
+        self.conv2 = QwenImage21CausalConv3d(out_dim, out_dim, 3, padding=1)
+        self.conv_shortcut = QwenImage21CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
+
+    def forward(self, x):
+        # Apply shortcut connection
+        h = self.conv_shortcut(x)
+
+        # First normalization and activation
+        x = self.norm1(x)
+        x = self.nonlinearity(x)
+
+        x = self.conv1(x)
+
+        # Second normalization and activation
+        x = self.norm2(x)
+        x = self.nonlinearity(x)
+
+        # Dropout
+        x = self.dropout(x)
+
+        x = self.conv2(x)
+
+        # Add residual connection
+        return x + h
+
+
+class QwenImage21AttentionBlock(nn.Module):
+    r"""
+    Causal self-attention with a single head.
+
+    Args:
+        dim (int): The number of channels in the input tensor.
+    """
+
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+        # layers
+        self.norm = QwenImage21RMS_norm(dim)
+        self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
+        self.proj = nn.Conv2d(dim, dim, 1)
+
+    def forward(self, x):
+        identity = x
+        batch_size, channels, time, height, width = x.size()
+
+        x = x.permute(0, 2, 1, 3, 4).reshape(batch_size * time, channels, height, width)
+        x = self.norm(x)
+
+        # compute query, key, value
+        qkv = self.to_qkv(x)
+        qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
+        qkv = qkv.permute(0, 1, 3, 2).contiguous()
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        # apply attention
+        x = F.scaled_dot_product_attention(q, k, v)
+
+        x = x.squeeze(1).permute(0, 2, 1).reshape(batch_size * time, channels, height, width)
+
+        # output projection
+        x = self.proj(x)
+
+        # Reshape back: [(b*t), c, h, w] -> [b, c, t, h, w]
+        x = x.view(batch_size, time, channels, height, width)
+        x = x.permute(0, 2, 1, 3, 4)
+
+        return x + identity
+
+
+class QwenImage21MidBlock(nn.Module):
+    """
+    Middle block for QwenVAE encoder and decoder.
+
+    Args:
+        dim (int): Number of input/output channels.
+        dropout (float): Dropout rate.
+        non_linearity (str): Type of non-linearity to use.
+    """
+
+    def __init__(self, dim: int, dropout: float = 0.0, non_linearity: str = "silu", num_layers: int = 1):
+        super().__init__()
+        self.dim = dim
+
+        # Create the components
+        resnets = [QwenImage21ResidualBlock(dim, dim, dropout, non_linearity)]
+        attentions = []
+        for _ in range(num_layers):
+            attentions.append(QwenImage21AttentionBlock(dim))
+            resnets.append(QwenImage21ResidualBlock(dim, dim, dropout, non_linearity))
+        self.attentions = nn.ModuleList(attentions)
+        self.resnets = nn.ModuleList(resnets)
+
+        self.gradient_checkpointing = False
+
+    def forward(self, x):
+        # First residual block
+        x = self.resnets[0](x)
+
+        # Process through attention and residual blocks
+        for attn, resnet in zip(self.attentions, self.resnets[1:]):
+            if attn is not None:
+                x = attn(x)
+
+            x = resnet(x)
+
+        return x
+
+
+class QwenImage21ResidualDownBlock(nn.Module):
+    def __init__(self, in_dim, out_dim, dropout, num_res_blocks, temperal_downsample=False, down_flag=False):
+        super().__init__()
+
+        # Shortcut path with downsample
+        self.avg_shortcut = QwenImage21AvgDown3D(
+            in_dim,
+            out_dim,
+            factor_t=2 if temperal_downsample else 1,
+            factor_s=2 if down_flag else 1,
+        )
+
+        # Main path with residual blocks and downsample
+        resnets = []
+        for _ in range(num_res_blocks):
+            resnets.append(QwenImage21ResidualBlock(in_dim, out_dim, dropout))
+            in_dim = out_dim
+        self.resnets = nn.ModuleList(resnets)
+
+        # Add the final downsample block
+        if down_flag:
+            mode = "downsample3d" if temperal_downsample else "downsample2d"
+            self.downsampler = QwenImage21Resample(out_dim, mode=mode)
+        else:
+            self.downsampler = None
+
+    def forward(self, x):
+        shortcut = x
+        for resnet in self.resnets:
+            x = resnet(x)
+        if self.downsampler is not None:
+            x = self.downsampler(x)
+
+        return x + self.avg_shortcut(shortcut)
+
+
+class QwenImage21Encoder3d(nn.Module):
+    r"""
+    A 3D encoder module.
+
+    Args:
+        dim (int): The base number of channels in the first layer.
+        z_dim (int): The dimensionality of the latent space.
+        dim_mult (list of int): Multipliers for the number of channels in each block.
+        num_res_blocks (int): Number of residual blocks in each block.
+        attn_scales (list of float): Scales at which to apply attention mechanisms.
+        temperal_downsample (list of bool): Whether to downsample temporally in each block.
+        dropout (float): Dropout rate for the dropout layers.
+        non_linearity (str): Type of non-linearity to use.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        dim=128,
+        z_dim=4,
+        dim_mult=(1, 2, 4, 4),
+        num_res_blocks=2,
+        attn_scales=(),
+        temperal_downsample=(True, True, False),
+        dropout=0.0,
+        non_linearity: str = "silu",
+        is_residual: bool = False,
+    ):
+        super().__init__()
+        self.dim = dim
+        self.z_dim = z_dim
+        self.dim_mult = dim_mult
+        self.num_res_blocks = num_res_blocks
+        self.attn_scales = attn_scales
+        self.temperal_downsample = temperal_downsample
+        self.nonlinearity = get_activation(non_linearity)
+
+        # dimensions
+        dims = [dim * u for u in (1, *dim_mult)]
+        scale = 1.0
+
+        # init block
+        self.conv_in = QwenImage21CausalConv3d(in_channels, dims[0], 3, padding=1)
+
+        # downsample blocks
+        self.down_blocks = nn.ModuleList([])
+        for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+            # residual (+attention) blocks
+            if is_residual:
+                self.down_blocks.append(
+                    QwenImage21ResidualDownBlock(
+                        in_dim,
+                        out_dim,
+                        dropout,
+                        num_res_blocks,
+                        temperal_downsample=temperal_downsample[i] if i != len(dim_mult) - 1 else False,
+                        down_flag=i != len(dim_mult) - 1,
+                    )
+                )
+            else:
+                for _ in range(num_res_blocks):
+                    self.down_blocks.append(QwenImage21ResidualBlock(in_dim, out_dim, dropout))
+                    if scale in attn_scales:
+                        self.down_blocks.append(QwenImage21AttentionBlock(out_dim))
+                    in_dim = out_dim
+
+                # downsample block
+                if i != len(dim_mult) - 1:
+                    mode = "downsample3d" if temperal_downsample[i] else "downsample2d"
+                    self.down_blocks.append(QwenImage21Resample(out_dim, mode=mode))
+                    scale /= 2.0
+
+        # middle blocks
+        self.mid_block = QwenImage21MidBlock(out_dim, dropout, non_linearity, num_layers=1)
+
+        # output blocks
+        self.norm_out = QwenImage21RMS_norm(out_dim, images=False)
+        self.conv_out = QwenImage21CausalConv3d(out_dim, z_dim, 3, padding=1)
+
+        self.gradient_checkpointing = False
+
+    def forward(self, x):
+        x = self.conv_in(x)
+
+        ## downsamples
+        for layer in self.down_blocks:
+            x = layer(x)
+
+        ## middle
+        x = self.mid_block(x)
+
+        ## head
+        x = self.norm_out(x)
+        x = self.nonlinearity(x)
+        x = self.conv_out(x)
+
+        return x
+
+
+def _patchify(x, patch_size):
+    if patch_size == 1:
+        return x
+
+    if x.dim() != 5:
+        raise ValueError(f"Invalid input shape: {x.shape}")
+    # x shape: [batch_size, channels, frames, height, width]
+    batch_size, channels, frames, height, width = x.shape
+
+    # Ensure height and width are divisible by patch_size
+    if height % patch_size != 0 or width % patch_size != 0:
+        raise ValueError(f"Height ({height}) and width ({width}) must be divisible by patch_size ({patch_size})")
+
+    # Reshape to [batch_size, channels, frames, height//patch_size, patch_size, width//patch_size, patch_size]
+    x = x.view(batch_size, channels, frames, height // patch_size, patch_size, width // patch_size, patch_size)
+
+    # Rearrange to [batch_size, channels * patch_size * patch_size, frames, height//patch_size, width//patch_size]
+    x = x.permute(0, 1, 6, 4, 2, 3, 5).contiguous()
+    x = x.view(batch_size, channels * patch_size * patch_size, frames, height // patch_size, width // patch_size)
+
+    return x
+
+
+class QwenImage21VAEEncoder(ModelMixin, ConfigMixin):
+    _keys_to_ignore_on_load_unexpected = [r"^decoder\.", r"^post_quant_conv\."]
+
+    @register_to_config
+    def __init__(
+        self,
+        base_dim=96,
+        z_dim=64,
+        dim_mult=(1, 2, 4, 8, 8),
+        num_res_blocks=2,
+        attn_scales=(),
+        temperal_downsample=(False, True, True, True),
+        dropout=0.0,
+        is_residual=True,
+        in_channels=4,
+        patch_size=None,
+    ):
+        super().__init__()
+        self.encoder = QwenImage21Encoder3d(
+            in_channels=in_channels,
+            dim=base_dim,
+            z_dim=2 * z_dim,
+            dim_mult=list(dim_mult),
+            num_res_blocks=num_res_blocks,
+            attn_scales=attn_scales,
+            temperal_downsample=temperal_downsample,
+            dropout=dropout,
+            is_residual=is_residual,
+        )
+        self.quant_conv = QwenImage21CausalConv3d(2 * z_dim, 2 * z_dim, 1)
+
+    def forward(self, pixels):
+        if pixels.ndim != 5 or pixels.shape[2] != 1:
+            raise ValueError("Expected a single RGBA frame per sample in BCHTW layout.")
+        if self.config.patch_size is not None:
+            pixels = _patchify(pixels, self.config.patch_size)
+        return self.quant_conv(self.encoder(pixels))
 
 
 _TRAINING_TIME_SCALE = 1000
 QWEN_IMAGE21_CONDITION_VERSION = 3
-_MAX_TEXT_POSITIONS = 8192
-_SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
-_PROMPT_TAIL = "<|im_end|>\n<|im_start|>assistant\n"
-_PROMPT_TEMPLATE = (
-    f"<|im_start|>system\n{_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{{references}}{{prompt}}{_PROMPT_TAIL}"
-)
 
 
 def _build_training_schedule(steps):
@@ -61,6 +642,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
     def __init__(self, config: QwenImage21ConditionModelConfig, meta_init=False, **kwargs):
         super().__init__(config, **kwargs)
         self.processor = None
+        self.preprocessor = None
         self.text_encoder = None
         self.vae = None
         parallel = get_parallel_state()
@@ -101,18 +683,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             raise ValueError(f"Incompatible Qwen-Image 2.1 VAE encoder checkpoint: {loading_info}")
         self.vae.eval()
         self.requires_grad_(False)
-        system_message = [{"role": "system", "content": [{"type": "text", "text": _SYSTEM_PROMPT}]}]
-        system_tokens = self.processor.apply_chat_template(system_message, tokenize=True, return_dict=False)
-        self._system_tokens = len(
-            system_tokens if not system_tokens or isinstance(system_tokens[0], int) else system_tokens[0]
-        )
-        self._image_token_id = self.processor.tokenizer.encode("<|image_pad|>")[0]
-
-    @staticmethod
-    def _as_list(value, length=None):
-        if value is None:
-            return [None] * length if length is not None else []
-        return value if isinstance(value, list) else [value]
+        self.preprocessor = QwenImage21ConditionProcessor(config, self.processor)
 
     def rng_state_dict(self):
         return {
@@ -132,108 +703,8 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         if "timestep_generator" in state:
             self.timestep_generator.set_state(state["timestep_generator"].cpu())
 
-    def _split_image_inputs(self, inputs, outputs, images):
-        samples = self._as_list(inputs)
-        if not samples or len(samples) != len(images):
-            raise ValueError("Qwen-Image 2.1 needs matching nonempty batches of inputs and images.")
-        if outputs is not None and len(outputs) != len(samples):
-            raise ValueError("Input and output sample counts differ.")
-        result = []
-        for index, (entries, sample_images) in enumerate(zip(samples, images)):
-            if isinstance(entries, str) and not self.config.enable_edit:
-                entries, sample_outputs = [("text", entries)], [("image", None)]
-            else:
-                sample_outputs = outputs[index] if outputs is not None else None
-            if not isinstance(entries, (list, tuple)) or not isinstance(sample_outputs, (list, tuple)):
-                raise ValueError("Inputs/outputs must contain (modality, value) pairs.")
-            texts, count = [], 0
-            for entry in entries:
-                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-                    raise ValueError("Inputs must contain (modality, value) pairs.")
-                modality, value = entry
-                if modality == "text" and isinstance(value, str):
-                    texts.append(value)
-                elif modality == "image" and value is None:
-                    count += 1
-                else:
-                    raise ValueError("Qwen-Image 2.1 supports text and image placeholders only.")
-            if (
-                len(texts) != 1
-                or len(sample_outputs) != 1
-                or not isinstance(sample_outputs[0], (list, tuple))
-                or tuple(sample_outputs[0]) != ("image", None)
-            ):
-                raise ValueError("Each sample requires one prompt and one output image.")
-            if self.config.enable_edit != (count > 0):
-                raise ValueError("enable_edit must match the presence of reference images in the sample.")
-            sample_images = self._as_list(sample_images)
-            if len(sample_images) != count + 1:
-                raise ValueError("Images must follow reference placeholders, then the target placeholder.")
-            result.append((texts[0], sample_images[:-1], sample_images[-1]))
-        return result
-
-    def _prepare_image(self, image, *, target_size=None):
-        if not isinstance(image, Image.Image):
-            raise ValueError("Qwen-Image 2.1 expects PIL images loaded with alpha preserved.")
-        image = resize_qwen_image21_training_image(
-            image, height=self.config.height, width=self.config.width, max_pixels=self.config.max_pixels
-        )
-        if target_size is not None:
-            size = self.processor.image_processor.size
-            min_pixels = size.get("shortest_edge") if isinstance(size, dict) else getattr(size, "shortest_edge", None)
-            image = resize_qwen_image21_reference_image(image, target_size=target_size, min_pixels=min_pixels)
-        return image
-
     def _encode_prompt(self, prompt, references, reference_shapes):
-        """Encode one interleaved prompt using the last decoder block's pre-norm states."""
-        image_slots = " ".join(
-            f"<image{i}><|vision_start|><|image_pad|><|vision_end|>" for i in range(1, len(references) + 1)
-        )
-        prompt = prompt or " "
-        text = _PROMPT_TEMPLATE.format(references=image_slots, prompt=prompt)
-        processor_kwargs = {"text": [text], "padding": True, "return_tensors": "pt"}
-        if references:
-            rgb_references = []
-            for image in references:
-                white = Image.new("RGB", image.size, (255, 255, 255))
-                white.paste(image, mask=image.getchannel("A"))
-                rgb_references.append(white)
-            processor_kwargs["images"] = rgb_references
-        model_inputs = self.processor(**processor_kwargs)
-        if references:
-            vision_sizes = [math.prod(shape) for shape in model_inputs.image_grid_thw.tolist()]
-            latent_sizes = [math.prod(shape) for shape in reference_shapes]
-            if vision_sizes != latent_sizes:
-                raise ValueError(
-                    "Qwen3-VL and VAE reference token counts differ after resizing. "
-                    "Adjust the reference aspect ratio or training resolution."
-                )
-        image_shift = sum(max(height, width) for _, height, width in reference_shapes)
-        text_budget = _MAX_TEXT_POSITIONS - 1 - image_shift + self._system_tokens
-        text_mask = model_inputs.attention_mask[0].bool() & model_inputs.input_ids[0].ne(self._image_token_id)
-        overflow = int(text_mask.sum()) - text_budget
-        if overflow > 0:
-            # The processor expands image-pad tokens. All other tokens keep their tokenizer order.
-            tokens = self.processor.tokenizer(text, return_offsets_mapping=True)
-            prompt_end = len(text) - len(_PROMPT_TAIL)
-            prompt_start = prompt_end - len(prompt)
-            within_prompt = [
-                prompt_start <= start < end <= prompt_end
-                for token, (start, end) in zip(tokens.input_ids, tokens.offset_mapping, strict=True)
-                if token != self._image_token_id
-            ]
-            text_positions = text_mask.nonzero(as_tuple=True)[0]
-            if sum(within_prompt) < overflow:
-                raise ValueError(
-                    "Qwen-Image 2.1 reference grids and fixed prompt tokens exceed the RoPE position budget."
-                )
-            prompt_positions = text_positions[
-                torch.tensor(within_prompt, dtype=torch.bool, device=text_positions.device)
-            ]
-            model_inputs.attention_mask[0, prompt_positions[-overflow:]] = 0
-
-        positions = model_inputs.attention_mask[0].nonzero(as_tuple=True)[0][self._system_tokens :]
-        image_mask = model_inputs.input_ids.index_select(1, positions).eq(self._image_token_id)
+        model_inputs, positions, image_mask = self.preprocessor.prepare_prompt(prompt, references, reference_shapes)
         model_inputs = model_inputs.to(self.text_encoder.device)
         encoder_inputs = {"input_ids": model_inputs.input_ids, "attention_mask": model_inputs.attention_mask}
         if references:
@@ -281,9 +752,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             )
         }
         # Per-sample encoding handles different reference layouts without mixing masks.
-        for prompt, references, target in self._split_image_inputs(inputs, outputs, images):
-            target = self._prepare_image(target)
-            references = [self._prepare_image(image, target_size=target.size) for image in references]
+        for prompt, references, target in self.preprocessor.prepare_samples(inputs, outputs, images):
             reference_params, reference_shapes = [], []
             for image in references:
                 params, shape = self._encode_image(image)
@@ -359,22 +828,22 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         condition_fingerprint=None,
         **kwargs,
     ):
-        latents = self._as_list(latents)
+        latents = as_list(latents)
         count = len(latents)
-        versions = self._as_list(condition_version)
+        versions = as_list(condition_version)
         if len(versions) != count or any(version not in (2, QWEN_IMAGE21_CONDITION_VERSION) for version in versions):
             raise ValueError("Incompatible Qwen-Image 2.1 condition cache. Regenerate it with offline_embedding.")
-        if self._as_list(condition_fingerprint) != [self.condition_fingerprint] * count:
+        if as_list(condition_fingerprint) != [self.condition_fingerprint] * count:
             raise ValueError(
                 "Qwen-Image 2.1 cache encoder or preprocessing mismatch. Regenerate it with offline_embedding."
             )
         fields = [
-            self._as_list(encoder_hidden_states),
-            self._as_list(img_shapes),
-            self._as_list(img_mask),
-            self._as_list(encoder_hidden_states_mask, count),
-            self._as_list(edit_latents, count),
-            self._as_list(edit_img_shapes, count),
+            as_list(encoder_hidden_states),
+            as_list(img_shapes),
+            as_list(img_mask),
+            as_list(encoder_hidden_states_mask, count),
+            as_list(edit_latents, count),
+            as_list(edit_img_shapes, count),
         ]
         if not count or any(len(field) != count for field in fields):
             raise ValueError("Every Qwen-Image 2.1 cache field must have the same nonzero sample count.")
@@ -429,3 +898,15 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             target_slots = np.ones((1, math.prod(target_shape) // TOKENS_PER_SLOT), dtype=np.bool_)
             result["img_mask"].append(np.concatenate((image_mask, target_slots), axis=1))
         return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("--output", type=Path, help="Defaults to the condition manifest in the snapshot directory.")
+    parser.add_argument("--subfolders", nargs="+", default=DEFAULT_SUBFOLDERS)
+    args = parser.parse_args()
+    commit = extract_commit_hash(str(args.snapshot.absolute() / "model_index.json"), None)
+    revisions = {"hub_commit": commit} if commit else {"files": snapshot_manifest(args.snapshot, args.subfolders)}
+    destination = args.output or args.snapshot / MANIFEST_NAME
+    destination.write_text(json.dumps(revisions, indent=2, sort_keys=True) + "\n", encoding="utf-8")
