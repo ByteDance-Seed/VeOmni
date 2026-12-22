@@ -292,11 +292,28 @@ def process_dpo_example(
                 boundary += 1
             return boundary
 
+        def decoded_reaches_response(decoded, prompt_text):
+            """Return True once a decoded prefix includes response text."""
+            common = 0
+            limit = min(len(decoded), len(prompt_text))
+            while common < limit and decoded[common] == prompt_text[common]:
+                common += 1
+            if common == len(prompt_text):
+                # Any text beyond the prompt, including a trailing replacement
+                # character from an incomplete response byte, starts the response.
+                return len(decoded) > len(prompt_text)
+            if common == len(decoded):
+                # The prefix decoded cleanly and is still inside the prompt.
+                return False
+            # A trailing replacement character can represent an incomplete
+            # prompt character; keep masking while the prompt has more text.
+            return not all(char == "\ufffd" for char in decoded[common:])
+
         def labels_for(ids, offsets, full_text):
             if offsets is not None:
                 has_response = len(full_text) > len(prompt)
                 labels = []
-                for token_id, (start, end) in zip(ids, offsets):
+                for index, (token_id, (start, end)) in enumerate(zip(ids, offsets)):
                     is_response = end > len(prompt)
                     if (
                         not is_response
@@ -304,8 +321,11 @@ def process_dpo_example(
                         and eos_token_id is not None
                         and token_id == eos_token_id
                         and start == end == 0
+                        and index == len(ids) - 1
+                        and index > 0
                     ):
-                        # Fast tokenizers report inserted EOS as a (0, 0) offset.
+                        # Fast tokenizers report inserted EOS as a (0, 0)
+                        # offset at the end; leading BOS can share its id.
                         is_response = True
                     labels.append(token_id if is_response else IGNORE_INDEX)
                 return labels
@@ -319,17 +339,20 @@ def process_dpo_example(
                     "plaintext DPO tokenization requires a tokenizer supporting return_offsets_mapping=True "
                     "or a reversible decode() that reproduces the prompt text for response-boundary alignment"
                 )
+            previous_decoded = decode_ids(ids[:boundary])
             for index in range(boundary, len(ids)):
                 decoded = decode_ids(ids[: index + 1])
-                # A prefix ending inside a multi-byte character decodes to a
-                # trailing replacement character. If the complete prompt is
-                # already decoded, those trailing bytes belong to the
-                # response; otherwise defer the boundary check.
-                stripped = decoded.rstrip("\ufffd")
-                if not prompt.startswith(stripped):
+                if decoded == previous_decoded:
+                    # decode(skip_special_tokens=True) omits special tokens.
+                    # A leading BOS for an empty prompt is not response text,
+                    # but response special-token literals and inserted EOS are.
+                    if index == 0 and not prompt:
+                        previous_decoded = decoded
+                        continue
                     boundary = index
                     break
-                if stripped == prompt and stripped != decoded:
+                previous_decoded = decoded
+                if decoded_reaches_response(decoded, prompt):
                     boundary = index
                     break
             else:

@@ -170,6 +170,113 @@ def test_dpo_plaintext_slow_tokenizer_fallback_uses_decoded_boundary():
     assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
 
 
+def test_dpo_plaintext_offsets_do_not_supervise_leading_bos_sharing_eos_id():
+    """A leading BOS with the same id as EOS must stay masked in offset mode."""
+    pieces = {
+        "abc": [(2, (0, 0)), (10, (0, 1)), (11, (1, 2)), (12, (2, 3)), (2, (0, 0))],
+        "abd": [(2, (0, 0)), (10, (0, 1)), (11, (1, 2)), (13, (2, 3)), (2, (0, 0))],
+    }
+
+    class _SharedBosEosTokenizer:
+        eos_token_id = 2
+
+        def __call__(self, text, add_special_tokens=True, return_offsets_mapping=False):
+            encoded = pieces[text]
+            return {
+                "input_ids": [token_id for token_id, _ in encoded],
+                "offset_mapping": [offset for _, offset in encoded],
+            }
+
+    sample = process_dpo_example(
+        {"prompt": "ab", "chosen": "c", "rejected": "d"},
+        tokenizer=_SharedBosEosTokenizer(),
+        max_seq_len=5,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [2, 10, 11, 12, 2, 2, 10, 11, 13, 2]
+    assert sample["labels"].tolist() == [
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        12,
+        2,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        13,
+        2,
+    ]
+
+
+def test_dpo_plaintext_slow_tokenizer_keeps_response_special_token_supervision():
+    """Response special-token literals skipped by decode stay supervised."""
+    pieces = {
+        "ab": [1, 2],
+        "ab<think>c": [1, 2, 9, 3],
+        "abz": [1, 2, 4],
+    }
+    texts = {1: "a", 2: "b", 3: "c", 4: "z"}
+
+    class _SpecialTokenTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return pieces[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            parts = []
+            for token_id in ids:
+                if token_id == 9:
+                    if not skip_special_tokens:
+                        parts.append("<think>")
+                else:
+                    parts.append(texts[token_id])
+            return "".join(parts)
+
+    sample = process_dpo_example(
+        {"prompt": "ab", "chosen": "<think>c", "rejected": "z"},
+        tokenizer=_SpecialTokenTokenizer(),
+        max_seq_len=3,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [1, 2, 9, 1, 2, 4]
+    assert sample["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 9, IGNORE_INDEX, IGNORE_INDEX, 4]
+
+
+def test_dpo_plaintext_slow_tokenizer_preserves_literal_prompt_replacement_char():
+    """A literal U+FFFD in the prompt must not hide an incomplete response byte."""
+    byte_map = {
+        1: b"a",
+        2: b"b",
+        3: b"\xef",
+        4: b"\xbf",
+        5: b"\xbd",
+        6: b"\xe2",
+        7: b"\x82",
+        8: b"\xac",
+    }
+    prompt = "ab\ufffd"
+    response = "\u20ac"
+
+    class _LiteralReplacementTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            mapping = {
+                prompt: [1, 2, 3, 4, 5],
+                prompt + response: [1, 2, 3, 4, 5, 6, 7, 8],
+            }
+            return mapping[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return b"".join(byte_map[token_id] for token_id in ids).decode("utf-8", errors="replace")
+
+    sample = process_dpo_example(
+        {"prompt": prompt, "chosen": response, "rejected": response},
+        tokenizer=_LiteralReplacementTokenizer(),
+        max_seq_len=6,
+    )[0]
+
+    assert sample["input_ids"].tolist() == [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]
+    assert sample["labels"].tolist() == ([IGNORE_INDEX] * 5 + [6]) * 2
+
+
 def test_dpo_plaintext_rejects_normalizing_tokenizer_without_offsets():
     """A lowercase-normalizing tokenizer cannot align decoded prefixes to the prompt."""
     pieces = {
