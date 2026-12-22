@@ -41,14 +41,23 @@ def _args(**features):
 
 def _memory(*, swap_inputs=False):
     return {
+        "recompute": True,
         "recompute_plan": {"apply_modules": ["block"], "early_stop": False, "swap_inputs": swap_inputs},
         "op_replay_scopes": [{"apply_modules": ["block.proj"], "cache_ops": ["aten.mm.default"]}],
         "swap_plan": {"capacity_mb": 0, "pin_memory": False, "cpu_arena_slab_size_mb": None},
     }
 
 
-def _quant(target="linear"):
-    return {"quant_recipe": "mxfp8", "quant_format": "E4M3", "converters": [f"quantize.{target}.mx"]}
+def _quant(target="linear", **options):
+    return {
+        "quantization_plan": {
+            "quant_recipe": "mxfp8",
+            "quant_format": "E4M3",
+            "converters": [f"quantize.{target}.mx"],
+            "enable_fsdp_low_precision_all_gather": False,
+            **options,
+        }
+    }
 
 
 class Block(nn.Module):
@@ -135,7 +144,7 @@ def cpu(monkeypatch):
 def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer_cls, native_cls, enabled):
     if enabled:
         pytest.importorskip("fsdp_turbo")
-    args = _args(memory={"recompute_plan": ["block"]}) if enabled else _args()
+    args = _args(memory={"recompute": True, "recompute_plan": ["block"]}) if enabled else _args()
     args.train.training_task = "online_training"
     job = trainer_cls.__new__(trainer_cls)
     job.base = create_base_trainer(args)
@@ -199,12 +208,11 @@ def test_dit_offline_embedding_skips_turbo(runtime, monkeypatch):
     job.base.close()
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_linear_only_retains_native_checkpointing(runtime, monkeypatch, nested):
+def test_linear_only_retains_native_checkpointing(runtime, monkeypatch):
     from fsdp_turbo import quantization
 
     cls, events = runtime
-    args = _args(quantization={"quantization_plan": _quant()}) if nested else _args(quantization_plan=_quant())
+    args = _args(quantization=_quant())
     args.model.accelerator.gradient_checkpointing.enable = True
     base = create_base_trainer(args)
     assert isinstance(base, turbo_trainer.TurboBaseTrainer)
@@ -226,7 +234,7 @@ def test_linear_only_retains_native_checkpointing(runtime, monkeypatch, nested):
 
 def test_checkpoint_only_no_swap_and_policy_isolation(runtime, monkeypatch):
     cls, _ = runtime
-    args = _args(memory={"recompute_plan": ["block.proj"]})
+    args = _args(memory={"recompute": True, "recompute_plan": ["block.proj"]})
     gc = args.model.accelerator.gradient_checkpointing
     gc.enable = gc.debug = True
     base = create_base_trainer(args)
@@ -319,7 +327,7 @@ def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, 
 
     monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
     monkeypatch.setattr(expert_parallel, "install_ep_forwards", install)
-    base = create_base_trainer(_args(memory=_memory(), quantization_plan=_quant("moe")))
+    base = create_base_trainer(_args(memory=_memory(), quantization=_quant("moe")))
     base._callbacks = []
     model = base._build_model_runtime(runtime_cls=cls).model
     try:
@@ -366,13 +374,61 @@ def test_scope_outside_checkpoint_is_rejected(cpu, runtime):
         base._build_model_runtime(runtime_cls=cls)
 
 
+def test_trainer_uses_turbo_feature_config(runtime, monkeypatch):
+    from fsdp_turbo import fsdp_turbo_config
+
+    loader = Mock(wraps=fsdp_turbo_config.load_feature_config)
+    monkeypatch.setattr(fsdp_turbo_config, "load_feature_config", loader)
+    args = _args(memory={"recompute": True, "recompute_plan": ["block"]}, quantization=_quant(block_size="32"))
+    base = create_base_trainer(args)
+    loader.assert_called_once_with(args.model.fsdp_turbo)
+    assert base.memory.recompute_plan.apply_modules == ["block"]
+    assert base.quantization_plan.block_size == 32
+
+
+def test_disabled_features_preserve_native_checkpointing(runtime):
+    args = _args(memory={"recompute": False, "recompute_plan": ["block"]}, quantization=_quant(quant_recipe=None))
+    args.model.accelerator.gradient_checkpointing.enable = True
+    base = create_base_trainer(args)
+    assert base._model_args is args.model
+    assert base.quantization_plan.quant_recipe is None
+
+
+def test_activation_offload_conflict_only_applies_to_enabled_turbo_memory(runtime):
+    args = _args(quantization=_quant())
+    args.model.accelerator.offload_config.enable_activation = True
+    assert isinstance(create_base_trainer(args), turbo_trainer.TurboBaseTrainer)
+    args.model.fsdp_turbo["memory"] = _memory()
+    with pytest.raises(ValueError, match="activation offload"):
+        create_base_trainer(args)
+
+
+def test_turbo_moe_conflict_depends_on_the_enabled_recipe(runtime):
+    args = _args(quantization=_quant("moe"))
+    args.train.moe_ep_load_balance = SimpleNamespace(enabled=True)
+    with pytest.raises(ValueError, match="moe_ep_load_balance"):
+        create_base_trainer(args)
+    args.model.fsdp_turbo["quantization"] = _quant("moe", quant_recipe=None)
+    assert create_base_trainer(args).quantization_plan.quant_recipe is None
+
+
 @pytest.mark.parametrize(
     "raw,error",
     [
-        ({"memory": {"swap_plan": {}}}, "recompute_plan"),
-        ({"memory": {"recompute_plan": ["block"], "swap_plan": {"keep_rate": 2}}}, "keep_rate"),
-        ({"quantization_plan": {**_quant(), "fsdp_world_size": 8}}, "Unsupported"),
-        ({"quantization_plan": _quant(), "quantization": {"quantization_plan": _quant()}}, "only once"),
+        ({"memory": {"recompute": True}}, "recompute_plan"),
+        ({"memory": {"recompute_plan": ["block"]}}, "recompute=true"),
+        ({"memory": {"swap_plan": {"keep_rate": 2}}}, "keep_rate"),
+        ({"memory": {"swap_activation": True, "swap_activation_plan": {"apply_modules": ["block"]}}}, "impl=stash"),
+        ({"memory": {"chunk_loss": True}}, "local SwapCore"),
+        ({"quant_recipe": "mxfp8"}, "quantization.quantization_plan"),
+        (_quant(), "quantization.quantization_plan"),
+        ({"quantization": _quant(fsdp_world_size=8)}, "sharding overrides"),
+        ({"quantization": _quant(unknown_field=True)}, "unknown_field"),
+        ({"quantization": _quant(converters=["quantize.linear.w4a16"], block_size=16)}, "block_size=32"),
+        (
+            {"quantization": {"quantization_plan": {"quant_recipe": "mxfp8", "converters": ["quantize.linear.mx"]}}},
+            "enable_fsdp_low_precision_all_gather=false",
+        ),
     ],
 )
 def test_invalid_config(runtime, raw, error):
@@ -387,7 +443,8 @@ def test_module_stash_shares_cache(cpu, runtime, monkeypatch, with_replay):
     monkeypatch.setattr(act_stash, "_stashable", lambda t: type(t) is torch.Tensor and t.numel() > 0)
     cls, _ = runtime
     memory = _memory() if with_replay else {"swap_plan": _memory()["swap_plan"]}
-    memory["swap_activation_plan"] = {"apply_modules": ["block"]}
+    memory["swap_activation"] = True
+    memory["swap_activation_plan"] = {"impl": "stash", "apply_modules": ["block"]}
     args = _args(memory=memory)
     args.model.accelerator.gradient_checkpointing.enable = True
     base = create_base_trainer(args)
@@ -441,7 +498,7 @@ def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
 
     monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
     monkeypatch.setattr(turbo_trainer, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
-    base = create_base_trainer(_args(memory=_memory(), quantization_plan=_quant("moe")))
+    base = create_base_trainer(_args(memory=_memory(), quantization=_quant("moe")))
     model = base._build_model_runtime(runtime_cls=LocalRuntime).model
     try:
         x = torch.randn(3, 4, requires_grad=True)
@@ -558,7 +615,7 @@ def test_mx_linear_rejects_empty_match(runtime, monkeypatch):
 
     cls, _ = runtime
     monkeypatch.setattr(quantization, "apply_quantization_plan", Mock())
-    base = create_base_trainer(_args(quantization_plan=_quant()))
+    base = create_base_trainer(_args(quantization=_quant()))
     with pytest.raises(ValueError, match="matched no projections"):
         base._build_model_runtime(runtime_cls=cls)
 
@@ -605,7 +662,7 @@ def test_meta_model_converts_before_native_parallelization(cpu, runtime, monkeyp
     monkeypatch.setattr(quantization, "mxfp8_module_filter_fn", lambda config: Mock())
     monkeypatch.setattr(quantization, "quantize_", convert)
     monkeypatch.setattr(torch_parallelize, "build_parallelize_model", parallelize)
-    args = _args(quantization_plan=_quant(), memory=_memory())
+    args = _args(quantization=_quant(), memory=_memory())
     args.train.checkpoint = SimpleNamespace(load_path=None)
     args.model.accelerator.gradient_checkpointing.enable = True
     base = create_base_trainer(args)

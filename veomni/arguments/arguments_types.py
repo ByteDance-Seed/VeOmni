@@ -2407,7 +2407,7 @@ class ModelArguments(BaseModelArguments):
     fsdp_turbo: Dict[str, Any] = field(
         default_factory=dict,
         metadata={
-            "help": "Optional FSDPTurbo quantization_plan and memory settings. Only memory.recompute_plan "
+            "help": "Native FSDPTurbo quantization.quantization_plan and memory settings. Only memory.recompute=true "
             "replaces native gradient checkpointing and selective recomputation."
         },
     )

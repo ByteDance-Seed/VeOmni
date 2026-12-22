@@ -26,6 +26,13 @@ and has no joint package compatibility guarantee.
 
 ## Configure a training model
 
+Under `model.fsdp_turbo`, use FSDPTurbo's native `quantization` and `memory`
+sections. The trainer passes the mapping directly to `load_feature_config`.
+Move any flat quantization fields or top-level `quantization_plan` into
+`quantization.quantization_plan`. For MX, explicitly set
+`enable_fsdp_low_precision_all_gather: false` to use `jit_quant`.
+Enable `recompute` or `swap_activation` explicitly alongside its plan.
+
 Merge the following fields into a Qwen3.5 MoE job. Check the layer paths
 against the model's `named_modules()` and the operator names against the
 installed backend. The example assumes the NPU grouped matmul operator is
@@ -42,14 +49,17 @@ model:
     gated_mlp_implementation: eager
     moe_implementation: fused_npu
   fsdp_turbo:
-    quantization_plan:
-      quant_recipe: mxfp8
-      quant_format: E4M3
-      block_size: 32
-      converters: [quantize.linear.mx, quantize.moe.mx]
-      quant_apply_modules: ["model.language_model.layers.{*}"]
-      quant_ignored_modules: ["*.mlp.gate", "*.mlp.shared_expert_gate"]
+    quantization:
+      quantization_plan:
+        quant_recipe: mxfp8
+        quant_format: E4M3
+        block_size: 32
+        converters: [quantize.linear.mx, quantize.moe.mx]
+        quant_apply_modules: ["model.language_model.layers.{*}"]
+        quant_ignored_modules: ["*.mlp.gate", "*.mlp.shared_expert_gate"]
+        enable_fsdp_low_precision_all_gather: false
     memory:
+      recompute: true
       recompute_plan:
         apply_modules: ["model.language_model.layers.{*}.mlp"]
         early_stop: false
@@ -70,7 +80,7 @@ model:
   the prefix ending in `layers.N`. Use full paths for exclusions. The
   trainer rejects an MX Linear plan with no converted projections and a
   MoE plan with no converted experts.
-- **Replay or checkpoint input swapping only** — omit `quantization_plan`.
+- **Replay or checkpoint input swapping only** — omit `quantization`.
   Replay requires a checkpoint region. Choose scopes inside that region.
   Omit `op_replay_scopes` to swap just the checkpoint inputs. Set
   `flatten_inputs` for tensors passed in nested arguments. Use
@@ -84,6 +94,7 @@ model:
 model:
   fsdp_turbo:
     memory:
+      swap_activation: true
       swap_activation_plan:
         impl: stash
         apply_modules: ["model.language_model.layers.{*}.mlp"]
@@ -106,7 +117,7 @@ model:
   sharding. For these models the runtime installs memory wrappers after the
   dispatcher so replay covers the actual expert computation. Other models
   receive memory wrappers before sharding.
-- Only `recompute_plan` turns off native gradient checkpointing and selective
+- Only `memory.recompute: true` turns off native gradient checkpointing and selective
   recomputation for the training model. Replay, checkpoint inputs and ActStash
   share one SwapCore cache. It advances once per optimizer step. Recompute
   alone allocates no cache. Swapping temporarily installs FSDPTurbo's

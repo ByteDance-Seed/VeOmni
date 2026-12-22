@@ -30,41 +30,36 @@ from .base import BaseTrainer
 
 
 if TYPE_CHECKING:
-    from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig
+    from fsdp_turbo.fsdp_turbo_config import MemoryConfig, QuantizeConfig
     from fsdp_turbo.memory.swap.swap_manager import SwapManager
     from torch import device as Device
 
 
-_QUANT_FIELDS = {
-    "quant_recipe",
-    "quant_format",
-    "block_size",
-    "converters",
-    "quant_apply_modules",
-    "quant_ignored_modules",
-    "extra_args",
-}
-
-
-def _parse_quantization(raw, model):
-    from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
-
-    if "quantization" in raw:
-        section = raw["quantization"]
-        if not isinstance(section, dict) or set(section) != {"quantization_plan"} or "quantization_plan" in raw:
-            raise ValueError("Specify quantization_plan only once, directly or under quantization.")
-        plan = section["quantization_plan"]
-    else:
-        plan = raw.get("quantization_plan")
-    if plan is None:
-        return None
-    if not isinstance(plan, dict) or set(plan) - _QUANT_FIELDS:
-        raise ValueError(f"Unsupported quantization_plan. Supported fields: {sorted(_QUANT_FIELDS)}.")
-    if plan.get("quant_recipe") is None:
-        return None
-
+def _validate_compatibility(args: VeOmniArguments, memory: "MemoryConfig", plan: "QuantizeConfig") -> None:
+    """Check the Turbo features against VeOmni's execution and sharding choices."""
+    model = args.model
     accelerator = model.accelerator
     fsdp = accelerator.fsdp_config
+    if fsdp.fsdp_mode == "hyper_fsdp2" or model.optimizer.type == "hyper_muon":
+        raise ValueError("FSDPTurbo cannot be combined with HyperParallel.")
+    if accelerator.torch_compile.enable:
+        raise ValueError("FSDPTurbo requires torch_compile.enable=false.")
+    if memory.chunk_batch or memory.chunk_loss or memory.mm_merge_chunk_tokens or memory.swap_backend != "local":
+        raise ValueError("VeOmni supports Turbo recompute and local SwapCore only.")
+    if memory.swap_activation and memory.swap_activation_plan.impl != "stash":
+        raise ValueError("Turbo swap_activation_plan requires impl=stash.")
+    offload = accelerator.offload_config
+    if (memory.recompute or memory.swap_activation) and (offload.enable_activation or offload.enable_async_activation):
+        raise ValueError("Turbo memory conflicts with VeOmni activation offload.")
+
+    if plan.quant_recipe is None:
+        return
+    if plan.enable_fsdp_low_precision_all_gather:
+        raise ValueError("VeOmni uses jit_quant. Set enable_fsdp_low_precision_all_gather=false.")
+    if plan.fsdp_world_size != 1 or plan.quant_gmm or plan.gemm_gradient_accumulation_fusion:
+        raise ValueError(
+            "VeOmni does not support Turbo sharding overrides, quant_gmm or gradient accumulation fusion."
+        )
     if accelerator.init_device != "meta" or fsdp.fsdp_mode != "fsdp2":
         raise ValueError("Turbo quantization requires init_device=meta and fsdp_mode=fsdp2.")
     if (
@@ -76,9 +71,7 @@ def _parse_quantization(raw, model):
         raise ValueError(
             "Turbo quantization conflicts with LoRA, extra_parallel_only or native low-precision communication."
         )
-    converters = plan.get("converters")
-    if not isinstance(converters, list) or not converters or not all(isinstance(c, str) for c in converters):
-        raise ValueError("An active quantization_plan requires a non-empty converters list.")
+    converters = plan.converters
     ops = model.ops_implementation
     if any(c.startswith("quantize.linear.") for c in converters):
         for key in ("linear_implementation", "gated_mlp_implementation"):
@@ -88,76 +81,9 @@ def _parse_quantization(raw, model):
         impls = OpsSelection.from_config_value(ops.moe_implementation).all_impls()
         if set(impls) & {"qat", "deepgemm", "torchao", "torchao_ascend", "turbo"}:
             raise ValueError("Turbo MoE cannot be combined with a quantizing moe_implementation.")
-    return QuantizeConfig(**plan, enable_fsdp_low_precision_all_gather=False)
-
-
-def _patterns(value):
-    return isinstance(value, list) and bool(value) and all(isinstance(s, str) and s for s in value)
-
-
-def _parse_memory(memory, model):
-    from fsdp_turbo.fsdp_turbo_config import MemoryConfig, SwapActivationPlanConfig
-
-    allowed = {"recompute_plan", "op_replay_scopes", "swap_plan", "swap_activation_plan"}
-    if not isinstance(memory, dict) or set(memory) - allowed:
-        raise ValueError(f"Supported Turbo memory fields: {sorted(allowed)}.")
-    offload = model.accelerator.offload_config
-    if offload.enable_activation or offload.enable_async_activation:
-        raise ValueError("Turbo memory conflicts with VeOmni activation offload.")
-    memory = dict(memory)
-    stash = memory.pop("swap_activation_plan", None)
-    if stash is not None:
-        if not isinstance(stash, dict) or stash.get("impl", "stash") != "stash":
-            raise ValueError("Turbo swap_activation_plan requires impl=stash.")
-        stash = SwapActivationPlanConfig(**{"impl": "stash", **stash})
-    plan = memory.pop("recompute_plan", None)
-    if isinstance(plan, list):
-        plan = {"apply_modules": plan}
-    if plan is None and stash is None:
-        raise ValueError("Turbo memory requires recompute_plan or swap_activation_plan.")
-    if plan is not None and (not isinstance(plan, dict) or not _patterns(plan.get("apply_modules"))):
-        raise ValueError("Turbo memory requires a non-empty recompute_plan.apply_modules list.")
-    if "op_replay_scopes" in memory or "op_replay_scopes" in (plan or {}):
-        scopes = memory.get("op_replay_scopes", (plan or {}).get("op_replay_scopes"))
-        if not isinstance(scopes, list) or not scopes:
-            raise ValueError("op_replay_scopes must be a non-empty list.")
-        for scope in scopes:
-            if not isinstance(scope, dict) or not _patterns(scope.get("apply_modules")):
-                raise ValueError("Each replay scope requires apply_modules.")
-            if scope.get("cache_ops") is not None and not _patterns(scope["cache_ops"]):
-                raise ValueError("cache_ops must be a non-empty list of dispatcher names.")
-    return MemoryConfig(
-        recompute=plan is not None,
-        recompute_plan=plan,
-        swap_activation=stash is not None,
-        swap_activation_plan=stash,
-        **memory,
-    )
-
-
-def _parse_config(model: ModelArguments) -> "FSDPTurboConfig":
-    try:
-        from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, MemoryConfig, QuantizationConfig
-    except ModuleNotFoundError as exc:
-        if exc.name != "fsdp_turbo":
-            raise
-        raise ImportError("model.fsdp_turbo requires FSDPTurbo. See docs/key_features/fsdp_turbo.md.") from exc
-
-    raw = model.fsdp_turbo
-    if not isinstance(raw, dict):
-        raise ValueError("model.fsdp_turbo must be a mapping.")
-    if set(raw) <= _QUANT_FIELDS:
-        raw = {"quantization_plan": raw}
-    unknown = set(raw) - {"quantization_plan", "quantization", "memory"}
-    if unknown:
-        raise ValueError(f"Unsupported model.fsdp_turbo fields: {sorted(unknown)}.")
-    if model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" or model.optimizer.type == "hyper_muon":
-        raise ValueError("FSDPTurbo cannot be combined with HyperParallel.")
-    if model.accelerator.torch_compile.enable:
-        raise ValueError("FSDPTurbo requires torch_compile.enable=false.")
-    memory = _parse_memory(raw["memory"], model) if "memory" in raw else MemoryConfig()
-    quantization = QuantizationConfig(quantization_plan=_parse_quantization(raw, model))
-    return FSDPTurboConfig(memory=memory, quantization=quantization)
+        balance = getattr(args.train, "moe_ep_load_balance", None)
+        if balance and balance.enabled:
+            raise ValueError("Turbo MoE replaces the expert dispatcher and cannot use train.moe_ep_load_balance.")
 
 
 def _replay_candidates(model, plan):
@@ -183,11 +109,12 @@ class FSDPTurboRuntime(VeOmniModelRuntime):
         model_name: str = "base",
         *,
         train: TrainingArguments,
-        turbo_config: "FSDPTurboConfig",
+        memory: "MemoryConfig",
+        quantization_plan: "QuantizeConfig",
         device: "Device | None" = None,
     ):
-        self.memory = turbo_config.memory
-        self.quantization_plan = turbo_config.quantization.quantization_plan
+        self.memory = memory
+        self.quantization_plan = quantization_plan
         self._training_device = device
         self._resources = ExitStack()
         self.swap_manager = None
@@ -307,15 +234,20 @@ class TurboBaseTrainer(BaseTrainer):
     """Select the Turbo runtime and manage its step and exit lifecycle."""
 
     def __init__(self, args: VeOmniArguments):
+        try:
+            from fsdp_turbo.fsdp_turbo_config import load_feature_config
+        except ModuleNotFoundError as exc:
+            if exc.name != "fsdp_turbo":
+                raise
+            raise ImportError("model.fsdp_turbo requires FSDPTurbo. See docs/key_features/fsdp_turbo.md.") from exc
+
         self.args = args
-        self._turbo_config = _parse_config(args.model)
-        plan = self._turbo_config.quantization.quantization_plan
-        balance = getattr(args.train, "moe_ep_load_balance", None)
-        if balance and balance.enabled and any(name.startswith("quantize.moe.") for name in plan.converters or ()):
-            raise ValueError("Turbo MoE replaces the expert dispatcher and cannot use train.moe_ep_load_balance.")
+        self.memory, quantization = load_feature_config(args.model.fsdp_turbo)
+        self.quantization_plan = quantization.quantization_plan
+        _validate_compatibility(args, self.memory, self.quantization_plan)
         self._turbo_runtime: FSDPTurboRuntime | None = None
         self._model_args = args.model
-        if self._turbo_config.memory.recompute:
+        if self.memory.recompute:
             # Disable both HF checkpointing and SAC only for this training model.
             self._model_args = copy(args.model)
             accelerator = self._model_args.accelerator = copy(args.model.accelerator)
@@ -341,7 +273,8 @@ class TurboBaseTrainer(BaseTrainer):
             self._model_args,
             model_name=model_name,
             train=self.args.train,
-            turbo_config=self._turbo_config,
+            memory=self.memory,
+            quantization_plan=self.quantization_plan,
             device=getattr(self, "device", None),
         )
         return self._turbo_runtime
