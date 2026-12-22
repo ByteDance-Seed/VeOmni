@@ -51,12 +51,15 @@ bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
     --model.accelerator.init_device meta
 ```
 
-### Qwen3-30B
+### Qwen3-30B training
+
+Leave the MoE backend unset to use the device default (`fused_triton` on GPU
+and `fused_npu` on Ascend NPU). If you specify it explicitly on Ascend, pass
+`--model.ops_implementation.moe_implementation fused_npu`.
 
 ```shell
 bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
     --model.model_path ./Qwen3-30B-A3B-Instruct-2507 \
-    --model.ops_implementation.moe_implementation fused_triton \
     --data.train_path ./tulu-first2000.parquet \
     --model.accelerator.fsdp_config.fsdp_mode fsdp2 \
     --model.accelerator.init_device meta \

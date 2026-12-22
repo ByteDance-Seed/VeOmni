@@ -52,14 +52,14 @@ and `triton-ascend==3.6.0` on A5.
 | Model | Model Size | Support | FSDP2 | EP | SP | Note |
 |---|---|---|---|---|---|---|
 | [Qwen3](../../examples/qwen3.md) | 8B | ✅ | ✅ | | ✅ | |
-| | 30B | ✅ | ✅ | ✅ | ✅ | |
+| | 30B | ✅ | ✅ | ✅ | ✅ | [Use the device default or replace `fused_triton` with `fused_npu`](../../examples/qwen3.md#qwen3-30b-training) |
 | [Qwen3.5](../../examples/qwen3_5.md) | 9B | ✅ | ✅ | | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../../examples/qwen3_5.md#start-training-on-npu) |
 | | 35B-A3B | ✅ | ✅ | ✅ | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../../examples/qwen3_5.md#start-training-on-npu) |
 | [Qwen3-VL](../../examples/qwen3_vl.md) | 8B | ✅ | ✅ | | ✅ | |
 | | 30B | ✅ | ✅ | ✅ | ✅ | [Select the `fused_npu` MoE backend](../../examples/qwen3_vl.md#qwen3-vl-30b-on-ascend-npu) |
 | [MiniMax M3 VL](../../examples/minimax_m3_vl.md) | Checkpoint-dependent | ✅ | ✅ | ✅ | ✅ | Dense language layers use varlen FlashAttention; sparse layers use the eager indexer and default to the `torch_npu` attention implementation |
 | [Wan2.1](../../examples/wan2.1.md) | 1.3B | ✅ | ✅ | | ✅ | Prototype |
-| [Qwen3-Omni](../../examples/qwen3_omni_moe.md) | 30B | ✅ | ✅ | | ✅ | Prototype |
+| [Qwen3-Omni](../../examples/qwen3_omni_moe.md) | 30B | ✅ | ✅ | | ✅ | Prototype. [Override the MoE backend with `fused_npu`](../../examples/qwen3_omni_moe.md#qwen3-omni-on-ascend-npu) |
 
 **Legend:**
 - **FSDP2**: PyTorch composable Fully Sharded Data Parallel

@@ -8,7 +8,7 @@ The CANN 9.2.1 images for x86 and ARM64 both install VeOmni into the container's
 ## Prerequisites
 - Docker installed on your system
 - Access to Atlas A2 training products hardware accelerators
-- Network access to pull the base image and install dependencies
+- [Network access for local builds](overview.md#network-access-for-local-builds), including the Huawei package hosts even when using custom mirrors
 - Proxy configuration (if required in your environment)
 
 ## Step 1: Pull the Base Image
@@ -92,7 +92,8 @@ The built image includes:
 ## Step 3: Run the Container
 
 ### Basic Container Start
-This example exposes one NPU. Add a separate `--device` argument for each additional card.
+Use this temporary single-NPU container to check device access. Exit the shell
+before starting the [eight-NPU training container](#example-complete-advanced-command).
 
 ```bash
 docker run --runtime=runc -it \
@@ -105,7 +106,7 @@ docker run --runtime=runc -it \
   -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
   -v /usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools:ro \
   -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro \
-  --name ascend-a2-container \
+  --rm \
   ascend-a2-env:v1 \
   /bin/bash
 ```
@@ -139,13 +140,23 @@ You can enhance the basic command with the following optional configurations:
    ```
 
 ### Example: Complete Advanced Command
-Here's an example combining all these options:
+
+This example assumes your job has NPUs 0–7. Adjust the device mappings to match
+your allocation. By default, `train.sh` starts one process per visible NPU so
+FSDP can shard the model, gradients and optimizer state across the devices.
 
 ```bash
 docker run --runtime=runc -it \
   --ulimit nproc=65535 \
   --ulimit nofile=65535 \
   --device=/dev/davinci0 \
+  --device=/dev/davinci1 \
+  --device=/dev/davinci2 \
+  --device=/dev/davinci3 \
+  --device=/dev/davinci4 \
+  --device=/dev/davinci5 \
+  --device=/dev/davinci6 \
+  --device=/dev/davinci7 \
   --device=/dev/davinci_manager \
   --device=/dev/devmm_svm \
   --device=/dev/hisi_hdc \

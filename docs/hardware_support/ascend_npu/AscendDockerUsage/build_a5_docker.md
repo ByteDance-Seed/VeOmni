@@ -6,7 +6,7 @@ This guide provides step-by-step instructions for building and using the Ascend 
 ## Prerequisites
 - Docker installed on your system
 - Access to Ascend 950PR&950DT products hardware accelerators
-- Network access to pull the base image and install dependencies
+- [Network access for local builds](overview.md#network-access-for-local-builds), including the Huawei package hosts even when using custom mirrors
 - Proxy configuration (if required in your environment)
 
 ## Step 1: Pull the Base Image

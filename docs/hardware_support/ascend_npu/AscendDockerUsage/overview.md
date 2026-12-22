@@ -119,6 +119,17 @@ versions as the quick start. Choose the guide for your hardware.
 For A2 or A3 deployments that require an older runtime, see the
 [CANN 9.1.0 alternatives](supported_tags.md#cann-910).
 
+### Network access for local builds
+
+The CANN 9.2.1 Dockerfiles download `torch-npu` from `ascend.devcloud.huaweicloud.com`
+and `triton-ascend` from `mirrors.huaweicloud.com`. Setting `PIP_INDEX` or `APT_SOURCE`
+does not redirect these downloads. On a restricted network, allow the build
+environment to reach both hosts directly or through a proxy.
+
+The builds also pull images from `swr.cn-south-1.myhuaweicloud.com` and `ghcr.io`
+and clone source code from `github.com`. The A2 x86 build also queries the
+PyTorch CPU wheel index at `download.pytorch.org`.
+
 ---
 
 ## Development
