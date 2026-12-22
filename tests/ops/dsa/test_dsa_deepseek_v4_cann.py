@@ -1459,24 +1459,82 @@ def test_indexer_non_canonical_position_ids_without_slices_is_rejected(fake_ops:
     assert fake_ops.indexer_calls == []
 
 
-def test_attention_explicit_topk_idxs_delegates_to_eager_dense_sparse_attn(flash_mla: _FlashMlaRecorder):
+def test_attention_explicit_topk_idxs_dispatches_to_cann_explicit_topk(
+    flash_mla: _FlashMlaRecorder, monkeypatch: pytest.MonkeyPatch
+):
     q = torch.randn(1, 6, 2, 8)
-    kv = torch.randn(1, 6, 8)
+    ori_kv = torch.randn(1, 6, 8)
+    cmp_kv = torch.randn(1, 2, 8)
     sink = torch.randn(2)
     position_ids = torch.arange(6).unsqueeze(0)
     topk_idxs = torch.tensor([[[0, 1], [0, 1], [1, 2], [1, 2], [2, 3], [3, 4]]], dtype=torch.int32)
     sm_scale = 8**-0.5
 
-    # A non-empty compressed table would otherwise stay on the CANN kernel.
-    # Explicit topk_idxs has to take the eager path on its own.
+    explicit_calls: list[tuple[tuple[Tensor, ...], dict[str, Any]]] = []
+    sentinel = torch.randn_like(q)
+
+    def _record_explicit(
+        q_arg: Tensor,
+        kv_arg: Tensor,
+        topk_arg: Tensor,
+        sink_arg: Tensor,
+        *,
+        softmax_scale: float | None = None,
+        return_lse: bool = False,
+    ) -> Tensor:
+        explicit_calls.append(
+            ((q_arg, kv_arg, topk_arg, sink_arg), {"softmax_scale": softmax_scale, "return_lse": return_lse})
+        )
+        return sentinel
+
+    monkeypatch.setattr(cann_attention, "npu_sparse_flash_mla_explicit_topk", _record_explicit)
+
     actual = cann_attention.wrapper(
         q,
-        kv,
-        torch.randn(1, 2, 8),
+        ori_kv,
+        cmp_kv,
         sink,
         position_ids,
         sliding_window=4,
         compress_ratio=1,
+        topk_idxs=topk_idxs,
+        sm_scale=sm_scale,
+    )
+
+    assert actual is sentinel
+    assert flash_mla.calls == []
+    assert len(explicit_calls) == 1
+    (q_arg, kv_arg, topk_arg, sink_arg), kwargs = explicit_calls[0]
+    assert q_arg is q and topk_arg is topk_idxs and sink_arg is sink
+    torch.testing.assert_close(kv_arg, torch.cat((ori_kv, cmp_kv), dim=1))
+    assert kwargs == {"softmax_scale": sm_scale, "return_lse": False}
+
+
+def test_attention_explicit_topk_idxs_with_attention_mask_falls_back_to_eager(
+    flash_mla: _FlashMlaRecorder, monkeypatch: pytest.MonkeyPatch
+):
+    q = torch.randn(1, 6, 2, 8)
+    kv = torch.randn(1, 6, 8)
+    sink = torch.randn(2)
+    position_ids = torch.arange(6).unsqueeze(0)
+    topk_idxs = torch.tensor([[[0, 1], [0, 1], [1, 2], [1, 2], [2, 3], [3, 4]]], dtype=torch.int32)
+    attention_mask = torch.zeros(1, 1, 6, 6)
+    sm_scale = 8**-0.5
+
+    def _unexpected(*args: Any, **kwargs: Any):
+        raise AssertionError("explicit topk_idxs with attention_mask must fall back to eager")
+
+    monkeypatch.setattr(cann_attention, "npu_sparse_flash_mla_explicit_topk", _unexpected)
+
+    actual = cann_attention.wrapper(
+        q,
+        kv,
+        None,
+        sink,
+        position_ids,
+        sliding_window=4,
+        compress_ratio=1,
+        attention_mask=attention_mask,
         topk_idxs=topk_idxs,
         sm_scale=sm_scale,
     )
