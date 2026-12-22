@@ -27,7 +27,7 @@ share one build sequence instead of maintaining divergent copies of it.
 import os
 import sys
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 from transformers import PretrainedConfig
@@ -134,8 +134,6 @@ class VeOmniModelRuntime:
         model_name: str = "base",
         *,
         train: "TrainingArguments",
-        pre_shard: Callable[[torch.nn.Module], None] | None = None,
-        post_shard: Callable[[torch.nn.Module], None] | None = None,
     ):
         is_hyper_fsdp = args.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
         is_hyper_muon = args.optimizer.type == "hyper_muon"
@@ -159,11 +157,7 @@ class VeOmniModelRuntime:
         with use_parallel_state(self.parallel_state_name):
             self._build_model()
             self._freeze_model_module()
-            if pre_shard is not None and self.model is not None:
-                pre_shard(self.model)
             self._build_parallelized_model()
-            if post_shard is not None and self.model is not None:
-                post_shard(self.unwrapped_module)
             if model_setup is not None:
                 model_setup(self.model)
             self._build_optimizer()

@@ -27,11 +27,11 @@ from veomni.arguments import ModelArguments
 from veomni.arguments.parser import _instantiate_recursive
 from veomni.models import model_runtime
 from veomni.trainer import base as trainer_base
-from veomni.trainer import text_trainer, turbo_trainer
+from veomni.trainer import text_dpo_trainer, text_trainer, turbo_trainer
 from veomni.trainer.base import BaseTrainer, create_base_trainer
-from veomni.trainer.dit_trainer import DiTTrainer
+from veomni.trainer.dit_trainer import DiTModelRuntime, DiTTrainer
 from veomni.trainer.text_dpo_trainer import TextDPOTrainer
-from veomni.trainer.vlm_trainer import VLMTrainer
+from veomni.trainer.vlm_trainer import VLMModelRuntime, VLMTrainer
 
 
 def _args(**features):
@@ -123,6 +123,82 @@ def cpu(monkeypatch):
     assert torch.accelerator is previous
 
 
+@pytest.mark.parametrize(
+    "trainer_cls, native_cls",
+    [
+        (text_trainer.TextTrainer, model_runtime.VeOmniModelRuntime),
+        (VLMTrainer, VLMModelRuntime),
+        (DiTTrainer, DiTModelRuntime),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer_cls, native_cls, enabled):
+    if enabled:
+        pytest.importorskip("fsdp_turbo")
+    args = _args(memory={"recompute_plan": ["block"]}) if enabled else _args()
+    args.train.training_task = "online_training"
+    job = trainer_cls.__new__(trainer_cls)
+    job.base = create_base_trainer(args)
+    events = []
+    original, wrapped = _model(), _model()
+
+    def parallelize(runtime):
+        assert runtime.model is original
+        events.append("shard")
+        runtime.model = wrapped
+
+    def pre_shard(self, model):
+        assert model is original
+        events.append("pre")
+        return []
+
+    def post_shard(self, model, experts):
+        assert model is wrapped
+        events.append("post")
+
+    monkeypatch.setattr(model_runtime, "use_parallel_state", lambda *_: nullcontext())
+    monkeypatch.setattr(native_cls, "setup", lambda self: None)
+    monkeypatch.setattr(native_cls, "_build_model", lambda self: setattr(self, "model", original))
+    monkeypatch.setattr(native_cls, "_freeze_model_module", lambda self: events.append("freeze"))
+    monkeypatch.setattr(model_runtime.VeOmniModelRuntime, "_build_parallelized_model", parallelize)
+    monkeypatch.setattr(native_cls, "_build_optimizer", lambda self: events.append("optimizer"))
+    monkeypatch.setattr(native_cls, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(native_cls, "build_checkpoint", lambda self: None)
+    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "pre_shard", pre_shard)
+    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "post_shard", post_shard)
+    builder = job.base if trainer_cls is text_trainer.TextTrainer else job
+    built = builder._build_model_runtime()
+    assert isinstance(built, native_cls)
+    if enabled:
+        assert isinstance(built, turbo_trainer.FSDPTurboRuntime)
+        assert events == ["freeze", "pre", "shard", "post", "optimizer"]
+        job.base.close()
+    else:
+        assert type(built) is native_cls
+        assert events == ["freeze", "shard", "optimizer"]
+
+
+def test_dit_offline_embedding_skips_turbo(runtime, monkeypatch):
+    args = _args(memory=_memory())
+    args.train.training_task = "offline_embedding"
+    job = DiTTrainer.__new__(DiTTrainer)
+    job.base = create_base_trainer(args)
+
+    def build_condition_only(runtime):
+        runtime.condition_model = nn.Linear(4, 4)
+        runtime.model = None
+
+    monkeypatch.setattr(DiTModelRuntime, "setup", lambda self: None)
+    monkeypatch.setattr(DiTModelRuntime, "_build_model", build_condition_only)
+    monkeypatch.setattr(DiTModelRuntime, "build_checkpoint", lambda self: None)
+    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "pre_shard", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "post_shard", Mock(side_effect=AssertionError))
+    built = job._build_model_runtime()
+    assert built.model is None and not built.condition_model.weight.requires_grad
+    assert job.base.swap_manager is None
+    job.base.close()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_linear_only_retains_native_checkpointing(runtime, monkeypatch, nested):
     from fsdp_turbo import quantization
@@ -148,7 +224,7 @@ def test_linear_only_retains_native_checkpointing(runtime, monkeypatch, nested):
     base.close()
 
 
-def test_checkpoint_only_no_swap_and_policy_isolation(runtime):
+def test_checkpoint_only_no_swap_and_policy_isolation(runtime, monkeypatch):
     cls, _ = runtime
     args = _args(memory={"recompute_plan": ["block.proj"]})
     gc = args.model.accelerator.gradient_checkpointing
@@ -160,6 +236,17 @@ def test_checkpoint_only_no_swap_and_policy_isolation(runtime):
     base._build_model_runtime = partial(original, runtime_cls=cls)
     policy = job._build_policy_model_runtime()
     assert policy.model_name == "policy"
+    assert isinstance(policy, turbo_trainer.FSDPTurboRuntime)
+    args.dpo_config = SimpleNamespace(refer_model_precision="bfloat16")
+    ref_cls = text_dpo_trainer.DPOReferenceModelRuntime
+    monkeypatch.setattr(text_dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+    monkeypatch.setattr(ref_cls, "setup", lambda self: None)
+    monkeypatch.setattr(ref_cls, "_build_model", lambda self: setattr(self, "model", _model()))
+    monkeypatch.setattr(ref_cls, "_build_parallelized_model", lambda self: None)
+    reference = job._build_reference_model_runtime()
+    assert type(reference) is ref_cls
+    assert "forward" not in vars(reference.model.block.proj)
+    assert not reference.model.training
     assert not policy.args.accelerator.gradient_checkpointing.enable
     assert gc.enable and gc.debug
     assert base.swap_manager is None
