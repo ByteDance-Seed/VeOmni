@@ -104,17 +104,17 @@ model:
 
 ## Execution and constraints
 
-- `TurboBaseTrainer` selects `FSDPTurboRuntime` for the training model and
-  advances the shared cache at step end. The runtime overrides only the
-  parallelization step of the model build. Its `pre_shard` runs after freezing,
-  followed by the task's own parallelization and `post_shard` before optimizer
-  construction. VLM and DiT keep their task-specific runtime methods.
-- The runtime applies quantization before sharding.
+- `TurboBaseTrainer` owns the feature configuration, quantization, expert
+  dispatch and SwapCore resources. `FSDPTurboRuntime` calls the trainer's
+  `pre_shard` after freezing and `post_shard` after the task's parallelization,
+  before optimizer construction. The runtime drops its trainer reference once
+  construction finishes. VLM and DiT keep their task-specific runtime methods.
+- The trainer applies quantization before sharding.
   VeOmni owns weight loading, sharding, optimization and checkpointing.
   MX uses on-demand compute quantization (`jit_quant`) with the framework
   weight cache and low-precision all-gather disabled.
 - Quantized experts use the final local or all-to-all dispatcher after
-  sharding. For these models the runtime installs memory wrappers after the
+  sharding. For these models the trainer installs memory wrappers after the
   dispatcher so replay covers the actual expert computation. Other models
   receive memory wrappers before sharding.
 - Only `memory.recompute: true` turns off native gradient checkpointing and selective

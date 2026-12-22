@@ -150,6 +150,7 @@ def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer
     job.base = create_base_trainer(args)
     events = []
     original, wrapped = _model(), _model()
+    state = object()
 
     def parallelize(runtime):
         assert runtime.model is original
@@ -157,12 +158,13 @@ def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer
         runtime.model = wrapped
 
     def pre_shard(self, model):
-        assert model is original
+        assert self is job.base and model is original
         events.append("pre")
-        return []
+        return state
 
-    def post_shard(self, model, experts):
-        assert model is wrapped
+    def post_shard(self, model, result):
+        assert self is job.base and model is wrapped
+        assert result is state
         events.append("post")
 
     monkeypatch.setattr(model_runtime, "use_parallel_state", lambda *_: nullcontext())
@@ -173,13 +175,14 @@ def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer
     monkeypatch.setattr(native_cls, "_build_optimizer", lambda self: events.append("optimizer"))
     monkeypatch.setattr(native_cls, "_build_model_assets", lambda self: None)
     monkeypatch.setattr(native_cls, "build_checkpoint", lambda self: None)
-    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "pre_shard", pre_shard)
-    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "post_shard", post_shard)
+    monkeypatch.setattr(turbo_trainer.TurboBaseTrainer, "pre_shard", pre_shard)
+    monkeypatch.setattr(turbo_trainer.TurboBaseTrainer, "post_shard", post_shard)
     builder = job.base if trainer_cls is text_trainer.TextTrainer else job
     built = builder._build_model_runtime()
     assert isinstance(built, native_cls)
     if enabled:
         assert isinstance(built, turbo_trainer.FSDPTurboRuntime)
+        assert "_trainer" not in vars(built)
         assert events == ["freeze", "pre", "shard", "post", "optimizer"]
         job.base.close()
     else:
@@ -200,8 +203,8 @@ def test_dit_offline_embedding_skips_turbo(runtime, monkeypatch):
     monkeypatch.setattr(DiTModelRuntime, "setup", lambda self: None)
     monkeypatch.setattr(DiTModelRuntime, "_build_model", build_condition_only)
     monkeypatch.setattr(DiTModelRuntime, "build_checkpoint", lambda self: None)
-    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "pre_shard", Mock(side_effect=AssertionError))
-    monkeypatch.setattr(turbo_trainer.FSDPTurboRuntime, "post_shard", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(turbo_trainer.TurboBaseTrainer, "pre_shard", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(turbo_trainer.TurboBaseTrainer, "post_shard", Mock(side_effect=AssertionError))
     built = job._build_model_runtime()
     assert built.model is None and not built.condition_model.weight.requires_grad
     assert job.base.swap_manager is None

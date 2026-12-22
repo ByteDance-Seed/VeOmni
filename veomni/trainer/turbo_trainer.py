@@ -32,7 +32,6 @@ from .base import BaseTrainer
 if TYPE_CHECKING:
     from fsdp_turbo.fsdp_turbo_config import MemoryConfig, QuantizeConfig
     from fsdp_turbo.memory.swap.swap_manager import SwapManager
-    from torch import device as Device
 
 
 def _validate_compatibility(args: VeOmniArguments, memory: "MemoryConfig", plan: "QuantizeConfig") -> None:
@@ -101,7 +100,7 @@ def _replay_candidates(model, plan):
 
 
 class FSDPTurboRuntime(VeOmniModelRuntime):
-    """Apply Turbo features around the training model's native parallelization step."""
+    """Call the training model's hooks around its native parallelization step."""
 
     def __init__(
         self,
@@ -109,28 +108,69 @@ class FSDPTurboRuntime(VeOmniModelRuntime):
         model_name: str = "base",
         *,
         train: TrainingArguments,
-        memory: "MemoryConfig",
-        quantization_plan: "QuantizeConfig",
-        device: "Device | None" = None,
+        trainer: "TurboBaseTrainer",
     ):
-        self.memory = memory
-        self.quantization_plan = quantization_plan
-        self._training_device = device
-        self._resources = ExitStack()
-        self.swap_manager = None
+        self._trainer = trainer
         try:
             super().__init__(args, model_name=model_name, train=train)
-        except BaseException:
-            self.close()
-            raise
+        finally:
+            # The runtime only needs the trainer while the model is being built.
+            del self._trainer
 
     def _build_parallelized_model(self) -> None:
         if self.model is None:
             # DiT offline embedding only builds the condition model.
             return super()._build_parallelized_model()
-        experts = self.pre_shard(self.model)
+        state = self._trainer.pre_shard(self.model)
         super()._build_parallelized_model()
-        self.post_shard(self.unwrapped_module, experts)
+        self._trainer.post_shard(self.unwrapped_module, state)
+
+
+class TurboBaseTrainer(BaseTrainer):
+    """Apply Turbo features to the training model and manage shared SwapCore resources."""
+
+    def __init__(self, args: VeOmniArguments):
+        try:
+            from fsdp_turbo.fsdp_turbo_config import load_feature_config
+        except ModuleNotFoundError as exc:
+            if exc.name != "fsdp_turbo":
+                raise
+            raise ImportError("model.fsdp_turbo requires FSDPTurbo. See docs/key_features/fsdp_turbo.md.") from exc
+
+        self.args = args
+        self.memory, quantization = load_feature_config(args.model.fsdp_turbo)
+        self.quantization_plan = quantization.quantization_plan
+        _validate_compatibility(args, self.memory, self.quantization_plan)
+        self._resources = ExitStack()
+        self.swap_manager: "SwapManager | None" = None
+        self._model_args = args.model
+        if self.memory.recompute:
+            # Disable both HF checkpointing and SAC only for this training model.
+            self._model_args = copy(args.model)
+            accelerator = self._model_args.accelerator = copy(args.model.accelerator)
+            gc = accelerator.gradient_checkpointing = copy(accelerator.gradient_checkpointing)
+            gc.enable = gc.debug = False
+
+    def _setup(self, args):
+        effective = copy(args)
+        effective.model = self._model_args
+        return super()._setup(effective)
+
+    def _build_model_runtime(
+        self, model_name: str = "base", *, runtime_cls: type[VeOmniModelRuntime] = VeOmniModelRuntime
+    ) -> FSDPTurboRuntime:
+        turbo_cls = FSDPTurboRuntime
+        if runtime_cls is not VeOmniModelRuntime:
+            # Keep the task runtime's overrides in the super() chain without importing other modalities.
+            class TaskTurboRuntime(FSDPTurboRuntime, runtime_cls):
+                pass
+
+            turbo_cls = TaskTurboRuntime
+        try:
+            return turbo_cls(self._model_args, model_name=model_name, train=self.args.train, trainer=self)
+        except BaseException:
+            self.close()
+            raise
 
     def pre_shard(self, model: nn.Module) -> list[nn.Module]:
         """Convert unsharded weights after freeze/LoRA and before VeOmni parallelization."""
@@ -148,7 +188,7 @@ class FSDPTurboRuntime(VeOmniModelRuntime):
 
         state = get_parallel_state()
         # CPU offload can put the parameters on the host between FSDP forwards.
-        device = self._training_device or experts[0].gate_up_proj.device
+        device = getattr(self, "device", None) or experts[0].gate_up_proj.device
         install_ep_forwards(
             experts,
             ep_group=state.ep_group if state.ep_enabled else None,
@@ -224,65 +264,6 @@ class FSDPTurboRuntime(VeOmniModelRuntime):
                 self.swap_manager.get_cache("act_stash"),
             )
 
-    def close(self) -> None:
-        """Release SwapCore resources and restore the process accelerator."""
-        self.swap_manager = None
-        self._resources.close()
-
-
-class TurboBaseTrainer(BaseTrainer):
-    """Select the Turbo runtime and manage its step and exit lifecycle."""
-
-    def __init__(self, args: VeOmniArguments):
-        try:
-            from fsdp_turbo.fsdp_turbo_config import load_feature_config
-        except ModuleNotFoundError as exc:
-            if exc.name != "fsdp_turbo":
-                raise
-            raise ImportError("model.fsdp_turbo requires FSDPTurbo. See docs/key_features/fsdp_turbo.md.") from exc
-
-        self.args = args
-        self.memory, quantization = load_feature_config(args.model.fsdp_turbo)
-        self.quantization_plan = quantization.quantization_plan
-        _validate_compatibility(args, self.memory, self.quantization_plan)
-        self._turbo_runtime: FSDPTurboRuntime | None = None
-        self._model_args = args.model
-        if self.memory.recompute:
-            # Disable both HF checkpointing and SAC only for this training model.
-            self._model_args = copy(args.model)
-            accelerator = self._model_args.accelerator = copy(args.model.accelerator)
-            gc = accelerator.gradient_checkpointing = copy(accelerator.gradient_checkpointing)
-            gc.enable = gc.debug = False
-
-    def _setup(self, args):
-        effective = copy(args)
-        effective.model = self._model_args
-        return super()._setup(effective)
-
-    def _build_model_runtime(
-        self, model_name: str = "base", *, runtime_cls: type[VeOmniModelRuntime] = VeOmniModelRuntime
-    ) -> FSDPTurboRuntime:
-        turbo_cls = FSDPTurboRuntime
-        if runtime_cls is not VeOmniModelRuntime:
-            # Keep the task runtime's overrides in the super() chain without importing other modalities.
-            class TaskTurboRuntime(FSDPTurboRuntime, runtime_cls):
-                pass
-
-            turbo_cls = TaskTurboRuntime
-        self._turbo_runtime = turbo_cls(
-            self._model_args,
-            model_name=model_name,
-            train=self.args.train,
-            memory=self.memory,
-            quantization_plan=self.quantization_plan,
-            device=getattr(self, "device", None),
-        )
-        return self._turbo_runtime
-
-    @property
-    def swap_manager(self) -> "SwapManager | None":
-        return self._turbo_runtime.swap_manager if self._turbo_runtime is not None else None
-
     def on_step_end(self, *args, **kwargs):
         """Finish the shared cache iteration before checkpoint and evaluation callbacks."""
         if self.swap_manager is not None:
@@ -290,10 +271,9 @@ class TurboBaseTrainer(BaseTrainer):
         super().on_step_end(*args, **kwargs)
 
     def close(self) -> None:
-        """Release the training runtime even when the outer trainer owns it (DPO)."""
-        if self._turbo_runtime is not None:
-            self._turbo_runtime.close()
-            self._turbo_runtime = None
+        """Release SwapCore resources and restore the process accelerator."""
+        self.swap_manager = None
+        self._resources.close()
 
     def destroy_distributed(self):
         from ..checkpoint.dcp_checkpointer import DistributedCheckpointer
