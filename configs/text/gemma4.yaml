@@ -1,0 +1,95 @@
+model:
+  # Gemma 4 26B-A4B (text): 30 layers = 25 sliding_attention + 5 full_attention,
+  # 128 experts with top-8 routing, attention_k_eq_v on the full layers.
+  model_path: google/gemma-4-26B-A4B
+  # Read the text stack from the original multimodal checkpoint. Point model_path
+  # at the complete snapshot to use local shards, index and tokenizer together.
+  model_config:
+    text_only: true
+  ops_implementation:
+    # NPU resolves cross_entropy_loss to `chunk_loss` by default, and
+    # `chunk_loss` only accepts the fused-linear path (hidden_states + LM-head
+    # weight). Gemma 4 applies final_logit_softcapping=30 to the LM-head output,
+    # which is nonlinear in the logits, so the loss must consume materialized
+    # logits: eager is the only backend that has that path. The modeling raises
+    # at construction if this is left at a fused-linear-only backend.
+    cross_entropy_loss_implementation: eager
+    # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
+    # rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
+    # normalizes in fp32, while the mixed-precision policy casts the affine
+    # weight to bf16, and `aclnnRmsNorm` has no fp32-activation + bf16-gamma
+    # overload -- the first layernorm dies with 161002. The eager row keeps both
+    # sides in fp32 and is the only row validated on this checkpoint geometry;
+    # pin it until the fused row selects a supported dtype pair.
+    rms_norm_implementation: eager
+    # moe_implementation is intentionally unset; it resolves to `fused_npu` on
+    # Ascend, but that row delegates the whole non-SiLU path to the eager expert
+    # loop (`moe_experts/standard/npu.py`). Gemma 4's `gelu_pytorch_tanh`
+    # experts therefore run as the reference eager loop today -- no grouped-GEMM
+    # is exercised. A fused GELU expert row is the follow-up work item.
+    # Attention is pinned to the pure-PyTorch eager row so this config runs
+    # unchanged on CUDA and on Ascend. The released checkpoint carries two
+    # attention geometries: 25 sliding layers with `head_dim` 256, and 5 full
+    # layers with `global_head_dim` 512 and 2 KV heads. FlashAttention-2 CUDA
+    # kernels support head_dim up to 256 for fp16/bf16, so the full layers
+    # cannot use them with a GPU; on Ascend the `veomni_flash_attention_2` row
+    # has no such cap and was the row validated on this geometry, so NPU users
+    # can switch to it explicitly for throughput. Attention implementations are
+    # not numerically interchangeable here: measured loss/grad_norm drift
+    # between eager and flash is 1e-3 .. 2e-2, so parity bounds of 1e-4 / 1e-3
+    # must not be applied across them.
+    attn_implementation: eager
+  optimizer:
+    type: adamw
+    lr: 1.0e-4
+    lr_decay_style: cosine
+    max_grad_norm: 1.0
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+    init_device: meta
+    # SP2 was tested with flash attention on the reduced fixture and eager
+    # attention on a tiny FP32 packed fixture. SP4 is unverified.
+    ulysses_size: 1
+    # EP2/4 matched EP1 loss and gradient norm within tolerance on a reduced
+    # FP32 fixture. BF16 routing and accumulation can differ across EP sizes.
+    ep_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+    offload_config:
+      enable_activation: false
+  # The released checkpoint ships no chat template (`tokenizer.chat_template` is
+  # None and the repo carries no `chat_template.jinja`), so `tokenizer` mode
+  # raises by design. `chatml` is the layout the real-data baseline runs use; it
+  # is a runnable stand-in, not Gemma 4's native turn/channel layout
+  # Switch back to `tokenizer` once a native template is supplied.
+  chat_template: chatml
+
+data:
+  train_path: tulu-3-sft-mixture
+  data_type: conversation
+  max_seq_len: 4096
+  train_size: 750000
+  text_keys: messages
+  dyn_bsz_buffer_size: 200
+
+train:
+  dyn_bsz: false
+  global_batch_size: 8
+  micro_batch_size: 1
+  bsz_warmup_ratio: 0.007
+  num_train_epochs: 3
+  enable_full_determinism: false
+  empty_cache_steps: 500
+  checkpoint:
+    output_dir: gemma-4-26B-A4B-sft-tulu
+    save_steps: 500
+    # Off by default: the HF export writes a second, full copy of the model
+    # (about 52 GB in bf16 for 26B-A4B) on the last step and on every
+    # `hf_save_steps`, on top of the DCP shards. Enable it deliberately.
+    save_hf_weights: false
+  wandb:
+    project: Gemma4
+    name: gemma4_26b_a4b_sft

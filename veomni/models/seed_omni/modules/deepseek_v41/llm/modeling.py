@@ -1599,8 +1599,19 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         ngram_embed: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
         capture_draft_input: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, IndexerLossTerms | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        IndexerLossTerms | None,
+        torch.Tensor | None,
+        SharedAttentionState,
+    ]:
         require_fp32_pre_mix(pre_mix)
+        # Keep the caller's SharedAttentionState immutable across the checkpoint/FSDP2 boundary
+        # and return the updated state explicitly; FSDP2 pre-forward hooks may rebuild dataclass
+        # containers holding requires_grad tensors, which would silently drop in-place mutations.
+        shared = dataclasses.replace(shared)
         if self.engram is not None and ngram_embed is not None:
             hidden_streams = self.engram(hidden_streams, ngram_embed, token_mask)
         draft_input = hidden_streams.mean(dim=2) if capture_draft_input else None
@@ -1623,7 +1634,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 
-        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input
+        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input, shared
 
 
 class DeepseekV41Backbone(nn.Module):
@@ -1694,8 +1705,23 @@ class DeepseekV41Backbone(nn.Module):
             layer_ngram = None if layer.engram is None else ngram_embeds[layer.engram.layer_hash_index]
             capture_draft = return_draft_hiddens and layer_idx in draft_targets
 
-            shared = dataclasses.replace(shared)
-            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input = layer(
+            # Clear fields this layer unconditionally republishes so checkpoint/FSDP2
+            # hooks do not retain dead autograd references to prior source layers.
+            cleared: dict[str, None] = {}
+            if layer.self_attn.is_kv_source:
+                cleared["compress_kv"] = None
+                cleared["compress_ratio"] = None
+                if layer.self_attn.indexer is not None:
+                    cleared["index_k"] = None
+                    cleared["topk_idxs"] = None
+                    if layer.self_attn.indexer.is_candidate_source:
+                        cleared["candidates"] = None
+            elif layer.self_attn.indexer is not None:
+                cleared["topk_idxs"] = None
+            if cleared:
+                shared = dataclasses.replace(shared, **cleared)
+
+            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input, shared = layer(
                 hidden_streams,
                 pre_mix,
                 position_ids,

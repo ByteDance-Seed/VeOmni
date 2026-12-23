@@ -263,6 +263,56 @@ def tiny_gemma3_text_config(
     )
 
 
+def tiny_gemma4_text_config(
+    architecture: str = "Gemma4ForCausalLM",
+    *,
+    layer_types: list[str] | None = None,
+    final_logit_softcapping: float | None = 30.0,
+    num_kv_shared_layers: int = 0,
+) -> PretrainedConfig:
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    Gemma4TextConfig = get_veomni_config_class(Gemma4TextConfig)
+
+    if layer_types is None:
+        layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+    return Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=1,
+        head_dim=16,
+        global_head_dim=32,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        hidden_activation="gelu_pytorch_tanh",
+        attention_bias=False,
+        attention_dropout=0.0,
+        attention_k_eq_v=True,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        sliding_window=8,
+        layer_types=layer_types,
+        final_logit_softcapping=final_logit_softcapping,
+        # Match the released 26B config: PLE is not implemented, so keep it off.
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=num_kv_shared_layers,
+        use_double_wide_mlp=False,
+        use_bidirectional_attention=None,
+        pad_token_id=0,
+        bos_token_id=2,
+        eos_token_id=1,
+        tie_word_embeddings=True,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
+
+
 def tiny_gpt_oss_config(architecture: str = "GptOssForCausalLM") -> PretrainedConfig:
     from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 
@@ -636,6 +686,32 @@ def tiny_qwen_image_config(architecture: str = "QwenImageTransformer2DModel", **
     }
     kwargs.update(overrides)
     return QwenImageTransformer2DModelConfig(**kwargs)
+
+
+def tiny_qwen_image21_config(architecture: str = "QwenImage21Transformer2DModel", **overrides) -> PretrainedConfig:
+    """Keep 2.1's single-stream and shared modulation layout at a small test size."""
+    from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.configuration_qwen_image21_transformer import (
+        QwenImage21Transformer2DConfig,
+    )
+
+    kwargs = {
+        "patch_size": 1,
+        "in_channels": 8,
+        "out_channels": 8,
+        "num_layers": 2,
+        "attention_head_dim": 16,
+        "num_attention_heads": 2,
+        "context_in_dim": 16,
+        "mlp_ratio": 2,
+        "axes_dims_rope": (4, 6, 6),
+        "eps": 1e-6,
+        "causal_condition": True,
+        "architectures": [architecture],
+        "tie_word_embeddings": False,
+        "attn_implementation": "eager",
+    }
+    kwargs.update(overrides)
+    return QwenImage21Transformer2DConfig(**kwargs)
 
 
 def tiny_qwen_image_condition_config(architecture: str = "QwenImageConditionModel", **overrides) -> PretrainedConfig:
@@ -1341,3 +1417,34 @@ def tiny_kimi_linear_config(architecture: str = "KimiLinearForCausalLM") -> Pret
     config = tiny_kimi_k3_config().text_config
     config.architectures = [architecture]
     return config
+
+
+def tiny_gemma4_config(architecture: str = "Gemma4ForConditionalGeneration") -> PretrainedConfig:
+    """Keep two attention geometries, MoE, axial vision RoPE and padded spatial pooling."""
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
+
+    text = tiny_gemma4_text_config(layer_types=["sliding_attention", "full_attention"])
+    text.use_bidirectional_attention = "vision"
+    return Gemma4Config(
+        architectures=[architecture],
+        attn_implementation="eager",
+        text_config=text.to_dict(),
+        audio_config=None,
+        vision_config=dict(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            head_dim=16,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            patch_size=2,
+            pooling_kernel_size=2,
+            position_embedding_size=32,
+            standardize=True,
+            rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+        ),
+        image_token_id=IMAGE_TOKEN_ID,
+        video_token_id=VIDEO_TOKEN_ID,
+        boi_token_id=VISION_START_TOKEN_ID,
+        eoi_token_id=VISION_END_TOKEN_ID,
+    )

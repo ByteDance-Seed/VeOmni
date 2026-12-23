@@ -1,8 +1,10 @@
 import os
+import socket
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -44,8 +46,10 @@ class BroadcastTestArguments:
     weights_path: str = ""
     parallel_weights_path: str = ""
     standard_weights_path: str = ""
-    device_type: str = get_device_type()
-    backend: str = get_dist_comm_backend()
+    # Resolve lazily so CPU-only pytest workers can import this mixed-plan module
+    # without an accelerator communication backend.
+    device_type: str = field(default_factory=get_device_type)
+    backend: str = field(default_factory=get_dist_comm_backend)
     mode: str = "broadcast"  # "broadcast" | "load_weights" | "all"
 
 
@@ -592,6 +596,107 @@ def test_load_dist_model_weights_matches_standard(tmp_path: Path) -> None:
 
     result = subprocess.run(command, check=True)
     assert result.returncode == 0
+
+
+def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
+    import veomni.models.checkpoint.weights as weights_mod
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    results = []
+    try:
+        with (
+            mock.patch.object(weights_mod, "get_device_type", return_value="cpu"),
+            use_parallel_state(SimpleNamespace(global_rank=rank)),
+        ):
+            for mode in ("validate", "finalize", "duplicate_finalize"):
+
+                class _Converter:
+                    def can_handle(self, name):
+                        return False
+
+                    def convert(self, name, tensor):
+                        raise AssertionError("convert should not be called")
+
+                    def finalize(self, _mode=mode):
+                        if _mode == "finalize":
+                            raise ValueError("finalize failure")
+                        if _mode == "duplicate_finalize":
+                            return [
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                            ]
+                        return []
+
+                    def validate_full_tensor(self, name, tensor, _mode=mode):
+                        if _mode == "validate" and tuple(tensor.shape) != (2, 4):
+                            raise ValueError(f"shape mismatch for {name}: {tuple(tensor.shape)}")
+
+                class _Model(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.weight = nn.Parameter(torch.zeros(2, 4))
+
+                    @staticmethod
+                    def _create_checkpoint_tensor_converter(model):
+                        return _Converter()
+
+                weights_path = os.path.join(weights_root, mode)
+                try:
+                    rank0_load_and_broadcast_weights(_Model(), weights_path, init_device="cpu")
+                    results.append("no-error")
+                except Exception as exc:
+                    results.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    queue.put((rank, results))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -> None:
+    import torch.multiprocessing as torch_mp
+
+    for mode, tensors in (
+        ("validate", {"weight": torch.ones(2, 1)}),
+        ("finalize", {"weight": torch.ones(2, 4)}),
+        ("duplicate_finalize", {"seed": torch.ones(2, 4)}),
+    ):
+        path = tmp_path / mode
+        path.mkdir()
+        save_file(tensors, str(path / "model.safetensors"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    ctx = torch_mp.get_context("spawn")
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_rank0_validation_error_worker,
+            args=(rank, 2, str(tmp_path), port, queue),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    try:
+        results = dict(queue.get(timeout=60) for _ in procs)
+        for proc in procs:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+    for rank in range(2):
+        assert results[rank][0].startswith("ValueError:"), results[rank]
+        assert "shape mismatch" in results[rank][0]
+        assert results[rank][1].startswith("ValueError:"), results[rank]
+        assert "finalize failure" in results[rank][1]
+        assert results[rank][2].startswith("ValueError:"), results[rank]
+        assert "Duplicate checkpoint key" in results[rank][2]
 
 
 if __name__ == "__main__":
