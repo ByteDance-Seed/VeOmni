@@ -45,7 +45,7 @@ This setting is independent of the DSA indexer and attention implementations.
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
-- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` is NVIDIA SM90+ only). Example (`configs/text/deepseek_v4_qat.yaml`):
+- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` is NVIDIA SM90+ only). On Ascend 950, select `qat` for Linear and Gated MLP with [Triton-Ascend](low_precision_training.md#fp8-qat-on-ascend-950). GPU example (`configs/text/deepseek_v4_qat.yaml`):
   ```yaml
   model:
     ops_implementation:

@@ -163,6 +163,28 @@ def test_native_npu_hardware_requirement(monkeypatch, family, name):
             registry.resolve(family, "standard", "torch_npu")
 
 
+@pytest.mark.parametrize(
+    ("family", "variant"), [("linear", "standard"), ("linear", "grouped"), ("gated_mlp", "standard")]
+)
+def test_ascend_qat_projection_selection(monkeypatch, family, variant):
+    _set_host(monkeypatch, "npu")
+    _mock_ascend(monkeypatch, "Ascend950DT")
+    field = f"{family}_implementation"
+    config = OpsImplementationConfig(**{field: "qat"})
+    op = VeomniOp(family, variant, getattr(config, field))
+    assert op.impl == "qat"
+    assert op.entry.requires == ("triton.backends.ascend",)
+
+    registry = registry_mod.OP_REGISTRY
+    assert registry.default_impl(family, variant) == "eager"
+    monkeypatch.setattr(registry_mod, "is_package_available", lambda package: package != "triton.backends.ascend")
+    with pytest.raises(RuntimeError, match="triton.backends.ascend"):
+        registry.resolve(family, variant, "qat")
+    _mock_ascend(monkeypatch, "Ascend910B")
+    with pytest.raises(RuntimeError, match="Ascend 950"):
+        registry.resolve(family, variant, "qat")
+
+
 def test_native_npu_variant_overrides(monkeypatch):
     _set_host(monkeypatch, "npu")
     _mock_ascend(monkeypatch, "Ascend950DT")

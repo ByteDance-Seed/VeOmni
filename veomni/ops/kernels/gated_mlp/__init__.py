@@ -89,6 +89,16 @@ register_op(
 register_op(
     "gated_mlp",
     "standard",
+    "qat",
+    description="Blockwise FP8 fake-quantized gated MLP with optional activation clamping",
+    wrapper=standard_qat.wrapper,
+    requirement=Ascend950Requirement(),
+    requires=("triton.backends.ascend",),
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
     "torchao",
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) gated MLP with optional activation clamping",
     wrapper=standard_torchao.wrapper,

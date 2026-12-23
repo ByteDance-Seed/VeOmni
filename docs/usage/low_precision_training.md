@@ -8,11 +8,11 @@ module-swapping patch:
 | --- | --- | --- | --- | --- |
 | `linear_implementation` | `torch_npu` (`standard` only) | `fp8`, `mxfp8`, `hifp8` | Native FP8, MXFP8 or HiFloat8 training GEMMs | Ascend 950 |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, AMD gfx942/gfx950 with `triton`, or Ascend 950 with `triton-ascend` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `gated_mlp_implementation` | `torch_npu` (`standard` only) | `fp8`, `mxfp8`, `hifp8` | Native FP8, MXFP8 or HiFloat8 training GEMMs | Ascend 950 |
 | `gated_mlp_implementation` | `torchao` | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, AMD gfx942/gfx950 with `triton`, or Ascend 950 with `triton-ascend` |
 | `gated_mlp_implementation` | `deepgemm` (`standard`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad); SiLU / `swish` only | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `deepgemm` | `fp8` only (today) | Native FP8 grouped GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA only |
@@ -116,6 +116,21 @@ linear_implementation:
 
 Run `pytest -q tests/ops/test_npu_quant.py -k native` on a 950 to check
 the native forward and backward kernels.
+
+## FP8 QAT on Ascend 950
+
+With Triton-Ascend installed, select `qat` independently for standard or grouped
+Linear and standard Gated MLP. These operators round BF16 activations and
+weights to FP8 E4M3FN and convert them back to BF16 before matrix multiplication.
+The default block sizes are 1×128 for activations and 128×128 for weights.
+Gradients pass through each rounding step unchanged.
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation: qat
+    gated_mlp_implementation: qat
+```
 
 ## Install
 

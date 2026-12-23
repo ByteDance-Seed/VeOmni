@@ -15,17 +15,23 @@
 """DeepSeek-V4 activation and weight quantization numerics.
 
 FP8 tests run against each backend the host supports: the TileLang kernels on
-SM90+ NVIDIA GPUs and their Triton port on AMD gfx942/gfx950. Both must match
+SM90+ NVIDIA GPUs and their Triton port on AMD gfx942/gfx950 and Ascend 950. All must match
 the same Torch reference bit for bit.
 """
 
 import pytest
 import torch
 
-from tests.ops.qat.reference import reference_act_quant, reference_fp4_act_quant, reference_fp8_weight_quant
+from tests.ops.qat.reference import (
+    cast_scale,
+    reference_act_quant,
+    reference_fp4_act_quant,
+    reference_fp8_weight_quant,
+)
 from tests.ops.utils import require_nvidia_cuda
-from veomni.ops.qat._hardware import TRITON_FP8_ARCHS
-from veomni.utils.device import get_device_type, get_rocm_gcn_arch
+from veomni.ops.qat import fp8_fake_quant_act, fp8_fake_quant_weight
+from veomni.ops.qat._hardware import quantizer_backend
+from veomni.utils.device import get_device_type
 
 
 DEVICE = get_device_type()
@@ -39,18 +45,15 @@ def fp8_quantizers(request):
         from veomni.ops.qat import quant
 
         return quant
-    pytest.importorskip("triton")
-    if get_rocm_gcn_arch() not in TRITON_FP8_ARCHS:
-        pytest.skip("Triton FP8 quantizers require an AMD gfx942/gfx950 GPU")
-    from veomni.ops.qat import triton_quant
-
-    return triton_quant
+    return _require_triton_quantizers()
 
 
 def _require_triton_quantizers():
     pytest.importorskip("triton")
-    if get_rocm_gcn_arch() not in TRITON_FP8_ARCHS:
-        pytest.skip("requires the ROCm Triton FP8 quantizers")
+    if quantizer_backend() != "triton":
+        pytest.skip("requires Triton FP8 quantizers on AMD gfx942/gfx950 or Ascend 950")
+    if DEVICE == "npu":
+        pytest.importorskip("triton.backends.ascend")
     from veomni.ops.qat import triton_quant
 
     return triton_quant
@@ -297,7 +300,7 @@ def test_fp8_weight_quant_round_trip_and_non_contiguous_input(
         kwargs["scale_dtype"] = scale_dtype
     quantized, scales = fp8_weight_quant(x, block_size=128, **kwargs)
 
-    dequantized = quantized.float().view(2, 128, 3, 128) * scales.float()[:, None, :, None]
+    dequantized = quantized.float().view(2, 128, 3, 128) * cast_scale(scales, torch.float32)[:, None, :, None]
     dequantized = dequantized.view(x.shape)
     # E8M0 scale rounding spends one additional mantissa bit of the E4M3 value.
     tile_amax = x.float().view(2, 128, 3, 128).abs().amax(dim=(1, 3))
@@ -308,7 +311,7 @@ def test_fp8_weight_quant_round_trip_and_non_contiguous_input(
     assert not transposed.is_contiguous()
     transposed_quantized, transposed_scales = fp8_weight_quant(transposed, block_size=128, **kwargs)
     assert torch.equal(transposed_quantized.view(torch.uint8), quantized.view(torch.uint8))
-    assert torch.equal(transposed_scales, scales)
+    assert torch.equal(transposed_scales.view(torch.uint8), scales.view(torch.uint8))
 
 
 def test_fp8_weight_quant_ue8m0_matches_reference(fp8_quantizers):
@@ -329,7 +332,8 @@ def test_fp8_weight_quant_ue8m0_matches_reference(fp8_quantizers):
     assert reference_scales.dtype == torch.float8_e8m0fnu
     # E8M0 stores the exponent alone, so a power-of-two scale survives the cast
     # bit for bit and matches the FP32 value the kernel divided by.
-    assert torch.equal(scales.float().log2(), scales.float().log2().round())
+    log_scale = cast_scale(scales, torch.float32).log2()
+    assert torch.equal(log_scale, log_scale.round())
     assert torch.equal(scales.view(torch.uint8), reference_scales.view(torch.uint8))
     assert torch.equal(quantized.view(torch.uint8), reference_quantized.view(torch.uint8))
     assert not quantized.float().isnan().any()
@@ -354,7 +358,7 @@ def test_fp8_weight_quant_scale_fmt_and_scale_dtype_are_orthogonal(fp8_quantizer
     )
 
     assert rounded_scales.dtype == torch.float32
-    assert torch.equal(rounded_scales, e8m0_scales.float())
+    assert torch.equal(rounded_scales, cast_scale(e8m0_scales, torch.float32))
     assert torch.equal(rounded_quantized.view(torch.uint8), e8m0_quantized.view(torch.uint8))
     # Rounding goes upward and never overshoots by a full binade.
     assert (rounded_scales >= exact_scales).all()
@@ -370,7 +374,7 @@ def test_fp8_weight_quant_ue8m0_keeps_exact_power_of_two_scale(fp8_quantizers):
     quantized, scales = fp8_weight_quant(x, block_size=128, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
 
     assert scales.shape == (1, 1)
-    assert scales.float().item() == 0.125
+    assert cast_scale(scales, torch.float32).item() == 0.125
     assert quantized.float()[3, 5] == 448.0
 
 
@@ -422,3 +426,19 @@ def test_act_quant_rejects_e8m0_without_format(fp8_quantizers):
         fp8_quantizers.act_quant(
             torch.empty(4, 128, device=DEVICE, dtype=torch.bfloat16), scale_dtype=torch.float8_e8m0fnu
         )
+
+
+@pytest.mark.parametrize("weight", (False, True))
+def test_triton_fp8_ste_preserves_rounding_and_sign(weight):
+    """The fused BF16 round trip must round ties and preserve signed zeros before STE."""
+    _require_triton_quantizers()
+    host = torch.zeros(128 if weight else 65, 128, dtype=torch.bfloat16)
+    host[:, :7] = torch.tensor([448.0, 1.0625, -1.0625, 2**-10, -(2**-10), -0.0, 1.1875])
+    x = host.to(DEVICE).requires_grad_()
+    quantize = fp8_fake_quant_weight if weight else fp8_fake_quant_act
+    reference = reference_fp8_weight_quant if weight else reference_act_quant
+    y = quantize(x)
+    expected = reference(host, scale_fmt="ue8m0", dequant=True)
+    assert torch.equal(y.detach().cpu().view(torch.int16), expected.view(torch.int16))
+    grad = torch.randn_like(y)
+    assert torch.equal(torch.autograd.grad(y, x, grad)[0], grad)

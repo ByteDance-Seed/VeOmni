@@ -25,8 +25,8 @@ branches on the row itself.
 
 The ``qat`` row sits next to the eager reference: it fake-quantizes both GEMM
 operands and keeps the multiply in the model dtype, which is what an emulated
-low-precision deployment GEMM computes. NVIDIA uses TileLang; AMD gfx942/gfx950
-uses the equivalent Triton quantizers.
+low-precision deployment GEMM computes. NVIDIA uses TileLang. AMD gfx942/gfx950 and
+Ascend 950 use the equivalent Triton quantizers.
 ``torchao`` serves TorchAO's dynamic FP8 and block-scaled MXFP8 GEMMs plus FP4 fake
 quantization. It is ``standard`` only, so a model that also binds ``grouped`` (DeepSeek-V4) uses it
 only on ``standard`` sites.
@@ -84,6 +84,16 @@ register_op(
 register_op(
     "linear",
     "standard",
+    "qat",
+    description="Blockwise FP8 fake-quantized dense linear projection",
+    wrapper=standard_qat.wrapper,
+    requirement=Ascend950Requirement(),
+    requires=("triton.backends.ascend",),
+)
+
+register_op(
+    "linear",
+    "standard",
     "torchao",
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) dense linear projection",
     wrapper=standard_torchao.wrapper,
@@ -106,6 +116,16 @@ register_op(
     description="Blockwise FP8 fake-quantized grouped linear projection",
     wrapper=grouped_qat.module_wrapper,
     requirement=_QAT_GPU,
+)
+
+register_op(
+    "linear",
+    "grouped",
+    "qat",
+    description="Blockwise FP8 fake-quantized grouped linear projection",
+    wrapper=grouped_qat.module_wrapper,
+    requirement=Ascend950Requirement(),
+    requires=("triton.backends.ascend",),
 )
 
 register_op(

@@ -27,6 +27,14 @@ FP4_MAX_INV = torch.tensor(1.0 / FP4_MAX, dtype=torch.float32)
 FP4_POSITIVE_VALUES = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), dtype=torch.float32)
 
 
+def cast_scale(scale: Tensor, dtype: torch.dtype) -> Tensor:
+    """Convert small reference scales on CPU when torch_npu lacks E8M0 casts."""
+    if scale.device.type == "npu" and torch.float8_e8m0fnu in (scale.dtype, dtype):
+        host = scale.contiguous().view(torch.uint8).cpu().view(scale.dtype)
+        return host.to(dtype).view(torch.uint8).to(scale.device).view(dtype)
+    return scale.to(dtype)
+
+
 def reference_scale(amax: Tensor, scale_fmt: str | None) -> Tensor:
     """Reproduce the kernel's FP32 reciprocal multiply and optional E8M0 rounding."""
     scaled = amax * FP8_MAX_INV.to(amax.device)
@@ -107,7 +115,7 @@ def reference_act_quant(
         return (quantized.float() * scales).reshape(x.shape).to(x.dtype)
     return (
         quantized.reshape(x.shape),
-        scales.reshape(*x.shape[:-1], features // block_size).to(scale_dtype),
+        cast_scale(scales.reshape(*x.shape[:-1], features // block_size), scale_dtype),
     )
 
 
@@ -127,4 +135,4 @@ def reference_fp8_weight_quant(
     quantized = (tiles / scales[:, None, :, None]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
     if dequant:
         return (quantized.float() * scales[:, None, :, None]).view(rows, cols).to(x.dtype)
-    return quantized.view(rows, cols), scales.to(scale_dtype)
+    return quantized.view(rows, cols), cast_scale(scales, scale_dtype)
