@@ -39,6 +39,12 @@ from tests.models.tiny_configs import (
     tiny_gemma3_text_config as _tiny_gemma3_text_config,
 )
 from tests.models.tiny_configs import (
+    tiny_gemma4_config as _tiny_gemma4_config,
+)
+from tests.models.tiny_configs import (
+    tiny_gemma4_text_config as _tiny_gemma4_text_config,
+)
+from tests.models.tiny_configs import (
     tiny_glm5_next_config as _tiny_glm5_next_config,
 )
 from tests.models.tiny_configs import (
@@ -160,6 +166,8 @@ _STANDALONE_HF_FAMILIES = frozenset(
         "deepseek_v3",
         "deepseek_v4",
         "gemma3_text",
+        "gemma4",
+        "gemma4_text",
         "glm5_next",
         "glm5_next_text",
         "glm_moe_dsa",
@@ -320,6 +328,40 @@ _MODEL_CASES = (
         isolation_op_path="model.layers.0.self_attn.veomni_attn",
         config_factory=_tiny_gemma3_text_config,
         architectures=("Gemma3ForCausalLM", "Gemma3TextModel"),
+    ),
+    _ModelCase(
+        model_type="gemma4",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.language_model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.language_model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.language_model.layers.0.experts.veomni_moe",
+        config_factory=_tiny_gemma4_config,
+        has_registered_config=True,
+        architectures=("Gemma4ForConditionalGeneration", "Gemma4Model"),
+    ),
+    _ModelCase(
+        model_type="gemma4_text",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.0.self_attn.veomni_rope", "rope"),
+            ("model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.layers.0.self_attn.veomni_attn",
+        config_factory=_tiny_gemma4_text_config,
+        # `gemma4/__init__.py` registers a VeOmni config for this model_type
+        # (MODEL_CONFIG_REGISTRY.register("gemma4_text")), exactly like gemma3_text.
+        # Leaving this at the default False makes the registry gate assert that the
+        # key is absent, which it is not -- the case was simply never flipped when
+        # the config landed.
+        has_registered_config=True,
+        architectures=("Gemma4ForCausalLM", "Gemma4TextModel"),
     ),
     _ModelCase(
         model_type="gpt_oss",
