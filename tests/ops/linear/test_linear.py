@@ -34,7 +34,7 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_linear_registry_entries():
-    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "deepgemm"]
+    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "torch_npu", "deepgemm"]
     assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm"]
     assert OP_REGISTRY.default_impl("linear", "standard", device="cpu") == "eager"
     assert OP_REGISTRY.default_impl("linear", "grouped", device="cpu") == "eager"
