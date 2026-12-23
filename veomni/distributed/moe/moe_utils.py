@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from collections.abc import Sequence
+
 import torch
 
 
@@ -277,8 +279,13 @@ def generate_weights_idx(routing_weights: torch.Tensor, selected_experts: torch.
     return weights_idx
 
 
-def sort_chunks_by_idxs(input: torch.Tensor, split_sizes: torch.Tensor, sorted_idxs: torch.Tensor):
+def sort_chunks_by_idxs(
+    input: torch.Tensor,
+    split_sizes: torch.Tensor | Sequence[int],
+    sorted_idxs: torch.Tensor | Sequence[int],
+):
     """Split and sort the input tensor based on the split_sizes and sorted indices."""
-    input = torch.split(input, split_sizes.tolist(), dim=0)
+    sizes = split_sizes.tolist() if isinstance(split_sizes, torch.Tensor) else list(split_sizes)
+    input = torch.split(input, sizes, dim=0)
     output = torch.cat([input[i] for i in sorted_idxs], dim=0)
     return output

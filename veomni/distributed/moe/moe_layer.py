@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+from functools import lru_cache
 from typing import Any, Callable, Optional
 
 import torch
@@ -25,6 +26,12 @@ from .ep_load_balance import ExpertReplicaTransfer
 from .ep_load_balance.chunk_permutation import ChunkPermutation
 from .ep_load_balance.dispatch import _record_ep_balance, _validate_ep_balance_dispatch
 from .moe_utils import alias_permute, compact_permute, compact_unpermute, sort_chunks_by_idxs
+
+
+@lru_cache(maxsize=64)
+def _transpose_order(rows: int, cols: int) -> tuple[int, ...]:
+    """Cached transpose index order for a ``(rows, cols)`` chunk grid."""
+    return tuple(r * cols + c for c in range(cols) for r in range(rows))
 
 
 def _gather_ep_splits(
@@ -118,8 +125,9 @@ def token_pre_all2all(
     # below) already force a host round-trip that drains the queued collectives. The
     # Ascend path this replaced had a ``stream_synchronize()`` because it computed its
     # per-expert counts from device tensors without leaving the device.
-    num_local_experts = num_experts // ep_group.size()
-    permute_order = torch.arange(num_experts).reshape(-1, num_local_experts).T.ravel().tolist()
+    ep_size = ep_group.size()
+    num_local_experts = num_experts // ep_size
+    permute_order = _transpose_order(ep_size, num_local_experts)
     global_permuted_hidden_states = sort_chunks_by_idxs(
         global_permuted_hidden_states,
         num_global_tokens_per_local_expert.ravel(),
@@ -306,7 +314,7 @@ def dispatch_to_ep_with_replicas(
     else:
         tokens, mapping = compact_permute(tokens, physical_ids)
     exchanged = all_to_all(group, tokens, plan.output_splits, plan.input_splits)
-    order = torch.arange(counts.numel()).reshape(counts.shape).T.ravel().tolist()
+    order = _transpose_order(counts.shape[0], counts.shape[1])
     chunk = None
     if is_nvidia_cuda_device(exchanged.device) or (memory and exchanged.device.type == "npu"):
         chunk = ChunkPermutation(counts.ravel(), order, exchanged.device)
@@ -320,7 +328,7 @@ def dispatch_to_ep_with_replicas(
     )
     del permuted
     if chunk is None:
-        reverse_order = torch.arange(counts.numel()).reshape(counts.shape[1], counts.shape[0]).T.ravel().tolist()
+        reverse_order = _transpose_order(counts.shape[1], counts.shape[0])
         expert_output = sort_chunks_by_idxs(expert_output, counts.T.ravel(), reverse_order)
     else:
         expert_output = chunk.apply(expert_output, inverse=True)
@@ -357,9 +365,9 @@ def tokens_post_all2all(
     from ...ops import VeomniOp
 
     del org_hidden_states_shape
-    # group tokens together by expert
-    num_local_experts = num_experts // ep_group.size()
-    unpermute_order = torch.arange(num_experts).reshape(num_local_experts, -1).T.ravel().tolist()
+    ep_size = ep_group.size()
+    num_local_experts = num_experts // ep_size
+    unpermute_order = _transpose_order(num_local_experts, ep_size)
     expert_outputs = sort_chunks_by_idxs(
         expert_outputs,
         num_global_tokens_per_local_expert.T.ravel(),
