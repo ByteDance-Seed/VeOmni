@@ -493,7 +493,7 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
         lambda name: nullcontext(),
     )
     monkeypatch.setattr(
-        "veomni.models.seed_omni.omni_module_runtime.composed_model_owns_wrap",
+        "veomni.models.seed_omni.omni_model_runtime.composed_model_owns_wrap",
         lambda acc: True,
     )
     monkeypatch.setattr(
