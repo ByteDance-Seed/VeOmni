@@ -224,11 +224,11 @@ def ForCausalLMLoss(
     sp_enabled = get_parallel_state().sp_enabled
     target = _select_causal_target(labels, shift_labels, ignore_index=ignore_index, sp_enabled=sp_enabled)
 
-    target = target.view(-1)
+    target = target.reshape(-1)
     if hidden_states is not None:
-        hidden_states = hidden_states.view(-1, hidden_states.size(-1))
+        hidden_states = hidden_states.reshape(-1, hidden_states.size(-1))
     if logits is not None:
-        logits = logits.view(-1, logits.size(-1))
+        logits = logits.reshape(-1, logits.size(-1))
     target = target.to(device)
 
     hidden, weight, out_logits = _select_hidden_weight(logits, hidden_states, weights)

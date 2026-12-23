@@ -64,6 +64,7 @@ from .arguments_types import (
     DataloaderConfig,
     ModelArguments,
     ProfileConfig,
+    TensorBoardConfig,
     WandbConfig,
 )
 from .omni_model_arguments import (
@@ -769,6 +770,7 @@ class OmniTrainingArguments:
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)

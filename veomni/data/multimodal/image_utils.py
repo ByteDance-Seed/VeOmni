@@ -88,7 +88,7 @@ def smart_resize(
     return image
 
 
-def load_image_from_path(image: str, **kwargs):
+def load_image_from_path(image: str, mode: str = "RGB", **kwargs):
     if image.startswith("http://") or image.startswith("https://"):
         response = requests.get(image, timeout=(5, 30))
         # ``raise_for_status`` surfaces a 404 / 5xx with the URL + status code
@@ -100,15 +100,17 @@ def load_image_from_path(image: str, **kwargs):
         if not os.path.exists(image):
             raise FileNotFoundError(f"Image path does not exist: {image}")
         image_obj = Image.open(image)
-    return image_obj.convert("RGB")
+    with image_obj:
+        return image_obj.convert(mode)
 
 
-def load_image_from_bytes(image: bytes, **kwargs):
-    return Image.open(BytesIO(image)).convert("RGB")
+def load_image_from_bytes(image: bytes, mode: str = "RGB", **kwargs):
+    with Image.open(BytesIO(image)) as decoded:
+        return decoded.convert(mode)
 
 
-def load_image(image: ImageInput, **kwargs):
-    """Load an image into an RGB ``PIL.Image.Image``.
+def load_image(image: ImageInput, mode: str = "RGB", **kwargs):
+    """Load an image into a ``PIL.Image.Image`` in the requested mode (default RGB).
 
     Accepts ``str`` (path/URL), raw encoded ``bytes``/``bytearray``,
     ``PIL.Image.Image``, or a ``datasets``-style dict: ``path`` first (falling
@@ -116,26 +118,40 @@ def load_image(image: ImageInput, **kwargs):
     ``image`` for dicts holding only a decoded ``PIL.Image.Image``.
     """
     if isinstance(image, str):
-        return load_image_from_path(image, **kwargs)
+        return load_image_from_path(image, mode=mode, **kwargs)
     elif isinstance(image, (bytes, bytearray)):
-        return load_image_from_bytes(image, **kwargs)
+        return load_image_from_bytes(image, mode=mode, **kwargs)
     elif isinstance(image, Image.Image):
-        return image.convert("RGB")
+        return image.convert(mode)
     elif isinstance(image, dict):
         if isinstance(image.get("path"), str) and image["path"]:
             try:
-                return load_image_from_path(image["path"], **kwargs)
+                return load_image_from_path(image["path"], mode=mode, **kwargs)
             except FileNotFoundError:
                 # `datasets` stores only a basename in "path" for embedded images.
                 if image.get("bytes") is None:
                     raise
         if image.get("bytes") is not None:
-            return load_image_from_bytes(image["bytes"], **kwargs)
+            return load_image_from_bytes(image["bytes"], mode=mode, **kwargs)
         if isinstance(image.get("image"), Image.Image):
-            return image["image"].convert("RGB")
+            return image["image"].convert(mode)
         raise ValueError(f"Unsupported image dict, expected 'path'/'bytes'/'image' keys, got: {sorted(image.keys())}")
     else:
         raise NotImplementedError(f"Unsupported image type: {type(image)}")
+
+
+def resize_and_center_crop(
+    image: Image.Image, height: int, width: int, *, max_resize_pixels: int | None = None
+) -> Image.Image:
+    """Resize to fill the crop while preserving aspect ratio and color mode."""
+    from torchvision.transforms import InterpolationMode, functional
+
+    scale = max(width / image.width, height / image.height)
+    size = (round(image.height * scale), round(image.width * scale))
+    if max_resize_pixels is not None and math.prod(size) > max_resize_pixels:
+        raise ValueError(f"Resize to {size} is too large for the requested {(height, width)} crop.")
+    image = functional.resize(image, size, interpolation=InterpolationMode.BILINEAR)
+    return functional.center_crop(image, (height, width))
 
 
 def fetch_images(images: List[ImageInput], **kwargs):
