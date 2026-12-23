@@ -189,6 +189,7 @@ _BUILTIN_ENTRIES = (
     ("cross_entropy_loss", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("cross_entropy_loss", "standard", "chunk_loss", "any", _ANY, ()),
     ("cross_entropy_loss", "standard", "chunk_loss", "npu", _NPU, ()),
+    ("cross_entropy_loss", "standard", "cce", "npu", _NPU, ("triton",)),
     ("cross_entropy_loss", "weighted", "eager", "any", _ANY, ()),
     ("cross_entropy_loss", "weighted", "chunk_loss", "any", _ANY, ()),
     ("token_logprobs", "standard", "eager", "any", _ANY, ()),
