@@ -47,7 +47,7 @@ from typing import Dict, Generator, List, Optional, Tuple
 
 import torch
 
-from ...checkpoint.convert import ConvertedCheckpointTensor, export_weights, split_moe_params
+from ...checkpoint.convert import ConvertedCheckpointTensor, export_weights
 
 
 _EXPERT_PATTERN = re.compile(
@@ -247,30 +247,6 @@ class MiniMaxM3VLCheckpointTensorConverter:
         self.num_experts = num_experts
         self._expert_buffer: Dict[Tuple[str, str], Dict[int, torch.Tensor]] = {}
         self._gate_up_buffer: Dict[str, Dict[str, torch.Tensor]] = defaultdict(dict)
-
-    def export_shard_layout(self, name: str, shape: tuple, config) -> list[tuple[str, tuple]]:
-        """Describe public tensors in flattened source order, without allocating or gathering weights.
-
-        Each output is a contiguous slice of the source. The full exporter groups gates
-        before ups, but local expert stacks interleave them, so order by storage offset.
-        """
-        source = torch.empty(shape, device="meta")
-        if "mlp.experts." in name:
-            if source.ndim != 3 or shape[0] != self.num_experts:
-                raise ValueError(f"Export {name}: expected a global stack of {self.num_experts} experts, got {shape}")
-            parts = split_moe_params(name, source)
-        else:
-            parts = [(name, source)]
-        outputs = [out for key, part in parts for out in _export_m3_tensor(key, part, config)]
-        outputs.sort(key=lambda item: item[1].storage_offset())
-        offset = 0
-        for _, tensor in outputs:
-            if tensor.storage_offset() != offset or not tensor.is_contiguous():
-                raise ValueError(f"{name}: export requires more than contiguous slices")
-            offset += tensor.numel()
-        if offset != source.numel():
-            raise ValueError(f"{name}: incomplete shard layout")
-        return [(key, tuple(tensor.shape)) for key, tensor in outputs]
 
     def export_weights(self, model: torch.nn.Module) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Stream public M3 weights without changing the model's state dict or dtypes.

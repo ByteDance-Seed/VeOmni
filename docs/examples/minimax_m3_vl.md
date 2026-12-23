@@ -48,12 +48,6 @@ Tensors retain their dtypes and the model state dict is not mutated. All ranks
 must consume the generator in the same order. Consume or copy each yielded
 tensor before advancing, because EP broadcasts reuse temporary buffers.
 
-For delta synchronization, call `converter.export_shard_layout(name, shape, config)`
-with the global shape of the fused parameter, including all experts. The returned
-public names and shapes follow flattened source storage order. Use this order
-to map local shard offsets, even when the full export iterator emits keys in a
-different order. This metadata lookup does not gather weights.
-
 This hook does not replace VeOmni's native DCP or HF writers. Training saves
 still use internal names and fused tensors; their existing dtype policy and
 resume behavior are unchanged. Public checkpoints load through `convert()`;

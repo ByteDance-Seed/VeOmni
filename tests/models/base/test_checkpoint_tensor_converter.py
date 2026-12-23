@@ -2545,11 +2545,6 @@ class TestMiniMaxM3VLExport:
         before = {name: tensor.clone() for name, tensor in params.items()}
         exported = dict(export(params))
         loader = MiniMaxM3VLCheckpointTensorConverter(minimax_export_config.text_config.num_local_experts)
-        for key, source in params.items():
-            layout = loader.export_shard_layout(key, tuple(source.shape), minimax_export_config)
-            assert all(tuple(exported[k].shape) == shape for k, shape in layout)
-            flat = torch.cat([exported[k].reshape(-1) for k, _ in layout])
-            torch.testing.assert_close(flat, source.reshape(-1), rtol=0, atol=0)
         restored = {}
         for name, tensor in exported.items():
             result = maybe_convert_checkpoint_tensor(name, tensor, loader)
