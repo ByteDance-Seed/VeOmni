@@ -68,7 +68,9 @@ def _real_pair_dx(
     return dx
 
 
-def forward(x: Tensor, freqs: Tensor | tuple[Tensor, Tensor], *, head_dim: int) -> tuple[Tensor, SavedState]:
+def forward(
+    x: Tensor, freqs: Tensor | tuple[Tensor, Tensor], *, head_dim: int, preinterleaved: bool = False
+) -> tuple[Tensor, SavedState]:
     """Apply NPU interleaved RoPE with fixed, non-differentiable ``freqs``.
 
     A complex table keeps the rank-3 ``unsqueeze(0)`` packing and the eager
@@ -76,7 +78,19 @@ def forward(x: Tensor, freqs: Tensor | tuple[Tensor, Tensor], *, head_dim: int) 
     own leading dims. The kernel and the saved backward state both stay on
     real cos/sin, including the empty-input path. Backward returns ``dx``
     without a frequency gradient.
+
+    With ``preinterleaved=True``, the caller supplies contiguous FP32 cos/sin
+    of shape ``[1, S, 1, D]`` with each frequency repeated on adjacent channels.
+    Reuse the tables across layers and save half-width views for backward.
     """
+    if preinterleaved:
+        shape = (1, x.shape[1], 1, head_dim)
+        if (
+            not isinstance(freqs, tuple)
+            or len(freqs) != 2
+            or any(t.dtype != torch.float32 or t.shape != shape or not t.is_contiguous() for t in freqs)
+        ):
+            raise ValueError(f"Preinterleaved RoPE requires a contiguous FP32 cos/sin pair of shape {shape}.")
     if x.numel() == 0:
         if isinstance(freqs, tuple):
             cos, sin = _saved_real_pair(freqs)
@@ -89,6 +103,9 @@ def forward(x: Tensor, freqs: Tensor | tuple[Tensor, Tensor], *, head_dim: int) 
         cos = freqs.real.to(torch.float32).unsqueeze(0).repeat_interleave(2, dim=-1).contiguous()
         sin = freqs.imag.to(torch.float32).unsqueeze(0).repeat_interleave(2, dim=-1).contiguous()
         saved: SavedState = SavedState((freqs,), _eager._Meta(False, head_dim, tuple(x.shape)))
+    elif preinterleaved:
+        cos, sin = freqs
+        saved = SavedState((cos[0, ..., 0::2], sin[0, ..., 1::2]), _Meta(False, head_dim, tuple(x.shape)))
     else:
         freqs_cos, freqs_sin = freqs
         cos = freqs_cos[..., 0::2].to(torch.float32).repeat_interleave(2, dim=-1).contiguous()
