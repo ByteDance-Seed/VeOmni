@@ -1688,7 +1688,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset({"tilelang", "qat"}),
     "linear_implementation": frozenset({"qat"}),
-    "kv_round_implementation": frozenset({"none"}),
+    "kv_round_implementation": frozenset({"none", "triton"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
     "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "qat"}),

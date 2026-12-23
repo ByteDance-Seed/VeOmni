@@ -14,7 +14,7 @@ module-swapping patch:
 | `gated_mlp_implementation` | `deepgemm` (`standard`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad); SiLU / `swish` only | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `deepgemm` | `fp8` only (today) | Native FP8 grouped GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton / `torch_npu` grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA SM90+ or Ascend NPU with `tilelang` |
-| `kv_round_implementation` | `triton`, `eager` | — | Stored KV / indexer activation rounding | `triton`: SM89+; `eager`: device-agnostic |
+| `kv_round_implementation` | `triton`, `eager` | — | Stored KV / indexer activation rounding | `triton`: NVIDIA SM89+, Ascend NPU (`standard`/`deepseek_v4` also ROCm); `eager`: device-agnostic |
 
 Every projection stays a plain `torch.nn.Linear` (and every expert stack stays
 ordinary floating-point tensors): parameters and optimizer updates remain FP32,

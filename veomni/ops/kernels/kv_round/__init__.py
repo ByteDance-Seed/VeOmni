@@ -50,7 +50,7 @@ so its backward is the same approximation a deployment kernel makes when it read
 back the rounded values.
 """
 
-from ...platform import NVIDIA_SM89_PLUS, ROCM_GPU, GpuKernelRequirement
+from ...platform import NVIDIA_SM89_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .deepseek_v4 import eager as dsv4_eager
 from .deepseek_v4 import none as dsv4_none
@@ -107,6 +107,20 @@ register_op(
 
 register_op(
     "kv_round",
+    "standard",
+    "triton",
+    standard_triton.forward,
+    standard_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend blockwise FP8 (E4M3 + UE8M0 scale) storage round-trip with straight-through backward"
+    ),
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
     "deepseek_v4",
     "none",
     dsv4_none.forward,
@@ -143,6 +157,21 @@ register_op(
 
 register_op(
     "kv_round",
+    "deepseek_v4",
+    "triton",
+    dsv4_triton.forward,
+    dsv4_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend DeepSeek-V4 storage rounding: the same two geometries as the "
+        "eager row on the Triton-Ascend round trip, straight-through backward"
+    ),
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
     "fp4",
     "none",
     fp4_none.forward,
@@ -171,6 +200,21 @@ register_op(
         "Triton blockwise FP4 (E2M1 + E4M3 or UE8M0 scale) storage round-trip with straight-through backward"
     ),
     requirement=_GPU_FP4_TRITON,
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
+    "fp4",
+    "triton",
+    fp4_triton.forward,
+    fp4_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend blockwise FP4 (E2M1 + E4M3 or UE8M0 scale) storage round-trip "
+        "with straight-through backward"
+    ),
+    requirement=NpuKernelRequirement(),
     requires=("triton",),
     default=True,
 )

@@ -19,9 +19,13 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from .....utils.device import get_torch_device, is_nvidia_cuda_device
+from .....utils.device import is_nvidia_cuda_device
 from ....registry import SavedState
 from . import eager as _eager
+
+
+def _is_triton_supported_device(device: torch.device) -> bool:
+    return is_nvidia_cuda_device(device) or device.type == "npu"
 
 
 def _row_stride_if_1d_rows(t: Tensor, last: int, n_rows: int) -> int | None:
@@ -44,7 +48,7 @@ def triton_fp8_roundtrip(
     inplace: bool = False,
     out: Tensor | None = None,
 ) -> Tensor:
-    """Run Triton FP8 storage round-trip on CUDA or fall back to eager on CPU/other dtypes.
+    """Run Triton FP8 storage round-trip on CUDA/Ascend NPU or fall back to eager elsewhere.
 
     ``quant_features`` limits the round trip to the leading channels; ``-1``
     quantizes the whole last dimension. The split is handled before the kernel
@@ -61,8 +65,8 @@ def triton_fp8_roundtrip(
     if quant_features != -1 and quant_features < last:
         quantized = triton_fp8_roundtrip(x[..., :quant_features].contiguous(), block_size, inplace=inplace)
         return torch.cat([quantized, x[..., quant_features:]], dim=-1)
-    if is_nvidia_cuda_device(x.device) and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        from .._triton_kernels import _triton_fp8_roundtrip_kernel
+    if _is_triton_supported_device(x.device) and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        from .._triton_kernels import launch_fp8_roundtrip
 
         n_rows = x.numel() // last
         n_blocks = last // block_size
@@ -80,10 +84,7 @@ def triton_fp8_roundtrip(
             y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
             y_stride = last
         if n_rows > 0:
-            with get_torch_device().device(z.device):
-                _triton_fp8_roundtrip_kernel[(n_rows, n_blocks)](
-                    z, y, x_stride, y_stride, n_blocks, BLOCK_SIZE=block_size
-                )
+            launch_fp8_roundtrip(z, y, n_rows, n_blocks, x_stride, y_stride, block_size)
         return y
     res = _eager.fp8_roundtrip(x, block_size=block_size, quant_features=quant_features)
     if out is not None:

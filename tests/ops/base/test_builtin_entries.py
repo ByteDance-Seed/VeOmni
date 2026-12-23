@@ -239,14 +239,17 @@ _BUILTIN_ENTRIES = (
     ("kv_round", "standard", "none", "any", _ANY, ()),
     ("kv_round", "standard", "eager", "any", _ANY, ()),
     ("kv_round", "standard", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ("triton",)),
+    ("kv_round", "standard", "triton", "npu", _NPU, ("triton",)),
     ("kv_round", "deepseek_v4", "none", "any", _ANY, ()),
     ("kv_round", "deepseek_v4", "eager", "any", _ANY, ()),
     ("kv_round", "deepseek_v4", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ("triton",)),
+    ("kv_round", "deepseek_v4", "triton", "npu", _NPU, ("triton",)),
     ("kv_round", "fp4", "none", "any", _ANY, ()),
     ("kv_round", "fp4", "eager", "any", _ANY, ()),
-    # NVIDIA-only: ``triton_fp4_roundtrip`` hands every ROCm input to the eager row,
+    # NVIDIA-only on GPU: ``triton_fp4_roundtrip`` hands every ROCm input to the eager row,
     # so advertising ROCm would select a backend that never runs.
     ("kv_round", "fp4", "triton", "cuda", _GPU_NVIDIA_SM89, ("triton",)),
+    ("kv_round", "fp4", "triton", "npu", _NPU, ("triton",)),
     ("layer_norm", "standard", "eager", "any", _ANY, ()),
     ("layer_norm", "standard", "apex", "cuda", _GPU, ("fused_layer_norm_cuda",)),
     ("linear", "standard", "eager", "any", _ANY, ()),
@@ -410,8 +413,11 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("gated_mlp", "geglu", "liger_kernel", "cuda"),
     ("gated_mlp", "geglu", "liger_kernel", "mlu"),
     ("kv_round", "standard", "triton", "cuda"),
+    ("kv_round", "standard", "triton", "npu"),
     ("kv_round", "deepseek_v4", "triton", "cuda"),
+    ("kv_round", "deepseek_v4", "triton", "npu"),
     ("kv_round", "fp4", "triton", "cuda"),
+    ("kv_round", "fp4", "triton", "npu"),
 }
 
 

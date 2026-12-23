@@ -95,8 +95,12 @@ def test_empty_operand_is_returned_unchanged():
     assert op(x, block_size=32).shape == x.shape
 
 
-def test_explicit_unavailable_impl_raises_on_cpu():
-    """The Triton row is CUDA-only and must fail loudly rather than fall back."""
+def test_explicit_unavailable_impl_raises_on_cpu(monkeypatch: pytest.MonkeyPatch):
+    """The Triton row has no CPU backend and must fail loudly rather than fall back."""
+    import veomni.ops.registry as registry_mod
+
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+    monkeypatch.setattr(registry_mod, "get_device_type", lambda: "cpu")
     with pytest.raises(RuntimeError, match="not registered for device|requires unavailable package"):
         VeomniOp("kv_round", "standard", "triton")
 
@@ -226,7 +230,14 @@ _TRITON_DEVICE = pytest.mark.parametrize(
             "cuda",
             marks=[
                 pytest.mark.launch_plan(provider=LaunchSpec()),
-                pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="the kv_round Triton row needs CUDA"),
+                pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="the kv_round CUDA Triton row needs CUDA"),
+            ],
+        ),
+        pytest.param(
+            "npu",
+            marks=[
+                pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator")),
+                pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="the kv_round Ascend Triton row needs Ascend NPU"),
             ],
         ),
     ],
@@ -237,12 +248,12 @@ def _triton_op(variant: str, device: str):
     """Return the Triton row, skipping when the registry says it cannot run here.
 
     The availability check goes through the registry rather than reading a compute
-    capability here: the row already declares ``NVIDIA_SM89_PLUS`` and its Triton
-    requirement, and duplicating that as a hand-written version test drifts from it
-    -- an SM86 host satisfies neither, so it must skip rather than fail.
+    capability here: the CUDA row declares ``NVIDIA_SM89_PLUS`` and its Triton
+    requirement, while the NPU row declares ``NpuKernelRequirement`` and Triton.
+    Duplicating those checks here would drift from the registry.
     """
     if device == "cpu":
-        pytest.skip("the kv_round Triton row is CUDA-only")
+        pytest.skip("the kv_round Triton row requires CUDA or Ascend NPU")
     pytest.importorskip("triton")
     if "triton" not in OP_REGISTRY.list_available("kv_round", variant):
         pytest.skip("the registry reports no usable kv_round Triton row on this device")
@@ -828,3 +839,40 @@ def test_kv_round_npu_matches_cpu_reference():
             expected = op(values, **kwargs)
             actual = op(values.to("npu"), **kwargs).cpu()
             assert torch.equal(actual.view(bits), expected.view(bits))
+
+
+@_TRITON_DEVICE
+def test_triton_strided_inplace_out_and_signbit(device: str):
+    """Strided 2D views, ``inplace=True``, ``out=``, and ``-0.0`` signbit match eager bitwise."""
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip as eager_fp4
+    from veomni.ops.kernels.kv_round.fp4.triton import triton_fp4_roundtrip as triton_fp4
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip as eager_fp8
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip as triton_fp8
+
+    _triton_op("standard", device)
+    _triton_op("fp4", device)
+
+    torch.manual_seed(17)
+    base = torch.randn(37, 256, device=device, dtype=torch.bfloat16) * 4.0
+    view = base[:, :128]
+    ref_fp8 = eager_fp8(view, block_size=64)
+    assert torch.equal(triton_fp8(view, block_size=64), ref_fp8)
+
+    out = torch.empty_like(view)
+    ret = triton_fp8(view, block_size=64, out=out)
+    assert ret.data_ptr() == out.data_ptr()
+    assert torch.equal(out, ref_fp8)
+
+    inp = base.clone()
+    triton_fp8(inp[:, :128], block_size=64, inplace=True)
+    assert torch.equal(inp[:, :128], ref_fp8)
+
+    for scale_fmt in ("e4m3", "ue8m0"):
+        ref_fp4 = eager_fp4(view, block_size=16, scale_fmt=scale_fmt)
+        assert torch.equal(triton_fp4(view, block_size=16, scale_fmt=scale_fmt), ref_fp4)
+        neg_zero = torch.tensor(
+            [6.0, -0.0, 0.0, -0.1, 0.1] + [0.0] * 11, device=device, dtype=torch.float32
+        ).unsqueeze(0)
+        got_z = triton_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
+        ref_z = eager_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
+        assert torch.equal(got_z.view(torch.int32), ref_z.view(torch.int32))
