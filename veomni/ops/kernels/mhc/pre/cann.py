@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from torch import Tensor
 
-from ..vendor.npu_mhc import npu_mhc_pre_sinkhorn
+from ..vendor.npu_mhc import npu_mhc_pre_sinkhorn, npu_mhc_pre_sinkhorn_premix
 from . import eager as _eager
 
 
@@ -34,14 +34,33 @@ def wrapper(
     *,
     collapse: bool = True,
     pre_mix: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(post, comb, collapsed)`` when ``collapse=True`` via CANN, else eager ``(pre, post, comb)``.
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return ``(post, comb, collapsed)`` when ``collapse=True`` via CANN, else ``(pre, post, comb)``.
 
     *hidden_streams* is ``[B, S, H, D]`` BF16. The kernel reads the module
     parameters in FP32, and ``cann_ops_transformer`` owns the backward.
-    A *pre_mix* input (V4.1 staggered mHC) only exists on the ``cann_premix`` kernel;
-    here it falls back to the eager pre-mix path.
+
+    With *pre_mix* (the V4.1 staggered mHC, ``collapse=False``), the kernel is
+    ``mhc_pre_sinkhorn(pre_mix=...)``: it fuses the projection, the Sinkhorn
+    normalization and the collapse of *hidden_streams* by *pre_mix* (the previous
+    site's ``pre``) into one call, exposes this site's ``pre`` as ``h_pre`` and
+    returns ``(pre, post, comb, collapsed)``. The gradient flowing into *pre_mix*
+    goes through ``mhc_pre_sinkhorn_backward`` inside the kernel's autograd function.
+    Without *pre_mix* the ``collapse=False`` form is the eager pre transform, and
+    ``collapse=True`` (DeepSeek-V4) the collapsed CANN kernel with a three-tensor contract.
     """
+    if pre_mix is not None and not collapse:
+        return npu_mhc_pre_sinkhorn_premix(
+            hidden_streams,
+            fn.float().contiguous(),
+            scale.float().contiguous(),
+            base.float().contiguous(),
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            norm_eps,
+            pre_mix,
+        )
     if not collapse:
         return _eager.wrapper(
             hidden_streams,

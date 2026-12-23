@@ -42,7 +42,6 @@ from veomni.ops import OP_REGISTRY, resolve_op
 from veomni.ops.kernels.mhc.head import triton as head_triton
 from veomni.ops.kernels.mhc.post import triton as post_triton
 from veomni.ops.kernels.mhc.pre import cann as pre_cann
-from veomni.ops.kernels.mhc.pre import cann_premix as pre_cann_premix
 from veomni.ops.kernels.mhc.pre import triton as pre_triton
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
@@ -563,15 +562,13 @@ def test_mhc_cann_pre_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_mhc_cann_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest.MonkeyPatch):
+def test_mhc_cann_pre_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest.MonkeyPatch):
     calls = []
-    monkeypatch.setattr(
-        pre_cann_premix, "npu_mhc_pre_sinkhorn_premix", lambda *args: calls.append(args) or (args[0],) * 4
-    )
-    cann_calls = []
-    monkeypatch.setattr(
-        pre_cann_premix._cann, "wrapper", lambda *args, **kwargs: cann_calls.append(kwargs) or (None,) * 3
-    )
+    monkeypatch.setattr(pre_cann, "npu_mhc_pre_sinkhorn_premix", lambda *args: calls.append(args) or (args[0],) * 4)
+    collapse_calls = []
+    monkeypatch.setattr(pre_cann, "npu_mhc_pre_sinkhorn", lambda *args: collapse_calls.append(args) or (args[0],) * 3)
+    eager_calls = []
+    monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 3)
     hc_mult, hidden = 4, 8
     mix = (2 + hc_mult) * hc_mult
     x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16)
@@ -580,8 +577,8 @@ def test_mhc_cann_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pyt
     base = torch.randn(mix, dtype=torch.bfloat16)
     pre_mix = torch.rand(3, 1, hc_mult).transpose(0, 1)  # [1, 3, hc_mult], non-contiguous
 
-    pre_cann_premix.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
-    pre_cann_premix.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False)
+    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False)
 
     ((kernel_x, kernel_fn, kernel_scale, kernel_base, *rest),) = calls
     assert kernel_x is x
@@ -591,11 +588,12 @@ def test_mhc_cann_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pyt
     assert rest[-1].shape == pre_mix.shape
     # The kernel takes hc_eps before norm_eps, the reverse of the op contract.
     assert rest[:-1] == [hc_mult, 20, 2e-3, 1e-6]
-    # Without pre_mix there is no premix kernel path: the cann implementation runs.
-    assert cann_calls == [{"collapse": False, "pre_mix": None}]
-    # The DeepSeek-V4 collapsed form keeps the cann implementation's three-tensor contract.
-    out = pre_cann_premix.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
-    assert len(out) == 3 and cann_calls[-1]["collapse"] is True and cann_calls[-1]["pre_mix"] is pre_mix
+    # Without pre_mix the three-tensor form is the eager pre transform, as before.
+    assert eager_calls == [{"collapse": False, "pre_mix": None}]
+    assert collapse_calls == []
+    # The DeepSeek-V4 collapsed form keeps the collapsed CANN kernel and its three-tensor contract.
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
+    assert len(out) == 3 and len(collapse_calls) == 1
     assert len(calls) == 1
 
 
@@ -644,9 +642,9 @@ def test_mhc_cann_head_is_the_eager_math():
 
 @pytest.mark.skipif(
     not _CANN_AVAILABLE,
-    reason="CANN mHC premix requires Ascend NPU and cann_ops_transformer with mhc_pre_sinkhorn(pre_mix=...)",
+    reason="CANN mHC pre-mix requires Ascend NPU and cann_ops_transformer with mhc_pre_sinkhorn(pre_mix=...)",
 )
-def test_mhc_cann_premix_matches_eager():
+def test_mhc_cann_pre_premix_matches_eager():
     torch.manual_seed(31)
     device = get_device_type()
     batch, seq_len, hc_mult, hidden = 1, 8, 4, 128
@@ -658,7 +656,7 @@ def test_mhc_cann_premix_matches_eager():
     base = torch.randn(mix, device=device, dtype=torch.float32) * 0.01
     pre_mix = torch.rand(batch, seq_len, hc_mult, device=device, dtype=torch.float32)
     eager_pre = resolve_op("mhc", "pre", "eager").wrapper
-    other_pre = resolve_op("mhc", "pre", "cann_premix").wrapper
+    other_pre = resolve_op("mhc", "pre", "cann").wrapper
 
     x_o, fn_o, scale_o, base_o, pm_o = make_grad_leaves(x, fn, scale, base, pre_mix)
     x_e, fn_e, scale_e, base_e, pm_e = make_grad_leaves(x, fn, scale, base, pre_mix)

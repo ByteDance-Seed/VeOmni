@@ -22,9 +22,9 @@ modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
 and ``head`` only.
 ``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
-``cann_premix`` is ``cann`` plus the CANN ``mhc_pre_sinkhorn(pre_mix=...)`` kernel
-for the V4.1 staggered mHC (projection, Sinkhorn and the pre-mix collapse fused,
-with backward).
+For the V4.1 staggered mHC the ``pre`` kernel is ``mhc_pre_sinkhorn(pre_mix=...)``,
+which fuses the projection, the Sinkhorn normalization and the pre-mix collapse
+(with backward).
 """
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
@@ -39,7 +39,6 @@ from .post import eager as post_eager
 from .post import tilelang as post_tilelang
 from .post import triton as post_triton
 from .pre import cann as pre_cann
-from .pre import cann_premix as pre_cann_premix
 from .pre import eager as pre_eager
 from .pre import tilelang as pre_tilelang
 from .pre import triton as pre_triton
@@ -81,18 +80,8 @@ register_op(
     "mhc",
     "pre",
     "cann",
-    description="Ascend CANN DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization",
+    description="Ascend CANN DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization; fuses the V4.1 pre-mix collapse (mhc_pre_sinkhorn)",
     wrapper=pre_cann.wrapper,
-    requirement=_CANN,
-    requires=("cann_ops_transformer",),
-)
-
-register_op(
-    "mhc",
-    "pre",
-    "cann_premix",
-    description="Ascend CANN DeepSeek-V4.1 mHC pre transform with the fused pre-mix collapse (mhc_pre_sinkhorn)",
-    wrapper=pre_cann_premix.wrapper,
     requirement=_CANN,
     requires=("cann_ops_transformer",),
 )
@@ -138,16 +127,6 @@ register_op(
 
 register_op(
     "mhc",
-    "post",
-    "cann_premix",
-    description="Ascend CANN DeepSeek-V4 mHC residual post-mix (same kernel as cann)",
-    wrapper=post_cann.wrapper,
-    requirement=_CANN,
-    requires=("cann_ops_transformer",),
-)
-
-register_op(
-    "mhc",
     "head",
     "eager",
     description="PyTorch DeepSeek-V4 final mHC collapse",
@@ -185,15 +164,6 @@ register_op(
 
 register_op(
     "mhc",
-    "head",
-    "cann_premix",
-    description="PyTorch DeepSeek-V4 final mHC collapse for CANN builds (no CANN head kernel; same as cann)",
-    wrapper=head_eager.wrapper,
-    requirement=_CANN,
-)
-
-register_op(
-    "mhc",
     "collapse",
     "eager",
     description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse",
@@ -215,15 +185,6 @@ register_op(
     "collapse",
     "cann",
     description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds",
-    wrapper=collapse_eager.wrapper,
-    requirement=_CANN,
-)
-
-register_op(
-    "mhc",
-    "collapse",
-    "cann_premix",
-    description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds (pre-mix collapses are fused into pre)",
     wrapper=collapse_eager.wrapper,
     requirement=_CANN,
 )

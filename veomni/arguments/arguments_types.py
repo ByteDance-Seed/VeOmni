@@ -2028,16 +2028,16 @@ class OpsImplementationConfig:
             "context parallelism. 'eager' uses PyTorch."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "cann_premix"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
             "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path "
-            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); "
-            "'cann_premix' is 'cann' plus the fused mhc_pre_sinkhorn(pre_mix=...) kernel for the V4.1 "
-            "staggered mHC (requires cann_ops_transformer with the pre_mix kernel); 'eager' uses PyTorch."
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
+            "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
+            "cann_ops_transformer build with the pre_mix kernel); 'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
