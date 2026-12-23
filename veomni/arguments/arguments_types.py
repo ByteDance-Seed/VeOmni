@@ -2024,8 +2024,8 @@ class OpsImplementationConfig:
         default="eager",
         metadata={
             "help": "DeepSeek-V4.1 KV compressor implementation: 'eager' or 'cann'. 'cann' is the Ascend "
-            "CANN TND compressor from cann_ops_transformer (requires NPU BF16); it does not support "
-            "context parallelism. 'eager' uses PyTorch."
+            "CANN TND compressor from cann_ops_transformer (requires NPU BF16; training needs CANN "
+            "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
         },
     )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(

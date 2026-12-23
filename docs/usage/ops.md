@@ -21,7 +21,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DSA (DeepSeek-V4 / GLM-5.3) & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
-| DeepSeek-V4.1 KV compressor | `compressor_implementation` | `eager`, `cann` | `eager` |
+| DeepSeek-V4.1 KV compressor | `compressor_implementation` | `eager`, `cann` (Ascend NPU; training needs CANN 9.3.0-beta.2 or newer, the 9.2.1 kernel rejects `grad_enabled=true`; no context parallelism) | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -43,6 +43,15 @@ from AMD Primus. The mix projection stays in FP32 `F.linear`, and the mix
 coefficients stay in FP32. The backend supports `hc_mult` values 1, 2, 4, 8, and
 16 and first-order gradients only. DeepSeek-V4.1 staggered mHC is not supported.
 This setting is independent of the DSA indexer and attention implementations.
+
+## DeepSeek-V4 / V4.1 mHC on Ascend NPU
+
+Set `model.ops_implementation.mhc_implementation: cann` to run the fused
+pre/post path from `cann_ops_transformer` on NPU BF16; the final head collapse
+stays in PyTorch. On DeepSeek-V4.1 staggered mHC the pre site passes `pre_mix`,
+and `cann` fuses the pre-mix collapse into `mhc_pre_sinkhorn(pre_mix=...)`, which
+needs a `cann_ops_transformer` build with the pre-mix kernel (validated on CANN
+9.3.0-beta.2).
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
