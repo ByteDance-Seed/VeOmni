@@ -165,8 +165,9 @@ def apply_group_size_residual_add(
             return raw_forward(x, residual, weight, eps=eps)
         x_b, residual_b = torch.broadcast_tensors(x, residual)
         sum_shape = tuple(x_b.shape)
-        x_g = group_last_dim(x_b, group_size)
-        r_g = group_last_dim(residual_b, group_size)
+        sum_dtype = torch.result_type(x, residual)
+        x_g = group_last_dim(x_b.to(sum_dtype), group_size)
+        r_g = group_last_dim(residual_b.to(sum_dtype), group_size)
         w_g = group_last_dim(weight, group_size)
         (output, s), saved = raw_forward(x_g, r_g, w_g, eps=eps)
         meta = GroupedResidualAddState(

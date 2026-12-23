@@ -887,17 +887,25 @@ def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):
     liger_add_rms = pytest.importorskip("liger_kernel.ops.fused_add_rms_norm")
     real_fwd = liger_add_rms.fused_add_rms_norm_forward
     real_bwd = liger_add_rms.fused_add_rms_norm_backward
+    native_seven = False
+    expected_num_stages: list[int] = []
     seen_num_stages: list[int] = []
 
     def fake_fwd_v08(*args):
+        nonlocal native_seven
         out = real_fwd(*args)
         if len(out) == 7:
+            native_seven = True
+            expected_num_stages.append(out[5])
             return out
         y, s, rstd, block_size, num_warps, casting_mode = out
+        expected_num_stages.append(3)
         return y, s, rstd, block_size, num_warps, 3, casting_mode
 
     def fake_bwd_v08(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, num_stages, in_place):
         seen_num_stages.append(num_stages)
+        if native_seven:
+            return real_bwd(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, num_stages, in_place)
         return real_bwd(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, in_place)
 
     monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_forward", fake_fwd_v08)
@@ -908,5 +916,5 @@ def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):
     weight = torch.randn(64, device="cuda", dtype=torch.bfloat16)
     (y, s), saved = fused.forward(x, residual, weight, eps=1e-6)
     grads = fused.backward((torch.randn_like(y), torch.randn_like(s)), saved)
-    assert seen_num_stages == [3]
+    assert seen_num_stages == expected_num_stages
     assert grads[0].shape == x.shape and grads[1].shape == residual.shape and grads[2].shape == weight.shape
