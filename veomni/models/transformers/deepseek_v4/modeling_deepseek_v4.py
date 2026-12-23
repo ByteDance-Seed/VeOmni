@@ -195,7 +195,7 @@ class DeepseekV4RotaryEmbedding(nn.Module):
         return inv_freq.to(device), attention_factor
 
     # ================================================================
-    # Patch: official RoPE table precision and checkpoint-stable training dtype
+    # Patch: keep RoPE coefficients in FP32 for both training and evaluation
     # ================================================================
     @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
@@ -209,9 +209,25 @@ class DeepseekV4RotaryEmbedding(nn.Module):
             freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
             cos = freqs.cos() * attention_scaling
             sin = freqs.sin() * attention_scaling
-        if self.training:
-            return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
         return cos, sin
+
+
+class DeepseekV4RotaryTables:
+    """Share compact FP32 coefficients across layers for every RoPE backend.
+
+    A plain object keeps the tables outside FSDP2 input casting so the first
+    forward and checkpoint recomputation use the same coefficients.
+    """
+
+    __slots__ = ("values", "inverse_sin")
+
+    def __init__(self, values: tuple[torch.Tensor, torch.Tensor]) -> None:
+        cos, sin = values
+        self.values = (cos.float(), sin.float())
+        self.inverse_sin = -self.values[1]
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return self.values[index]
 
 
 class DeepseekV4HCACache(DynamicSlidingWindowLayer):
@@ -1219,7 +1235,7 @@ class DeepseekV4Attention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor] | DeepseekV4RotaryTables],
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
@@ -1229,7 +1245,8 @@ class DeepseekV4Attention(nn.Module):
     ):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
-        cos, sin = position_embeddings[self.rope_layer_type]
+        tables = position_embeddings[self.rope_layer_type]
+        cos, sin = tables
 
         q_residual = self.q_a_norm(self.veomni_q_a_proj(self.q_a_proj, hidden_states))
         q = self.q_b_norm(self.veomni_q_b_proj(self.q_b_proj, q_residual).view(*hidden_shape))
@@ -1416,7 +1433,8 @@ class DeepseekV4Attention(nn.Module):
                 attn_output, head_dim=2, seq_dim=1, group=get_parallel_state().ulysses_group
             )
 
-        attn_output = self.veomni_rope(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+        inverse_sin = tables.inverse_sin if isinstance(tables, DeepseekV4RotaryTables) else -sin
+        attn_output = self.veomni_rope(attn_output.transpose(1, 2), cos, inverse_sin).transpose(1, 2)
         grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
         grouped = self.veomni_o_a_proj(self.o_a_proj, grouped).flatten(2)
         output = self.veomni_o_b_proj(self.o_b_proj, grouped)
@@ -2134,8 +2152,8 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             causal_mask = isolate_packed_causal_mask_(causal_mask, kwargs["packed_sequence_slices"])
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         position_embeddings = {
-            "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
-            "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
+            name: DeepseekV4RotaryTables(self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name))
+            for name in ("main", "compress")
         }
 
         run_mtp = len(self.mtp) > 0 and return_mtp_outputs
