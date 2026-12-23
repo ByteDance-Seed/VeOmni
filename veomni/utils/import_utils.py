@@ -99,6 +99,12 @@ def is_flash_attn_2_available() -> bool:
     return _PACKAGE_FLAGS["flash_attn"]
 
 
+@lru_cache
+def is_flash_mla_mlu_available() -> bool:
+    """Check for the MLU wheel without loading the FlashMLA extension."""
+    return is_package_available("flash_mla") and (_get_package_version("flash_mla").local or "").startswith("mlu")
+
+
 def is_liger_kernel_available() -> bool:
     return _PACKAGE_FLAGS["liger_kernel"]
 

@@ -65,6 +65,7 @@ from veomni.ops.kernels.dsa.mask import (
 from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
 from veomni.ops.kernels.dsa.topk import mask_unselectable_topk_indices
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.import_utils import is_flash_mla_mlu_available
 
 
 # Installed Transformers implementations provide the DeepSeek-V4 and GLM eager references.
@@ -1327,7 +1328,7 @@ def test_dsa_indexer_tilelang_matches_eager():
 
 
 _requires_flashmla_mlu = pytest.mark.skipif(
-    not IS_MLU_AVAILABLE or importlib.util.find_spec("flash_mla") is None, reason="requires FlashMLA on MLU"
+    not IS_MLU_AVAILABLE or not is_flash_mla_mlu_available(), reason="requires the MLU build of FlashMLA"
 )
 
 
