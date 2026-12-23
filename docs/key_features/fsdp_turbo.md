@@ -81,7 +81,9 @@ model:
   trainer rejects an MX Linear plan with no converted projections and a
   MoE plan with no converted experts.
 - **Replay or checkpoint input swapping only** — omit `quantization`.
-  Replay requires a checkpoint region. Choose scopes inside that region.
+  Choose replay targets that execute inside the checkpoint region. FSDPTurbo
+  matches module names across the model. Unmatched targets and calls outside
+  the checkpoint region produce no replay entries and raise no setup error.
   Omit `op_replay_scopes` to swap just the checkpoint inputs. Set
   `flatten_inputs` for tensors passed in nested arguments. Use
   `early_stop: false` when recomputing collectives.

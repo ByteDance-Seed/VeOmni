@@ -368,13 +368,21 @@ def test_failed_builder_closes_swap_manager_and_restores_device(cpu, runtime):
     base.close()
 
 
-def test_scope_outside_checkpoint_is_rejected(cpu, runtime):
+@pytest.mark.parametrize("target,expected", [("block.proj", 1), ("block.out", 0), ("block.missing", 0)])
+def test_replay_only_caches_ops_executed_inside_checkpoint(cpu, runtime, target, expected):
     cls, _ = runtime
     config = _memory()
-    config["recompute_plan"]["apply_modules"] = ["block.out"]
+    config["recompute_plan"]["apply_modules"] = ["block.proj"]
+    config["op_replay_scopes"][0]["apply_modules"] = [target]
     base = create_base_trainer(_args(memory=config))
-    with pytest.raises(ValueError, match="No modules matched"):
-        base._build_model_runtime(runtime_cls=cls)
+    try:
+        model = base._build_model_runtime(runtime_cls=cls).model
+        model.block(torch.randn(3, 4, requires_grad=True)).sum().backward()
+        cache = base.swap_manager.get_cache("op_replay")
+        base.swap_manager.step_end()
+        assert cache.stats["put_cnt"] == cache.stats["pop_cnt"] == expected
+    finally:
+        base.close()
 
 
 def test_trainer_uses_turbo_feature_config(runtime, monkeypatch):

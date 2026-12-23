@@ -85,20 +85,6 @@ def _validate_compatibility(args: VeOmniArguments, memory: "MemoryConfig", plan:
             raise ValueError("Turbo MoE replaces the expert dispatcher and cannot use train.moe_ep_load_balance.")
 
 
-def _replay_candidates(model, plan):
-    from fsdp_turbo.utils.str_match import module_name_match
-
-    named = list(model.named_modules())
-    covered = set()
-    for pattern in plan.apply_modules:
-        matches = [module for name, module in named if module_name_match(pattern, name)]
-        if not matches:
-            # Methods can call modules outside their owner's subtree.
-            return named
-        covered.update(child for module in matches for child in module.modules())
-    return [(name, module) for name, module in named if module in covered]
-
-
 class FSDPTurboRuntime(VeOmniModelRuntime):
     """Call the training model's hooks around its native parallelization step."""
 
@@ -244,7 +230,6 @@ class TurboBaseTrainer(BaseTrainer):
                 scopes,
                 use_reentrant=False,
                 op_cache=self.swap_manager.get_cache("op_replay"),
-                candidates=_replay_candidates(model, plan),
             )
         if self.memory.recompute:
             input_context = nullcontext
