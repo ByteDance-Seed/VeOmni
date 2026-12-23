@@ -39,6 +39,7 @@ from .indexer.deepseek_v4 import cann as dsv4_indexer_cann
 from .indexer.deepseek_v4 import eager as dsv4_indexer_eager
 from .indexer.deepseek_v4 import tilelang as dsv4_indexer_tilelang
 from .indexer.deepseek_v4 import triton as dsv4_indexer_triton
+from .indexer.deepseek_v41 import cann as dsv41_indexer_cann
 from .indexer.deepseek_v41 import deepinfer as dsv41_indexer_deepinfer
 from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
 from .indexer.deepseek_v41 import tilelang as dsv41_indexer_tilelang
@@ -189,9 +190,10 @@ register_op(
     "dsa_indexer",
     "deepseek_v41",
     "cann",
-    description="PyTorch DeepSeek-V4.1 two-stage sparse-attention indexer for CANN builds",
-    wrapper=dsv41_indexer_eager.wrapper,
+    description="Ascend CANN DeepSeek-V4.1 sparse-attention indexer",
+    wrapper=dsv41_indexer_cann.wrapper,
     requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
 )
 
 register_op(
