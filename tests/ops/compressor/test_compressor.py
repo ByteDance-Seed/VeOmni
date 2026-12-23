@@ -18,8 +18,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops.kernels.compressor.deepseek_v41 import cann, eager
 from veomni.utils.device import IS_NPU_AVAILABLE
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _packed_batch(lengths, ratio, hidden, dim, seed=0):
@@ -117,11 +121,23 @@ def test_cann_empty_plan(monkeypatch):
     assert out.shape == (1, 0, 16) and out.dtype == x.dtype
 
 
+def _cann_tracks_grad(x, wkv, wgate, window_indices, slices) -> bool:
+    """Whether the installed kernel accepts a grad-enabled call; its backward ships with CANN 9.3.0-beta.2."""
+    leaves = tuple(t.detach().requires_grad_(True) for t in (x, wkv, wgate))
+    try:
+        return cann.wrapper(*leaves, window_indices, slices).requires_grad
+    except RuntimeError:
+        # The same inputs already ran under no_grad, so a failure here is the older kernel
+        # refusing grad_enabled, not a shape or dtype problem.
+        return False
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not IS_NPU_AVAILABLE or find_spec("cann_ops_transformer") is None,
     reason="requires an Ascend NPU with cann_ops_transformer",
 )
-def test_cann_matches_eager_on_npu():
+def test_cann_matches_eager_forward_on_npu():
     # Kernel-legal shapes: H in [1024, 10240] (512-aligned), D in {128, 512}, cmp_ratio in [2, 128].
     # These are the model's (H=5120, D=512, coff=1, ratio 2).
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
@@ -129,11 +145,33 @@ def test_cann_matches_eager_on_npu():
     slices = ((0, 12), (12, 19), (19, 24))
     device = torch.device("npu:0")
     x, wkv, wgate = x.to(device), wkv.to(device), wgate.to(device)
+    with torch.no_grad():
+        outputs = {
+            name: impl(x, wkv, wgate, window_indices.to(device), slices)
+            for name, impl in (("eager", eager.wrapper), ("cann", cann.wrapper))
+        }
+    torch.testing.assert_close(outputs["cann"], outputs["eager"], rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or find_spec("cann_ops_transformer") is None,
+    reason="requires an Ascend NPU with cann_ops_transformer",
+)
+def test_cann_matches_eager_backward_on_npu():
+    lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
+    x, wkv, wgate, window_indices = _packed_batch(lengths, ratio, hidden, dim)
+    slices = ((0, 12), (12, 19), (19, 24))
+    device = torch.device("npu:0")
+    x, wkv, wgate = x.to(device), wkv.to(device), wgate.to(device)
+    window_indices = window_indices.to(device)
+    if not _cann_tracks_grad(x, wkv, wgate, window_indices, slices):
+        pytest.skip("the installed cann_ops_transformer compressor has no backward")
     cotangent = torch.randn(1, window_indices.shape[0], dim, dtype=torch.bfloat16, device=device)
     outputs, grads = {}, {}
     for name, impl in (("eager", eager.wrapper), ("cann", cann.wrapper)):
         x_i, wkv_i, wgate_i = (t.detach().requires_grad_(True) for t in (x, wkv, wgate))
-        out = impl(x_i, wkv_i, wgate_i, window_indices.to(device), slices)
+        out = impl(x_i, wkv_i, wgate_i, window_indices, slices)
         (out * cotangent).sum().backward()
         outputs[name] = out.detach()
         grads[name] = (x_i.grad.clone(), wkv_i.grad.clone(), wgate_i.grad.clone())

@@ -44,11 +44,21 @@ def wrapper(
     ``mhc_pre_sinkhorn_backward`` inside the kernel's autograd function.
 
     Calls without *pre_mix* (including the DeepSeek-V4 ``collapse=True`` form)
-    have no premix kernel path and run the ``cann`` implementation.
+    have no premix kernel path and run the ``cann`` implementation, which also
+    owns the three-tensor ``collapse=True`` contract.
     """
-    if pre_mix is None:
+    if collapse or pre_mix is None:
         return _cann.wrapper(
-            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=collapse
+            hidden_streams,
+            fn,
+            scale,
+            base,
+            norm_eps,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            collapse=collapse,
+            pre_mix=pre_mix,
         )
     return npu_mhc_pre_sinkhorn_premix(
         hidden_streams,

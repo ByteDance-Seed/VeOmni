@@ -25,6 +25,7 @@ from torch import Tensor
 from transformers import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection, DeepseekV4HyperHead
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     EAGER_ATOL,
     EAGER_GRAD_ATOL,
@@ -561,6 +562,7 @@ def test_mhc_cann_pre_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest
     assert scalars == [hc_mult, 20, 2e-3, 1e-6]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_mhc_cann_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest.MonkeyPatch):
     calls = []
     monkeypatch.setattr(
@@ -590,7 +592,11 @@ def test_mhc_cann_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pyt
     # The kernel takes hc_eps before norm_eps, the reverse of the op contract.
     assert rest[:-1] == [hc_mult, 20, 2e-3, 1e-6]
     # Without pre_mix there is no premix kernel path: the cann implementation runs.
-    assert cann_calls == [{"collapse": False}]
+    assert cann_calls == [{"collapse": False, "pre_mix": None}]
+    # The DeepSeek-V4 collapsed form keeps the cann implementation's three-tensor contract.
+    out = pre_cann_premix.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
+    assert len(out) == 3 and cann_calls[-1]["collapse"] is True and cann_calls[-1]["pre_mix"] is pre_mix
+    assert len(calls) == 1
 
 
 @pytest.mark.skipif(not _CANN_AVAILABLE, reason="CANN mHC requires Ascend NPU and cann_ops_transformer")
@@ -918,6 +924,7 @@ def test_mhc_pre_staggered_and_collapse_eager_match_pre_and_gradients():
     torch.testing.assert_close(c_tl_3d, c_eager_3d, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_mhc_pre_eager_premix_matches_staggered_collapse():
     """``mhc/pre(collapse=False, pre_mix=...)`` fuses the staggered collapse and its ``pre_mix`` gradient."""
     torch.manual_seed(2)

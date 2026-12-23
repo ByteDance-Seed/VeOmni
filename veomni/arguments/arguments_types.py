@@ -2256,6 +2256,11 @@ class OpsImplementationConfig:
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
+        if self.compressor_implementation not in ("eager", "cann"):
+            raise ValueError(
+                f"compressor_implementation={self.compressor_implementation!r} is invalid; "
+                "expected one of ['eager', 'cann']."
+            )
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):

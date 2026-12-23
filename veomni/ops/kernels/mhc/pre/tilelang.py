@@ -19,7 +19,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ..collapse import eager as _collapse
+from ..collapse import tilelang as _collapse
 from ..helper import (
     FUSED_TOKEN_ALIGN,
     POST_MULTIPLIER,
@@ -46,8 +46,8 @@ def wrapper(
 ) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
     """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``.
 
-    With ``collapse=False`` and *pre_mix*, the ``mhc/collapse`` eager math of
-    *hidden_streams* by *pre_mix* is appended as a fourth output.
+    With ``collapse=False`` and *pre_mix*, the ``mhc/collapse`` TileKernels
+    collapse of *hidden_streams* by *pre_mix* is appended as a fourth output.
     """
     if not collapse and not (
         torch.is_grad_enabled()
