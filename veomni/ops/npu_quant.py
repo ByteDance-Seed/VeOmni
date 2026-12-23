@@ -36,8 +36,14 @@ _FP8_BLOCK = 128
 _RCEIL = 1  # Round MX scales up to the next power of two.
 
 
-def _mx_cast(x: Tensor, axis: int = -1, *, dst_type: torch.dtype = torch.float8_e4m3fn):
+def _get_torch_npu():
     import torch_npu
+
+    return torch_npu
+
+
+def _mx_cast(x: Tensor, axis: int = -1, *, dst_type: torch.dtype = torch.float8_e4m3fn):
+    torch_npu = _get_torch_npu()
 
     return torch_npu.npu_dynamic_mx_quant(
         x.contiguous(), axis=axis, dst_type=dst_type, block_size=_MX_BLOCK, scale_alg=_RCEIL
@@ -45,7 +51,7 @@ def _mx_cast(x: Tensor, axis: int = -1, *, dst_type: torch.dtype = torch.float8_
 
 
 def _tensor_cast(x: Tensor, hifp8: bool, *, gradient: bool = False):
-    import torch_npu
+    torch_npu = _get_torch_npu()
 
     if hifp8:
         return torch_npu.npu_dynamic_quant(
@@ -61,7 +67,7 @@ def _tensor_cast(x: Tensor, hifp8: bool, *, gradient: bool = False):
 
 def _row_cast(x: Tensor, dim: int | None):
     """Match TorchAO rowwise scaling, including the scalar weight scale used for high-precision dW."""
-    import torch_npu
+    torch_npu = _get_torch_npu()
 
     # Floor the quantization multiplier. The GEMM takes its reciprocal as the dequantization scale.
     amax = x.abs().amax(dim=dim, keepdim=True).float()
@@ -74,7 +80,7 @@ def _row_cast(x: Tensor, dim: int | None):
 
 
 def _block_cast(x: Tensor, rows: int):
-    import torch_npu
+    torch_npu = _get_torch_npu()
 
     return torch_npu.npu_dynamic_block_quant(
         x.contiguous(), dst_type=torch.float8_e4m3fn, row_block_size=rows, col_block_size=_FP8_BLOCK
@@ -105,7 +111,7 @@ def _backward_rhs(ctx, t):
 
 
 def _mm(ctx, lhs, rhs, *, transpose_weight=False):
-    import torch_npu
+    torch_npu = _get_torch_npu()
 
     a, sa = lhs
     b, sb = rhs

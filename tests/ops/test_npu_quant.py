@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import sys
 from collections import Counter
 from copy import deepcopy
 from types import SimpleNamespace
@@ -137,7 +136,7 @@ def casts(monkeypatch):
         npu_dynamic_block_quant=block,
         npu_quant_matmul=mm,
     )
-    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    monkeypatch.setattr(npu_quant, "_get_torch_npu", lambda: vendor)
     monkeypatch.setattr(npu_quant, "_check_device", lambda _: None)
     return calls
 
