@@ -45,16 +45,15 @@ class _MergedExpertsActFnEP:
 
         Routing weights are applied later by ``tokens_post_all2all``.
         """
-        num_local = gate_up_proj.shape[0]
-        ends = cumsum.to(dtype=torch.long)
-        starts = permute_tokens.new_zeros(num_local, dtype=torch.long)
-        if num_local > 1:
-            starts[1:] = ends[:-1]
+        # EP dispatch already computed these boundaries on the host for all-to-all.
+        ends = getattr(cumsum, "_cpu_tolist", None)
+        if ends is None:
+            ends = cumsum.tolist()
         pieces: list[Tensor] = []
-        for expert_idx in range(num_local):
-            start = int(starts[expert_idx])
-            end = int(ends[expert_idx])
+        start = 0
+        for expert_idx, end in enumerate(ends):
             current_state = permute_tokens[start:end]
+            start = end
             gate, up = nn.functional.linear(current_state, gate_up_proj[expert_idx]).chunk(2, dim=-1)
             current_hidden_states = _gated_expert_activation(gate, up, act_fn, swiglu_limit)
             current_hidden_states = nn.functional.linear(current_hidden_states, down_proj[expert_idx])
@@ -141,24 +140,31 @@ def merged_experts_act_fn_forward(
             swiglu_limit,
         )
 
+    # Keep empty microbatches on the graph so every rank runs backward.
+    if top_k_index.numel() == 0:
+        return hidden_states * 0
+
     final_hidden_states = hidden_states.new_zeros(hidden_states.shape)
-    with torch.no_grad():
-        expert_mask = nn.functional.one_hot(top_k_index, num_classes=num_experts)
-        expert_mask = expert_mask.permute(2, 1, 0)
-        expert_hit = (expert_mask.sum(dim=(-1, -2)) > 0).nonzero()
-    for expert_idx in expert_hit:
-        expert_idx = expert_idx[0]
-        if expert_idx == num_experts:
+    # Preserve the reference loop's (expert, top-k slot, token) order,
+    # including repeated routes. Only the per-expert counts go to the host.
+    num_tokens = top_k_index.shape[0]
+    routes = top_k_index.T.reshape(-1)
+    counts = routes.new_zeros(num_experts)
+    counts.scatter_add_(0, routes, torch.ones_like(routes))
+    order = routes.argsort(stable=True)
+    slot_ids = order // num_tokens
+    token_ids = order % num_tokens
+    start = 0
+    for expert_idx, count in enumerate(counts.cpu().tolist()):
+        if not count:
             continue
-        top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+        top_k_pos = slot_ids[start : start + count]
+        token_idx = token_ids[start : start + count]
+        start += count
         current_state = hidden_states[token_idx]
         gate, up = nn.functional.linear(current_state, gate_up_proj[expert_idx]).chunk(2, dim=-1)
         current_hidden_states = _gated_expert_activation(gate, up, act_fn, swiglu_limit)
         current_hidden_states = nn.functional.linear(current_hidden_states, down_proj[expert_idx])
         current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
         final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
-    # A rank that routed no tokens -- or a microbatch with none -- must still keep the
-    # block on the graph, or its backward never runs and a collective inside it is
-    # skipped on that rank alone. ``new_zeros`` + ``index_add_`` detaches when the loop
-    # body never executes. Every EP variant of this loop guards the same way.
-    return final_hidden_states + hidden_states * 0
+    return final_hidden_states

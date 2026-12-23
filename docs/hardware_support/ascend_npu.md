@@ -87,6 +87,79 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 - **HyperParallel (optional)**: set `model.accelerator.fsdp_config.fsdp_mode: hyper_fsdp2` and/or `model.optimizer.type: hyper_muon`.
 - **GLM-5.3-Flash (`glm5_next`)**: prototype eager KDA/DSA + mHC via VeomniOp (`eager`/`cann`, where `cann` requires `cann_ops_transformer`); DSA fused NPU rows are wired (`dsa_indexer_implementation: cann` runs `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse FlashMLA, both opt-in outside Ulysses SP; out-of-contract calls such as padded or cached sequences raise and require `eager`); Ulysses SP requires both DSA rows to stay `eager` (the fused rows refuse the query-window / non-eager geometry); EP via routed experts; Ulysses SP (KDA head-shard + DSA hybrid); CP refused (`cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; KDA fused NPU rows are not wired yet. Configs: `configs/text/glm5_next.yaml`, `configs/multimodal/glm5_next/glm5_next.yaml`.
 
+### Gemma 4 (26B-A4B)
+
+#### Text-only training
+
+Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It sets the following three options.
+
+- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
+  `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
+  normalizes in fp32 while the mixed-precision policy casts the affine weight to bf16, and
+  `aclnnRmsNorm` has no fp32-activation + bf16-gamma overload, so the first layer norm fails with
+  `161002`. The eager row keeps both sides in fp32.
+- **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
+  the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
+  accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
+  construction when the softcap and such a backend are combined.
+- **`attn_implementation: eager`** — the released checkpoint mixes `head_dim` 256
+  (25 sliding layers) with `global_head_dim` 512 (5 full layers, 2 KV heads). FlashAttention-2
+  CUDA kernels support head_dim up to 256 for fp16/bf16, so this is the only attention row that
+  runs unchanged on both backends. On Ascend `veomni_flash_attention_2` has no such cap and is the
+  faster choice; the two are not numerically interchangeable (measured loss/grad_norm drift
+  1e-3 .. 2e-2), so switch between them only together with a fresh parity baseline.
+
+Text-only parallelism:
+
+| Feature | Status on Ascend |
+|---|---|
+| FSDP2 | supported |
+| Expert parallel (`ep_size`) | Supported. EP2 and EP4 matched EP1 loss and gradient norm within tolerance on a layer-reduced FP32 fixture. BF16 results differ across EP sizes. |
+| Ulysses SP (`ulysses_size`) | SP2 verified with flash attention on a layer-reduced fixture at sequence length 64. Larger groups can repeat KV heads when divisibility permits. SP4 is unverified. |
+| Context parallel | not supported |
+| Packed sequences | supported when `past_key_values` is not passed; a packed call with a cache raises |
+
+Keep `ulysses_size: 1` with the default eager attention. Eager SP2 matched SP1 masks and
+logits on a tiny packed FP32 fixture. Long-context SP remains unverified.
+
+The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
+activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates
+to eager and no grouped GEMM is exercised. The unsharded loop reads the expert counts
+once per nonempty layer. Sharded experts reuse the host offsets from all-to-all dispatch.
+FSDP2 can cast routing weights to BF16 at the sharded expert boundary. EP combine also
+accumulates weighted contributions in FP32, while the local loop rounds each contribution
+to the hidden dtype before adding it.
+
+#### Image and video SFT
+
+Use [the multimodal recipe](../../configs/multimodal/gemma4.yaml) with a local Gemma 4
+26B-A4B model and its processor. The vision path requires `ulysses_size: 1`. Use eager
+attention for bidirectional visual blocks on sliding layers. The text-only FlashAttention
+and SP2 results above do not apply here. Keep eager RMSNorm and cross entropy. This
+recipe does not support audio or per-layer embeddings.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/gemma4.yaml \
+    --model.model_path /path/to/gemma-4-26B-A4B \
+    --data.train_path /path/to/gemma4_sft.jsonl
+```
+
+Provide one conversation per JSONL record. Place images and videos in their respective
+arrays in placeholder order. For example, a record with one image and one video looks like this:
+
+```json
+{"messages":[{"role":"user","content":[{"type":"image"},{"type":"video"},{"type":"text","text":"What changed?"}]},{"role":"assistant","content":[{"type":"text","text":"The light turned green."}]}],"images":["frame.jpg"],"videos":["clip.mp4"]}
+```
+
+The Gemma 4 transform expands visual placeholders through the processor. Only assistant
+turns contribute to loss. Set `loss_mask` to 0 to exclude an assistant turn. A sample
+exceeding `max_seq_len` is skipped to avoid splitting a visual block. Set
+`train.freeze_vit` to freeze the vision encoder while training the projection.
+
+The image and video paths have been checked against HF using a tiny model. The
+two-rank EP1 and EP2 training checks used synthetic images and text. These checks
+do not establish full-checkpoint accuracy or BF16 equivalence across EP sizes.
+
 ## Typical Launch & Profiling
 
 See the [Qwen3-VL training example](../examples/qwen3_vl.md) for dataset
