@@ -23,6 +23,7 @@ from torch import Tensor
 
 from ....registry import SavedState
 from ....triton_cache import cached_triton_kernel
+from ..group import apply_group_size_fallback_residual_add
 from . import eager as _eager
 
 
@@ -198,3 +199,6 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
             grad_s = grad_s + grad_s_out
 
     return grad_s, grad_s, grad_weight
+
+
+forward, backward = apply_group_size_fallback_residual_add(forward, backward, _eager.forward, _eager.backward)

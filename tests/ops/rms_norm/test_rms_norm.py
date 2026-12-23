@@ -844,3 +844,69 @@ def test_residual_add_fused_accepts_cpu_and_empty_tensors(monkeypatch, fused, ea
     grads = fused.backward((torch.empty_like(out[0]), torch.empty_like(out[1])), saved)
     assert out[0].shape == empty.shape and out[1].shape == empty.shape
     assert grads[0].shape == empty.shape and grads[1].shape == empty.shape and grads[2].shape == weight.shape
+
+
+@pytest.mark.parametrize(
+    ("variant", "base_variant"),
+    (("residual_add", "standard"), ("residual_add_offset", "offset")),
+)
+def test_residual_add_grouped_matches_unfused(variant: str, base_variant: str):
+    """residual_add variants support group_size (including via OpsSelection kwargs)."""
+    from veomni.ops import OpsSelection, VeomniOp
+
+    torch.manual_seed(3)
+    group_size = 16
+    eps = 1e-6
+    x = torch.randn(2, 8, 64, dtype=torch.float32)
+    residual = torch.randn(2, 8, 64, dtype=torch.float32)
+    weight = _fused_weight(base_variant, 64, "cpu", torch.float32)
+
+    x_ref, r_ref, w_ref = make_grad_leaves(x, residual, weight)
+    s_ref = r_ref + x_ref
+    y_ref = resolve_op("rms_norm", base_variant, "eager").wrapper(s_ref, w_ref, eps=eps, group_size=group_size)
+
+    op = VeomniOp("rms_norm", variant, OpsSelection(name="eager", kwargs={"group_size": group_size}))
+    x_op, r_op, w_op = make_grad_leaves(x, residual, weight)
+    y_op, s_op = op(x_op, r_op, w_op, eps=eps)
+
+    torch.testing.assert_close(y_op, y_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    assert torch.equal(s_op, s_ref)
+
+    grad_y = torch.randn_like(y_op)
+    grad_s = torch.randn_like(s_op)
+    ref_grads = torch.autograd.grad((y_ref, s_ref), (x_ref, r_ref, w_ref), (grad_y, grad_s))
+    op_grads = torch.autograd.grad((y_op, s_op), (x_op, r_op, w_op), (grad_y, grad_s))
+    for actual, expected in zip(op_grads, ref_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused add RMSNorm needs a GPU")
+@pytest.mark.parametrize("fused", (residual_add_liger, residual_add_offset_liger))
+def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):
+    """Liger >= 0.8 returns 7 values (with num_stages) and expects num_stages in backward."""
+    liger_add_rms = pytest.importorskip("liger_kernel.ops.fused_add_rms_norm")
+    real_fwd = liger_add_rms.fused_add_rms_norm_forward
+    real_bwd = liger_add_rms.fused_add_rms_norm_backward
+    seen_num_stages: list[int] = []
+
+    def fake_fwd_v08(*args):
+        out = real_fwd(*args)
+        if len(out) == 7:
+            return out
+        y, s, rstd, block_size, num_warps, casting_mode = out
+        return y, s, rstd, block_size, num_warps, 3, casting_mode
+
+    def fake_bwd_v08(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, num_stages, in_place):
+        seen_num_stages.append(num_stages)
+        return real_bwd(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, in_place)
+
+    monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_forward", fake_fwd_v08)
+    monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_backward", fake_bwd_v08)
+
+    x = torch.randn(2, 8, 64, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(2, 8, 64, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(64, device="cuda", dtype=torch.bfloat16)
+    (y, s), saved = fused.forward(x, residual, weight, eps=1e-6)
+    grads = fused.backward((torch.randn_like(y), torch.randn_like(s)), saved)
+    assert seen_num_stages == [3]
+    assert grads[0].shape == x.shape and grads[1].shape == residual.shape and grads[2].shape == weight.shape

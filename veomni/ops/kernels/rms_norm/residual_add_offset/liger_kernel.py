@@ -22,6 +22,7 @@ import torch
 from torch import Tensor
 
 from ....registry import SavedState
+from ..group import apply_group_size_fallback_residual_add
 from . import eager as _eager
 
 
@@ -32,6 +33,7 @@ class _Meta:
     casting_mode: int
     block_size: int
     num_warps: int
+    num_stages: int | None = None
     eager_meta: _eager._Meta | None = None
 
 
@@ -51,6 +53,8 @@ def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple
     Empty inputs, non-CUDA/MLU tensors, and mismatched ``x``/``residual``
     shapes, dtypes, or devices fall back to the eager pair so host-selected
     default rows stay safe on CPU activations and broadcast/mixed-dtype inputs.
+    Supports both 6-tuple (Liger <= 0.7) and 7-tuple (Liger >= 0.8, with
+    ``num_stages``) forward/backward signatures.
     """
     if (
         x.numel() == 0
@@ -65,7 +69,7 @@ def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple
     from liger_kernel.ops.fused_add_rms_norm import fused_add_rms_norm_forward
 
     weight_c = weight.contiguous()
-    output, updated_residual, rstd, block_size, num_warps, casting_mode = fused_add_rms_norm_forward(
+    fwd_out = fused_add_rms_norm_forward(
         x.contiguous(),
         residual.contiguous(),
         weight_c,
@@ -73,9 +77,14 @@ def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple
         1.0,
         "gemma",
     )
+    if len(fwd_out) == 7:
+        output, updated_residual, rstd, block_size, num_warps, num_stages, casting_mode = fwd_out
+    else:
+        output, updated_residual, rstd, block_size, num_warps, casting_mode = fwd_out
+        num_stages = None
     return (output, updated_residual), SavedState(
         (updated_residual, weight_c, rstd),
-        _Meta(casting_mode, block_size, num_warps),
+        _Meta(casting_mode, block_size, num_warps, num_stages=num_stages),
     )
 
 
@@ -96,6 +105,20 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
     from liger_kernel.ops.fused_add_rms_norm import fused_add_rms_norm_backward
 
     grad_s_in = torch.zeros_like(updated_residual) if grad_s_out is None else grad_s_out.contiguous()
+    if meta.num_stages is not None:
+        return fused_add_rms_norm_backward(
+            grad_output.contiguous(),
+            grad_s_in,
+            updated_residual,
+            weight,
+            rstd,
+            1.0,
+            meta.casting_mode,
+            meta.block_size,
+            meta.num_warps,
+            meta.num_stages,
+            False,
+        )
     return fused_add_rms_norm_backward(
         grad_output.contiguous(),
         grad_s_in,
@@ -108,3 +131,6 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
         meta.num_warps,
         False,
     )
+
+
+forward, backward = apply_group_size_fallback_residual_add(forward, backward, _eager.forward, _eager.backward)

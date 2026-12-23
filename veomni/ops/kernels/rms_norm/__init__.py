@@ -18,9 +18,9 @@ Variants: ``standard`` (offset 0, llama-style cast), ``deepseek_v4`` (offset 0,
 fp32 affine scale), ``offset`` (offset 1, gemma-style fp32 scale),
 ``unweighted`` (no affine weight), ``residual_add`` (fused residual add +
 standard RMSNorm), and ``residual_add_offset`` (fused residual add + offset
-RMSNorm). The four standalone variants accept optional ``group_size`` to reduce
-last-dim chunks independently. Each variant registers an eager row plus
-optional CUDA / MLU / NPU adapters.
+RMSNorm). Every variant accepts optional ``group_size`` to reduce last-dim
+chunks independently. Each variant registers an eager row plus optional CUDA /
+MLU / NPU adapters.
 """
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement

@@ -22,6 +22,7 @@ import torch
 from torch import Tensor
 
 from ....registry import SavedState
+from ..group import apply_group_size_residual_add
 
 
 @dataclass(frozen=True)
@@ -94,3 +95,6 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
     grad_x = grad_s.sum_to_size(meta.x_shape).to(meta.x_dtype)
     grad_residual = grad_s.sum_to_size(meta.residual_shape).to(meta.residual_dtype)
     return grad_x, grad_residual, grad_weight
+
+
+forward, backward = apply_group_size_residual_add(forward, backward)
