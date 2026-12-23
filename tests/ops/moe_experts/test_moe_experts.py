@@ -761,6 +761,77 @@ def test_triton_merged_swiglu_matches_unfused_forward_and_backward(monkeypatch, 
         torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("swiglu_limit", [None, 1.0])
+def test_triton_split_fc1_uses_fused_swiglu(monkeypatch, dtype, swiglu_limit):
+    """Split-FC1 non-EP and EP paths route SiLU through one fused kernel pass."""
+    require_nvidia_cuda("triton")
+    from veomni.ops.kernels.moe_experts.shared import swiglu
+    from veomni.ops.kernels.moe_experts.shared.ep import EPGroupGemm
+
+    torch.manual_seed(37)
+    tokens, experts, hidden, intermediate, top_k = 23, 4, 64, 128, 2
+    x = 0.4 * torch.randn(tokens, hidden, device="cuda", dtype=dtype)
+    gate, routes = _route(tokens, experts, top_k, "cuda", dtype)
+    w1_1 = 0.4 * torch.randn(experts, intermediate, hidden, device="cuda", dtype=dtype)
+    w1_2 = 0.4 * torch.randn(experts, intermediate, hidden, device="cuda", dtype=dtype)
+    w2 = 0.1 * torch.randn(experts, hidden, intermediate, device="cuda", dtype=dtype)
+    fused = resolve_op("moe_experts", "standard", "fused_triton").wrapper
+    empty = _empty("cuda", dtype)
+    calls = []
+    original = swiglu.merged_swiglu_forward
+
+    def record(gate_input, up, alpha=None):
+        assert gate_input.shape == up.shape
+        calls.append(gate_input.shape)
+        return original(gate_input, up, alpha)
+
+    def run():
+        inputs = [value.detach().clone().requires_grad_() for value in (x, gate, w1_1, w1_2, w2)]
+        output = fused(
+            inputs[0],
+            inputs[1],
+            routes,
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            empty,
+            num_experts=experts,
+            swiglu_limit=swiglu_limit,
+        )
+        grads = torch.autograd.grad(output.float().square().mean(), inputs)
+        return output, grads
+
+    monkeypatch.setattr(swiglu, "merged_swiglu_forward", record)
+    actual, actual_grads = run()
+    assert calls == [(tokens * top_k, intermediate)]
+
+    cumsum = torch.tensor([6, 12, 18, tokens], device="cuda", dtype=torch.int32)
+    ep_inputs = [value.detach().clone().requires_grad_() for value in (x, w1_1, w1_2, w2)]
+    ep_out = EPGroupGemm.apply(ep_inputs[0], cumsum, ep_inputs[1], ep_inputs[2], ep_inputs[3], swiglu_limit)
+    ep_grads = torch.autograd.grad(ep_out.float().square().mean(), ep_inputs)
+    assert calls == [(tokens * top_k, intermediate), (tokens, intermediate)]
+
+    monkeypatch.setattr(
+        swiglu, "merged_swiglu_forward", lambda gate_input, up, alpha=None: torch.ops.aten.silu(gate_input) * up
+    )
+    expected, expected_grads = run()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert torch.isfinite(actual_grad).all()
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+    ep_ref_inputs = [value.detach().clone().requires_grad_() for value in (x, w1_1, w1_2, w2)]
+    ep_ref_out = EPGroupGemm.apply(
+        ep_ref_inputs[0], cumsum, ep_ref_inputs[1], ep_ref_inputs[2], ep_ref_inputs[3], swiglu_limit
+    )
+    ep_ref_grads = torch.autograd.grad(ep_ref_out.float().square().mean(), ep_ref_inputs)
+    torch.testing.assert_close(ep_out, ep_ref_out, rtol=0, atol=0)
+    for actual_grad, expected_grad in zip(ep_grads, ep_ref_grads):
+        assert torch.isfinite(actual_grad).all()
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_merged_swiglu_backward_cpu_preserves_clamp_gradients():
     """The non-NVIDIA fallback matches autograd through the original clamped inputs."""
