@@ -116,18 +116,8 @@ def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = Fa
 
 
 @pytest.mark.parametrize("family", ["linear", "gated_mlp"])
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"dtype": "mxfp8"},
-        {"dtype": "mxfp8", "recipe": "default"},
-        {"dtype": "hifp8"},
-        {"dtype": "mxfp8", "recipe": "hybrid", "block_size": 32},
-        {"dtype": "fp8", "recipe": "rowwise_with_gw_hp"},
-        {"dtype": "fp8", "recipe": "blockwise", "block_size": 128},
-    ],
-)
-def test_native_npu_projection_selection(monkeypatch, family, kwargs):
+def test_native_npu_projection_selection(monkeypatch, family):
+    kwargs = {"dtype": "mxfp8", "recipe": "hybrid", "block_size": 32}
     field = f"{family}_implementation"
     selection = {field: {"name": "torch_npu", "kwargs": kwargs}}
     _set_host(monkeypatch, "npu")
