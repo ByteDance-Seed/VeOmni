@@ -14,16 +14,16 @@
 
 """MoE experts LoRA kernel family.
 
-``shared`` is one LoRA pair per logical spec across experts. ``independent``
-is a per-expert pair. Eager is the per-expert loop. ``fused_triton`` and
-``fused_npu`` wrap the local fused Functions. ``fused_quack`` / ``fused_mlu`` are not registered; callers remap
-those ``moe_implementation`` values to eager.
+``shared`` uses one LoRA pair per logical spec across experts. ``independent``
+uses a pair per expert. Both support eager, fused_triton and fused_npu.
+``independent_swiglu_oai`` uses the same per-expert layout with SwiGLU-OAI
+on eager and fused_npu.
 
-All three rows serve expert parallelism through ``dispatch_to_ep_class``, so the
+All variants serve expert parallelism through ``dispatch_to_ep_class``, so the
 all-to-all plumbing is the same one ``moe_experts`` uses. Only the per-rank math
 differs: ``fused_npu`` runs Ascend grouped GEMMs in ``helper.npu_ep_forward``, while
 ``eager`` walks the local experts with plain PyTorch -- which makes it the reference
-for the fused rows rather than a training choice. Only the base weights are sharded.
+for the fused rows rather than a training choice.
 """
 
 from __future__ import annotations
@@ -98,15 +98,8 @@ def _independent_triton_wrapper(
     lora_scale_gate: float,
     lora_scale_up: float,
     lora_scale_down: float,
-    swiglu_alpha: float | None = None,
-    swiglu_limit: float | None = None,
 ) -> Tensor:
     """Lazy-load and call the independent Triton MoE-LoRA implementation."""
-    if swiglu_alpha is not None or swiglu_limit is not None:
-        raise NotImplementedError(
-            "Triton MoE-LoRA only supports standard SwiGLU. Use eager or fused_npu for SwiGLU-OAI."
-        )
-
     from .independent.triton import wrapper
 
     return wrapper(
@@ -179,5 +172,22 @@ register_op(
     "fused_npu",
     description="torch_npu routed MoE experts with independent per-expert LoRA weights",
     wrapper=independent_npu.wrapper,
+    requirement=NpuKernelRequirement(),
+)
+
+register_op(
+    "moe_experts_lora",
+    "independent_swiglu_oai",
+    "eager",
+    description="PyTorch SwiGLU-OAI experts with independent per-expert LoRA weights",
+    wrapper=independent_eager.swiglu_oai_wrapper,
+)
+
+register_op(
+    "moe_experts_lora",
+    "independent_swiglu_oai",
+    "fused_npu",
+    description="Ascend SwiGLU-OAI experts with independent per-expert LoRA weights",
+    wrapper=independent_npu.swiglu_oai_wrapper,
     requirement=NpuKernelRequirement(),
 )

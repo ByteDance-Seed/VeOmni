@@ -118,10 +118,9 @@ EP-aware rank-0 broadcast / per-rank load paths slice the disk-side
 ``[E, ...]`` tensors down to ``[E_local, ...]`` correctly.
 
 Both wrappers always call ``VeomniOp("moe_experts_lora", variant, impl)``.
-``variant`` is the wrapper class (``shared`` / ``independent``). Standard
-SiLU experts follow the base backend with an ``eager`` fallback, except
-for quantizing backends. SwiGLU-OAI binds the base activation parameters
-to the ``independent`` row for the base backend.
+Standard SiLU experts use ``shared`` or ``independent`` with an ``eager``
+fallback for non-quantizing backends. SwiGLU-OAI experts bind the base
+activation parameters to ``independent_swiglu_oai`` on the base backend.
 
 PEFT-format save/load compatibility (PEFT-aligned FQN layout)
 -------------------------------------------------------------
@@ -816,8 +815,8 @@ class LoraIndependentExperts(nn.Module):
         mid_t           = SiLU(gate_aug_e(x_t)) * up_aug_e(x_t)
         out_t           = W_dn_e @ mid_t + B_dn_e @ (A_dn_e @ mid_t) * scale
 
-    The wrapper's ``forward`` always calls
-    ``VeomniOp("moe_experts_lora", "independent", impl)``.
+    Standard experts use ``independent``. The ``independent_swiglu_oai``
+    variant replaces the middle step with the base model's clamped SwiGLU-OAI.
     """
 
     def __init__(
@@ -839,13 +838,13 @@ class LoraIndependentExperts(nn.Module):
         if getattr(base_op, "variant", None) == "swiglu_oai":
             from veomni.ops import OpsSelection, VeomniOp
 
-            if base_layer.swiglu_alpha is None:
+            # VeomniOp handle kwargs take precedence over the layer's call-site values.
+            alpha = base_op.kwargs.get("swiglu_alpha", base_layer.swiglu_alpha)
+            limit = base_op.kwargs.get("swiglu_limit", base_layer.swiglu_limit)
+            if alpha is None:
                 raise ValueError("SwiGLU-OAI requires swiglu_alpha.")
-            selection = OpsSelection(
-                name=base_op.impl,
-                kwargs={"swiglu_alpha": base_layer.swiglu_alpha, "swiglu_limit": base_layer.swiglu_limit},
-            )
-            self.veomni_moe_lora = VeomniOp("moe_experts_lora", "independent", selection)
+            selection = OpsSelection(name=base_op.impl, kwargs={"swiglu_alpha": alpha, "swiglu_limit": limit})
+            self.veomni_moe_lora = VeomniOp("moe_experts_lora", "independent_swiglu_oai", selection)
         else:
             _validate_silu_act_fn(base_layer)
             self.veomni_moe_lora = _moe_lora_op(base_layer, "independent")

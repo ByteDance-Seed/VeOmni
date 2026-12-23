@@ -220,6 +220,8 @@ _BUILTIN_ENTRIES = (
     ("moe_experts_lora", "independent", "eager", "any", _ANY, ()),
     ("moe_experts_lora", "independent", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
     ("moe_experts_lora", "independent", "fused_npu", "npu", _NPU, ()),
+    ("moe_experts_lora", "independent_swiglu_oai", "eager", "any", _ANY, ()),
+    ("moe_experts_lora", "independent_swiglu_oai", "fused_npu", "npu", _NPU, ()),
     ("kv_round", "standard", "none", "any", _ANY, ()),
     ("kv_round", "standard", "eager", "any", _ANY, ()),
     ("kv_round", "standard", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ("triton",)),

@@ -740,13 +740,16 @@ def test_minimax_m3_vl_parallel_plan_targets_the_expert_parameters():
         assert fnmatch.filter(parameter_names, pattern), pattern
 
 
-def test_minimax_m3_vl_independent_lora_preserves_mixed_mlp_outputs():
+@pytest.mark.parametrize("activation", [{}, {"swiglu_alpha": 1.25, "swiglu_limit": 0.1}])
+def test_minimax_m3_vl_independent_lora_preserves_mixed_mlp_outputs(activation):
     from veomni.lora import LoraLinear, VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
     from veomni.lora.moe_layers import LoraIndependentExperts
     from veomni.models.registry import get_model_config
     from veomni.models.transformers.minimax_m3_vl import register_minimax_m3_vl_modeling
+    from veomni.ops import OpsSelection
 
-    config = get_model_config("./tests/toy_config/minimax_m3_vl_toy", ops_implementation=make_eager_ops_config())
+    ops = make_eager_ops_config(moe_implementation=OpsSelection(name="eager", kwargs=activation))
+    config = get_model_config("./tests/toy_config/minimax_m3_vl_toy", ops_implementation=ops)
     model = register_minimax_m3_vl_modeling("MiniMaxM3SparseForConditionalGeneration")(config)
     layers = model.model.language_model.layers
     x = torch.randn(1, 4, config.text_config.hidden_size)
@@ -773,9 +776,9 @@ def test_minimax_m3_vl_independent_lora_preserves_mixed_mlp_outputs():
         if hasattr(mlp, "experts"):
             assert isinstance(mlp.experts, LoraIndependentExperts)
             op = mlp.experts.veomni_moe_lora
-            assert op.variant == "independent"
-            assert op.kwargs["swiglu_alpha"] == config.text_config.swiglu_alpha
-            assert op.kwargs["swiglu_limit"] == config.text_config.swiglu_limit
+            assert op.variant == "independent_swiglu_oai"
+            assert op.kwargs["swiglu_alpha"] == activation.get("swiglu_alpha", config.text_config.swiglu_alpha)
+            assert op.kwargs["swiglu_limit"] == activation.get("swiglu_limit", config.text_config.swiglu_limit)
         dense = getattr(mlp, "shared_experts", mlp)
         assert isinstance(dense.gate_up_proj, LoraLinear)
         assert isinstance(dense.down_proj, LoraLinear)

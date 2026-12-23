@@ -182,7 +182,7 @@ def _manual_moe_lora_oracle(
             if swiglu_alpha is None:
                 intermediate = F.silu(gate) * up
             else:
-                intermediate = (up + 1) * gate * torch.sigmoid(gate * swiglu_alpha)
+                intermediate = (up + 1) * (gate * torch.sigmoid(gate * swiglu_alpha))
             intermediate = intermediate * routing[token_index, slot_index]
             expert_output = F.linear(intermediate, fc2[expert_index])
             expert_output = expert_output + (
@@ -223,8 +223,8 @@ def _build_lora_leaves(variant: str, *, E: int, H: int, I: int, r: int, dtype: t
     [
         ("shared", {}),
         ("independent", {}),
-        ("independent", {"swiglu_limit": 0.3}),
-        ("independent", {"swiglu_alpha": 1.25, "swiglu_limit": 0.3}),
+        ("independent_swiglu_oai", {"swiglu_alpha": 1.25}),
+        ("independent_swiglu_oai", {"swiglu_alpha": 1.25, "swiglu_limit": 0.3}),
     ],
 )
 def test_moe_experts_lora_eager_matches_manual_oracle_forward_and_all_gradients(variant, activation):
@@ -295,7 +295,9 @@ def test_npu_matches_eager(variant, base_trainable, shape):
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="npu moe_experts_lora needs torch_npu")
 def test_npu_swiglu_oai_matches_eager():
-    _run_fused_vs_eager("fused_npu", "independent", base_trainable=False, swiglu_alpha=1.25, swiglu_limit=0.1)
+    _run_fused_vs_eager(
+        "fused_npu", "independent_swiglu_oai", base_trainable=False, swiglu_alpha=1.25, swiglu_limit=0.1
+    )
 
 
 @pytest.mark.skipif(

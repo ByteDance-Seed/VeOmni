@@ -36,18 +36,18 @@ def _independent_lora_mid(
     swiglu_alpha: float | None = None,
     swiglu_limit: float | None = None,
 ) -> Tensor:
-    """``act(gate) * up`` for one expert, with that expert's own LoRA pairs folded in."""
+    """Apply the gated activation after adding this expert's LoRA deltas."""
     gate, up = F.linear(state, fc1_weight).chunk(2, dim=-1)
     gate_hidden = F.linear(state, lora_a_gate)
     up_hidden = F.linear(state, lora_a_up)
     gate = torch.addmm(gate, gate_hidden, lora_b_gate.T, alpha=lora_scale_gate)
     up = torch.addmm(up, up_hidden, lora_b_up.T, alpha=lora_scale_up)
+    if swiglu_alpha is None:
+        return F.silu(gate) * up
     if swiglu_limit is not None:
         gate = gate.clamp(max=swiglu_limit)
         up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
-    if swiglu_alpha is not None:
-        return swiglu_oai(gate, up, swiglu_alpha)
-    return F.silu(gate) * up
+    return swiglu_oai(gate, up, swiglu_alpha)
 
 
 class _IndependentLoRAExpertMathEP:
@@ -77,7 +77,7 @@ class _IndependentLoRAExpertMathEP:
         swiglu_alpha: float | None = None,
         swiglu_limit: float | None = None,
     ) -> Tensor:
-        """Run ``down(act(gate) * up)`` plus each local expert's own LoRA deltas.
+        """Run the local experts with their own LoRA deltas and gated activation.
 
         Routing weights are applied later by ``tokens_post_all2all``.
         """
@@ -113,7 +113,7 @@ class _IndependentLoRAExpertMathEP:
         return output + permute_tokens * 0
 
 
-def wrapper(
+def _forward(
     hidden_states: Tensor,
     routing_weights: Tensor,
     selected_experts: Tensor,
@@ -193,3 +193,85 @@ def wrapper(
         current_hidden_states = current_hidden_states * routing_weights[token_idx, top_k_pos, None]
         output.index_add_(0, token_idx, current_hidden_states.to(output.dtype))
     return output
+
+
+def wrapper(
+    hidden_states: Tensor,
+    routing_weights: Tensor,
+    selected_experts: Tensor,
+    fc1_1_2_weight: Tensor,
+    fc2_weight: Tensor,
+    lora_a_gate: Tensor,
+    lora_b_gate: Tensor,
+    lora_a_up: Tensor,
+    lora_b_up: Tensor,
+    lora_a_down: Tensor,
+    lora_b_down: Tensor,
+    *,
+    num_experts: int,
+    lora_scale_gate: float,
+    lora_scale_up: float,
+    lora_scale_down: float,
+) -> Tensor:
+    """Run independent LoRA experts with standard SwiGLU."""
+    return _forward(
+        hidden_states,
+        routing_weights,
+        selected_experts,
+        fc1_1_2_weight,
+        fc2_weight,
+        lora_a_gate,
+        lora_b_gate,
+        lora_a_up,
+        lora_b_up,
+        lora_a_down,
+        lora_b_down,
+        num_experts=num_experts,
+        lora_scale_gate=lora_scale_gate,
+        lora_scale_up=lora_scale_up,
+        lora_scale_down=lora_scale_down,
+    )
+
+
+def swiglu_oai_wrapper(
+    hidden_states: Tensor,
+    routing_weights: Tensor,
+    selected_experts: Tensor,
+    fc1_1_2_weight: Tensor,
+    fc2_weight: Tensor,
+    lora_a_gate: Tensor,
+    lora_b_gate: Tensor,
+    lora_a_up: Tensor,
+    lora_b_up: Tensor,
+    lora_a_down: Tensor,
+    lora_b_down: Tensor,
+    *,
+    num_experts: int,
+    lora_scale_gate: float,
+    lora_scale_up: float,
+    lora_scale_down: float,
+    swiglu_alpha: float,
+    swiglu_limit: float | None = None,
+) -> Tensor:
+    """Run independent LoRA experts with SwiGLU-OAI."""
+    if swiglu_alpha is None:
+        raise ValueError("SwiGLU-OAI requires swiglu_alpha.")
+    return _forward(
+        hidden_states,
+        routing_weights,
+        selected_experts,
+        fc1_1_2_weight,
+        fc2_weight,
+        lora_a_gate,
+        lora_b_gate,
+        lora_a_up,
+        lora_b_up,
+        lora_a_down,
+        lora_b_down,
+        num_experts=num_experts,
+        lora_scale_gate=lora_scale_gate,
+        lora_scale_up=lora_scale_up,
+        lora_scale_down=lora_scale_down,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
+    )

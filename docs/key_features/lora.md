@@ -404,14 +404,16 @@ inherits the same EP `all-to-all` dispatch pipeline. Each wrapper constructs
 backend is unavailable. Both wrappers reject `deepgemm` and `qat` for expert
 adapters to preserve the requested precision. Dense-module LoRA is unaffected.
 
-MiniMax M3 uses independent expert adapters with the base model's SwiGLU-OAI
-scale and clamp limit. Select `eager` or `fused_npu`. The Triton LoRA kernel
-only supports standard SwiGLU and rejects OAI on forward. The following
+MiniMax M3 selects `independent_swiglu_oai` for routed expert adapters and
+inherits the base model's SwiGLU-OAI scale and clamp limit. Select `eager` or
+`fused_npu`. Selecting `fused_triton` fails when wrapping the experts. The following
 targets cover text attention, dense MLPs, shared experts and routed experts.
 The exclusion keeps the vision tower and sparse attention indexer frozen.
 
 ```yaml
 model:
+  ops_implementation:
+    moe_implementation: eager  # Use fused_npu on Ascend.
   lora_config:
     lora_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
     exclude_modules: '.*\.(vision_tower|indexer)\..*'
