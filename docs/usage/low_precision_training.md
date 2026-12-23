@@ -6,9 +6,11 @@ module-swapping patch:
 
 | Field | Low-precision rows | Supported `dtype` | Execution | Hardware / Extra |
 | --- | --- | --- | --- | --- |
+| `linear_implementation` | `torch_npu` (`standard` only) | `fp8`, `mxfp8`, `hifp8` | Native FP8, MXFP8 or HiFloat8 training GEMMs | Ascend 950 |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
 | `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
+| `gated_mlp_implementation` | `torch_npu` (`standard` only) | `fp8`, `mxfp8`, `hifp8` | Native FP8, MXFP8 or HiFloat8 training GEMMs | Ascend 950 |
 | `gated_mlp_implementation` | `torchao` | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
 | `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `gated_mlp_implementation` | `deepgemm` (`standard`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad); SiLU / `swish` only | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
@@ -32,6 +34,88 @@ quantized by these selections.
 See [Op Selection](ops.md) for the registry overview and DeepGEMM MoE knobs.
 
 ---
+
+## Native Ascend 950 projections
+
+Use the `torch_npu` implementation on the `standard` Linear and Gated MLP
+sites that the model binds through VeomniOp. Each selection is independent.
+The default implementation on NPU remains `eager`. The native path uses
+the regular NPU installation with no TorchAO packages.
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation:
+      name: torch_npu
+      kwargs: {dtype: mxfp8, recipe: hybrid, block_size: 32}
+    gated_mlp_implementation:
+      name: torch_npu
+      kwargs: {dtype: fp8, recipe: rowwise_with_gw_hp}
+```
+
+Both operators accept `dtype`, `recipe` and `block_size`. The format defaults
+to MXFP8. Each recipe selects the scaling and operand types. The Gated MLP
+uses one recipe for gate, up and down. Gate and up share the quantized
+input during forward and reuse the same input layout for their weight
+gradients. Each projection keeps its own weight, bias and output gradient.
+The down projection quantizes its own input after activation and gating.
+
+| `dtype` | `recipe` | Forward and backward |
+| --- | --- | --- |
+| `mxfp8` | `default` (implicit) | E4M3 inputs, weights and output gradients with one E8M0 scale per 32 values. |
+| `mxfp8` | `hybrid` | Keep inputs and weights in E4M3 and use E5M2 for the output gradient in both backward GEMMs. |
+| `fp8` | `tensorwise` (implicit) | One scale per tensor. Use E4M3 for inputs and weights and E5M2 for the output gradient. |
+| `fp8` | `rowwise` | E4M3 with one scale per left row and right column of each GEMM. |
+| `fp8` | `rowwise_with_gw_hp` | Rowwise forward. Use a single weight scale for the input gradient and compute the weight gradient in BF16. |
+| `fp8` | `blockwise` | E4M3 with 1×128 blocks on the left and 128×128 blocks on the right of each GEMM. |
+| `hifp8` | `default` (implicit) | One HiFloat8 scale per tensor. Input, weight and output-gradient targets are 15, 15 and 224. |
+
+Both rowwise recipes round each quantization multiplier down to a power
+of two, matching TorchAO. The GEMM uses its reciprocal for dequantization.
+
+`block_size` is optional. Only MXFP8 (32) and FP8 `blockwise` (128)
+accept it. MXFP8 uses RCEIL internally. Both feature widths must be
+multiples of 32 for MXFP8. Token counts can vary because the implementation
+pads the token reduction and trims the output.
+
+Both MXFP8 recipes use `npu_dynamic_mx_quant` one axis at a time.
+Forward and checkpoint replay quantize the input and weight along their
+last dimension. Backward quantizes the original weight for the input
+gradient and the saved BF16 input for the weight gradient. Each output
+gradient is quantized separately for the reductions that need it.
+Gate and up share the input quantization in each pass.
+
+All native recipes quantize the original weight again when computing
+the input gradient. They retain no quantized weight or weight scale for
+backward. With `reshard_after_forward: true`, FSDP2 releases the original
+weight storage after forward and restores it before backward. Tensorwise
+FP8 and HiFloat8 still reuse the quantized input for the weight gradient.
+
+Overrides that keep `name: torch_npu` inherit the base kwargs. To switch
+from the example's MXFP8 Linear to tensorwise FP8 at one site, use
+`kwargs: {dtype: fp8, recipe: null, block_size: null}`.
+Incompatible options raise an error when the projection runs.
+
+Use plain Linear modules with local BF16 operands, or FP32 under BF16
+autocast. The result is BF16. Keep ordinary FSDP2 parameter gathering.
+Binding the implementation checks for Ascend 950. Direct `nn.Linear` calls
+are unaffected. Routed experts use the independent `moe_implementation` field.
+
+A global selection raises `KeyError` when the model binds a `linear/grouped`
+or `gated_mlp/geglu` site. Keep GeGLU on `eager`. For DeepSeek-V4, override
+the grouped output projection under `model.ops_implementation`.
+
+```yaml
+linear_implementation:
+  name: torch_npu
+  kwargs: {dtype: mxfp8}
+  overrides:
+    - site: 'layers\.\d+\.o_a_proj'
+      name: eager
+```
+
+Run `pytest -q tests/ops/test_npu_quant.py -k native` on a 950 to check
+the native forward and backward kernels.
 
 ## Install
 
@@ -405,13 +489,15 @@ and the complete example in
   block's parameters before forward so quantizing rows see whole rank-local
   tensors. Activation DTensors may shard only non-quantized dimensions; stacked
   expert weights may use `Replicate` or `Shard(0)`. Sharded 2D weights are refused.
+  The `torch_npu` projections require local tensors for all operands and
+  reject DTensor inputs, weights and biases, including replicated ones.
 - **`basic_modules: [Linear]` (per-projection wrapping)**: Not supported with
-  `torchao` or `qat` (`FSDPLinear` subclasses cannot have their weights read
+  `torchao`, `torch_npu` or `qat` (`FSDPLinear` subclasses cannot have their weights read
   directly); use `eager` (or per-site `overrides`) for those layers.
 - **Sequence / context parallel & CPU offload**: Supported (see the `nvfp4`
   rank-local `amax` note above). Optional tensorwise FP8 and MXFP8 AllGather require master
   shards on the accelerator.
-- **LoRA**: Quantizing rows (`torchao`, `qat`, `deepgemm`) read base weights
+- **LoRA**: Quantizing rows (`torchao`, `torch_npu`, `qat`, `deepgemm`) read base weights
   directly and refuse LoRA-wrapped projections (`LoraLinear` / MoE-LoRA) rather
   than silently bypassing adapters. Use `eager` (or `liger_kernel` for
   `gated_mlp`, `fused_triton` for MoE) on adapted layers, or exclude them via

@@ -28,6 +28,7 @@ from .gpu import (
 )
 from .requirement import (
     ANY_DEVICE,
+    Ascend950Requirement,
     GpuKernelRequirement,
     KernelRequirement,
     MluKernelRequirement,
@@ -38,6 +39,7 @@ from .requirement import (
 
 __all__ = [
     "ANY_DEVICE",
+    "Ascend950Requirement",
     "GpuKernelRequirement",
     "GpuPlatform",
     "KernelRequirement",
