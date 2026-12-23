@@ -15,6 +15,7 @@
 """Triton grouped GEMM used by standard MoE Triton experts."""
 
 import math
+import time
 from enum import Enum
 from typing import Optional
 
@@ -576,15 +577,10 @@ def weight_grad_tile_size() -> int:
     return _GROUP_GEMM_BLOCK["BLOCK_K"]
 
 
-def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
-    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes."""
-    groups, m, n = c.shape
-    launch_groups = groups if group_indices is None else group_indices.numel()
-    if launch_groups == 0:
-        return
-    group_gemm_same_mn_kernel[
-        lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)
-    ](
+def _launch_weight_grad(
+    kernel, a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups
+):
+    kernel[lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)](
         a_ptr=a,
         b_ptr=b,
         c_ptr=c,
@@ -602,6 +598,270 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
     )
 
 
+def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
+    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes.
+
+    Needs ``accumulate`` and ``group_indices``, which the tensor-descriptor kernel does not implement, so once block
+    pointers are known to be removed this uses the pointer-arithmetic kernel on every device. Where block pointers
+    work, this is the original launch: one flag check, no closure, no extra work per call.
+    """
+    global _BLOCK_PTR_REMOVED
+    groups, m, n = c.shape
+    launch_groups = groups if group_indices is None else group_indices.numel()
+    if launch_groups == 0:
+        return
+    if not _BLOCK_PTR_REMOVED:
+        try:
+            _launch_weight_grad(
+                group_gemm_same_mn_kernel,
+                a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups,
+            )  # fmt: skip
+            return
+        except Exception as exc:
+            if not _block_ptr_removed(exc):
+                raise
+            _BLOCK_PTR_REMOVED = True
+    _launch_weight_grad(
+        group_gemm_same_mn_ptr_kernel,
+        a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups,
+    )  # fmt: skip
+
+
+@triton.heuristics(
+    values={
+        "M_ALIGNED": lambda args: args["M"] % args["BLOCK_M"] == 0,
+        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
+    }
+)
+@triton.jit
+def group_gemm_same_mn_ptr_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    cumsum_K,
+    total_K,  # Used for generating algo. key only.
+    G: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TRANSPOSE_A: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+    ACCUMULATE_TO_C: tl.constexpr,
+    GROUP: tl.constexpr,
+    M_ALIGNED: tl.constexpr,
+    N_ALIGNED: tl.constexpr,
+    group_indices_ptr=None,
+    HAS_GROUP_INDICES: tl.constexpr = False,
+):
+    """Same math as ``group_gemm_same_mn_kernel`` with plain pointer arithmetic.
+
+    For Triton builds without ``tl.make_block_ptr``. Offsets are recomputed every iteration and there is no early
+    return: carrying pointer tensors through the loop, or returning early, fails to compile on some Triton backends
+    (``PassManager::run failed``). ``k == 0`` needs no special case, the loop runs zero times and the output is
+    zeroed (or left as is when accumulating).
+    """
+    m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
+    gid = tl.program_id(1).to(tl.int64)
+    if HAS_GROUP_INDICES:
+        gid = tl.load(group_indices_ptr + gid).to(tl.int64)
+    gtid_start = tl.load(cumsum_K + gid - 1, mask=gid > 0, other=0).to(tl.int64)
+    gtid_end = tl.load(cumsum_K + gid).to(tl.int64)
+    k = gtid_end - gtid_start
+
+    a_base = a_ptr + gtid_start * M
+    b_base = b_ptr + gtid_start * N
+    offs_m = (m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    offs_n = (n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+    m_mask = offs_m < M
+    n_mask = offs_n < N
+    c_ptrs = c_ptr + gid * M * N + offs_m[:, None] * N + offs_n[None, :]
+    c_mask = m_mask[:, None] & n_mask[None, :]
+
+    if ACCUMULATE_TO_C:
+        out = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)
+    else:
+        out = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, k, BLOCK_K):
+        kk = k0 + offs_k
+        k_mask = kk < k
+        if TRANSPOSE_A:
+            a_ptrs = a_base + offs_m[:, None] + kk[None, :] * M
+        else:
+            a_ptrs = a_base + offs_m[:, None] * k + kk[None, :]
+        if TRANSPOSE_B:
+            b_ptrs = b_base + kk[:, None] + offs_n[None, :] * k
+        else:
+            b_ptrs = b_base + kk[:, None] * N + offs_n[None, :]
+        a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+        out += tl.dot(a, b)
+
+    tl.store(c_ptrs, out.to(c_ptr.dtype.element_ty), mask=c_mask)
+
+
+@triton.autotune(configs=[triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)], key=["M", "N"])
+@triton.jit
+def group_gemm_same_mn_td_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    cumsum_K,
+    G: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    """``group_gemm_same_mn_kernel`` for ``TRANSPOSE_A=True, TRANSPOSE_B=False`` (the only layout the MoE callers use)
+    written with tensor descriptors, the successor of the block pointers newer Triton removed.
+
+    Per expert ``out[g] = A_g^T @ B_g`` with ``A_g`` of shape ``(k, M)`` and ``B_g`` of shape ``(k, N)``. Descriptors
+    zero-fill out-of-bounds tiles, so ragged ``k`` and empty experts (``k == 0``, output zeroed) need no masks.
+    Device-side descriptors need a Triton allocator, see ``_ensure_triton_allocator``.
+    """
+    m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
+    gid = tl.program_id(1).to(tl.int64)
+    start = tl.load(cumsum_K + gid - 1, mask=gid > 0, other=0).to(tl.int64)
+    end = tl.load(cumsum_K + gid).to(tl.int64)
+    k = (end - start).to(tl.int32)
+    a_desc = tl.make_tensor_descriptor(a_ptr + start * M, shape=[k, M], strides=[M, 1], block_shape=[BLOCK_K, BLOCK_M])
+    b_desc = tl.make_tensor_descriptor(b_ptr + start * N, shape=[k, N], strides=[N, 1], block_shape=[BLOCK_K, BLOCK_N])
+    c_desc = tl.make_tensor_descriptor(
+        c_ptr + gid * M * N, shape=[M, N], strides=[N, 1], block_shape=[BLOCK_M, BLOCK_N]
+    )
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, k, BLOCK_K):
+        a = a_desc.load([k0, m * BLOCK_M])
+        b = b_desc.load([k0, n * BLOCK_N])
+        acc += tl.dot(tl.trans(a), b)
+    c_desc.store([m * BLOCK_M, n * BLOCK_N], acc.to(c_desc.dtype))
+
+
+#: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
+#: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
+#: it compiles. The first time compilation reports that error, block pointers are marked removed for the process and,
+#: for each (device type, M, N, layout), the fastest fallback that compiles is chosen by timing both and then kept.
+#: Nothing here depends on the device: a backend that gains faster tensor-descriptor support is picked up on its own.
+_BLOCK_PTR_REMOVED = False
+_FALLBACK_CHOICE: dict = {}
+_FALLBACK_NAMES = {
+    group_gemm_same_mn_td_kernel: "tensor-descriptor",
+    group_gemm_same_mn_ptr_kernel: "pointer-arithmetic",
+}
+_FALLBACK_TIMING_TRIALS = 3
+_FALLBACK_TIMING_REPS = 5
+
+
+def _fallback_kernels(transpose_a: bool, transpose_b: bool) -> list:
+    """Fallback kernels that can serve this layout; the descriptor kernel only implements the common one."""
+    kernels = [group_gemm_same_mn_ptr_kernel]
+    if hasattr(tl, "make_tensor_descriptor") and transpose_a and not transpose_b:
+        kernels.append(group_gemm_same_mn_td_kernel)
+    return kernels
+
+
+def _pick_fallback(candidates: list, launch, synchronize=None):
+    """Return the fastest candidate that compiles for this call.
+
+    Each candidate is compiled (and autotuned) by its first launch, outside the timed region. The launches overwrite
+    the same output, so repeating them is safe. If none compiles, the last error is raised.
+    """
+    synchronize = synchronize or get_torch_device().synchronize
+    timings, error = {}, None
+    for kernel in candidates:
+        try:
+            launch(kernel)
+            synchronize()
+        except Exception as exc:
+            error = exc
+            continue
+        best = float("inf")
+        for _ in range(_FALLBACK_TIMING_TRIALS):
+            start = time.perf_counter()
+            for _ in range(_FALLBACK_TIMING_REPS):
+                launch(kernel)
+            synchronize()
+            best = min(best, (time.perf_counter() - start) / _FALLBACK_TIMING_REPS)
+        timings[kernel] = best
+    if not timings:
+        raise error
+    chosen = min(timings, key=timings.get)
+    logger.info_rank0(
+        "MoE wgrad grouped GEMM fallback: "
+        + ", ".join(f"{_FALLBACK_NAMES[k]} {t * 1e3:.3f} ms" for k, t in timings.items())
+        + f" -> {_FALLBACK_NAMES[chosen]}"
+    )
+    return chosen
+
+
+def _block_ptr_removed(exc: Exception) -> bool:
+    return "Block pointers have been removed" in str(exc)
+
+
+def _ensure_triton_allocator() -> None:
+    """Device-side tensor descriptors need scratch memory from a Triton allocator.
+
+    The allocator is process-global, so only install ours when nobody has installed one.
+    """
+    try:
+        from triton.runtime import _allocation
+
+        if not isinstance(_allocation._allocator.get(), _allocation.NullAllocator):
+            return
+    except (ImportError, AttributeError):
+        pass
+    triton.set_allocator(
+        lambda size, alignment, stream: torch.empty(size, dtype=torch.int8, device=get_torch_device().current_device())
+    )
+
+
+def _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b):
+    grid = lambda x: (triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]), x["G"])  # noqa: E731
+    if kernel is group_gemm_same_mn_td_kernel:
+        _ensure_triton_allocator()
+        kernel[grid](a, b, c, cumsum_K, G=G, M=M, N=N, **_GROUP_GEMM_BLOCK)
+        return
+    kernel[grid](
+        a_ptr=a,
+        b_ptr=b,
+        c_ptr=c,
+        cumsum_K=cumsum_K,
+        total_K=b.shape[0],
+        G=G,
+        M=M,
+        N=N,
+        TRANSPOSE_A=transpose_a,
+        TRANSPOSE_B=transpose_b,
+        ACCUMULATE_TO_C=False,
+        # Bind the index argument explicitly for torch.compile.
+        group_indices_ptr=cumsum_K,
+        HAS_GROUP_INDICES=False,
+        **_GROUP_GEMM_BLOCK,
+    )
+
+
+def _launch_fallback_same_mn(a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b):
+    """Launch the remembered fallback for this shape, choosing it by timing on first use.
+
+    Kept out of ``group_gemm_same_mn`` so the closure below does not turn that function's locals into cells.
+    """
+    key = (a.device.type, M, N, transpose_a, transpose_b)
+    kernel = _FALLBACK_CHOICE.get(key)
+    if kernel is None:
+        kernel = _pick_fallback(
+            _fallback_kernels(transpose_a, transpose_b),
+            lambda k: _launch_same_mn(k, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b),
+        )
+        _FALLBACK_CHOICE[key] = kernel
+    _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
+
+
 def group_gemm_same_mn(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -611,7 +871,12 @@ def group_gemm_same_mn(
     transpose_a: bool = False,
     transpose_b: bool = False,
 ):
-    """Python launch for ``group_gemm_same_mn_kernel``."""
+    """Python launch for ``group_gemm_same_mn_kernel``.
+
+    Where block pointers work this is the original launch plus one flag check per call. The fallback kernels are
+    reached only after the one-time "Block pointers have been removed" error.
+    """
+    global _BLOCK_PTR_REMOVED
     G, M, N = c.shape
 
     assert a.dtype in [torch.bfloat16, torch.float16], a.dtype
@@ -626,25 +891,17 @@ def group_gemm_same_mn(
     assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous(), "Not implemented: Noncontiguous input."
 
     with get_torch_device().device(a.device):
-        group_gemm_same_mn_kernel[
-            lambda x: (
-                triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]),
-                x["G"],
-            )
-        ](
-            a_ptr=a,
-            b_ptr=b,
-            c_ptr=c,
-            cumsum_K=cumsum_K,
-            total_K=b.shape[0],
-            G=G,
-            M=M,
-            N=N,
-            TRANSPOSE_A=transpose_a,
-            TRANSPOSE_B=transpose_b,
-            ACCUMULATE_TO_C=False,
-            # Bind the index argument explicitly for torch.compile.
-            group_indices_ptr=cumsum_K,
-            HAS_GROUP_INDICES=False,
-            **_GROUP_GEMM_BLOCK,
-        )
+        if not _BLOCK_PTR_REMOVED:
+            try:
+                _launch_same_mn(group_gemm_same_mn_kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
+                return
+            except Exception as exc:
+                # Only the one-time block-pointer removal switches kernels; any other error propagates.
+                if not _block_ptr_removed(exc):
+                    raise
+                _BLOCK_PTR_REMOVED = True
+                logger.warning_rank0(
+                    "MoE wgrad grouped GEMM: this Triton build has no block pointers; "
+                    "using the fastest fallback kernel for each shape."
+                )
+        _launch_fallback_same_mn(a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
