@@ -6,6 +6,8 @@ VeOmni composes PyTorch-native parallelism strategies through `model.accelerator
 
 VeOmni uses PyTorch composable `fully_shard()` (`fsdp_mode: fsdp2`, FSDP1 has been removed). `init_parallel_state_from_config()` builds a global `DeviceMesh` over `(pp, dp_replicate, dp_shard, cp, ulysses, tp)` and wraps each transformer block followed by the root model. Enable HSDP by setting `dp_replicate_size > 1`, or CPU offload via `fsdp_config.offload: true`.
 
+When CPU offload is enabled, `parallelize_model_fsdp2()` automatically records the indexed accelerator compute device on every `VeOmniPreTrainedModel` under the wrapped root so `model.device` continues to report the compute device rather than `cpu`. External wrappers that apply PyTorch `CPUOffloadPolicy` directly should call `set_fsdp_cpu_offload_device(model, compute_device)` from `veomni.models.modeling_base` after wrapping (and `set_fsdp_cpu_offload_device(model, None)` to clear it).
+
 ## Ulysses Sequence Parallelism (`ulysses_size`)
 
 Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequence/head dimensions around attention via autograd-aware all-to-all (`veomni/distributed/sequence_parallel/ulysses.py`). Enable async overlap with `model.accelerator.enable_async: true` where supported. When SP is active, FSDP2 co-shards across `dp_shard_sp` (`dp_shard x ulysses x cp`).

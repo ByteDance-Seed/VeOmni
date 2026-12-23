@@ -150,12 +150,16 @@ class VeOmniModelRuntime:
         self.args = args
         self.model_name = model_name
         self.train_args = train
+        prepare_model_setup = getattr(train, "_prepare_model_setup", None)
+        model_setup = prepare_model_setup(args) if callable(prepare_model_setup) else None
         self.model_assets = []
         self.setup()
         with use_parallel_state(self.parallel_state_name):
             self._build_model()
             self._freeze_model_module()
             self._build_parallelized_model()
+            if model_setup is not None:
+                model_setup(self.model)
             self._build_optimizer()
         self._build_model_assets()
         self.build_checkpoint()
@@ -518,6 +522,7 @@ class VeOmniModelRuntime:
             muon_expert_zero_comm=muon_expert_zero_comm,
             low_precision_all_gather=args.accelerator.fsdp_config.low_precision_all_gather,
             expert_fsdp_shard_dim=args.accelerator.fsdp_config.expert_fsdp_shard_dim,
+            singleton_grad_scaling_groups=getattr(self.train_args, "_singleton_grad_scaling_groups", ()),
             low_precision_reduce_scatter_comm=args.accelerator.fsdp_config.low_precision_reduce_scatter_comm,
             low_precision_reduce_scatter_min_bytes=args.accelerator.fsdp_config.low_precision_reduce_scatter_min_bytes,
             compile_config=compile_config,

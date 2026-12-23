@@ -57,6 +57,9 @@ _XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
+    ("moe_unpermute", "alias", "eager", "any", _ANY, ()),
+    ("moe_unpermute", "alias", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
+    ("moe_unpermute", "alias", "triton", "npu", _NPU, ("triton",)),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
     ("moe_token_permute", "standard", "eager", "any", _ANY, ()),
@@ -127,6 +130,7 @@ _BUILTIN_ENTRIES = (
     ("dsa_attention", "deepseek_v4", "deepinfer", "cuda", _GPU, ("triton",)),
     ("dsa_attention", "glm", "eager", "any", _ANY, ()),
     ("dsa_attention", "glm", "flashmla_cudnn", "cuda", _GPU_NVIDIA_SM90, ("cudnn", "flash_mla")),
+    ("dsa_attention", "glm", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("dsa_indexer", "deepseek_v4", "eager", "any", _ANY, ()),
     ("dsa_indexer", "deepseek_v4", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tilelang",)),
     ("dsa_indexer", "deepseek_v4", "triton", "cuda", _GPU_ROCM, ("triton",)),
@@ -137,6 +141,8 @@ _BUILTIN_ENTRIES = (
     ("dsa_indexer", "deepseek_v41", "deepinfer", "cuda", _GPU, ("triton",)),
     ("dsa_indexer", "glm", "eager", "any", _ANY, ()),
     ("dsa_indexer", "glm", "cudnn", "cuda", _GPU_NVIDIA_SM90, ("cudnn", "flash_mla")),
+    ("dsa_indexer", "glm5_next", "eager", "any", _ANY, ()),
+    ("dsa_indexer", "glm5_next", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("rms_norm_gated", "standard", "eager", "any", _ANY, ()),
     ("rms_norm_gated", "standard", "fla", "cuda", _GPU, ("fla",)),
     ("rms_norm_gated", "standard", "fla", "mlu", _MLU, ("fla",)),
@@ -338,6 +344,8 @@ def test_builtin_entry_catalog_is_exact():
 
 
 _BUILTIN_DEFAULT_ENTRIES = {
+    ("moe_unpermute", "alias", "triton", "cuda"),
+    ("moe_unpermute", "alias", "triton", "npu"),
     ("minimax_sparse_attention", "standard", "torch_npu", "npu"),
     ("chunk_kda", "kimi_k3", "ascendc", "npu"),
     ("cross_entropy_loss", "standard", "liger_kernel", "cuda"),

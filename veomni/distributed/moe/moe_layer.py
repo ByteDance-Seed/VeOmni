@@ -18,9 +18,13 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed as dist
 
+from ...utils.device import is_nvidia_cuda_device
 from ..parallel_state import get_parallel_state
 from .comm import all_to_all
-from .moe_utils import sort_chunks_by_idxs
+from .ep_load_balance import ExpertReplicaTransfer
+from .ep_load_balance.chunk_permutation import ChunkPermutation
+from .ep_load_balance.dispatch import _record_ep_balance, _validate_ep_balance_dispatch
+from .moe_utils import alias_permute, compact_permute, compact_unpermute, sort_chunks_by_idxs
 
 
 def _gather_ep_splits(
@@ -256,6 +260,83 @@ def dispatch_to_ep_class(
         ep_group=ep_state.ep_group,
         token_permute_impl=token_permute_impl,
     )
+
+
+def dispatch_to_ep_with_replicas(
+    local_experts: Callable[..., torch.Tensor],
+    num_experts: int,
+    routing_weights: torch.Tensor,
+    selected_experts: torch.Tensor,
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor | None,
+    down: torch.Tensor,
+    load_balancer: Any,
+    swiglu_limit: float | None,
+    activation: str,
+    *,
+    token_permute_impl: str | None = None,
+) -> torch.Tensor:
+    """Run a physical alias plan with a backend-owned expert computation."""
+    from ...ops import VeomniOp
+
+    plan = _validate_ep_balance_dispatch(num_experts, selected_experts, gate, down, load_balancer)
+    _record_ep_balance(load_balancer, plan)
+    group = load_balancer.ep_group
+    memory = load_balancer.optimize_memory and gate.is_contiguous() and down.is_contiguous() and bool(plan.replicas)
+    gate_transfer = down_transfer = None
+    if plan.replicas:
+        pool = load_balancer.buffer_pool if memory else None
+        rank = dist.get_rank(group)
+        gate_transfer = ExpertReplicaTransfer._start_validated(gate, plan, group, rank, pool)
+        down_transfer = ExpertReplicaTransfer._start_validated(down, plan, group, rank, pool)
+
+    physical_ids = plan.selected_physical_experts
+    counts = plan.tokens_per_local_physical_expert
+    tokens = hidden_states.reshape(-1, hidden_states.shape[-1])
+    output_shape = tokens.shape
+    if token_permute_impl is not None:
+        # Use the same reduction order as ordinary EP. Only the destination
+        # expert changes, so the mapping still addresses the original top-k slots.
+        tokens, mapping, routing_map = VeomniOp("moe_token_permute", "standard", token_permute_impl)(
+            tokens, physical_ids, num_experts=counts.numel()
+        )
+    elif plan.replicas:
+        routing = plan._host_routing if memory and plan._host_routing is not None else (physical_ids, selected_experts)
+        tokens, mapping = alias_permute(tokens, *routing)
+    else:
+        tokens, mapping = compact_permute(tokens, physical_ids)
+    exchanged = all_to_all(group, tokens, plan.output_splits, plan.input_splits)
+    order = torch.arange(counts.numel()).reshape(counts.shape).T.ravel().tolist()
+    chunk = None
+    if is_nvidia_cuda_device(exchanged.device) or (memory and exchanged.device.type == "npu"):
+        chunk = ChunkPermutation(counts.ravel(), order, exchanged.device)
+        permuted = chunk.apply(exchanged)
+    else:
+        permuted = sort_chunks_by_idxs(exchanged, counts.ravel(), order)
+    del tokens, exchanged
+
+    expert_output = local_experts(
+        permuted, gate, down, plan, group, gate_transfer, down_transfer, memory, swiglu_limit, activation
+    )
+    del permuted
+    if chunk is None:
+        reverse_order = torch.arange(counts.numel()).reshape(counts.shape[1], counts.shape[0]).T.ravel().tolist()
+        expert_output = sort_chunks_by_idxs(expert_output, counts.T.ravel(), reverse_order)
+    else:
+        expert_output = chunk.apply(expert_output, inverse=True)
+    returned = all_to_all(group, expert_output, plan.input_splits, plan.output_splits)
+    if token_permute_impl is not None:
+        return VeomniOp("moe_token_unpermute", "standard", token_permute_impl)(
+            returned,
+            mapping,
+            routing_weights,
+            selected_experts=physical_ids,
+            routing_map=routing_map,
+            num_experts=counts.numel(),
+        )
+    if plan.replicas:
+        return VeomniOp("moe_unpermute", "alias")(returned, routing_weights, *mapping)
+    return compact_unpermute(returned, routing_weights, output_shape, mapping)
 
 
 def tokens_post_all2all(

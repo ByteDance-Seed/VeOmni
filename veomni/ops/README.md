@@ -58,7 +58,7 @@ when the selected implementation runs.
 | `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
-| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `deepinfer` (inference-only Triton: `deepseek_v4` attention & `deepseek_v41` indexer), `cann`, `cudnn`, or `flashmla_cudnn` by variant |
+| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `deepinfer` (inference-only Triton: `deepseek_v4` attention & `deepseek_v41` indexer), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
 | `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA-only). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
 | `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `deepinfer` (DeepSeek-V4.1 `pre`, `collapse`, `post` only, inference-only Triton; no DeepSeek-V4 `head` impl), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
@@ -151,7 +151,7 @@ Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/
 for dependency installation, configuration, precision and distributed coverage.
 
 The common EP combine uses the registered `moe_unpermute/standard` op:
-`triton` on NVIDIA GPUs and `eager` elsewhere or in deterministic mode. It accepts routed tokens
+`triton` on NVIDIA GPUs and `eager` elsewhere. Both paths are deterministic. It accepts routed tokens
 `[R,H]`, route weights `[R]`, valid destination indices `[R]`, and the output
 token count. The Triton implementation fuses weighting with FP32 scatter
 accumulation and computes both token and router-weight gradients without
@@ -162,6 +162,11 @@ into `dispatch_to_ep_class` to run the paired `moe_token_permute/standard` and
 with `bincount` preprocessing on the same shared EP pipeline, while `eager` rows
 keep the default `token_permute_impl="eager"` (delegating to `moe_utils` /
 `moe_unpermute`) and stay pure PyTorch even on NPU hosts.
+
+For active replicas, `moe_unpermute/alias` takes physical expert rows,
+`[tokens, top_k]` weights and two occurrence permutations. The registered
+CUDA and Ascend Triton implementations combine aligned BF16 rows directly.
+Other layouts restore logical order before the standard backend reduction.
 
 ## Registering an op
 
