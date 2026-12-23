@@ -27,6 +27,7 @@ from ...utils.hf_layout import (
     OmniHFModuleLayout,
     copy_source_non_weight_files,
 )
+from .action.configuration import Cosmos3ActionConfig
 from .flow_connector.configuration import T2V_GENERATION_DEFAULTS, Cosmos3FlowConnectorConfig
 from .mot.configuration import Cosmos3MotConfig
 from .text_encoder.configuration import Cosmos3TextEncoderConfig
@@ -39,6 +40,7 @@ TEXT = "cosmos3_text_encoder"
 VAE = "cosmos3_vae"
 MOT = "cosmos3_mot"
 FLOW = "cosmos3_flow_connector"
+ACTION = "cosmos3_action"
 _SIGNATURE = {"patch_latent_dim", "qk_norm_for_diffusion", "latent_patch_size"}
 _UNUSED = (
     "blocks.",
@@ -49,9 +51,7 @@ _UNUSED = (
     "audio_proj_in.",
     "audio_proj_out.",
     "audio_modality_embed",
-    "action_proj_in.",
-    "action_proj_out.",
-    "action_modality_embed",
+    "action_pos_embed",
 )
 
 
@@ -156,11 +156,25 @@ def _mot_config(c):
 
 
 def _flow_config(c):
-    keys = ("hidden_size", "patch_latent_dim", "latent_patch_size", "timestep_scale")
+    keys = (
+        "hidden_size",
+        "patch_latent_dim",
+        "latent_patch_size",
+        "timestep_scale",
+        "action_dim",
+    )
     return Cosmos3FlowConnectorConfig(
         **{k: c.transformer[k] for k in keys if k in c.transformer},
         scheduler_config=c.scheduler,
         dtype=c.module_dtypes[FLOW],
+    )
+
+
+def _action_config(c: PretrainedConfig) -> Cosmos3ActionConfig:
+    keys = ("hidden_size", "action_dim", "num_embodiment_domains")
+    return Cosmos3ActionConfig(
+        **{k: c.transformer[k] for k in keys if k in c.transformer},
+        dtype=c.module_dtypes[ACTION],
     )
 
 
@@ -261,7 +275,7 @@ class Cosmos3HFLayout(OmniHFLayout):
             copy_source_non_weight_files(str(root / component), str(out / component))
             for index in (root / component).glob("*.safetensors.index.json"):
                 shutil.copyfile(index, out / component / index.name)
-        # Other pipeline components are opaque to the four training modules.
+        # Other pipeline components are opaque to the training modules.
         # Keep their original assets (and a root-level upstream index, if present).
         for name in ("text_tokenizer", "sound_tokenizer", "vision_encoder", "scheduler", "assets", "images"):
             if (root / name).is_dir():
@@ -303,14 +317,26 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
         ),
         MOT: OmniHFModuleLayout(_prefixes("layers", "norm", "norm_moe_gen"), _mot_config),
         FLOW: OmniHFModuleLayout(_prefixes("proj_in", "proj_out", "time_embedder"), _flow_config),
+        ACTION: OmniHFModuleLayout(
+            (
+                *_prefixes("action_proj_in", "action_proj_out"),
+                ("action_modality_embed", "action_modality_embed"),
+            ),
+            _action_config,
+        ),
     },
     graph_dir="configs/seed_omni/Cosmos3/cosmos3_nano",
     training_graphs={
-        "online_training": "train/graph_online.yaml",
-        "offline_embedding": "train/graph_offline_embedding.yaml",
-        "offline_training": "train/graph_offline_training.yaml",
+        "online_training": "t2v/train/online/graph_train.yaml",
+        "offline_embedding": "t2v/train/offline_embedding/graph_train.yaml",
+        "offline_training": "t2v/train/offline_training/graph_train.yaml",
     },
-    generation_graphs={"t2v": "infer/graph_t2v.yaml"},
+    generation_graphs={
+        "t2v": "t2v/infer/graph_t2v.yaml",
+        "wam": "action/infer/graph_wam.yaml",
+        "forward_dynamics": "action/infer/graph_forward_dynamics.yaml",
+        "inverse_dynamics": "action/infer/graph_inverse_dynamics.yaml",
+    },
     infer_type="t2v",
     generation_kwargs=dict(T2V_GENERATION_DEFAULTS),
     load_hf_config=_config,

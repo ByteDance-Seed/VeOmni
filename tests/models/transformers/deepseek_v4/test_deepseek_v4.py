@@ -461,6 +461,7 @@ def test_deepseek_v4_packed_forward_uses_host_slices(monkeypatch):
 
 def test_deepseek_v4_duplicate_hash_routes_match_ep_dispatch_splits(monkeypatch):
     import veomni.distributed.moe.moe_layer as moe
+    from veomni.distributed.moe.moe_utils import permute
 
     selected = torch.tensor([[0, 0], [0, 2], [3, 3]])
     mask = F.one_hot(selected, num_classes=4).permute(2, 1, 0)
@@ -472,7 +473,7 @@ def test_deepseek_v4_duplicate_hash_routes_match_ep_dispatch_splits(monkeypatch)
 
     monkeypatch.setattr(moe.dist, "all_gather_into_tensor", gather)
     inputs, outputs, counts, totals = moe.preprocess(mask, 4, group)
-    dispatched, _ = moe.permute(torch.ones(3, 2), mask.sum(dim=1))
+    dispatched, _ = permute(torch.ones(3, 2), mask.sum(dim=1))
     assert inputs == [2, 2]
     assert outputs == [2, 2]
     assert sum(inputs) == dispatched.shape[0] == 4

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 import torch
@@ -463,20 +464,19 @@ class OmniModel(PreTrainedModel):
         module: PretrainedOmniModule,
         node: NodeDef,
         batch: dict[str, Any],
+        *,
+        hook_prefix: str = "carrier",
     ) -> None:
-        """Run one training node — optional ``pre_forward`` → endpoint → optional ``post_forward``."""
+        """Run one training node — optional pre-hook → endpoint → optional post-hook."""
+        from .mixins.training_module_mixin import run_post_forward, run_pre_forward
+
         method = node.method
         fn = getattr(module, method, None)
         if fn is None:
             raise AttributeError(f"Node method {type(module).__name__}.{method}() is not implemented.")
-        inputs: dict[str, Any] = batch
-        pre_forward = getattr(module, "pre_forward", None)
-        if pre_forward is not None:
-            inputs = pre_forward(method=method, **inputs)
+        inputs = run_pre_forward(module, hook_prefix, method, batch)
         outputs = fn(**inputs)
-        post_forward = getattr(module, "post_forward", None)
-        if post_forward is not None:
-            outputs = post_forward(method=method, **outputs)
+        outputs = run_post_forward(module, hook_prefix, method, outputs)
         batch.update(outputs)
 
     def forward(
@@ -484,29 +484,31 @@ class OmniModel(PreTrainedModel):
         batch: dict[str, Any],
         *args: Any,
         node_runner: Callable[[PretrainedOmniModule, NodeDef, dict[str, Any]], None] | None = None,
+        hook_prefix: str = "carrier",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run the training DAG; this is the FSDP2 root ``forward``.
 
-        Each node is optional ``pre_forward`` → endpoint → optional ``post_forward``.
-        Mixins are not required on a native ``PretrainedOmniModule``. Nested wrap
-        units (decoder layers, ``Embedding``, …) unshard on their own
-        ``__call__``; leftover params on this module unshard because training
-        enters here.
+        Each node is optional pre-hook → endpoint → optional post-hook for
+        ``hook_prefix`` (``"carrier"`` by default). Mixins are not required on
+        a native ``PretrainedOmniModule``. Nested wrap units (decoder layers,
+        ``Embedding``, …) unshard on their own ``__call__``; leftover params on
+        this module unshard because training enters here.
 
         ``node_runner`` replaces how one node runs; the graph walk, loss
         collection and return value stay here. A runtime that wraps the modules
         passes one to unwrap them and scope each node to its module's mesh;
         without one each node runs as :meth:`_run_train_node`.
 
-        Returns the summed ``loss``, the per-node ``losses`` and the batch's
+        Returns the summed ``loss``, the per-node ``losses`` and ``loss_tokens``,
+        per-node ``hidden_states`` (when produced), and the batch's
         ``conversation_list`` as the nodes left it. Under FSDP2 mixed precision
         every wrap unit's pre-forward casts its inputs with ``dataclasses.replace``,
         so the nodes update copies of the caller's ``ConversationItem``\\ s: a caller
         that needs what they wrote reads it from here.
         """
         del args, kwargs
-        run_node = node_runner if node_runner is not None else self._run_train_node
+        run_node = node_runner or partial(self._run_train_node, hook_prefix=hook_prefix)
         if self.training_graph is None:
             raise ValueError(
                 "OmniModel.forward: this model has no training graph. Pass `training_graphs` "
@@ -516,9 +518,14 @@ class OmniModel(PreTrainedModel):
         self.training_graph.reset()
         self._losses.clear()
         self._loss_tokens.clear()
+        hidden_states: dict[str, torch.Tensor] = {}
 
         for node in self.training_graph.iter_nodes():
+            prev_hidden = batch.get("hidden_states")
             run_node(self.get_module(node.module), node, batch)
+            curr_hidden = batch.get("hidden_states")
+            if curr_hidden is not None and curr_hidden is not prev_hidden:
+                hidden_states[node.name] = curr_hidden
             loss = batch.pop(LOSS_KEY, None)
             loss_tokens = batch.pop(LOSS_TOKENS_KEY, None)
             if loss is None:
@@ -540,6 +547,7 @@ class OmniModel(PreTrainedModel):
             "loss": _sum_losses(self._losses),
             "losses": dict(self._losses),
             "loss_tokens": dict(self._loss_tokens),
+            "hidden_states": hidden_states,
             "conversation_list": batch.get("conversation_list"),
         }
 

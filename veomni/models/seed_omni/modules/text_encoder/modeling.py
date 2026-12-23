@@ -35,9 +35,16 @@ from veomni.utils.tensor_utils import naflatten, unflatten
 
 from ...mixins.base_mixin import BaseMixin
 from ...mixins.metric_meter_mixin import MetricMeterMixin
-from ...mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ...mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_post_forward,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ...utils.conversation import ConversationItem, seal_outputs
 from ..base.llm_packing import item_token_len
+from ..base.packing import PACKED_FEATURES, ensure_packed_batch_dim, shift_packed_labels
 from ..base.sp_shard import sp_local_len, sp_valid_in_window, split_sp_sharded_tensor
 from ..module_modeling_base import PretrainedOmniModule
 from .chat_template import TextEncoderChatTemplate
@@ -346,6 +353,80 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
             self._sp_own_len = None
         scatter_text_encoder_embeds(conversation, unflatten(inputs_embeds, batch_shape))
         return {"conversation_list": conversation}
+
+    @packed_pre_forward("encode")
+    def packed_encode_pre(
+        self,
+        input_ids: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs
+        ids = input_ids.reshape(-1).to(self.device, non_blocking=True)
+        if cu_seqlens is not None:
+            cu = cu_seqlens.reshape(-1)
+            lengths = [int(s) for s in (cu[1:] - cu[:-1]).tolist()]
+        else:
+            lengths = [int(ids.numel())]
+        self.metric_meter_set_seqlens("encode", lengths)
+        ps = get_parallel_state()
+        if ps.sp_size > 1:
+            self._sp_own_len = int(ids.size(0))
+            ids = sp_pad(ids, dim=0, pad_value=0)
+            ids = slice_input_tensor(ids, dim=0, padding=False, group=ps.sp_group)
+        return {"input_ids": ids}
+
+    @packed_post_forward("encode")
+    def packed_encode_post(self, inputs_embeds: torch.Tensor) -> Dict[str, Any]:
+        ps = get_parallel_state()
+        if ps.sp_size > 1:
+            if not ps.skip_sp_gather_between_modules:
+                inputs_embeds = gather_outputs(inputs_embeds, gather_dim=0, group=ps.sp_group)
+                inputs_embeds = inputs_embeds.narrow(0, 0, self._sp_own_len)
+            self._sp_own_len = None
+        return {PACKED_FEATURES: ensure_packed_batch_dim(inputs_embeds)}
+
+    @packed_pre_forward("decode")
+    def packed_decode_pre(
+        self,
+        hidden_states: Optional[torch.Tensor] = None,
+        labels: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs
+        if hidden_states is None or labels is None:
+            raise ValueError("TextEncoder packed decode: hidden_states and labels are required.")
+        hidden = ensure_packed_batch_dim(hidden_states)
+        if hidden.dim() == 3 and hidden.size(0) == 1:
+            hidden = hidden.squeeze(0)
+        flat_labels = labels.reshape(-1) if labels.dim() > 1 else labels
+        shift_labels = shift_packed_labels(flat_labels.unsqueeze(0)).reshape(-1)
+        ps = get_parallel_state()
+        if ps.sp_size > 1 and ps.skip_sp_gather_between_modules:
+            decode_len = int(shift_labels.size(0))
+            rows = sp_valid_in_window(decode_len, ps.sp_rank, ps.sp_size)
+            local_len = sp_local_len(decode_len, ps.sp_size)
+            padded = F.pad(shift_labels, (0, local_len * ps.sp_size - decode_len), "constant", IGNORE_INDEX)
+            shard_start = ps.sp_rank * local_len
+            shift_labels = padded[shard_start : shard_start + rows].contiguous()
+        shift_labels = shift_labels.to(device=hidden.device, non_blocking=True)
+        return {"hidden_states": hidden, "shift_labels": shift_labels, "return_logits": False}
+
+    @packed_post_forward("decode")
+    def packed_decode_post(
+        self,
+        loss: Optional[torch.Tensor],
+        logits: Optional[torch.Tensor] = None,
+        loss_tokens: Optional[torch.Tensor] = None,
+        **outputs: Any,
+    ) -> Dict[str, Any]:
+        del logits, outputs
+        if loss is not None:
+            result: Dict[str, Any] = {"_loss": loss}
+            if loss_tokens is not None:
+                result["_loss_tokens"] = loss_tokens
+            return result
+        return {}
 
     @pre_forward("decode")
     def decode_pre(

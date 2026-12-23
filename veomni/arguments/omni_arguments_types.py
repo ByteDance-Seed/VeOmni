@@ -64,6 +64,7 @@ from .arguments_types import (
     DataloaderConfig,
     ModelArguments,
     ProfileConfig,
+    TensorBoardConfig,
     WandbConfig,
 )
 from .omni_model_arguments import (
@@ -751,12 +752,25 @@ class OmniTrainingArguments:
             "cache; every module that mixes in OfflineEncodingMixin is built on meta."
         },
     )
+    hook_prefix: str = field(
+        default="carrier",
+        metadata={
+            "help": (
+                "Global training graph hook family & CPU preprocessor mode. "
+                "'carrier' (default) runs over conversation_list carriers via "
+                "`@pre_forward` / `@post_forward`; 'packed' runs over flat packed "
+                "tensors via `@packed_pre_forward` / `@packed_post_forward`; any "
+                "custom identifier dispatches `@pre_forward(..., prefix=<name>)`."
+            )
+        },
+    )
     offline_cache_dir: Optional[str] = field(
         default=None,
         metadata={"help": "Output directory for training_task='offline_embedding'."},
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
@@ -765,6 +779,15 @@ class OmniTrainingArguments:
         if self.training_task not in get_args(OmniTrainingTask):
             known = ", ".join(get_args(OmniTrainingTask))
             raise ValueError(f"Unknown train.training_task {self.training_task!r}; expected one of: {known}.")
+        if not isinstance(self.hook_prefix, str) or not self.hook_prefix or not self.hook_prefix.isidentifier():
+            raise ValueError(
+                f"Invalid train.hook_prefix {self.hook_prefix!r}; expected a non-empty Python identifier."
+            )
+        if self.hook_prefix != "carrier" and self.training_task in ("offline_embedding", "offline_training"):
+            raise ValueError(
+                f"`train.hook_prefix={self.hook_prefix!r}` is incompatible with "
+                f"`train.training_task={self.training_task!r}` (offline cache requires 'carrier')."
+            )
         if self.training_task == "offline_embedding" and not self.offline_cache_dir:
             raise ValueError(
                 "`train.offline_cache_dir` is required when `train.training_task` is 'offline_embedding'."

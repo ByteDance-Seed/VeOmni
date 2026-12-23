@@ -89,6 +89,7 @@ def create_gemma3_masks(
     token_type_ids: torch.Tensor | None,
     cu_seq_lens_q: torch.Tensor | None,
     attention_impl: str,
+    attention_mask_is_all_ones: bool | None = None,
 ) -> dict:
     """Build Gemma 3 full/sliding masks while retaining packed-sample boundaries."""
     mask_kwargs = {
@@ -125,6 +126,7 @@ def create_gemma3_masks(
         "block_sequence_ids": block_sequence_ids,
         "cu_seq_lens_q": cu_seq_lens_q,
         "attn_implementation": attention_impl,
+        "attention_mask_is_all_ones": attention_mask_is_all_ones,
     }
     return {
         "full_attention": create_causal_mask(**packed_mask_kwargs),
@@ -944,6 +946,7 @@ class Gemma3Model(Gemma3PreTrainedModel):
                 token_type_ids=token_type_ids,
                 cu_seq_lens_q=lm_kwargs.get("cu_seq_lens_q"),
                 attention_impl=self.language_model.layers[0].self_attn.veomni_attn.impl,
+                attention_mask_is_all_ones=lm_kwargs.get("attention_mask_is_all_ones"),
             )
 
         outputs = self.language_model(

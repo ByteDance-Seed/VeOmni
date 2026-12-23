@@ -495,8 +495,10 @@ class BagelVAEPreprocessor(ModulePreprocessorBase):
         *,
         inference: bool = False,
         generation_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> None:
         """Route image contexts, normalize VAE pixel tensors, and append per-sample dummy anchors."""
+        del kwargs
         infer_type = None if generation_kwargs is None else generation_kwargs.get("infer_type")
         route_image_contexts(conversation_list, inference=inference, infer_type=infer_type)
 

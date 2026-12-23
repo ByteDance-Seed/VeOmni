@@ -12,7 +12,7 @@ from veomni.trainer.vlm_trainer import VeOmniVLMArguments, VLMTrainer
 
 
 os.environ["NCCL_DEBUG"] = "OFF"
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+os.environ.setdefault("CUDA_LAUNCH_BLOCKING", "1")
 
 
 def process_dummy_example(

@@ -1,10 +1,10 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: "en-US"
-tone_instructions: >
-  Review VeOmni, a PyTorch-native distributed trainer for multimodal models
-  on GPU and NPU. Prioritize correctness, distributed safety, and
-  hard-constraint violations over style nits; ruff already enforces
-  formatting. Write all comments in English.
+tone_instructions: >-
+  Review VeOmni (PyTorch distributed multimodal trainer on GPU/NPU).
+  Prioritize correctness, distributed safety, and contract violations over
+  style nits (ruff enforces formatting). Avoid suggesting unnecessary tests.
+  Write comments in English.
 reviews:
   profile: "chill"
   request_changes_workflow: false
@@ -24,6 +24,9 @@ reviews:
     - "!docs/assets/**"
     - "!uv.lock"
   path_instructions:
+    - path: "**/*"
+      instructions: |
+        Do not ask authors to add new unit tests for straightforward wiring, config/argument plumbing, logging, refactors, docs, or small fixes already covered by existing tests/CI — only request a minimal test when a non-obvious numerical, distributed, or compatibility invariant is uncovered.
     - path: "veomni/distributed/**"
       instructions: |
         Focus on distributed correctness.
@@ -55,10 +58,22 @@ reviews:
         Trainer callback or forward_backward_step changes must also cover composed trainers such as TextDPOTrainer and DiTTrainer. Do not assume every trainer inherits BaseTrainer.forward_backward_step.
     - path: "tests/**"
       instructions: |
-        Prefer tests that catch rank, shape, device, and packing bugs. Flag tests that mock away the behavior under test, or that only run on one hardware path when the change is device-sensitive.
+        Prefer minimal, high-signal tests that exercise real VeOmni entry points and catch rank, shape, device, and packing bugs.
+        - Flag unnecessary new test files/cases added solely for trivial wiring, config plumbing, logging, or refactors already covered by existing CI.
+        - Reject shallow `yaml.safe_load()`-only config tests (validate via `parse_args` / `_instantiate_recursive` on `VeOmniArguments` or `OmniArguments`), meta-tests that inspect test ASTs/source strings without validating a production contract (preserve required repo policy checks such as `tests/ops/base/test_op_documentation.py`), trivial symbol-export tests, `sys.modules` fake-module stubs, and tests that `monkeypatch` away the kernel, model block, or checkpoint path under test.
+        - Assert public VeOmni contracts (`ParallelState`, tensor outputs/gradients, `OpEntry`, exported state dicts) rather than private PyTorch/Transformers internals (`_fsdp_state`, `_get_fsdp_state`, `Tensor._make_subclass`).
+        - Unmarked cases reserve one accelerator card by default (`scripts/ci/accelerator/README.md`): require `pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))` only for tests that do not use an accelerator (never mark mocked tests that still allocate CUDA/NPU tensors as CPU-only), avoid splitting one feature into many fragmented test files or repeated `mp.spawn` launches, and avoid adding new multi-card `LaunchSpec` files when an existing `@pytest.mark.parametrize` case or `tests/toy_config/` fixture suffices.
+        - Do not suggest cloning separate `test_*` functions or creating per-edge-case `pytest.raises` functions for minor edge cases or impossible states in synchronous single-threaded per-rank training; fold valid boundary cases into a single `@pytest.mark.parametrize` table.
+        - Check that capability skips (`requires_sm90`, `get_device_capability`) also guard optional packages (`pytest.importorskip` for `tilelang`, `quack`, `deep_gemm`, `flash_attn`) and ROCm (`is_nvidia_cuda_device` / `torch.version.hip`) where applicable.
+    - path: "scripts/ci/**"
+      instructions: |
+        Enforce accelerator CI cost discipline (`scripts/ci/accelerator/README.md` and `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`): opt-in or default-disabled features in `suites/{gpu,npu}.json` must use `"conditional": true` paired with both a workflow path trigger and `--include-conditional` selection (since the runner skips conditional suites by default), rather than `"conditional": false` unconditional multi-card E2E runs or duplicate baseline matrix launches.
+    - path: "configs/**"
+      instructions: |
+        Verify YAML presets match current `VeOmniArguments` / `OmniArguments` field names and obey subsystem `CONTRACT.md` invariants (such as `fsdp_scope` with `extra_parallel_only` and default attention backend compatibility).
     - path: "docs/**"
       instructions: |
-        Check that examples still match current APIs, config fields, and tasks/ script paths. Flag stale trainer or parallelism guidance.
+        Check that examples match current APIs, config fields, `pyproject.toml` / `docker/` pins, relative link paths, and `tasks/` script paths. Flag stale guidance and multi-hundred-line setup blocks copy-pasted across multiple pages instead of linked from a canonical guide.
 knowledge_base:
   code_guidelines:
     enabled: true
@@ -66,7 +81,9 @@ knowledge_base:
       - files: "AGENTS.md"
         applyTo: "**/*"
       - files: "veomni/*/CONTRACT.md"
-        applyTo: "veomni/**/*.py,veomni/**/*.yaml,veomni/**/*.yml"
+        applyTo: "veomni/**/*.py,veomni/**/*.yaml,veomni/**/*.yml,configs/**/*.yaml,configs/**/*.yml"
+      - files: ".agents/skills/veomni-pr/references/doc-ci-anti-bloat.md"
+        applyTo: "tests/**/*.py,docs/**/*.md,configs/**/*.yaml,configs/**/*.yml,.github/workflows/*.yml,scripts/ci/**/*"
       - files: "CONTRIBUTING.md"
         applyTo: "**/*"
 chat:

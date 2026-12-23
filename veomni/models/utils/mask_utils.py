@@ -128,6 +128,28 @@ def _is_prebuilt_mask(attention_mask: Tensor | BlockMask | MagiAttentionMask | N
     return isinstance(attention_mask, Tensor) and attention_mask.ndim == 4
 
 
+def _is_padding_free_2d_mask(
+    attention_mask: Tensor | BlockMask | MagiAttentionMask | None,
+    extra_kwargs: dict[str, Any],
+) -> bool:
+    """Return True for ``None`` or an all-ones 2-D padding mask.
+
+    The collator records ``attention_mask_is_all_ones`` while the mask is still
+    on the host, so prefer it over a device-wide reduction. Without that hint,
+    materialize the dense mask for non-CPU masks instead of synchronizing.
+    """
+    if attention_mask is None:
+        return True
+    if not isinstance(attention_mask, Tensor) or attention_mask.ndim != 2:
+        return False
+    all_ones = extra_kwargs.get("attention_mask_is_all_ones")
+    if all_ones is not None:
+        return bool(all_ones)
+    if attention_mask.device.type != "cpu":
+        return False
+    return bool(attention_mask.all())
+
+
 def _resolve_skip_ulysses(attn_impl: str, extra_kwargs: dict[str, Any]) -> bool:
     """Return whether mask construction should keep rank-local sequence lengths."""
     return bool(extra_kwargs.get("skip_ulysses", False)) or attn_impl == "eager"
@@ -301,6 +323,23 @@ def create_causal_mask(
         past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
         if past_seen > 0:
             raise ValueError("Packed causal attention mask does not support cached sequences.")
+        # The SDPA adapter splits a single packed row per ``cu_seqlens`` and runs
+        # each segment with ``is_causal=True`` plus ``enable_gqa`` when no dense
+        # mask is supplied. Materializing the block-diagonal trace instead
+        # disables the causal fast path, expands K/V heads, and forces the
+        # memory-efficient kernel, so skip it for padding-free packed batches.
+        if (
+            attn_impl.removeprefix("veomni_") == "sdpa"
+            and inputs_embeds.shape[0] == 1
+            and or_mask_function is None
+            and and_mask_function is None
+            and block_sequence_ids is None
+            and getattr(config, "is_causal", True)
+            and allow_is_causal_skip
+            and (cu_seqlens_k is None or cu_seqlens_k.numel() == cu_seqlens.numel())
+            and _is_padding_free_2d_mask(attention_mask, kwargs)
+        ):
+            return None
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
         q_len = inputs_embeds.shape[1]
         kv_len = q_len + past_seen

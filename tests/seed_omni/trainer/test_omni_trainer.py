@@ -60,7 +60,8 @@ def test_cascade_module_reshard_keeps_params_gathered_between_micro_steps(micro_
 def _accumulate_grads(num_micro_steps: int) -> torch.Tensor:
     weight = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
 
-    def forward(micro_batch):
+    def forward(micro_batch, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = (weight * micro_batch["x"]).pow(2).mean()
         return {"loss": loss, "losses": {}}
 
@@ -117,26 +118,30 @@ def test_async_activation_offload_is_reset_only_on_modules_that_enable_it(monkey
 
 def test_the_trainer_refuses_a_model_with_nothing_to_train(monkeypatch):
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime_args", MagicMock())
+    validate = MagicMock()
     monkeypatch.setattr(
         "veomni.trainer.omni.omni_trainer.build_omni_model_runtime",
-        MagicMock(return_value=SimpleNamespace(optimizer=None)),
+        MagicMock(return_value=SimpleNamespace(optimizer=None, validate_hook_prefix=validate)),
     )
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.args = SimpleNamespace(train=SimpleNamespace(training_task="online_training"))
+    trainer.args = SimpleNamespace(train=SimpleNamespace(training_task="online_training", hook_prefix="carrier"))
 
     with pytest.raises(ValueError, match="every module is frozen"):
         trainer._build_model_runtime()
+    validate.assert_called_once_with("carrier")
 
 
 def test_an_offline_embedding_run_may_build_no_optimizer(monkeypatch):
     """Every module is frozen in ``offline_embedding``, so it trains nothing by design."""
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime_args", MagicMock())
-    built = SimpleNamespace(optimizer=None)
+    validate = MagicMock()
+    built = SimpleNamespace(optimizer=None, validate_hook_prefix=validate)
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime", MagicMock(return_value=built))
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.args = SimpleNamespace(train=SimpleNamespace(training_task="offline_embedding"))
+    trainer.args = SimpleNamespace(train=SimpleNamespace(training_task="offline_embedding", hook_prefix="carrier"))
 
     assert trainer._build_model_runtime() is built
+    validate.assert_called_once_with("carrier")
 
 
 @pytest.mark.parametrize(("managers", "saves"), [((None, None), False), ((None, object()), True)])

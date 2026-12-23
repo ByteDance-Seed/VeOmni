@@ -45,6 +45,13 @@ MiniMax placeholder ids are preserved in `input_ids`, and the data transform pre
 
 Conversations may contain `system`, `user`, and `assistant` turns; assistant reasoning written as `<mm:think>…</mm:think>` before the answer is kept in every turn, as the checkpoint template renders it. Assistant-only labels come from rendering the conversation turn by turn, and a sample whose rendering rewrites an earlier turn is rejected. Tool-call conversations are not supported: the checkpoint template requires `tool_calls` to be structured on the preceding assistant turn, which VeOmni's conversation format does not carry.
 
+## Router replay
+
+MiniMax M3 calls the router replay hook once per sparse layer. Dense layers do not call it.
+For rollout traces indexed by absolute decoder layer, map each router to its decoder layer
+or skip dense slots before consuming targets in call order. The router uses the replayed
+indices to gather and normalize the original sigmoid scores without the selection bias.
+
 ## Current Scope
 
 This recipe covers config loading, standalone modeling import, MiniMax processor-shaped VLM samples, FSDP2 training, checkpoint conversion, multimodal metadata wiring, expert parallelism, and packed Ulysses sequence parallelism. Only the multimodal `MiniMaxM3SparseForConditionalGeneration` is supported; the text-only `MiniMaxM3VLForCausalLM` is not registered. Context parallelism is not supported, so keep `cp_size: 1`.

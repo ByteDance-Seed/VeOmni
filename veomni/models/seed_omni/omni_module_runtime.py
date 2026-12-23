@@ -151,6 +151,7 @@ class OmniModuleRuntime(VeOmniModelRuntime):
     train_args: Optional["OmniTrainingArguments"] = None
     hf_source: Optional["HFSource"] = None
     _has_trainable_parameters: Optional[bool] = None
+    _parallel_state_prefix: str = ""
 
     def __init__(
         self,
@@ -162,10 +163,17 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         train_args: Optional["OmniTrainingArguments"] = None,
         for_inference: bool = False,
         hf_source: Optional["HFSource"] = None,
+        parallel_state_prefix: str = "",
     ):
         """Bind the arguments, config and accelerator settings for one module."""
         self.args = args
+        if ":" in parallel_state_prefix or ":" in module_name:
+            raise ValueError(
+                f"parallel_state_prefix ({parallel_state_prefix!r}) and module_name ({module_name!r}) "
+                "must not contain ':'."
+            )
         self.model_name = module_name
+        self._parallel_state_prefix = parallel_state_prefix
         self.module_config = module_config
         self.hf_source = hf_source
         self.train_args = train_args
@@ -288,12 +296,16 @@ class OmniModuleRuntime(VeOmniModelRuntime):
     def module_name(self) -> str:
         """This module's name — the same identity the base calls ``model_name``.
 
-        It is the registry key for the module's :class:`ParallelState`, the
-        ``<module>/`` checkpoint subdir, and how the graph addresses it, so the
-        omni-side name is kept rather than making every call site say
+        It is the ``<module>/`` checkpoint subdir and how the graph addresses it,
+        so the omni-side name is kept rather than making every call site say
         ``model_name`` about a module.
         """
         return self.model_name
+
+    @property
+    def parallel_state_name(self) -> str:
+        """Registry key for this module's :class:`ParallelState`."""
+        return f"{self._parallel_state_prefix}:{self.module_name}" if self._parallel_state_prefix else self.module_name
 
     @property
     def omni_module(self) -> nn.Module:
@@ -548,7 +560,7 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         resolve to this module's mesh there too. Both the enable and every block the
         policy binds carry this, so SAC and the module's scoping survive together.
         """
-        return partial(use_parallel_state, self.module_name)
+        return partial(use_parallel_state, self.parallel_state_name)
 
     def _scoped(self):
         """Context manager making this module's ParallelState current.
@@ -563,7 +575,7 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         """
         if self.is_eager:
             return nullcontext()
-        return use_parallel_state(self.module_name)
+        return use_parallel_state(self.parallel_state_name)
 
     @property
     def has_trainable_parameters(self) -> bool:
@@ -803,6 +815,7 @@ def build_omni_module_runtime(
     train_args: Optional["OmniTrainingArguments"] = None,
     for_inference: bool = False,
     hf_source: Optional["HFSource"] = None,
+    parallel_state_prefix: str = "",
 ) -> OmniModuleRuntime:
     """Build the :class:`OmniModuleRuntime` for one module of a composed model."""
     return OmniModuleRuntime(
@@ -813,6 +826,7 @@ def build_omni_module_runtime(
         train_args=train_args,
         for_inference=for_inference,
         hf_source=hf_source,
+        parallel_state_prefix=parallel_state_prefix,
     )
 
 

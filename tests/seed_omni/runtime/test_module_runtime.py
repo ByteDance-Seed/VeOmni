@@ -128,6 +128,23 @@ def test_module_name_is_read_only_so_the_two_names_cannot_diverge():
         _unbuilt().module_name = "something_else"
 
 
+def test_parallel_state_prefix_isolates_name_and_rejects_colon():
+    runtime = _unbuilt()
+    assert runtime.parallel_state_name == "vision_encoder"
+    runtime._parallel_state_prefix = "ref"
+    assert runtime.parallel_state_name == "ref:vision_encoder"
+
+    for bad_prefix, bad_name in [("a:b", "c"), ("a", "b:c"), ("", "a:b")]:
+        with pytest.raises(ValueError, match="must not contain ':'"):
+            OmniModuleRuntime(
+                args=SimpleNamespace(),
+                module_name=bad_name,
+                module_config=SimpleNamespace(),
+                global_accelerator=SimpleNamespace(),
+                parallel_state_prefix=bad_prefix,
+            )
+
+
 @pytest.mark.parametrize(
     "member",
     [

@@ -982,8 +982,17 @@ class Qwen2_5OmniAudioEncoder(Qwen2_5OmniPreTrainedModel):
         # vision-local ``cu_seq_lens_q=cu_seqlens`` explicitly AND forwards
         # ``**kwargs``, which would otherwise raise ``TypeError: got multiple
         # values for keyword argument 'cu_seq_lens_q'`` (mirrors the strip we do
-        # in the qwen3_vl / qwen2_5_vl / qwen3_omni_moe ViT forwards).
-        for key in ["cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"]:
+        # in the qwen3_vl / qwen2_5_vl / qwen3_omni_moe ViT forwards). The
+        # collator's host ``packed_sequence_slices`` / ``packed_sequence_slices_k``
+        # describe the LM sequence the same way and are stripped here too.
+        for key in [
+            "cu_seq_lens_q",
+            "cu_seq_lens_k",
+            "max_length_q",
+            "max_length_k",
+            "packed_sequence_slices",
+            "packed_sequence_slices_k",
+        ]:
             kwargs.pop(key, None)
 
         # --- Patch.1 ---
