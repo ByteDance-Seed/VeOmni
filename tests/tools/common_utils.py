@@ -26,7 +26,7 @@ def get_rank():
 
 
 def print_device_mem_info(prefix_info=""):
-    if get_device_type() == "cuda" or get_device_type() == "npu":
+    if get_device_type() in ("cuda", "npu", "xpu"):
         current_memory_allocated = get_torch_device().memory_allocated() / (1024**2)
         memory_reserved = get_torch_device().memory_reserved() / (1024**2)
         max_memory_allocated = get_torch_device().max_memory_allocated() / (1024**2)

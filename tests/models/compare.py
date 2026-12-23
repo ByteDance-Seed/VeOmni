@@ -16,28 +16,11 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
 
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
-from veomni.ops.config import get_ops_config, set_ops_config
-
-
-@contextmanager
-def ops_config_scope(config):
-    """Temporarily install a config, restoring the previous object even on failure.
-
-    Scopes nest; None is a valid installed state. This restores the binding,
-    not in-place changes to attributes of a caller-owned configuration object.
-    """
-    previous = get_ops_config()
-    set_ops_config(config)
-    try:
-        yield
-    finally:
-        set_ops_config(previous)
 
 
 def eager_ops_config() -> SimpleNamespace:
@@ -48,14 +31,17 @@ def eager_ops_config() -> SimpleNamespace:
         rms_norm_implementation="eager",
         rotary_pos_emb_implementation="eager",
         rotary_pos_emb_vision_implementation="eager",
-        swiglu_mlp_implementation="eager",
+        gated_mlp_implementation="eager",
         load_balancing_loss_implementation="eager",
         moe_implementation="eager",
+        chunk_kda_implementation="eager",
+        situ_and_mul_implementation="eager",
         rms_norm_gated_implementation="eager",
         causal_conv1d_implementation="eager",
         chunk_gated_delta_rule_implementation="eager",
         dsa_indexer_implementation="eager",
         dsa_attention_implementation="eager",
+        minimax_sparse_attention_implementation="eager",
         mhc_implementation="eager",
     )
 
@@ -312,7 +298,10 @@ def assert_sequence_classification_matches_hf(ours: torch.nn.Module, *, supervis
         torch.testing.assert_close(pooled.loss, reference_loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
     output = ours(input_ids=input_ids, attention_mask=attention_mask, labels=labels, use_cache=False)
-    torch.testing.assert_close(output.logits, reference_logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    # Left-padding queries can be fully blocked. veomni_eager zeroes those rows;
+    # HF eager softmaxes them uniformly. Compare tokens the mask keeps visible.
+    visible = attention_mask.bool()
+    torch.testing.assert_close(output.logits[visible], reference_logits[visible], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(output.loss, reference_loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
     reference_loss.backward()
     output.loss.backward()

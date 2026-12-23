@@ -32,7 +32,6 @@ from veomni.models.transformers.deepseek_v4.indexer_loss import (
     _indexer_loss_enabled,
     indexer_kl_terms,
 )
-from veomni.ops.config import get_ops_config, set_ops_config
 from veomni.utils.model_outputs import MoeModelOutputWithIndexerKL
 
 
@@ -41,15 +40,10 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 @contextmanager
 def _kernels_config_installed(**overrides):
-    previous = get_ops_config()
     installed = eager_ops_config()
     for key, value in overrides.items():
         setattr(installed, key, value)
-    set_ops_config(installed)
-    try:
-        yield installed
-    finally:
-        set_ops_config(previous)
+    yield installed
 
 
 def _module_with_config(*, indexer: str = "eager", attention: str = "eager", **overrides):
@@ -191,6 +185,27 @@ def test_indexer_loss_enabled_refuses_eager_attention(monkeypatch: pytest.Monkey
         _indexer_loss_enabled(_module_with_config(indexer="tilelang", dsa_indexer_loss=True))
 
 
+def test_indexer_loss_enabled_accepts_the_triton_pair(monkeypatch: pytest.MonkeyPatch):
+    """The ROCm pair returns differentiable scores and the full base-2 attention LSE."""
+    monkeypatch.setattr(
+        "veomni.models.transformers.deepseek_v4.indexer_loss.get_parallel_state",
+        lambda: ParallelState(dp_size=1, ulysses_size=1),
+    )
+    assert _indexer_loss_enabled(_module_with_config(indexer="triton", attention="triton", dsa_indexer_loss=True))
+
+
+@pytest.mark.parametrize(("indexer", "attention"), (("tilelang", "triton"), ("triton", "tilelang")))
+def test_indexer_loss_enabled_refuses_mixed_backend_pair(
+    monkeypatch: pytest.MonkeyPatch, indexer: str, attention: str
+):
+    monkeypatch.setattr(
+        "veomni.models.transformers.deepseek_v4.indexer_loss.get_parallel_state",
+        lambda: ParallelState(dp_size=1, ulysses_size=1),
+    )
+    with pytest.raises(ValueError, match="matched DSA backend pair"):
+        _indexer_loss_enabled(_module_with_config(indexer=indexer, attention=attention, dsa_indexer_loss=True))
+
+
 @pytest.mark.parametrize(
     ("mode", "sizes", "expected"),
     [
@@ -287,23 +302,18 @@ def test_indexer_loss_reads_the_bound_handles_not_the_global_config(
                 _indexer_loss_enabled(module)
 
 
-def test_the_npu_backend_refuses_the_objective_rather_than_dropping_it():
-    from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_npu as npu
+def test_the_cann_indexer_backend_refuses_the_objective_rather_than_dropping_it():
+    from veomni.ops.kernels.dsa.indexer.deepseek_v4 import cann as cann_indexer
 
-    with pytest.raises(NotImplementedError, match="dsa_indexer_loss is not implemented on NPU"):
-        npu.DeepseekV4CSACompressor.forward(
-            None,
-            hidden_states=None,
-            q_residual=None,
-            position_ids=None,
-            past_key_values=None,
-            layer_idx=0,
-            build_indexer_loss=True,
-        )
+    q = torch.randn(4, 1, 2, 8, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, 8, dtype=torch.bfloat16)
+    weights = torch.randn(4, 1, 2, dtype=torch.float32)
+    with pytest.raises(NotImplementedError, match="dsa_indexer_loss is not implemented for the 'cann'"):
+        cann_indexer.wrapper(q, k, weights, compress_ratio=4, topk=1, require_score_grad=True)
 
 
 def test_causallm_folds_indexer_kl_into_loss_and_aux_metrics(monkeypatch: pytest.MonkeyPatch):
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4ForCausalLM,
     )
 
@@ -329,12 +339,8 @@ def test_causallm_folds_indexer_kl_into_loss_and_aux_metrics(monkeypatch: pytest
         attn_implementation="eager",
         experts_implementation="eager",
     )
-    previous = get_ops_config()
-    set_ops_config(eager_ops_config())
-    try:
-        model = DeepseekV4ForCausalLM(config)
-    finally:
-        set_ops_config(previous)
+    config._set_ops_implementation(eager_ops_config())
+    model = DeepseekV4ForCausalLM(config)
 
     hidden = torch.randn(1, 4, config.hidden_size)
     kl_total = torch.tensor(8.0)
@@ -353,7 +359,7 @@ def test_causallm_folds_indexer_kl_into_loss_and_aux_metrics(monkeypatch: pytest
         lambda **kwargs: (torch.tensor(2.0), None, None),
     )
     monkeypatch.setattr(
-        "veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu.get_parallel_state",
+        "veomni.models.transformers.deepseek_v4.modeling_deepseek_v4.get_parallel_state",
         lambda: SimpleNamespace(sp_enabled=False),
     )
 
@@ -366,7 +372,7 @@ def test_causallm_folds_indexer_kl_into_loss_and_aux_metrics(monkeypatch: pytest
 
 
 def test_the_flag_is_refused_when_no_layer_can_build_a_kl(monkeypatch: pytest.MonkeyPatch):
-    from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_gpu as gpu
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as gpu
 
     config = DeepseekV4Config(
         vocab_size=32,
@@ -389,12 +395,8 @@ def test_the_flag_is_refused_when_no_layer_can_build_a_kl(monkeypatch: pytest.Mo
         attn_implementation="eager",
         experts_implementation="eager",
     )
-    previous = get_ops_config()
-    set_ops_config(eager_ops_config())
-    try:
-        model = gpu.DeepseekV4ForCausalLM(config)
-    finally:
-        set_ops_config(previous)
+    config._set_ops_implementation(eager_ops_config())
+    model = gpu.DeepseekV4ForCausalLM(config)
 
     monkeypatch.setattr(
         "veomni.models.transformers.deepseek_v4.indexer_loss._indexer_loss_enabled",
@@ -455,15 +457,11 @@ def _install_term_attention(attention, index_score: torch.Tensor, target: torch.
 
 
 def _build_indexed_model(monkeypatch: pytest.MonkeyPatch):
-    from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_gpu as gpu
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as gpu
 
     config = _tiny_mixed_layer_config()
-    previous = get_ops_config()
-    set_ops_config(eager_ops_config())
-    try:
-        model = gpu.DeepseekV4ForCausalLM(config)
-    finally:
-        set_ops_config(previous)
+    config._set_ops_implementation(eager_ops_config())
+    model = gpu.DeepseekV4ForCausalLM(config)
     _enable_indexer_kl(monkeypatch, gpu)
     return gpu, model
 
@@ -532,17 +530,13 @@ def test_indexer_kl_survives_decoder_layer_checkpoint(monkeypatch: pytest.Monkey
 
 
 def test_two_csa_layers_sum_the_objective_and_mean_the_metric(monkeypatch: pytest.MonkeyPatch):
-    from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_gpu as gpu
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as gpu
 
     config = _tiny_mixed_layer_config()
     config.num_hidden_layers = 2
     config.layer_types = ["compressed_sparse_attention", "compressed_sparse_attention"]
-    previous = get_ops_config()
-    set_ops_config(eager_ops_config())
-    try:
-        model = gpu.DeepseekV4ForCausalLM(config)
-    finally:
-        set_ops_config(previous)
+    config._set_ops_implementation(eager_ops_config())
+    model = gpu.DeepseekV4ForCausalLM(config)
     _enable_indexer_kl(monkeypatch, gpu)
     score_a = torch.tensor([[[1.0, 0.0, float("-inf")]]], requires_grad=True)
     score_b = torch.tensor([[[0.0, 1.0, float("-inf")]]], requires_grad=True)

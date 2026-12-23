@@ -17,7 +17,6 @@
 import copy
 import importlib
 import sys
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +25,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.models.configuration_base import as_veomni_config
 from veomni.ops import resolve_op
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
@@ -47,19 +47,6 @@ def _tilelang_qsa():
 
 def _eager_qsa():
     return resolve_op("qsa_attention", "standard", "eager").wrapper
-
-
-@contextmanager
-def _selected_qsa_implementation(implementation):
-    """Install one QSA selection for directly constructed test layers."""
-    from veomni.ops.config import get_ops_config, set_ops_config
-
-    previous = get_ops_config()
-    set_ops_config(SimpleNamespace(qsa_attention_implementation=implementation))
-    try:
-        yield
-    finally:
-        set_ops_config(previous)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -374,7 +361,7 @@ def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
     _require_tilelang_cuda()
     from transformers import AutoConfig
 
-    from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_gpu as modeling
+    from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp as modeling
 
     config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
     config.num_attention_heads = 8
@@ -382,20 +369,28 @@ def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
     # The toy head_dim (16) is below the TileLang MMA tiling floor; use the
     # smallest tileable dim, keeping the indexer head dim at or above the
     # rotary width as Qwen4-Exp config validation requires.
+    from tests.models.compare import eager_ops_config
+
     config.head_dim = 64
     config.indexer_head_dim = 32
     torch.manual_seed(31)
-    with _selected_qsa_implementation("eager"):
-        reference = modeling.Qwen4ExpTextAttention(config, layer_idx=1).float().to(DEVICE)
-    with _selected_qsa_implementation("tilelang"):
-        attention = modeling.Qwen4ExpTextAttention(config, layer_idx=1).to(DEVICE, dtype=torch.bfloat16)
+    eager_ops = eager_ops_config()
+    eager_ops.qsa_attention_implementation = "eager"
+    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops)
+    reference = modeling.Qwen4ExpTextAttention(config, layer_idx=1).float().to(DEVICE)
+    tilelang_ops = eager_ops_config()
+    tilelang_ops.qsa_attention_implementation = "tilelang"
+    as_veomni_config(config, validate=False)._set_ops_implementation(tilelang_ops)
+    attention = modeling.Qwen4ExpTextAttention(config, layer_idx=1).to(DEVICE, dtype=torch.bfloat16)
     attention.load_state_dict(copy.deepcopy(reference.state_dict()))
     assert reference.veomni_qsa_attn.impl == "eager"
     assert attention.veomni_qsa_attn.impl == "tilelang"
 
     seq_len = 64
     packed_boundary = 17
-    rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+    # transformers 5.24.1 dropped the flat `partial_rotary_factor` attribute and
+    # reads it out of `rope_parameters` instead, as this repo's modeling does.
+    rotary_dim = int(config.head_dim * (config.rope_parameters or {}).get("partial_rotary_factor", 1.0))
     position_embeddings = (
         torch.ones(1, seq_len, rotary_dim, device=DEVICE),
         torch.zeros(1, seq_len, rotary_dim, device=DEVICE),

@@ -18,7 +18,13 @@ from .base_mixin import BaseMixin
 from .inference_module_mixin import InferenceModuleMixin, post_generate, pre_generate
 from .metric_meter_mixin import MetricMeterMixin, MetricMeterResult
 from .offline_encoding_mixin import OfflineEncodingMixin
-from .training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from .training_module_mixin import (
+    TrainingModuleMixin,
+    packed_post_forward,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 
 
 __all__ = [
@@ -27,6 +33,8 @@ __all__ = [
     "TrainingModuleMixin",
     "pre_forward",
     "post_forward",
+    "packed_pre_forward",
+    "packed_post_forward",
     "pre_generate",
     "post_generate",
     "OfflineEncodingMixin",

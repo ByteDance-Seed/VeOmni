@@ -712,6 +712,135 @@ def test_get_data_files_empty_directory_errors(tmp_path):
         get_data_files(str(tmp_path))
 
 
+def _schema_mismatched_sources():
+    """The column shapes from the reported VLM failure: path strings vs embedded images.
+
+    The embedded column is the list-of-struct feature the error message prints as
+    ``[{'bytes': ..., 'path': ...}]``; it decodes to ``{'bytes': <bytes>, 'path': None}``,
+    the shape ``image_utils.load_image`` consumes. ``Sequence({...})`` is not used because
+    it decodes ``bytes`` as a single-element list, which no loader can read.
+    """
+    import io
+
+    from datasets import Dataset as HFDataset
+    from datasets import Features, Sequence, Value
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    path_images = HFDataset.from_dict(
+        {"images": [["a.jpg"]]},
+        features=Features({"images": Sequence(Value("string"))}),
+    )
+    embedded_images = HFDataset.from_dict(
+        {"images": [[{"bytes": png, "path": None}]]},
+        features=Features({"images": [{"bytes": Value("binary"), "path": Value("null")}]}),
+    )
+    return path_images, embedded_images
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("datasets_type", ["mapping", "iterable"])
+def test_interleave_multisource_schema_mismatch_is_actionable(datasets_type):
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = _schema_mismatched_sources()
+    if datasets_type == "iterable":
+        sources = tuple(source.to_iterable_dataset() for source in sources)
+
+    # The bare schema-mismatch ValueError must carry the source names and a hint.
+    with pytest.raises(ValueError, match="veomni_weighted_multisource") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, ["source_a", "source_b"])
+    assert "source_a" in str(excinfo.value) and "source_b" in str(excinfo.value)
+    # The weighted multisource dataset is iterable-only; the hint must say so.
+    assert "datasets_type: iterable" in str(excinfo.value)
+    assert "can't be aligned" in str(excinfo.value.__cause__)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_numeric_source_names_format():
+    # YAML `names: [1, 2]` must not turn the hint into a TypeError.
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = tuple(source.to_iterable_dataset() for source in _schema_mismatched_sources())
+    with pytest.raises(ValueError, match="Failed to interleave") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, [1, 2])
+    assert "1, 2" in str(excinfo.value)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_non_alignment_errors_pass_through():
+    from datasets import Dataset as HFDataset
+
+    from veomni.data.dataset import _interleave_multisource
+
+    # Plain (mapping) datasets validate probabilities at construction time.
+    left = HFDataset.from_dict({"images": ["a.jpg"]})
+    right = HFDataset.from_dict({"images": ["b.jpg"]})
+
+    # Only schema-alignment errors are enriched; other ValueErrors surface as-is.
+    with pytest.raises(ValueError, match="do not sum to 1") as excinfo:
+        _interleave_multisource([left, right], [0.9, 0.9], 42, ["source_a", "source_b"])
+    assert "source_a" not in str(excinfo.value)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_warns_when_skipping_dir_artifacts(tmp_path, monkeypatch, caplog):
+    # VeOmni's logger does not propagate to pytest's root capture handler.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "shard.jsonl").write_text("{}\n")
+    (tmp_path / "readme.md").write_text("not data")
+
+    files, _ = get_data_files(str(tmp_path))
+    assert files == [str(tmp_path / "shard.jsonl")]
+    warnings = [r for r in caplog.records if r.name == dataset_module.__name__]
+    assert any("readme.md" in r.getMessage() for r in warnings)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_rejects_unsupported_explicit_file(tmp_path):
+    # An explicitly listed path is a user assertion (usually a typo): keep the hard
+    # error so the typo surfaces, instead of a warning the user may never read.
+    readme = tmp_path / "readme.md"
+    readme.write_text("not data")
+
+    with pytest.raises(ValueError, match="md files are not supported"):
+        get_data_files(str(readme))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_skips_auxiliary_metadata_files(tmp_path, monkeypatch, caplog):
+    # HuggingFace metadata files carry a supported extension, so a scan used to
+    # collect them as data and reject the directory with "Mixed data file types".
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        (tmp_path / name).write_text("{}")
+    parquet = tmp_path / "train-00000-of-00001.parquet"
+    parquet.write_bytes(b"PAR1")
+
+    files, loader = get_data_files(str(tmp_path))
+    assert loader == "parquet"
+    assert files == [str(parquet)]
+    messages = [r.getMessage() for r in caplog.records if r.name == dataset_module.__name__]
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        assert any(name in message for message in messages)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_metadata_only_directory_explains_itself(tmp_path, monkeypatch, caplog):
+    # Only metadata is left, so the generic "no supported data files" would name jsonl as
+    # supported right after skipping metadata.jsonl; say what was found instead.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "metadata.jsonl").write_text('{"file_name": "a.png"}\n')
+
+    with pytest.raises(FileNotFoundError, match="Only HuggingFace metadata files were found"):
+        get_data_files(str(tmp_path))
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_iterable_drop_last_equalizes_ranks():
     source = list(range(15))
@@ -822,3 +951,206 @@ def test_iterable_hf_dataset_repeat_passes_do_not_overlap_across_workers(tmp_pat
     w0, w1 = file_per_pass(per_worker[0]), file_per_pass(per_worker[1])
     overlaps = sum(a == b for a, b in zip(w0, w1))
     assert overlaps == 0, f"{overlaps}/{min(len(w0), len(w1))} passes had both workers read the same shard"
+
+
+def _sharded_resume_transform(row):
+    return {"id": int(row["id"]), "len": 10}
+
+
+def _sharded_resume_get_length(sample):
+    return sample["len"]
+
+
+def _sharded_resume_identity_collate(samples):
+    return samples
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_sharded_iterable_resume_hf_parquet_exact_and_cross_dir(tmp_path):
+    """ShardedIterableDataset must checkpoint HF stream state and resume across passes and temp dirs."""
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from datasets import load_dataset
+
+    from veomni.data.dataset import IterativeDataset
+
+    dir_a = tmp_path / "run_a"
+    dir_b = tmp_path / "run_b"
+    dir_a.mkdir()
+    for shard in range(4):
+        start = shard * 6
+        pq.write_table(pa.table({"id": list(range(start, start + 6))}), dir_a / f"part-{shard}.parquet")
+    shutil.copytree(dir_a, dir_b)
+
+    def make_stream(root, rank):
+        files = sorted(str(p) for p in root.glob("*.parquet"))
+        raw = load_dataset("parquet", data_files=files, split="train", streaming=True)
+        return IterativeDataset(ShardedIterableDataset(raw, dp_rank=rank, dp_size=2, repeat=True, seed=7))
+
+    for rank in (0, 1):
+        expected = [row["id"] for row in islice(make_stream(dir_a, rank), 20)]
+
+        first_stream = make_stream(dir_a, rank)
+        it1 = iter(first_stream)
+        part1 = [next(it1)["id"] for _ in range(5)]
+        sd1 = first_stream.state_dict()
+        assert sd1["dataset"] is not None
+        assert sd1["dataset"]["inner_state"] is not None
+
+        # Round-trip before iterating must preserve pending resume state.
+        second_stream = make_stream(dir_b, rank)
+        second_stream.load_state_dict(sd1)
+        assert second_stream.state_dict() == sd1
+
+        # Also cover a consecutive second resume crossing the repeat=True pass boundary.
+        it2 = iter(second_stream)
+        part2 = [next(it2)["id"] for _ in range(5)]
+        sd2 = second_stream.state_dict()
+        assert sd2["dataset"]["inner_state"] is not None
+
+        third_stream = make_stream(dir_b, rank)
+        third_stream.load_state_dict(sd2)
+        part3 = [row["id"] for row in islice(third_stream, 10)]
+        assert part1 + part2 + part3 == expected
+
+        # Advancing to a new epoch before iterating must discard stale resume state.
+        next_epoch_stream = make_stream(dir_b, rank)
+        next_epoch_stream.load_state_dict(sd1)
+        next_epoch_stream.set_epoch(1)
+        ref_epoch1 = make_stream(dir_b, rank)
+        ref_epoch1.set_epoch(1)
+        assert [row["id"] for row in islice(next_epoch_stream, 5)] == [row["id"] for row in islice(ref_epoch1, 5)]
+
+        # Clearing stream state on multisource reset must drop stale active cursors before re-iterating.
+        from veomni.data.dataset import _clear_hf_starting_state_dict
+
+        _clear_hf_starting_state_dict(first_stream)
+        reset_sd = first_stream.state_dict()
+        assert reset_sd["dataset"]["pass_i"] == 0
+        assert reset_sd["dataset"]["index"] == 0
+        assert reset_sd["dataset"]["pass_consumed"] == 0
+        restarted = make_stream(dir_b, rank)
+        restarted.load_state_dict(reset_sd)
+        assert [row["id"] for row in islice(restarted, 5)] == expected[:5]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_sharded_iterable_resume_plain_stream_across_repeat_tail():
+    """Resuming near the incomplete tail of a repeat=True pass must advance to the next pass."""
+    source = [0, 1, 2, 3, 4]  # odd length -> 1 leftover item after 2 DP rounds of size 2
+    for rank in (0, 1):
+        expected = list(islice(ShardedIterableDataset(_ListStream(source), dp_rank=rank, dp_size=2, repeat=True), 6))
+
+        s1 = ShardedIterableDataset(_ListStream(source), dp_rank=rank, dp_size=2, repeat=True)
+        it = iter(s1)
+        prefix = [next(it) for _ in range(2)]  # stops right before the leftover item 4
+        sd = s1.state_dict()
+
+        s2 = ShardedIterableDataset(_ListStream(source), dp_rank=rank, dp_size=2, repeat=True)
+        s2.load_state_dict(sd)
+        suffix = list(islice(s2, 4))
+        assert prefix + suffix == expected
+
+    # A zero-row checkpoint on a source shorter than dp_size must keep fresh-pass stopping rules.
+    short_fresh = ShardedIterableDataset(_ListStream([0]), dp_rank=0, dp_size=2, repeat=True)
+    zero_sd = short_fresh.state_dict()
+    short_resumed = ShardedIterableDataset(_ListStream([0]), dp_rank=0, dp_size=2, repeat=True)
+    short_resumed.load_state_dict(zero_sd)
+    assert list(short_resumed) == []
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_sharded_iterable_resume_multisource_dynamic_batch_no_replay(tmp_path):
+    """WeightedMultiSource + DynamicBatchingSize + StatefulDataLoader must not rewind shards after buffer drain."""
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from datasets import load_dataset
+
+    from veomni.data.dataset import IterativeDataset, WeightedMultiSourceDataset
+
+    dir_a = tmp_path / "ms_a"
+    dir_b = tmp_path / "ms_b"
+    for src_idx, base in enumerate((0, 1000)):
+        src_dir = dir_a / f"src_{src_idx}"
+        src_dir.mkdir(parents=True)
+        for shard in range(8):
+            start = base + shard * 20
+            pq.write_table(pa.table({"id": list(range(start, start + 20))}), src_dir / f"part-{shard}.parquet")
+    shutil.copytree(dir_a, dir_b)
+
+    def make_loader(root, shuffle):
+        datasets = []
+        for src_idx in (0, 1):
+            files = sorted(str(p) for p in (root / f"src_{src_idx}").glob("*.parquet"))
+            raw = load_dataset("parquet", data_files=files, split="train", streaming=True)
+            if shuffle:
+                raw = raw.shuffle(seed=42, buffer_size=4)
+            sharded = ShardedIterableDataset(raw, dp_rank=0, dp_size=2, repeat=False, seed=42)
+            datasets.append(IterativeDataset(sharded, transform=_sharded_resume_transform))
+        ms = WeightedMultiSourceDataset(
+            datasets=datasets,
+            weights=[0.5, 0.5],
+            seed=42,
+            level="sample",
+            source_names=["src_0", "src_1"],
+            source_ids=["src_0", "src_1"],
+            upstream_sharded=True,
+            stopping_strategy="first_exhausted",
+        )
+        dyn = DynamicBatchingSizeDataset(
+            ms,
+            micro_batch_seq_length=20,
+            ready_for_micro_batch_threshold=4,
+            dynamic_batching_collate_fn=_sharded_resume_identity_collate,
+            get_length_fn=_sharded_resume_get_length,
+            save_by_idx=False,
+        )
+        return DistributedDataloader(
+            dyn,
+            batch_size=1,
+            num_workers=2,
+            persistent_workers=True,
+            collate_fn=_wrapper_take_first,
+        )
+
+    # Unshuffled multi-worker resume must match the uninterrupted stream exactly.
+    dl_ref = make_loader(dir_a, shuffle=False)
+    ref_ids = [s["id"] for b in islice(dl_ref, 30) for s in b]
+    del dl_ref
+
+    dl1 = make_loader(dir_a, shuffle=False)
+    it1 = iter(dl1)
+    prefix = [s["id"] for _ in range(10) for s in next(it1)]
+    sd = dl1.state_dict()
+    del it1, dl1
+    for w_idx in (0, 1):
+        ws = sd["_snapshot"]["_worker_snapshots"][f"worker_{w_idx}"]
+        ds_state = ws.get("dataset_state") or ws["fetcher_state"].get("dataset_iter_state")
+        w_states = ds_state["dynamic_batch_upstream_dataset_state"]["runtime"]["dataset_states"]
+        for sn in ("src_0", "src_1"):
+            assert w_states[sn]["dataset"] is not None
+            assert w_states[sn]["dataset"]["inner_state"] is not None
+
+    dl2 = make_loader(dir_b, shuffle=False)
+    dl2.load_state_dict(sd)
+    suffix = [s["id"] for b in islice(dl2, 20) for s in b]
+    del dl2
+    assert prefix + suffix == ref_ids
+
+    # Shuffled multi-worker resume must not replay already-consumed samples past the buffer.
+    dl3 = make_loader(dir_a, shuffle=True)
+    it3 = iter(dl3)
+    before_ids = [s["id"] for _ in range(10) for s in next(it3)]
+    sd3 = dl3.state_dict()
+    del it3, dl3
+
+    dl4 = make_loader(dir_b, shuffle=True)
+    dl4.load_state_dict(sd3)
+    after_ids = [s["id"] for b in islice(dl4, 25) for s in b]
+    del dl4
+    assert len(after_ids) >= 40
+    assert set(before_ids).isdisjoint(set(after_ids)), f"Replayed samples: {set(before_ids) & set(after_ids)}"

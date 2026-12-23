@@ -1,7 +1,12 @@
+import json
+import math
+import os
+
 import PIL
+import PIL.Image
 
 from ...data_transform import DATA_TRANSFORM_REGISTRY
-from ..image_utils import fetch_images
+from ..image_utils import fetch_images, load_image, resize_and_center_crop
 from ..preprocess import conv_preprocess
 from ..video_utils import fetch_videos
 
@@ -22,6 +27,55 @@ def process_dit_online_example(example, source_name, **kwargs):
     return [processed_example]
 
 
+@DATA_TRANSFORM_REGISTRY.register("qwen_image21_online")
+def process_qwen_image21_online_example(example, source_name, **kwargs):
+    """Load RGBA images for resizing with the condition model's training geometry."""
+    inputs, outputs, images, videos = conv_preprocess(source=source_name, conversations=example, **kwargs)
+    if kwargs.pop("use_audio_in_video", False):
+        raise NotImplementedError("Audio in video is not supported yet for dit training.")
+    limit = kwargs.get("max_image_nums")
+    if limit is not None and len(images) > limit:
+        raise ValueError(
+            f"Qwen-Image 2.1 sample needs {len(images)} images including the target; max_image_nums={limit}."
+        )
+    videos, _ = fetch_videos(videos, use_audio_in_video=False, **kwargs)
+    images = [load_image(image, mode="RGBA") for image in images]
+    return [{"inputs": inputs, "outputs": outputs, "images": images, "videos": videos}]
+
+
+@DATA_TRANSFORM_REGISTRY.register("minimax_h3_image_t2i")
+def process_minimax_h3_image_t2i_example(example, data_dir="", **kwargs):
+    """Load one prompt and target image for MiniMax-H3-Image T2I training or caching."""
+    prompt, image = example.get("prompt"), example.get("image")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("MiniMax-H3-Image training requires a non-empty 'prompt' column.")
+    if not isinstance(image, (str, bytes)) or not image:
+        raise ValueError("MiniMax-H3-Image training requires an image path or bytes in the 'image' column.")
+    if data_dir and isinstance(image, str) and not os.path.isabs(image) and "://" not in image:
+        image = os.path.join(data_dir, image)
+    return [{"inputs": prompt, "images": [load_image(image)]}]
+
+
+@DATA_TRANSFORM_REGISTRY.register("minimax_h3_image_i2i")
+def process_minimax_h3_image_i2i_example(example, data_dir="", **kwargs):
+    """Load a target and one or more reference images for H3-Image editing."""
+    sample = process_minimax_h3_image_t2i_example(example, data_dir=data_dir)[0]
+    references = example.get("reference_images")
+    if isinstance(references, str):
+        references = json.loads(references)
+    if not isinstance(references, list):
+        raise ValueError("MiniMax-H3-Image editing requires a 'reference_images' list.")
+    images = []
+    for reference in references:
+        if not isinstance(reference, (str, bytes)) or not reference:
+            raise ValueError("MiniMax-H3-Image reference images must be paths or bytes.")
+        if data_dir and isinstance(reference, str) and not os.path.isabs(reference) and "://" not in reference:
+            reference = os.path.join(data_dir, reference)
+        images.append(load_image(reference))
+    sample["reference_images"] = images
+    return [sample]
+
+
 @DATA_TRANSFORM_REGISTRY.register("minimax_h3_online")
 def process_minimax_h3_online_example(example, source_name, **kwargs):
     """Raw data loading for MiniMax-H3 FL2VA.
@@ -33,12 +87,10 @@ def process_minimax_h3_online_example(example, source_name, **kwargs):
       - audio: torchaudio.load, trim/pad to int(num_frames/24 * original_sr) at
         ORIGINAL sample rate, return (waveform[C,T], sample_rate)
     """
-    import math
 
     import imageio
     import numpy as np
     import torch
-    import torchvision.transforms.functional as TF
 
     prompt, audios, _, videos = conv_preprocess(source=source_name, conversations=example, **kwargs)
 
@@ -80,30 +132,13 @@ def process_minimax_h3_online_example(example, source_name, **kwargs):
             for j, raw_frame in enumerate(reader.iter_data()):
                 while ptr < n_frames and desired[ptr] <= j:
                     img = PIL.Image.fromarray(raw_frame)
-                    # ImageCropAndResize(height, width)
-                    w, h = img.size
-                    scale = max(width / w, height / h)
-                    img = TF.resize(
-                        img,
-                        (round(h * scale), round(w * scale)),
-                        interpolation=TF.InterpolationMode.BILINEAR,
-                    )
-                    img = TF.center_crop(img, (height, width))
-                    frames.append(img)
+                    frames.append(resize_and_center_crop(img, height, width))
                     ptr += 1
                 last_raw_frame = raw_frame
             # Indices beyond the stream end clamp to the last decoded frame.
             while frames and ptr < n_frames:
                 img = PIL.Image.fromarray(last_raw_frame)
-                w, h = img.size
-                scale = max(width / w, height / h)
-                img = TF.resize(
-                    img,
-                    (round(h * scale), round(w * scale)),
-                    interpolation=TF.InterpolationMode.BILINEAR,
-                )
-                img = TF.center_crop(img, (height, width))
-                frames.append(img)
+                frames.append(resize_and_center_crop(img, height, width))
                 ptr += 1
         finally:
             reader.close()

@@ -13,10 +13,13 @@ from ltx_core.model.transformer.ops import (
 from ltx_core.model.transformer.rope import LTXRopeType
 
 from veomni.ops import VeomniOp
-from veomni.ops.config import resolve_op_impl
+from veomni.utils import logging
 
 
-_SDPA_ATTN_IMPLS = frozenset({"sdpa", "veomni_sdpa"})
+logger = logging.get_logger(__name__)
+
+
+_SDPA_ATTN_IMPLS = frozenset({"eager", "veomni_eager", "sdpa", "veomni_sdpa"})
 
 
 class AttentionCallable(Protocol):
@@ -49,13 +52,19 @@ def _hf_attention_mask(mask: torch.Tensor) -> torch.Tensor:
 
 
 class VeomniLTXAttention:
-    """``AttentionCallable`` / ``MaskedAttentionCallable`` adapter over ``attention/standard``."""
+    """``AttentionCallable`` / ``MaskedAttentionCallable`` adapter over ``attention/standard``.
+
+    LTX masks are additive (soft) biases that this adapter passes only to SDPA,
+    so a non-SDPA implementation runs masked calls through SDPA and logs it once.
+    """
 
     def __init__(self, impl: str) -> None:
         self.veomni_attn = VeomniOp("attention", "standard", impl)
         self.veomni_attn_masked = (
             self.veomni_attn if impl in _SDPA_ATTN_IMPLS else VeomniOp("attention", "standard", "veomni_sdpa")
         )
+        self.masks_fall_back_to_sdpa = self.veomni_attn_masked is not self.veomni_attn
+        self._is_flash = "flash_attention" in impl
         self.is_causal = False
         self.layer_idx = None
         self.num_key_value_groups = 1
@@ -78,7 +87,20 @@ class VeomniLTXAttention:
         key = k.view(batch, -1, heads, dim_head).transpose(1, 2)
         value = v.view(batch, -1, heads, dim_head).transpose(1, 2)
         attention_mask = None if mask is None else _hf_attention_mask(mask)
-        handle = self.veomni_attn_masked if attention_mask is not None else self.veomni_attn
+        if attention_mask is not None and self.masks_fall_back_to_sdpa:
+            logger.warning_once(
+                f"LTX-2.3 attn_implementation={self.config._attn_implementation!r} does not take LTX's additive "
+                "attention masks; masked attention calls run through SDPA."
+            )
+            handle = self.veomni_attn_masked
+        else:
+            # The flash adapter infers its cast target from module weights for FP32 queries; this adapter has none.
+            if self._is_flash and q.dtype == torch.float32 and not torch.is_autocast_enabled(q.device.type):
+                raise ValueError(
+                    f"LTX-2.3 {self.config._attn_implementation} needs FP16/BF16 attention inputs or autocast, "
+                    "got float32."
+                )
+            handle = self.veomni_attn
         output, _ = handle(
             self,
             query,
@@ -92,9 +114,11 @@ class VeomniLTXAttention:
         return output.reshape(batch, seq_q, heads * dim_head)
 
 
-def _impl_from_attention_function(fn: "AttentionFunction") -> str:
+def _impl_from_attention_function(fn: "AttentionFunction", config=None) -> str:
     if fn is AttentionFunction.AUTOMATIC:
-        return resolve_op_impl("attn_implementation", eager_as="veomni_sdpa")
+        if config is None:
+            return "veomni_sdpa"
+        return config.ops_config.attn_implementation
     if fn is AttentionFunction.FLASH_ATTENTION_3:
         return "flash_attention_3"
     if fn is AttentionFunction.FLASH_ATTENTION_4:
@@ -102,9 +126,11 @@ def _impl_from_attention_function(fn: "AttentionFunction") -> str:
     return "veomni_sdpa"
 
 
-def _impl_from_masked_function(fn: "MaskedAttentionFunction") -> str:
+def _impl_from_masked_function(fn: "MaskedAttentionFunction", config=None) -> str:
     if fn is MaskedAttentionFunction.AUTOMATIC:
-        return resolve_op_impl("attn_implementation", eager_as="veomni_sdpa")
+        if config is None:
+            return "veomni_sdpa"
+        return config.ops_config.attn_implementation
     return "veomni_sdpa"
 
 
@@ -119,14 +145,14 @@ class AttentionFunction(Enum):
     SDPA_MATH = "sdpa_math"
     AUTOMATIC = "automatic"
 
-    def to_callable(self) -> AttentionCallable:
+    def to_callable(self, config=None) -> AttentionCallable:
         """Resolve to a VeOmni attention adapter at module construction time.
 
-        ``AUTOMATIC`` reads ``resolve_op_impl("attn_implementation")`` and maps
-        ``eager`` to ``veomni_sdpa``. SDPA pin names and xformers collapse to
+        ``AUTOMATIC`` reads ``config.ops_config.attn_implementation`` directly.
+        The registered ``eager`` row forwards to ``veomni_eager``. SDPA pin names and xformers collapse to
         ``veomni_sdpa``. Flash-3/4 keep those impl names.
         """
-        return VeomniLTXAttention(_impl_from_attention_function(self))
+        return VeomniLTXAttention(_impl_from_attention_function(self, config=config))
 
 
 class MaskedAttentionFunction(Enum):
@@ -143,9 +169,9 @@ class MaskedAttentionFunction(Enum):
     SDPA_MATH = "sdpa_math"
     AUTOMATIC = "automatic"
 
-    def to_callable(self) -> MaskedAttentionCallable:
+    def to_callable(self, config=None) -> MaskedAttentionCallable:
         """Resolve to the same adapter used by :class:`AttentionFunction`."""
-        return VeomniLTXAttention(_impl_from_masked_function(self))
+        return VeomniLTXAttention(_impl_from_masked_function(self, config=config))
 
 
 @dataclass(frozen=True)
@@ -171,10 +197,14 @@ class Attention(torch.nn.Module):
         rope_type: LTXRopeType = LTXRopeType.SPLIT,
         ops: AttentionOps | None = None,
         apply_gated_attention: bool = False,
+        config=None,
     ) -> None:
         super().__init__()
         if ops is None:
-            ops = AttentionOps()
+            ops = AttentionOps(
+                attention_function=AttentionFunction.AUTOMATIC.to_callable(config=config),
+                masked_attention_function=MaskedAttentionFunction.AUTOMATIC.to_callable(config=config),
+            )
         self.rope_type = rope_type
         self.attention_function = ops.attention_function
         self.masked_attention_function = ops.masked_attention_function

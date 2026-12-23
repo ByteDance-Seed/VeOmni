@@ -353,14 +353,18 @@ def omni_processor(request):
     }
     special = [*tokens.values(), "<|im_start|>", "<|im_end|>", "user", "assistant", "system", "separator"]
     vocab = {token: i for i, token in enumerate(["<unk>", "<pad>", *special])}
+    # transformers 5.23.0 processors read `tokenizer.<modality>_token_id` and the
+    # tokenizer only resolves those names when they are registered at
+    # construction (`_set_model_specific_special_tokens`). A post-construction
+    # `setattr` lands in `__dict__` and leaves the attribute missing, so pass the
+    # ids as constructor kwargs instead.
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")),
         unk_token="<unk>",
         pad_token="<pad>",
         additional_special_tokens=special,
+        **tokens,
     )
-    for key, value in tokens.items():
-        setattr(tokenizer, key, value)
     processor_cls = Qwen2_5OmniProcessor if request.param == "qwen2_5_omni" else Qwen3OmniMoeProcessor
     return processor_cls(
         tokenizer=tokenizer,

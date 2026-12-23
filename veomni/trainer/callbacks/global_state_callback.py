@@ -85,6 +85,7 @@ class GlobalStateCallback(Callback):
         self.hf_every_n_steps = ckpt.hf_save_steps
         self.hf_every_n_epochs = ckpt.hf_save_epochs
         self._last_saved_step: int = -1
+        self._epoch_start_global_step: int = 0
 
     @property
     def rank(self) -> int:
@@ -99,7 +100,16 @@ class GlobalStateCallback(Callback):
         if dcp_due or hf_due:
             self.save_global_state(state)
 
+    def on_epoch_begin(self, state: TrainerState, **kwargs) -> None:
+        self._epoch_start_global_step = state.global_step
+
     def on_epoch_end(self, state: TrainerState, **kwargs) -> None:
+        if state.global_step <= self._epoch_start_global_step:
+            logger.info_rank0(
+                f"Skipping trainer state save at epoch_end (epoch {state.epoch}: no training "
+                f"step ran, global_step still {state.global_step})."
+            )
+            return
         dcp_due = self.dcp_every_n_epochs and (state.epoch + 1) % self.dcp_every_n_epochs == 0
         hf_due = self.save_hf_weights and self.hf_every_n_epochs and (state.epoch + 1) % self.hf_every_n_epochs == 0
         if dcp_due or hf_due:
@@ -253,21 +263,15 @@ class GlobalStateCallback(Callback):
         # silently drop a corrupt cursor. Reduce the read failure separately, and
         # before that reduction, so a rank that raised cannot strand its peers.
         read_error: Optional[Exception] = None
-        current_state = legacy_state = None
+        current_state = None
         try:
             current_state = self._read_current(load_path)
-            if current_state is None:
-                # Delete this import (and veomni/checkpoint/legacy_v0_1_12.py) to drop
-                # resume from the pre-split layouts.
-                from ...checkpoint.legacy_v0_1_12 import apply_legacy_global_state
-
-                legacy_state = apply_legacy_global_state(load_path, self.rank)
         except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
             logger.error(f"[RANK {self.rank}] failed to read trainer state under {load_path}", exc_info=True)
             read_error = e
         raise_if_any_rank_failed(read_error, "reading the trainer state")
 
-        found = current_state is not None or legacy_state is not None
+        found = current_state is not None
         if dist.is_initialized():
             flag = torch.tensor([int(found)], dtype=torch.int32, device=get_device_type())
             dist.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
@@ -279,7 +283,7 @@ class GlobalStateCallback(Callback):
             logger.warning(f"No trainer state at {state_path}; resuming weights only.")
             return None
 
-        global_state = current_state if current_state is not None else legacy_state
+        global_state = current_state
         self.trainer.state.global_step = global_state["global_step"]
         self._restore_position(global_state)
 

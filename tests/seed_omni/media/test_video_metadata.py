@@ -53,6 +53,8 @@ from veomni.data.seed_omni.utils.video import (
     VideoInputs,
     VideoMetadata,
     _sample_frame_indices,
+    _window_bounds,
+    fetch_videos,
     load_video,
 )
 from veomni.models.seed_omni.utils.conversation import ConversationItem
@@ -220,6 +222,122 @@ def test_load_video_records_the_timeline_for_a_pre_decoded_frame_list():
     # A silent clip states no audio metadata at all, rather than an empty one a
     # consumer would have to tell apart from a real 0 Hz track.
     assert payload.audio is None and AUDIO_METADATA_KEY not in meta
+
+
+def test_load_video_reads_a_time_window_from_the_shared_file():
+    """A late window seeks to its own frames. Indices in the metadata stay
+    relative to that window, so the first kept frame is 0 s into the episode.
+    """
+    seen: dict[str, list] = {"sources": [], "indices": []}
+
+    class _Decoder:
+        def __init__(self, source, **kwargs):
+            del kwargs
+            seen["sources"].append(source)
+            self.metadata = type(
+                "M",
+                (),
+                {"average_fps": 10.0, "num_frames": 100, "duration_seconds": 10.0},
+            )()
+
+        def get_frames_at(self, indices):
+            seen["indices"].append(list(indices))
+            return type(
+                "F",
+                (),
+                {
+                    "data": torch.zeros(len(indices), 3, 2, 2, dtype=torch.uint8),
+                    "pts_seconds": [index / 10.0 for index in indices],
+                },
+            )()
+
+    decoders = ModuleType("torchcodec.decoders")
+    decoders.VideoDecoder = _Decoder
+    torchcodec = ModuleType("torchcodec")
+    torchcodec.decoders = decoders
+
+    window = {"path": "shared.mp4", "start": 1.0, "end": 2.0}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "torchcodec", torchcodec)
+        patch.setitem(sys.modules, "torchcodec.decoders", decoders)
+        patch.setattr(_video_module, "is_ffmpeg_available", lambda: True)
+        payload, meta = load_video(window, fps=2.0)
+        with pytest.raises(ValueError, match="in-video audio"):
+            load_video(window, use_audio_in_video=True)
+        with pytest.raises(ValueError, match="must be after start"):
+            load_video({"path": "shared.mp4", "start": 1.0, "end": 1.0})
+        with pytest.raises(ValueError, match="contains no frames"):
+            load_video({"path": "shared.mp4", "start": 0.01, "end": 0.04})
+        fetched = fetch_videos(
+            [
+                {"path": "shared.mp4", "start": 1.0, "end": 2.0},
+                {"path": "shared.mp4", "start": 3.0, "end": 4.0},
+                {"path": "shared.mp4", "start": 1.0, "end": 2.0},
+            ],
+            fps=2.0,
+        )
+
+    # [1.0, 2.0) at 10 fps is frames 10..19. Requesting 2 fps keeps 10 and 15.
+    # The empty window still opens the container, then refuses it, so it counts
+    # as a source and not as a frame read.
+    assert seen["indices"] == [[10, 15], [10, 15], [30, 35]]
+    video_metadata = meta[VIDEO_METADATA_KEY]
+    assert video_metadata.fps == 10.0
+    assert video_metadata.total_num_frames == 10
+    assert video_metadata.frames_indices == [0, 5]
+    assert video_metadata.frame_timestamps() == [0.0, 0.5]
+    assert payload.video.shape[0] == 2
+    # Direct read, empty window, then two distinct windows. The third fetch repeats the first.
+    assert seen["sources"].count("shared.mp4") == 4
+    assert fetched[0][0].video.shape == fetched[2][0].video.shape
+    assert fetched[0][1][VIDEO_METADATA_KEY].frames_indices == [0, 5]
+    assert fetched[1][1][VIDEO_METADATA_KEY].frames_indices == [0, 5]
+
+
+def test_window_bounds_keep_frames_whose_start_falls_inside():
+    """Frame ``i`` starts at ``i / fps``. ``round`` would tie 2.5 to 2 and keep a frame from before the window."""
+    assert _window_bounds(0.25, 0.45, 10.0, 100) == (3, 5)
+    assert _window_bounds(0.29, 0.31, 10.0, 100) == (3, 4)
+    assert _window_bounds(1.0, 2.0, 10.0, 100) == (10, 20)
+    # ``3 / 10 * 10`` is not a clean 3 in binary. The boundary still stays on frame 3.
+    assert _window_bounds(3 / 10, 0.4, 10.0, 100) == (3, 4)
+    with pytest.raises(ValueError, match="contains no frames"):
+        _window_bounds(0.01, 0.04, 10.0, 100)
+
+
+def test_window_refuses_timestamps_that_are_not_on_the_constant_clock():
+    """Average fps can describe a variable-rate file. Those indices are the wrong span."""
+
+    class _Decoder:
+        def __init__(self, source, **kwargs):
+            del source, kwargs
+            self.metadata = type(
+                "M",
+                (),
+                {"average_fps": 10.0, "num_frames": 100, "duration_seconds": 10.0},
+            )()
+
+        def get_frames_at(self, indices):
+            # The constant-rate clock puts frame 10 at 1.0s. This file plays it at 0.5s.
+            return type(
+                "F",
+                (),
+                {
+                    "data": torch.zeros(len(indices), 3, 2, 2, dtype=torch.uint8),
+                    "pts_seconds": [index / 20.0 for index in indices],
+                },
+            )()
+
+    decoders = ModuleType("torchcodec.decoders")
+    decoders.VideoDecoder = _Decoder
+    torchcodec = ModuleType("torchcodec")
+    torchcodec.decoders = decoders
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "torchcodec", torchcodec)
+        patch.setitem(sys.modules, "torchcodec.decoders", decoders)
+        patch.setattr(_video_module, "is_ffmpeg_available", lambda: True)
+        with pytest.raises(ValueError, match="constant frame rate"):
+            load_video({"path": "variable.mp4", "start": 1.0, "end": 2.0}, fps=2.0)
 
 
 def test_the_timeline_outlives_the_payload_the_encoder_overwrites():

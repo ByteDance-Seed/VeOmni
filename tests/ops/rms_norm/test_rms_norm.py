@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4UnweightedRMSNorm
+from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
@@ -57,7 +58,14 @@ from tests.ops.tol import (
 )
 from tests.ops.utils import make_grad_leaves
 from veomni.ops import resolve_op
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.ops.kernels.rms_norm.deepseek_v4 import eager as deepseek_v4_eager
+from veomni.ops.kernels.rms_norm.deepseek_v4 import torch_npu as deepseek_v4_npu
+from veomni.ops.kernels.rms_norm.offset import eager as offset_eager
+from veomni.ops.kernels.rms_norm.offset import torch_npu as offset_npu
+from veomni.ops.kernels.rms_norm.standard import eager as standard_eager
+from veomni.ops.kernels.rms_norm.standard import liger_kernel as standard_liger
+from veomni.ops.kernels.rms_norm.standard import torch_npu as standard_npu
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 def _hf_rms_norm(variant: str, hidden: int, eps: float) -> nn.Module:
@@ -157,6 +165,64 @@ def test_unweighted_eager_matches_hf():
     out_h.backward(go)
     out_e.backward(go)
     assert torch.allclose(x_e.grad, x_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+def test_gemma4_eager_matches_hf_bitwise():
+    """The `gemma4` row is bitwise-equal to `Gemma4RMSNorm`, in fp32 and bf16.
+
+    `Gemma4RMSNorm` normalizes in fp32 and casts the final product once. The
+    shared `unweighted` row rounds `rstd` first, which costs about one bf16 ulp
+    per element, so Gemma 4 binds its weightless norms to this row instead.
+    """
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+
+    for dtype in (torch.float32, torch.bfloat16):
+        x = torch.randn(2, 16, hidden, dtype=dtype)
+        reference = Gemma4RMSNorm(hidden, eps=eps, with_scale=False).to(dtype=dtype)
+        with torch.no_grad():
+            expected = reference(x)
+        actual = resolve_op("rms_norm", "gemma4", "eager").wrapper(x, eps=eps)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if dtype is torch.bfloat16:
+            shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x, eps=eps)
+            assert not torch.equal(actual, shared), "the two weightless rows must not collapse"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gemma4_grouped_rms_norm(dtype):
+    torch.manual_seed(1)
+    x = torch.randn(2, 4, 64, requires_grad=True, device=get_device_type(), dtype=dtype)
+    op = resolve_op("rms_norm", "gemma4", "eager").wrapper
+    actual = op(x, eps=1e-6, group_size=16)
+    ref = Gemma4RMSNorm(16, eps=1e-6, with_scale=False).to(x.device)
+    expected = ref(x.reshape(2, 4, 4, 16)).reshape_as(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    dy = torch.randn_like(x)
+    torch.testing.assert_close(torch.autograd.grad(actual, x, dy)[0], torch.autograd.grad(expected, x, dy)[0])
+    with pytest.raises(ValueError, match="divisible"):
+        op(x, eps=1e-6, group_size=15)
+
+
+def test_gemma4_eager_gradient_matches_unweighted_row():
+    """The duplicated backward must stay the same analytic gradient as `unweighted`."""
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+    x = torch.randn(2, 16, hidden, dtype=torch.float32)
+
+    x_gemma4 = x.detach().requires_grad_(True)
+    out_gemma4 = resolve_op("rms_norm", "gemma4", "eager").wrapper(x_gemma4, eps=eps)
+    grad_output = torch.randn_like(out_gemma4)
+    out_gemma4.backward(grad_output)
+
+    x_shared = x.detach().requires_grad_(True)
+    out_shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x_shared, eps=eps)
+    out_shared.backward(grad_output)
+
+    torch.testing.assert_close(x_gemma4.grad, x_shared.grad, rtol=0, atol=0)
 
 
 def _fused_matches_eager(
@@ -492,3 +558,156 @@ def test_liger_grouped_delegates_to_eager(variant: str):
     out_o.backward(grad_output)
     assert torch.equal(x_e.grad, x_o.grad)
     assert torch.equal(w_e.grad, w_o.grad)
+
+
+@pytest.mark.skipif(
+    not (IS_NPU_AVAILABLE and torch.npu.is_available()), reason="Frozen-weight fused RMSNorm requires a visible NPU"
+)
+@pytest.mark.parametrize("variant", ["standard", "offset"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("strided_grad", [False, True], ids=["contiguous-grad", "strided-grad"])
+def test_npu_frozen_weight_backward(variant: str, dtype: torch.dtype, strided_grad: bool, monkeypatch):
+    """Frozen affine weights must not block input gradients through fused NPU RMSNorm."""
+    import torch_npu
+
+    generator = torch.Generator().manual_seed(73)
+    shape = (2, 8, 128)
+    x = torch.randn(shape, generator=generator).to(device="npu", dtype=dtype).requires_grad_(True)
+    weight = (0.1 * torch.randn(shape[-1], generator=generator)).to(device="npu", dtype=dtype)
+    if variant == "standard":
+        weight = weight + 1.0
+    weight_before = weight.clone()
+    x_ref = x.detach().clone().requires_grad_(True)
+    eps = 1e-6
+
+    # An independent autograd formula, not the adapter's handwritten backward.
+    normalized = x_ref.float() * torch.rsqrt(x_ref.float().square().mean(-1, keepdim=True) + eps)
+    if variant == "standard":
+        expected = weight * normalized.to(dtype)
+    else:
+        expected = ((1.0 + weight.float()) * normalized).to(dtype)
+
+    calls = []
+    real_forward = torch_npu.npu_rms_norm
+    real_backward = torch_npu.npu_rms_norm_backward
+
+    def traced_forward(*args, **kwargs):
+        calls.append("forward")
+        return real_forward(*args, **kwargs)
+
+    def traced_backward(*args, **kwargs):
+        calls.append("backward")
+        return real_backward(*args, **kwargs)
+
+    # Spies delegate to the actual vendor kernels; no mock numerical output.
+    monkeypatch.setattr(torch_npu, "npu_rms_norm", traced_forward)
+    monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", traced_backward)
+    actual = resolve_op("rms_norm", variant, "torch_npu").wrapper(x, weight, eps=eps)
+    assert actual.device == x.device
+    assert actual.dtype == dtype
+    assert actual.shape == x.shape
+    assert torch.isfinite(actual).all()
+    atol, rtol = (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if dtype == torch.float32 else (RMS_NPU_ATOL, RMS_NPU_RTOL)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+    grad = torch.randn((*shape[:-1], shape[-1] * 2), generator=generator).to(device="npu", dtype=dtype)[..., ::2]
+    if not strided_grad:
+        grad = grad.contiguous()
+    assert grad.is_contiguous() != strided_grad
+    actual.backward(grad)
+    expected.backward(grad)
+    assert calls == ["forward", "backward"]
+    assert x.grad is not None and x_ref.grad is not None
+    assert torch.isfinite(x.grad).all()
+    assert torch.count_nonzero(x.grad) > 0
+    grad_atol, grad_rtol = (atol, rtol) if dtype == torch.float32 else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=grad_atol, rtol=grad_rtol)
+    assert not weight.requires_grad
+    assert weight.grad is None
+    torch.testing.assert_close(weight, weight_before, atol=0, rtol=0)
+
+
+def test_standard_fused_rms_norm_accepts_cpu_tensors(monkeypatch):
+    """Host-default fused rows must keep CPU activations on the eager pair."""
+
+    def reject_fused(*args, **kwargs):
+        raise AssertionError("fused RMSNorm ran on a CPU tensor")
+
+    try:
+        import liger_kernel.ops.rms_norm as liger_rms_norm
+    except ImportError:
+        liger_rms_norm = None
+    else:
+        monkeypatch.setattr(liger_rms_norm, "rms_norm_forward", reject_fused)
+        monkeypatch.setattr(liger_rms_norm, "rms_norm_backward", reject_fused)
+
+    try:
+        import torch_npu
+    except ImportError:
+        torch_npu = None
+    else:
+        monkeypatch.setattr(torch_npu, "npu_rms_norm", reject_fused)
+        monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", reject_fused)
+
+    x = torch.randn(2, 8)
+    weight = torch.randn(8)
+    eps = 1e-6
+    grad = torch.randn_like(x)
+    reference, reference_saved = standard_eager.forward(x, weight, eps=eps)
+    reference_grads = standard_eager.backward(grad, reference_saved)
+
+    for fused in (standard_liger, standard_npu):
+        output, saved = fused.forward(x, weight, eps=eps)
+        grads = fused.backward(grad, saved)
+        torch.testing.assert_close(output, reference)
+        torch.testing.assert_close(grads[0], reference_grads[0])
+        torch.testing.assert_close(grads[1], reference_grads[1])
+
+    empty = torch.empty(0, 8)
+    for fused in (standard_liger, standard_npu):
+        output, saved = fused.forward(empty, weight, eps=eps)
+        grads = fused.backward(torch.empty_like(output), saved)
+        assert output.shape == empty.shape
+        assert grads[0].shape == empty.shape
+        assert grads[1].shape == weight.shape
+
+
+@pytest.mark.parametrize(
+    ("fused", "eager"),
+    (
+        (offset_npu, offset_eager),
+        (deepseek_v4_npu, deepseek_v4_eager),
+    ),
+)
+def test_host_default_torch_npu_rms_norm_accepts_cpu_tensors(monkeypatch, fused, eager):
+    """Offset and DeepSeek-V4 NPU defaults must keep CPU activations on eager."""
+
+    def reject_fused(*args, **kwargs):
+        raise AssertionError("fused RMSNorm ran on a CPU tensor")
+
+    try:
+        import torch_npu
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(torch_npu, "npu_rms_norm", reject_fused)
+        monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", reject_fused)
+
+    x = torch.randn(2, 8)
+    weight = torch.randn(8)
+    eps = 1e-6
+    grad = torch.randn_like(x)
+    reference, reference_saved = eager.forward(x, weight, eps=eps)
+    reference_grads = eager.backward(grad, reference_saved)
+    output, saved = fused.forward(x, weight, eps=eps)
+    grads = fused.backward(grad, saved)
+    torch.testing.assert_close(output, reference)
+    torch.testing.assert_close(grads[0], reference_grads[0])
+    torch.testing.assert_close(grads[1], reference_grads[1])
+
+    empty = torch.empty(0, 8)
+    output, saved = fused.forward(empty, weight, eps=eps)
+    grads = fused.backward(torch.empty_like(output), saved)
+    assert output.shape == empty.shape
+    assert grads[0].shape == empty.shape
+    assert grads[1].shape == weight.shape

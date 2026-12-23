@@ -69,7 +69,7 @@ def test_build_training_context_offload_flags():
 
 def test_omni_model_runtime_forwards_composed_model_surface():
     """The runtime is the single model handle: unknown attrs reach the OmniModel."""
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
+    from veomni.models.seed_omni.omni_model_runtime import OmniModelRuntime
 
     model = SimpleNamespace(config="omni-config", modules_dict={"a": "module-a"})
     runtime = OmniModelRuntime(model)

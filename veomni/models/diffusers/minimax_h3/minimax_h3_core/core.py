@@ -1,7 +1,7 @@
 """Core utilities for MiniMax H3.
 
 Attention binds an instance-local ``attention/standard`` handle through
-``resolve_op_impl``. Gradient checkpointing lives in ``veomni.utils.recompute_utils``.
+``config.ops_config``. Gradient checkpointing lives in ``veomni.utils.recompute_utils``.
 """
 
 from __future__ import annotations
@@ -12,12 +12,12 @@ import torch
 import torch.nn as nn
 
 from veomni.ops import VeomniOp
-from veomni.ops.config import resolve_op_impl
 
 
-def bind_minimax_attention(module: nn.Module, *, is_causal: bool, impl: str | None = None) -> None:
+def bind_minimax_attention(module: nn.Module, *, is_causal: bool, impl: str | None = None, config=None) -> None:
     """Attach the configured ``attention/standard`` handle and HF interface attrs."""
-    impl = impl or resolve_op_impl("attn_implementation", eager_as="veomni_sdpa")
+    if impl is None:
+        impl = config.ops_config.attn_implementation if config is not None else "veomni_sdpa"
     num_heads = module.num_heads
     module.veomni_attn = VeomniOp("attention", "standard", impl)
     module.is_causal = is_causal
@@ -61,5 +61,9 @@ def is_flash_attn_impl(impl: str) -> bool:
 
 
 def is_sdpa_attn_impl(impl: str) -> bool:
-    """True when the selected attention impl is PyTorch SDPA."""
+    """True when packed segments should use ``F.scaled_dot_product_attention``.
+
+    ``eager`` and ``veomni_eager`` stay on ``minimax_attention`` so the bound
+    VeOmni kernel runs.
+    """
     return impl in ("sdpa", "veomni_sdpa")

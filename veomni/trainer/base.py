@@ -29,6 +29,7 @@ Features:
 import json
 import os
 import queue
+import sys
 import threading
 from abc import ABC
 from collections import defaultdict
@@ -79,6 +80,7 @@ from .callbacks import (
     GlobalStateCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
+    TensorBoardTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
@@ -377,6 +379,19 @@ class BaseTrainer(Stateful, ABC):
         return device
 
     def destroy_distributed(self):
+        adapter = sys.modules.get("hyper_parallel.integration.veomni")
+        if adapter is not None and (
+            self.args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
+            or self.args.model.optimizer.type == "hyper_muon"
+        ):
+            from ..checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+            # Checkpoint conversion still needs the bindings until all saves finish.
+            try:
+                DistributedCheckpointer.wait_for_pending_save()
+            finally:
+                adapter.remove_hyper_parallel_patch()
+
         if not dist.is_available() or not dist.is_initialized():
             return
 
@@ -509,6 +524,7 @@ class BaseTrainer(Stateful, ABC):
         self.environ_meter_callback = EnvironMeterCallback(trainer)
         self.tqdm_callback = TqdmCallback(trainer)
         self.wandb_callback = WandbTraceCallback(trainer)
+        self.tensorboard_callback = TensorBoardTraceCallback(trainer)
         self.profile_callback = ProfileTraceCallback(trainer)
         self.checkpoint_callback = CheckpointCallback(trainer)
         self.global_state_callback = GlobalStateCallback(trainer)
@@ -521,15 +537,14 @@ class BaseTrainer(Stateful, ABC):
         # (EnvironMeter, DCP checkpointer) are handed the state directly, so
         # no ambient ``use_parallel_state`` scope is needed around hook dispatch.
         #
-        # ``channel_loss_callback`` is ordered after the meter (which resets
-        # ``step_*_metrics`` in ``on_step_end``) and before ``wandb`` (which
-        # logs them), so its per-source metrics survive into the logged payload.
+        # Compute channel-loss and MoE metrics after the meter resets the step
+        # metrics and before Wandb reads them.
         self._callbacks = [
             self.environ_meter_callback,
             self.tqdm_callback,
             self.channel_loss_callback,
-            self.wandb_callback,
             self.profile_callback,
+            # Save before rank-local MoE image generation and logging.
             # Weights first, then the cursor: at resume the DCP load frees its
             # materialization buffers before the dataloader prefetches, and at
             # save a crash between the two leaves weights whose trainer state is
@@ -537,8 +552,10 @@ class BaseTrainer(Stateful, ABC):
             # share CheckpointCallback so the sidecar export runs before load.
             self.checkpoint_callback,
             self.global_state_callback,
-            self.evaluate_callback,
             self.moe_monitor_callback,
+            self.wandb_callback,
+            self.tensorboard_callback,
+            self.evaluate_callback,
         ]
         self.state = TrainerState()
 
@@ -708,10 +725,16 @@ class BaseTrainer(Stateful, ABC):
         """Reshard model after backward pass."""
         args: VeOmniArguments = self.args
         model = self.model if model is None else model
+        # `fsdp_mode == "fsdp2"` does not imply this model was actually wrapped:
+        # `fsdp_config.extra_parallel_only` returns through
+        # `_finish_without_fsdp_wrap`, and the method below lives on the wrap. Ask
+        # the model, not the config, or generic text/VLM training raises
+        # `AttributeError` before the first forward.
         if (
-            args.model.accelerator.fsdp_config.fsdp_mode == "fsdp2"
+            args.model.accelerator.fsdp_config.fsdp_mode in ("fsdp2", "hyper_fsdp2")
             and not args.model.accelerator.fsdp_config.reshard_after_backward
             and num_micro_steps > 1
+            and hasattr(model, "set_reshard_after_backward")
         ):
             if micro_step == 0:
                 model.set_reshard_after_backward(False)
@@ -722,9 +745,10 @@ class BaseTrainer(Stateful, ABC):
         args: VeOmniArguments = self.args
         model = self.model if model is None else model
         if (
-            args.model.accelerator.fsdp_config.fsdp_mode == "fsdp2"
+            args.model.accelerator.fsdp_config.fsdp_mode in ("fsdp2", "hyper_fsdp2")
             and args.model.accelerator.dp_replicate_size > 1
             and num_micro_steps > 1
+            and hasattr(model, "set_requires_all_reduce")
         ):
             if micro_step == 0:
                 model.set_requires_all_reduce(False)
@@ -743,9 +767,10 @@ class BaseTrainer(Stateful, ABC):
         self,
         data_iterator: Any,
     ) -> Dict[str, float]:
-        self.state.global_step += 1
-
+        # Fetch first: an iterator that runs dry before ``train_steps`` raises
+        # here, and must not leave a step counted that never ran.
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.state.global_step += 1
 
         self._reset_async_activation_offload_if_enabled(self.model)
         self.on_step_begin(micro_batches=micro_batches)

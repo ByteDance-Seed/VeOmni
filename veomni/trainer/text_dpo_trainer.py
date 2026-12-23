@@ -155,11 +155,16 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
     ):
         args = copy.deepcopy(args)
         args.lora_config = {}
+        # Disable FSDP mixed precision on the frozen reference. Note that
+        # ``args.ops_implementation`` is intentionally kept as copied from the
+        # policy (any low-precision op rows configured there also apply to the
+        # reference model unless changed explicitly in the caller's config).
         args.accelerator.fsdp_config.mixed_precision.enable = False
+        args.accelerator.fsdp_config.low_precision_all_gather = []
         args.accelerator.gradient_checkpointing.enable = False
         args.accelerator.torch_compile.enable = False
         # A second PinnedBufferPool on the frozen copy is wasted host RAM.
-        # Load knobs (ep_sharded_stream_load / muon_expert_zero_comm /
+        # Load knobs (extra_parallel_stream_load / muon_expert_zero_comm /
         # fqn_to_index_mapping) stay: the reference materializes the same HF
         # checkpoint as the policy.
         args.accelerator.offload_config.enable_activation = False
@@ -354,6 +359,7 @@ class TextDPOTrainer:
         if sp_enabled:
             sp_group = get_parallel_state().sp_group
             log_probs_packed = gather_outputs(log_probs_packed, gather_dim=0, group=sp_group)
+        if sp_enabled or "tail_padding_length" in micro_batch:
             log_probs_packed = log_probs_packed[: sum(seq_lens)]
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
 
@@ -446,9 +452,8 @@ class TextDPOTrainer:
             return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        self.state.global_step += 1
-
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.state.global_step += 1
 
         self.base._reset_async_activation_offload_if_enabled(self.policy_model)
         self.on_step_begin(micro_batches=micro_batches)

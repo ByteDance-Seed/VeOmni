@@ -27,7 +27,6 @@ trailing padding stay in ``veomni.models.loss_utils``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional
 
 import torch
 from torch import Tensor
@@ -110,7 +109,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
         temperature: float,
         chunk_size: int,
         ignore_index: int,
-        token_logprobs_fn: Optional[Callable[..., Tensor]] = None,
+        token_logprobs_fn: Callable[..., Tensor] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Stream the lm_head projection chunk-by-chunk to compute log-probs and entropy."""
         ctx.set_materialize_grads(False)
@@ -169,7 +168,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
         return log_probs.view(orig_shape), entropy.view(orig_shape)
 
     @staticmethod
-    def backward(ctx, dlog_probs: Optional[Tensor], dentropy: Optional[Tensor]):
+    def backward(ctx, dlog_probs: Tensor | None, dentropy: Tensor | None):
         """Recompute chunked logits and accumulate gradients into ``hidden_states`` and ``weight``."""
         if dlog_probs is None and dentropy is None:
             return None, None, None, None, None, None, None
@@ -201,7 +200,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
@@ -210,7 +209,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             #     δ(j == labels[i]) - softmax(logits)[i, j]
             # so dlogits[i, j] = dlog_probs[i] * (one_hot[i, j] - probs[i, j]).
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
@@ -285,8 +284,8 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
         temperature: float,
         chunk_size: int,
         ignore_index: int,
-        log_prob_min_clamp: Optional[float],
-        token_logprobs_fn: Optional[Callable[..., Tensor]] = None,
+        log_prob_min_clamp: float | None,
+        token_logprobs_fn: Callable[..., Tensor] | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Stream the lm_head projection chunk-by-chunk for top-k forward-KL distillation."""
         ctx.set_materialize_grads(False)
@@ -358,7 +357,10 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             # may arrive as bf16 from verl's nested-tensor path).
             tlp_f32 = tlp_clamped.float()
             student_topk_lp_f32 = student_topk_lp.float()
-            kl_chunk = (tlp_f32.exp() * (tlp_f32 - student_topk_lp_f32)).sum(dim=-1)
+            log_ratio = tlp_f32 - student_topk_lp_f32
+            # Zero-probability teacher tokens contribute zero to KL. Avoid 0 * -inf.
+            log_ratio.masked_fill_(tlp_f32.isneginf(), 0.0)
+            kl_chunk = (tlp_f32.exp() * log_ratio).sum(dim=-1)
 
             # Mask all three top-k outputs at IGN positions.
             zero = torch.zeros_like(kl_chunk)
@@ -388,11 +390,11 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx,
-        dlog_probs: Optional[Tensor],
-        dentropy: Optional[Tensor],
-        ddistill: Optional[Tensor],
-        dstudent_mass: Optional[Tensor],  # noqa: ARG004 - student_mass is detached
-        dteacher_mass: Optional[Tensor],  # noqa: ARG004 - teacher_mass is detached
+        dlog_probs: Tensor | None,
+        dentropy: Tensor | None,
+        ddistill: Tensor | None,
+        dstudent_mass: Tensor | None,  # noqa: ARG004 - student_mass is detached
+        dteacher_mass: Tensor | None,  # noqa: ARG004 - teacher_mass is detached
     ):
         """Recompute chunked logits and accumulate gradients for log-probs, entropy, and top-k KL."""
         if dlog_probs is None and dentropy is None and ddistill is None:
@@ -425,13 +427,13 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
             # ── log_probs gradient path ──────────────────────────────────
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
@@ -490,7 +492,7 @@ def chunk_linear_logprobs(
     temperature: float = 1.0,
     chunk_size: int = 1024,
     ignore_index: int = -100,
-    token_logprobs_fn: Optional[Callable[..., Tensor]] = None,
+    token_logprobs_fn: Callable[..., Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Run the tensor-level chunked linear log-probs and entropy autograd Function.
 
@@ -518,8 +520,8 @@ def chunk_linear_topk_distill(
     temperature: float = 1.0,
     chunk_size: int = 1024,
     ignore_index: int = -100,
-    log_prob_min_clamp: Optional[float] = None,
-    token_logprobs_fn: Optional[Callable[..., Tensor]] = None,
+    log_prob_min_clamp: float | None = None,
+    token_logprobs_fn: Callable[..., Tensor] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run the tensor-level chunked linear top-k forward-KL distillation autograd Function.
 

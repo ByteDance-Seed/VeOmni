@@ -41,7 +41,7 @@ from veomni.ops.kernels.attention import ulysses as ulysses_backend
 from veomni.ops.kernels.attention.mask import sdpa as sdpa_mask
 from veomni.ops.kernels.attention.standard import sdpa as sdpa_backend
 from veomni.ops.mask import causal_mask, packed_causal_mask, sliding_window_mask
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
 
 
 class _FakeAttentionModule(nn.Module):
@@ -169,7 +169,7 @@ def test_sdpa_accepts_packing_isolated_by_dense_mask(entrypoint):
     torch.testing.assert_close(output[0, 2], query[0, :, 2], rtol=ATTN_RTOL, atol=ATTN_ATOL)
 
 
-@pytest.mark.parametrize("entrypoint", ("sdpa", "veomni_sdpa", "adapter", "eager"))
+@pytest.mark.parametrize("entrypoint", ("sdpa", "veomni_sdpa", "adapter"))
 @pytest.mark.parametrize("is_causal", (False, True))
 @pytest.mark.parametrize(
     "metadata_keys",
@@ -195,21 +195,6 @@ def test_sdpa_splits_unmasked_packed_cu_seqlens(entrypoint, is_causal, metadata_
     module.num_key_value_groups = 2
     forward = _sdpa_forward(entrypoint)
     metadata = dict.fromkeys(metadata_keys, cu_seqlens) | {"max_length_q": 4, "max_length_k": 4}
-
-    if entrypoint == "eager" and is_causal:
-        with pytest.raises(ValueError, match="does not support is_causal=True"):
-            forward(
-                module,
-                query,
-                key,
-                value,
-                None,
-                dropout=0.0,
-                scaling=scaling,
-                is_causal=True,
-                **metadata,
-            )
-        return
 
     ref_q, ref_k, ref_v = clone_qkv(query, key, value)
     q_splits = torch.split(ref_q, lengths, dim=2)
@@ -249,6 +234,115 @@ def test_sdpa_splits_unmasked_packed_cu_seqlens(entrypoint, is_causal, metadata_
     torch.testing.assert_close(actual, expected, rtol=EAGER_RTOL, atol=EAGER_ATOL)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
         torch.testing.assert_close(actual_grad, expected_grad, rtol=EAGER_GRAD_RTOL, atol=EAGER_GRAD_ATOL)
+
+
+_ACCELERATOR_AVAILABLE = (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()
+
+
+@pytest.mark.parametrize("entrypoint", ("sdpa", "veomni_sdpa", "adapter"))
+@pytest.mark.parametrize("shared_key", (True, False))
+@pytest.mark.parametrize(
+    "device",
+    (
+        "cpu",
+        pytest.param(
+            get_device_type(),
+            marks=pytest.mark.skipif(
+                not _ACCELERATOR_AVAILABLE, reason="host slices on device tensors require a visible CUDA or NPU device"
+            ),
+        ),
+    ),
+)
+def test_sdpa_splits_packed_from_host_slices_without_copy_back(monkeypatch, entrypoint, shared_key, device):
+    """Collator host slices drive the split without reading device cu_seqlens back to the host."""
+    device = torch.device(device)
+    lengths = [3, 2, 4]
+    slices = ((0, 3), (3, 5), (5, 9))
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device=device)
+    generator = torch.Generator(device=device).manual_seed(29)
+    query = torch.randn(1, 4, 9, 8, generator=generator, device=device)
+    key = torch.randn(1, 2, 9, 8, generator=generator, device=device)
+    value = torch.randn(1, 2, 9, 8, generator=generator, device=device)
+    module = _FakeAttentionModule()
+    module.num_key_value_groups = 2
+    scaling = 8**-0.5
+
+    ref_q, ref_k, ref_v = clone_qkv(query, key, value)
+    expected = torch.cat(
+        [
+            sdpa_backend.hf_sdpa_attention_forward(
+                module,
+                q_chunk,
+                k_chunk,
+                v_chunk,
+                None,
+                dropout=0.0,
+                scaling=scaling,
+                is_causal=True,
+            )[0]
+            for q_chunk, k_chunk, v_chunk in zip(
+                torch.split(ref_q, lengths, dim=2),
+                torch.split(ref_k, lengths, dim=2),
+                torch.split(ref_v, lengths, dim=2),
+                strict=True,
+            )
+        ],
+        dim=1,
+    )
+
+    def unexpected_tolist(self, *args, **kwargs):
+        raise AssertionError("host slices must not be replaced by a cu_seqlens copy-back")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", unexpected_tolist)
+    metadata = {"packed_sequence_slices": slices, "cu_seq_lens_q": cu_seqlens}
+    if shared_key:
+        metadata["cu_seq_lens_k"] = cu_seqlens
+    else:
+        metadata["cu_seq_lens_k"] = cu_seqlens.clone()
+        metadata["packed_sequence_slices_k"] = slices
+    output, lse = _sdpa_forward(entrypoint)(
+        module,
+        query,
+        key,
+        value,
+        None,
+        dropout=0.0,
+        scaling=scaling,
+        **metadata,
+    )
+
+    assert lse is None
+    rtol, atol = (EAGER_RTOL, EAGER_ATOL) if device.type == "cpu" else (ATTN_RTOL, ATTN_ATOL)
+    torch.testing.assert_close(output, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "slices, match",
+    (
+        (((0, 3), (3, 9)), "has 2 segments, but cu_seqlens has 3"),
+        (((0, 3), (1, 6), (6, 9)), "contiguous positive slices"),
+        (((1, 4), (4, 6), (6, 10)), "contiguous positive slices"),
+        (((0, 3), (3, 3), (3, 9)), "contiguous positive slices"),
+    ),
+)
+def test_sdpa_rejects_host_slices_that_disagree_with_cu_seqlens(slices, match):
+    """Stale, overlapping or shifted host slices must not replace the cu_seqlens segments."""
+    module = _FakeAttentionModule()
+    query = torch.randn(1, 4, 9, 8)
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match=match):
+        _sdpa_forward("adapter")(
+            module,
+            query,
+            query,
+            query,
+            None,
+            dropout=0.0,
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            packed_sequence_slices=slices,
+        )
 
 
 def test_sdpa_splits_unmasked_packed_cu_seqlens_after_ulysses_prepare(monkeypatch):
@@ -401,7 +495,8 @@ def test_sdpa_attention_rejects_softcap():
         )
 
 
-def test_sdpa_attention_delegates_active_ulysses_to_shared_helpers(monkeypatch):
+@pytest.mark.parametrize("entrypoint", ("adapter", "veomni_sdpa"))
+def test_sdpa_attention_delegates_active_ulysses_to_shared_helpers(monkeypatch, entrypoint):
     group = object()
     state = SimpleNamespace(ulysses_group=group, ulysses_size=2)
     recorder = UlyssesHelperRecorder()
@@ -417,8 +512,8 @@ def test_sdpa_attention_delegates_active_ulysses_to_shared_helpers(monkeypatch):
     monkeypatch.setattr(sdpa_backend, "restore_ulysses_output", recorder.restore)
     query = torch.randn(1, 4, 8, 8)
 
-    output, _ = sdpa_backend.sdpa_attention_forward(
-        _FakeAttentionModule(),
+    output, _ = _sdpa_forward(entrypoint)(
+        SimpleNamespace(is_causal=True, num_key_value_groups=2, training=False),
         query,
         query[:, :2],
         query[:, :2],
@@ -636,8 +731,9 @@ def test_sdpa_builder_preserves_visibility_and_gradients(mask_case, padding, req
         torch.testing.assert_close(actual_gradient, reference_gradient, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.parametrize("entrypoint", ("adapter", "veomni_sdpa"))
 @pytest.mark.parametrize("mask_case", ("causal", "full", "2d_mask"))
-def test_sdpa_attention_matches_math_reference(mask_case):
+def test_sdpa_attention_matches_math_reference(mask_case, entrypoint):
     sequence_length = 32
     query_heads, kv_heads, head_dim = 4, 2, 16
     generator = torch.Generator().manual_seed(11)
@@ -652,10 +748,9 @@ def test_sdpa_attention_matches_math_reference(mask_case):
     reference_output, _ = math_sdpa_reference(*reference_qkv, dense, scaling=scaling)
     reference_gradients = torch.autograd.grad(reference_output, reference_qkv, output_gradient)
 
-    module = _FakeAttentionModule()
-    module.num_key_value_groups = query_heads // kv_heads
+    module = SimpleNamespace(is_causal=True, num_key_value_groups=query_heads // kv_heads, training=False)
     sdpa_qkv = clone_qkv(query, key, value)
-    sdpa_output, lse = sdpa_backend.sdpa_attention_forward(
+    sdpa_output, lse = _sdpa_forward(entrypoint)(
         module,
         *sdpa_qkv,
         attention_mask=dense,
@@ -681,9 +776,13 @@ def test_sdpa_attention_matches_math_reference(mask_case):
         )
 
 
-@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA SDPA numerical comparison")
+@pytest.mark.skipif(
+    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
+    reason="SDPA numerical comparison requires a visible CUDA or NPU device",
+)
 @pytest.mark.parametrize("mask_case", ("causal", "2d_mask"))
-def test_sdpa_attention_matches_math_reference_on_cuda(mask_case):
+def test_sdpa_attention_matches_math_reference_on_accelerator(mask_case):
+    """Compare accelerator SDPA outputs and Q/K/V gradients with independent FP32 eager math."""
     device = torch.device(get_device_type())
     dtype = torch.bfloat16
     sequence_length = 64
@@ -698,12 +797,15 @@ def test_sdpa_attention_matches_math_reference_on_cuda(mask_case):
     scaling = head_dim**-0.5
     dense = dense_mask(mask_case, sequence_length, device)
 
-    reference_qkv = clone_qkv(query, key, value)
-    reference_output, _ = math_sdpa_reference(*reference_qkv, dense, scaling=scaling)
-    reference_gradients = torch.autograd.grad(reference_output, reference_qkv, output_gradient)
-
     module = _FakeAttentionModule()
+    module.eval()
     module.num_key_value_groups = query_heads // kv_heads
+    reference_qkv = clone_qkv(query.float(), key.float(), value.float())
+    additive_mask = torch.zeros_like(dense, dtype=torch.float32).masked_fill(~dense, -torch.inf)
+    reference_output, _ = eager_attention_forward(
+        module, *reference_qkv, attention_mask=additive_mask, scaling=scaling
+    )
+    reference_gradients = torch.autograd.grad(reference_output, reference_qkv, output_gradient.float())
     sdpa_qkv = clone_qkv(query, key, value)
     sdpa_output, _ = sdpa_backend.sdpa_attention_forward(
         module,
@@ -714,7 +816,7 @@ def test_sdpa_attention_matches_math_reference_on_cuda(mask_case):
     )
     sdpa_gradients = torch.autograd.grad(sdpa_output, sdpa_qkv, output_gradient)
 
-    torch.testing.assert_close(sdpa_output, reference_output, rtol=ATTN_RTOL, atol=ATTN_ATOL)
+    torch.testing.assert_close(sdpa_output, reference_output.to(dtype), rtol=ATTN_RTOL, atol=ATTN_ATOL)
     for name, gradient, reference_gradient in zip(
         ("query", "key", "value"),
         sdpa_gradients,
@@ -723,7 +825,7 @@ def test_sdpa_attention_matches_math_reference_on_cuda(mask_case):
     ):
         torch.testing.assert_close(
             gradient,
-            reference_gradient,
+            reference_gradient.to(dtype),
             rtol=ATTN_GRAD_RTOL,
             atol=ATTN_GRAD_ATOL,
             msg=lambda message, tensor_name=name: f"{tensor_name}: {message}",

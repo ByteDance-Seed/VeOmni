@@ -25,6 +25,8 @@ from transformers.masking_utils import (
     and_masks,
     bidirectional_mask_function,
     causal_mask_function,
+    or_masks,
+    sliding_window_bidirectional_overlay,
     sliding_window_overlay,
 )
 
@@ -67,6 +69,37 @@ def sdpa_attention_mask_builder(
     )
 
 
+_SLIDING_WINDOW_OVERLAY_QUALNAMES = frozenset(
+    {
+        "sliding_window_overlay.<locals>.inner_mask",
+        "sliding_window_bidirectional_overlay.<locals>.inner_mask",
+    }
+)
+
+
+def _is_canonical_mask_function(mask_function: Callable) -> bool:
+    """Return whether ``mask_function`` is a length-independent canonical pattern."""
+    if mask_function in (causal_mask_function, bidirectional_mask_function):
+        return True
+    if getattr(mask_function, "__qualname__", None) != "and_masks.<locals>.and_mask":
+        return False
+    closure = getattr(mask_function, "__closure__", None)
+    if not closure or len(closure) != 1:
+        return False
+    inner = closure[0].cell_contents
+    if not isinstance(inner, tuple) or len(inner) != 2:
+        return False
+    left, right = inner
+    # ``and_masks`` keeps call order. Builders use ``(canonical, overlay)``;
+    # Transformers' sliding-window helper uses ``(overlay, canonical)``.
+    pairs = ((left, right), (right, left))
+    return any(
+        getattr(overlay, "__qualname__", None) in _SLIDING_WINDOW_OVERLAY_QUALNAMES
+        and base in (causal_mask_function, bidirectional_mask_function)
+        for overlay, base in pairs
+    )
+
+
 def _dense_attention_mask_builder(
     batch_size: int,
     q_length: int,
@@ -91,6 +124,8 @@ def _dense_attention_mask_builder(
     custom predicates do.
     """
     sliding_window = kwargs.pop("sliding_window", None)
+    or_mask_function = kwargs.pop("or_mask_function", None)
+    and_mask_function = kwargs.pop("and_mask_function", None)
     cu_seqlens = kwargs.pop("cu_seqlens", None)
     cu_seqlens_k = kwargs.pop("cu_seqlens_k", None)
     if cu_seqlens_k is None:
@@ -101,18 +136,22 @@ def _dense_attention_mask_builder(
 
     if should_apply_ulysses(skip_ulysses=skip_ulysses):
         if q_offset != 0 or kv_offset != 0:
-            raise ValueError("SDPA with Ulysses does not support cached mask offsets.")
+            raise ValueError("Dense attention mask with Ulysses does not support cached mask offsets.")
         if (
             attention_mask is None
             and cu_seqlens is None
-            and mask_function not in (causal_mask_function, bidirectional_mask_function)
+            and (
+                not _is_canonical_mask_function(mask_function)
+                or or_mask_function is not None
+                or and_mask_function is not None
+            )
         ):
             raise ValueError(
-                "SDPA with Ulysses requires full-sequence metadata for a custom mask function; "
+                "Dense attention mask with Ulysses requires full-sequence metadata for a custom mask function; "
                 "pass a full-sequence 2D attention mask."
             )
         if attention_mask is not None and attention_mask.ndim != 2:
-            raise ValueError("SDPA with Ulysses requires a full-sequence 2D attention mask.")
+            raise ValueError("Dense attention mask with Ulysses requires a full-sequence 2D attention mask.")
         full_q_length, full_kv_length = ulysses_mask_lengths(
             q_length,
             kv_length,
@@ -120,7 +159,7 @@ def _dense_attention_mask_builder(
         )
         if attention_mask is not None and attention_mask.shape[-1] != full_kv_length:
             raise ValueError(
-                "SDPA with Ulysses requires the full attention-mask sequence length to equal "
+                "Dense attention mask with Ulysses requires the full attention-mask sequence length to equal "
                 f"the post-Ulysses key length, got attention_mask.shape[-1]={attention_mask.shape[-1]} "
                 f"and expected {full_kv_length}."
             )
@@ -128,7 +167,16 @@ def _dense_attention_mask_builder(
         q_offset = kv_offset = 0
 
     if sliding_window is not None:
-        mask_function = and_masks(mask_function, sliding_window_overlay(sliding_window))
+        window_overlay = (
+            sliding_window_bidirectional_overlay(sliding_window)
+            if mask_function is bidirectional_mask_function
+            else sliding_window_overlay(sliding_window)
+        )
+        mask_function = and_masks(mask_function, window_overlay)
+    if or_mask_function is not None:
+        mask_function = or_masks(mask_function, or_mask_function)
+    if and_mask_function is not None:
+        mask_function = and_masks(mask_function, and_mask_function)
     if cu_seqlens is not None:
         mask_function = packed_mask_function(
             mask_function=mask_function,

@@ -13,16 +13,7 @@ uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
 ```
 
-See the [accelerator README](accelerator/README.md) for suite selection,
-launch plans, scheduling, isolation and result artifacts. The
-[case scheduling contract](../../docs/design/ci_case_scheduling.md) defines the
-test-author API, and the [testing guide](../../docs/testing.md) describes test
-coverage and extension rules.
-
-New tests outside existing collection scopes are registered in
-`accelerator/suites/gpu.json` and/or `accelerator/suites/npu.json`. See
-[Registering Tests in CI](../../docs/testing.md#registering-tests-in-ci) for
-examples and when no manifest change is needed.
+See the [accelerator README](accelerator/README.md) for suite selection, launch plans, device isolation and result artifacts. Tests already covered by a manifest's collection scope are collected automatically. Register new scopes in the corresponding GPU or NPU suite.
 
 ## Documentation checks
 

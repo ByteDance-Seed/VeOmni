@@ -1,0 +1,5 @@
+# LLaDA-8B training DAG:
+#   llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end
+- { from: llada_text_encoder.encode, to: llada_llm }
+- { from: llada_llm,                 to: llada_text_encoder.decode }
+- { from: llada_text_encoder.decode, to: end }

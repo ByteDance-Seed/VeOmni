@@ -22,6 +22,7 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeConfig as HFQwen3OmniMoeConfig,
@@ -39,10 +40,10 @@ from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import (
 from tests.models.compare import (
     assert_eager_matches_hf,
     eager_ops_config,
-    ops_config_scope,
     pin_eager_attn_implementation,
     qwen_image_inputs,
 )
+from tests.models.tiny_configs import tiny_qwen3_omni_moe_config
 from tests.models.tiny_configs import tiny_qwen3_omni_moe_thinker_config as _tiny_thinker_config
 
 
@@ -52,20 +53,12 @@ AUDIO_TOKEN_ID = 122
 
 
 def _qwen3_omni_moe_classes():
-    from veomni.utils.device import IS_NPU_AVAILABLE
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+        Qwen3OmniMoeForConditionalGeneration,
+        Qwen3OmniMoeThinkerForConditionalGeneration,
+        Qwen3OmniMoeThinkerTextModel,
+    )
 
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.qwen3_omni_moe.generated.patched_modeling_qwen3_omni_moe_npu import (
-            Qwen3OmniMoeForConditionalGeneration,
-            Qwen3OmniMoeThinkerForConditionalGeneration,
-            Qwen3OmniMoeThinkerTextModel,
-        )
-    else:
-        from veomni.models.transformers.qwen3_omni_moe.generated.patched_modeling_qwen3_omni_moe_gpu import (
-            Qwen3OmniMoeForConditionalGeneration,
-            Qwen3OmniMoeThinkerForConditionalGeneration,
-            Qwen3OmniMoeThinkerTextModel,
-        )
     return (
         Qwen3OmniMoeForConditionalGeneration,
         Qwen3OmniMoeThinkerForConditionalGeneration,
@@ -78,8 +71,8 @@ def _qwen3_omni_moe_thinker_cls():
 
 
 def _build_ours(config: Qwen3OmniMoeThinkerConfig, ops: SimpleNamespace | None = None):
-    with ops_config_scope(ops if ops is not None else eager_ops_config()):
-        return _qwen3_omni_moe_thinker_cls()(config)
+    config._set_ops_implementation(ops if ops is not None else eager_ops_config())
+    return _qwen3_omni_moe_thinker_cls()(config)
 
 
 def _mask_kwargs(input_ids: torch.Tensor) -> dict:
@@ -98,18 +91,54 @@ def test_qwen3_omni_moe_parallel_plans_cover_all_kernel_load_entries():
     thinker_ep_plan = thinker_cls.get_parallel_plan(None).extra_parallel_plan["ep"]
     text_ep_plan = text_cls.get_parallel_plan(None).extra_parallel_plan["ep"]
 
+    # transformers 5.23.0 inserted `*ThinkerModel`, so the text backbone now lives
+    # at `model.language_model.layers.*`. Assert against the real parameter names
+    # rather than restating the pattern, so a future rename cannot pass silently.
     assert set(top_ep_plan) == {
-        "thinker.model.layers.*.mlp.experts.gate_up_proj",
-        "thinker.model.layers.*.mlp.experts.down_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.down_proj",
     }
     assert set(thinker_ep_plan) == {
-        "model.layers.*.mlp.experts.gate_up_proj",
-        "model.layers.*.mlp.experts.down_proj",
+        "model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "model.language_model.layers.*.mlp.experts.down_proj",
     }
     assert set(text_ep_plan) == {
         "layers.*.mlp.experts.gate_up_proj",
         "layers.*.mlp.experts.down_proj",
     }
+
+
+@pytest.mark.parametrize("class_getter", ("top", "thinker"))
+def test_qwen3_omni_moe_ep_plans_match_real_parameter_names(class_getter):
+    """Every EP pattern must match at least one real parameter.
+
+    `ParallelPlan.apply()` has no "matched nothing" guard: an expert pattern that
+    no longer matches just leaves every expert `Replicate()`d while `ep_enabled`
+    still drives the all-to-all, so `EPGroupGemm` receives full-size weights
+    where it expects a per-rank shard. transformers 5.23.0 renamed the text
+    backbone to `model.language_model.*`, which is exactly how that happened here.
+    """
+    import fnmatch
+
+    from tests.models.tiny_configs import tiny_qwen3_omni_moe_config, tiny_qwen3_omni_moe_thinker_config
+
+    top_cls, thinker_cls, _ = _qwen3_omni_moe_classes()
+    if class_getter == "top":
+        cls, config = top_cls, tiny_qwen3_omni_moe_config()
+    else:
+        cls, config = thinker_cls, tiny_qwen3_omni_moe_thinker_config()
+
+    plan = cls.get_parallel_plan(None).extra_parallel_plan["ep"]
+    assert len(plan) == 2
+
+    model = cls(config)
+    param_names = [name for name, _ in model.named_parameters() if ".experts." in name]
+    assert param_names, "the tiny config produced no expert parameters"
+
+    for pattern in plan:
+        assert any(fnmatch.fnmatch(name, pattern) for name in param_names), (
+            f"EP pattern {pattern!r} matches no parameter; first expert parameter is {param_names[0]!r}"
+        )
 
 
 def test_qwen3_omni_moe_registry_wires_kernel_and_upstream_talker_entries():
@@ -157,13 +186,16 @@ def test_qwen3_omni_moe_lora_mapping_covers_all_kernel_load_entries():
         (
             register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration"),
             [
-                "thinker.model.layers.*.mlp.experts.gate_up_proj",
-                "thinker.model.layers.*.mlp.experts.down_proj",
+                "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj",
+                "thinker.model.language_model.layers.*.mlp.experts.down_proj",
             ],
         ),
         (
             register_qwen3_omni_moe_thinker_modeling(None),
-            ["model.layers.*.mlp.experts.gate_up_proj", "model.layers.*.mlp.experts.down_proj"],
+            [
+                "model.language_model.layers.*.mlp.experts.gate_up_proj",
+                "model.language_model.layers.*.mlp.experts.down_proj",
+            ],
         ),
         (
             register_qwen3_omni_moe_text_modeling(None),
@@ -229,7 +261,7 @@ def test_qwen3_omni_moe_vision_and_audio_attention_veomni_sdpa_matches_hf():
         Qwen3OmniMoeVisionAttention as HFQwen3OmniMoeVisionAttention,
     )
 
-    from veomni.models.transformers.qwen3_omni_moe.generated.patched_modeling_qwen3_omni_moe_gpu import (
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
         Qwen3OmniMoeAudioAttention,
         Qwen3OmniMoeVisionAttention,
     )
@@ -243,9 +275,10 @@ def test_qwen3_omni_moe_vision_and_audio_attention_veomni_sdpa_matches_hf():
     hf_vision_attn = HFQwen3OmniMoeVisionAttention(vision_cfg_hf).eval()
 
     vision_cfg_ours = _tiny_thinker_config().vision_config
-    vision_cfg_ours._attn_implementation = "veomni_sdpa"
-    with ops_config_scope(eager_ops_config()):
-        ours_vision_attn = Qwen3OmniMoeVisionAttention(vision_cfg_ours).eval()
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_sdpa"
+    vision_cfg_ours._set_ops_implementation(ops)
+    ours_vision_attn = Qwen3OmniMoeVisionAttention(vision_cfg_ours).eval()
     ours_vision_attn.load_state_dict(hf_vision_attn.state_dict())
 
     vision_hidden = torch.randn(7, vision_cfg_hf.hidden_size)
@@ -263,9 +296,8 @@ def test_qwen3_omni_moe_vision_and_audio_attention_veomni_sdpa_matches_hf():
     hf_audio_attn = HFQwen3OmniMoeAudioAttention(audio_cfg_hf).eval()
 
     audio_cfg_ours = _tiny_thinker_config().audio_config
-    audio_cfg_ours._attn_implementation = "veomni_sdpa"
-    with ops_config_scope(eager_ops_config()):
-        ours_audio_attn = Qwen3OmniMoeAudioAttention(audio_cfg_ours).eval()
+    audio_cfg_ours._set_ops_implementation(ops)
+    ours_audio_attn = Qwen3OmniMoeAudioAttention(audio_cfg_ours).eval()
     ours_audio_attn.load_state_dict(hf_audio_attn.state_dict())
 
     audio_hidden = torch.randn(7, audio_cfg_hf.d_model)
@@ -381,3 +413,112 @@ def test_qwen3_omni_moe_processor_interleaves_video_and_audio():
     assert processor.audio_token in sample
     assert sample.count(processor.video_token) == int(grid.prod()) // (processor.video_processor.merge_size**2)
     assert sample.count(processor.audio_token) == 4
+
+
+def test_qwen3_omni_moe_hf_export_keeps_every_released_key():
+    """A released (pre-5.23) index must survive a full HF export.
+
+    `save_hf_safetensor` resolves the index mapping through the model's
+    `_convert_fqn_to_index_mapping` and then filters it against the live
+    `state_dict`, logging — never raising — whatever it drops. Without the
+    export-side rename the whole flat spelling is dropped and the checkpoint is
+    written with a single tensor. This test counts tensors on disk, because the
+    failure is silent in every other signal.
+    """
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_exports_completely
+    from veomni.models.transformers.qwen3_omni_moe import register_qwen3_omni_moe_modeling
+
+    cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+    config = tiny_qwen3_omni_moe_config()
+    config._set_ops_implementation(None)
+    model = cls(config).eval()
+
+    assert_released_checkpoint_exports_completely(model)
+
+
+def test_qwen3_omni_moe_processor_resolves_video_timing_kwarg(monkeypatch):
+    """`Qwen3OmniMoeProcessor.__call__` resolves video timing from either location.
+
+    transformers 5.23.0 deprecated the per-modality home for these two and reads
+    them from the top level, but keeps `videos_kwargs` working until 5.29. The
+    modeling side reads `config.position_id_per_seconds`, so resolving to the
+    wrong literal (13 vs 25, depending on the family) desynchronises video
+    position ids from the RoPE without failing anything.
+
+    Call the real processor and capture what reaches
+    `replace_multimodal_special_tokens`, so a regression inside `__call__`
+    (such as a hard-coded fallback or forgetting to pop `videos_kwargs`) fails.
+    """
+    processor = _stub_qwen3_omni_moe_processor()
+    seen: list[tuple[float, float]] = []
+
+    def _capture(text, *args, position_id_per_seconds, seconds_per_chunk, **kwargs):
+        seen.append((position_id_per_seconds, seconds_per_chunk))
+        return text
+
+    monkeypatch.setattr(processor, "replace_multimodal_special_tokens", _capture)
+
+    # No override: the family's own class defaults (13.0, 2.0).
+    processor(text="hello", images=[], videos=[], audios=[])
+    assert seen[-1] == (13.0, 2.0)
+    # Explicit top-level kwargs.
+    processor(text="hello", images=[], videos=[], audios=[], position_id_per_seconds=20, seconds_per_chunk=4.0)
+    assert seen[-1] == (20, 4.0)
+    # Legacy per-modality location still honoured, and it wins over the defaults.
+    processor(
+        text="hello",
+        images=[],
+        videos=[],
+        audios=[],
+        videos_kwargs={"position_id_per_seconds": 20, "seconds_per_chunk": 4.0},
+    )
+    assert seen[-1] == (20, 4.0)
+
+
+def test_qwen3_omni_moe_loads_a_released_flat_checkpoint():
+    """A released (pre-5.23) checkpoint must load into every parameter.
+
+    `load_model_weights` logs missing keys and initialises them rather than
+    raising, so a stale `_checkpoint_conversion_mapping` produces a model whose
+    towers and LLM layers are random, and nothing fails. Round-trip a
+    released-format checkpoint back through the loader and compare tensors.
+    """
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_loads_completely
+    from veomni.models.transformers.qwen3_omni_moe import register_qwen3_omni_moe_modeling
+
+    cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+
+    def build():
+        config = tiny_qwen3_omni_moe_config()
+        config._set_ops_implementation(None)
+        return cls(config).eval()
+
+    assert_released_checkpoint_loads_completely(build(), build)
+
+
+@pytest.mark.parametrize("registry", ("top", "thinker"))
+def test_qwen3_omni_moe_conversion_mapping_leaves_current_keys_alone(registry):
+    """A checkpoint written by *this* version must reload unchanged.
+
+    `_convert_weight_key` applies the first matching pattern without checking
+    whether the key is already in the new spelling, and the load path logs
+    dropped keys instead of raising. A catch-all prefix rule that forgets to
+    exclude `audio_tower` / `visual` therefore mangles a fresh checkpoint:
+    `model.audio_tower.*` turns into `model.language_model.audio_tower.*` and
+    the towers reload at random.
+    """
+    from tests.tools.hf_export_roundtrip import assert_mapping_preserves_current_spelling
+    from veomni.models.transformers.qwen3_omni_moe import (
+        register_qwen3_omni_moe_modeling,
+        register_qwen3_omni_moe_thinker_modeling,
+    )
+
+    if registry == "top":
+        cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+        config = tiny_qwen3_omni_moe_config()
+    else:
+        cls = register_qwen3_omni_moe_thinker_modeling(None)
+        config = _tiny_thinker_config()
+    config._set_ops_implementation(None)
+
+    assert_mapping_preserves_current_spelling(cls(config).eval())

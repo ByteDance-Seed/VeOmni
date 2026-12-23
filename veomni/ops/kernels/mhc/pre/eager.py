@@ -32,11 +32,14 @@ def wrapper(
     hc_mult: int,
     sinkhorn_iters: int,
     hc_eps: float,
+    *,
+    collapse: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(post, comb, collapsed)``. Regular autograd.
+    """Return ``(post, comb, collapsed)`` when ``collapse=True``, or ``(pre, post, comb)`` when ``False``.
 
-    Matches DeepSeek-V4 ``DeepseekV4HyperConnection.forward``. *fn* /
-    *scale* / *base* are the module parameters.
+    Matches DeepSeek-V4 ``DeepseekV4HyperConnection.forward`` (``collapse=True``)
+    and DeepSeek-V4.1 staggered mHC (``collapse=False``). *fn* / *scale* / *base*
+    are the module parameters.
     """
     hc = hc_mult
     flat = unweighted_rms(hidden_streams.flatten(start_dim=2).float(), norm_eps)
@@ -51,5 +54,7 @@ def wrapper(
     for _ in range(sinkhorn_iters - 1):
         comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
         comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
+    if not collapse:
+        return pre, post, comb
     collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
     return post, comb, collapsed

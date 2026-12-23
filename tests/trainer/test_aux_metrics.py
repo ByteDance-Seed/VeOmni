@@ -403,3 +403,256 @@ def test_environ_meter_tolerates_a_step_without_aux_metrics(monkeypatch, aux_met
 
     assert callback.trainer.step_train_metrics["training/foundation_loss"] == pytest.approx(2.0)
     assert callback.trainer.step_train_metrics["training/grad_norm"] == pytest.approx(0.5)
+
+
+def test_trim_wandb_config_keys_flattens_and_caps_key_length():
+    """Flattened keys stay <= ``max_len``, short paths are kept verbatim, and collisions never overwrite."""
+    import hashlib
+
+    trim = trace_callback_module._trim_wandb_config_keys
+    long_leaf = "very_long_configuration_field_name_exceeding_wandb_key_limit"
+    cfg = {
+        "short": 1,
+        "level_one_segment": {
+            "level_two_segment_name": {
+                long_leaf: "value",
+                "ok": True,
+            }
+        },
+        "empty": {},
+    }
+    trimmed = trim(cfg, max_len=64)
+    assert trimmed["short"] == 1
+    assert trimmed["empty"] == {}
+    assert trimmed["level_one_segment.level_two_segment_name.ok"] is True
+    assert len(trimmed) == 4
+    assert all(len(k) <= 64 for k in trimmed)
+    assert "value" in trimmed.values()
+
+    # Deeply nested inline module configs whose parent path alone exceeds max_len
+    # are flattened and hash-trimmed to <= max_len with no overwrites.
+    inline_cfg = {
+        "short": "kept",
+        "model_config": {
+            "modules": {
+                "qwen3_text_encoder": {
+                    "accelerator": {
+                        "fsdp_config": {
+                            "mixed_precision": {
+                                "enable": True,
+                                "param_dtype": "bf16",
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    flat_inline = trim(inline_cfg, max_len=64)
+    assert flat_inline["short"] == "kept"
+    assert len(flat_inline) == 3
+    assert set(flat_inline.values()) == {"kept", True, "bf16"}
+    assert all(len(k) <= 64 for k in flat_inline)
+
+    # A short key whose exact flattened path equals a long key's primary hash candidate
+    # must survive verbatim while the long key gets a disambiguated key.
+    long_full = f"a.{'p' * 64}.x"
+    alias = f"{'p' * 55}_{hashlib.sha1(long_full.encode()).hexdigest()[:6]}"
+    collision = trim({"a": {"p" * 64: {"x": 1}, alias: 2}}, max_len=64)
+    assert len(collision) == 2
+    assert collision[f"a.{alias}"] == 2
+    assert set(collision.values()) == {1, 2}
+    assert all(len(k) <= 64 for k in collision)
+
+
+def test_tqdm_callback_includes_efficiency_metrics_from_step_env_metrics():
+    """``TqdmCallback`` appends MFU / TFLOPs / step_time from ``step_env_metrics`` when present."""
+    from unittest.mock import MagicMock
+
+    trainer = SimpleNamespace(
+        step_train_metrics={"training/total_loss": 1.25},
+        step_env_metrics={
+            "training/mfu(%)": 42.5,
+            "training/tflops_per_gpu": 310.2,
+            "flops_achieved(T)": 2481.6,
+            "training/step_time(s)": 1.5,
+            "ignored_metric": 99.0,
+        },
+    )
+    cb = trace_callback_module.TqdmCallback(trainer)
+    cb.data_loader_tqdm = MagicMock()
+
+    cb.on_step_end(TrainerState(global_step=1))
+
+    cb.data_loader_tqdm.set_postfix_str.assert_called_once_with(
+        "total_loss: 1.25, mfu(%): 42.50, tflops_per_gpu: 310.20, flops_achieved(T): 2481.60, step_time(s): 1.50",
+        refresh=False,
+    )
+    cb.data_loader_tqdm.update.assert_called_once()
+
+
+def test_tensorboard_callback_lazy_noop_when_disabled(monkeypatch, tmp_path):
+    """Disabled TensorBoard must never import ``torch.utils.tensorboard``."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", None)
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            train=SimpleNamespace(
+                global_rank=0,
+                tensorboard=SimpleNamespace(enable=False, dir=None),
+                checkpoint=SimpleNamespace(output_dir=str(tmp_path)),
+            )
+        ),
+        step_env_metrics={"training/total_loss": 1.0},
+    )
+    cb = trace_callback_module.TensorBoardTraceCallback(trainer)
+    cb.on_train_begin(TrainerState(global_step=0))
+    cb.on_step_end(TrainerState(global_step=1))
+    cb.on_train_end(TrainerState(global_step=1))
+    assert cb.writer is None
+
+
+def test_tensorboard_callback_logs_scalars_and_closes(monkeypatch, tmp_path):
+    """Enabled TensorBoard creates the default log dir, logs scalar/0-d tensors, skips bools/strings, and closes."""
+    import sys
+    import types
+
+    events = []
+
+    class FakeSummaryWriter:
+        def __init__(self, log_dir):
+            self.log_dir = log_dir
+            self.flushed = False
+            self.closed = False
+
+        def add_scalar(self, tag, value, step):
+            events.append((tag, value, step))
+
+        def flush(self):
+            self.flushed = True
+
+        def close(self):
+            self.closed = True
+
+    fake_tb = types.ModuleType("torch.utils.tensorboard")
+    fake_tb.SummaryWriter = FakeSummaryWriter
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", fake_tb)
+
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            train=SimpleNamespace(
+                global_rank=0,
+                tensorboard=SimpleNamespace(enable=True, dir=None),
+                checkpoint=SimpleNamespace(output_dir=str(tmp_path)),
+            )
+        ),
+        step_env_metrics={
+            "training/total_loss": 1.25,
+            "consumed_chunk_num": 8,
+            "tensor_scalar": torch.tensor(2.5),
+            "tensor_vec": torch.tensor([1.0, 2.0]),
+            "flag": True,
+            "tensor_flag": torch.tensor(True),
+            "label": "ignored",
+        },
+    )
+    cb = trace_callback_module.TensorBoardTraceCallback(trainer)
+    cb.on_train_begin(TrainerState(global_step=0))
+    writer = cb.writer
+    assert writer is not None
+    assert writer.log_dir == str(tmp_path / "tensorboard")
+    assert (tmp_path / "tensorboard").is_dir()
+
+    cb.on_step_end(TrainerState(global_step=3))
+    assert events == [
+        ("training/total_loss", 1.25, 3),
+        ("consumed_chunk_num", 8.0, 3),
+        ("tensor_scalar", 2.5, 3),
+    ]
+
+    cb.on_train_end(TrainerState(global_step=3))
+    assert writer.flushed and writer.closed
+    assert cb.writer is None
+
+
+def test_tensorboard_callback_missing_dependency_raises(monkeypatch, tmp_path):
+    """Enabling TensorBoard without ``tensorboard`` installed raises a clear ImportError."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", None)
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            train=SimpleNamespace(
+                global_rank=0,
+                tensorboard=SimpleNamespace(enable=True, dir=str(tmp_path / "tb")),
+                checkpoint=SimpleNamespace(output_dir=str(tmp_path)),
+            )
+        ),
+    )
+    cb = trace_callback_module.TensorBoardTraceCallback(trainer)
+    with pytest.raises(ImportError, match="pip install tensorboard"):
+        cb.on_train_begin(TrainerState(global_step=0))
+
+
+def test_tensorboard_config_rejects_non_bool_enable():
+    """TensorBoardConfig rejects string/non-bool values for ``enable`` (e.g. YAML ``enable: "false"``)."""
+    from veomni.arguments import TensorBoardConfig
+
+    assert TensorBoardConfig().enable is False
+    assert TensorBoardConfig(enable=True).enable is True
+    for bad in ("false", "true", 0, 1, None):
+        with pytest.raises(ValueError, match="train.tensorboard.enable must be a boolean"):
+            TensorBoardConfig(enable=bad)
+
+
+def test_tensorboard_callback_registers_and_unregisters_atexit(monkeypatch, tmp_path):
+    """Writer close hook is registered with atexit for crash safety and unregistered on normal close."""
+    import atexit
+    import sys
+    import types
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+
+    class FakeSummaryWriter:
+        def __init__(self, log_dir):
+            self.log_dir = log_dir
+            self.flushes = 0
+            self.closes = 0
+
+        def flush(self):
+            self.flushes += 1
+
+        def close(self):
+            self.closes += 1
+
+    fake_tb = types.ModuleType("torch.utils.tensorboard")
+    fake_tb.SummaryWriter = FakeSummaryWriter
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", fake_tb)
+
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            train=SimpleNamespace(
+                global_rank=0,
+                tensorboard=SimpleNamespace(enable=True, dir=str(tmp_path / "tb")),
+                checkpoint=SimpleNamespace(output_dir=str(tmp_path)),
+            )
+        ),
+    )
+    cb = trace_callback_module.TensorBoardTraceCallback(trainer)
+    cb.on_train_begin(TrainerState(global_step=0))
+    writer = cb.writer
+    assert registered == [cb._close_writer]
+
+    # Simulate exception exit where on_train_end is skipped and atexit triggers _close_writer
+    registered[0]()
+    assert writer.flushes == 1 and writer.closes == 1
+    assert cb.writer is None
+    assert unregistered == [cb._close_writer]
+
+    # Calling again (e.g. from on_train_end) is a no-op
+    cb.on_train_end(TrainerState(global_step=1))
+    assert writer.flushes == 1 and writer.closes == 1

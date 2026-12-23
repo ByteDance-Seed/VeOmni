@@ -88,15 +88,20 @@ def test_run_places_request_tensors_like_training_when_distributed(distributed, 
         seen["input_ids"] = request["input_ids"]
         return []
 
+    def processor(**kwargs):
+        seen["processor_kwargs"] = kwargs
+        return {"input_ids": torch.ones(2, dtype=torch.long)}
+
     inferencer = _inferencer_with("infer_gen", {})
     inferencer._distributed = distributed
     inferencer.device = torch.device("meta")
-    inferencer.processor = lambda **kwargs: {"input_ids": torch.ones(2, dtype=torch.long)}
+    inferencer.processor = processor
     inferencer.model = SimpleNamespace(reset=lambda: None, generate=generate)
 
-    inferencer._run(InferenceRequest(prompt="hi"))
+    inferencer._run(InferenceRequest(prompt="hi", generation_kwargs={"infer_type": "infer_edit"}))
 
     assert seen["input_ids"].device.type == expected_device
+    assert seen["processor_kwargs"]["infer_type"] == "infer_edit"
 
 
 def test_extract_generated_text_keeps_only_filled_text_items():
@@ -107,3 +112,48 @@ def test_extract_generated_text_keeps_only_filled_text_items():
         {"type": "text", "value": "b"},
     ]
     assert _extract_generated_text(generated) == "a\nb"
+
+
+@pytest.mark.parametrize(
+    ("model_cfg", "expected_device_map", "expected_dtype"),
+    [
+        ({}, "auto", "auto"),
+        ({"dtype": "bfloat16"}, "auto", "auto"),
+        ({"device_map": "cuda:0", "torch_dtype": "bfloat16"}, "cuda:0", torch.bfloat16),
+    ],
+)
+def test_eager_build_model_forwards_device_map_and_torch_dtype(
+    monkeypatch, model_cfg, expected_device_map, expected_dtype
+):
+    from veomni.trainer.omni import omni_inferencer as oi_mod
+
+    seen = {}
+
+    class _FakeModel:
+        config = SimpleNamespace()
+
+        def eval(self):
+            return self
+
+    def fake_from_pretrained(root, *, config, torch_dtype, device_map):
+        seen["torch_dtype"] = torch_dtype
+        seen["device_map"] = device_map
+        return _FakeModel()
+
+    monkeypatch.setattr(oi_mod.OmniModel, "from_pretrained", staticmethod(fake_from_pretrained))
+    monkeypatch.setattr(oi_mod.OmniProcessor, "from_config", staticmethod(lambda cfg, checkpoint_root=None: None))
+
+    inferencer = OmniInferencer.__new__(OmniInferencer)
+    inferencer._distributed = False
+    inferencer.checkpoint_root = "/fake/ckpt"
+    inferencer.omni_model_runtime = SimpleNamespace(
+        module_names=["m"],
+        to_hf_config=lambda: SimpleNamespace(load_checkpoint_sidecars=lambda _root: None),
+    )
+    inferencer.args = SimpleNamespace(
+        model=SimpleNamespace(launcher_config=lambda key, default=None: model_cfg.get(key, default)),
+    )
+
+    inferencer._build_model()
+    assert seen["device_map"] == expected_device_map
+    assert seen["torch_dtype"] == expected_dtype

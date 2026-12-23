@@ -42,7 +42,7 @@ _NPU_OPS_DEFAULTS: Dict[str, str] = {
     "rms_norm_implementation": "torch_npu",
     "rotary_pos_emb_implementation": "torch_npu",
     "rotary_pos_emb_vision_implementation": "torch_npu",
-    "swiglu_mlp_implementation": "eager",  # no NPU backend
+    "gated_mlp_implementation": "eager",  # no NPU backend
     # The Triton load-balancing-loss row is CUDA-only, so NPU resolution rejects
     # it even when ``triton-ascend`` is installed. Pin to eager.
     "load_balancing_loss_implementation": "eager",
@@ -74,6 +74,10 @@ _NPU_PER_MODEL_OVERRIDES: Dict[str, Dict[str, str]] = {
     # GLM-MoE-DSA folds its DSA top-k selection into the attention mask, which
     # flash attention cannot consume; the NPU build has no sparse DSA kernel.
     "glm_moe_dsa": {"attn_implementation": "eager"},
+    # GLM-5.3-Flash keeps HF KDA/DSA with modeling-local Ulysses; no fused DSA
+    # attention/indexer VeomniOp on either GPU or NPU for this family yet.
+    "glm5_next": {"attn_implementation": "eager"},
+    "glm5_next_text": {"attn_implementation": "eager"},
     # Multimodal RoPE has no NPU backend in the Qwen-VL family.
     "qwen2vl": {"rotary_pos_emb_implementation": "eager"},
     "qwen25vl": {"rotary_pos_emb_implementation": "eager"},
@@ -109,6 +113,10 @@ _GPU_PER_MODEL_OVERRIDES: Dict[str, Dict[str, str]] = {
     # DSA top-k selection into the attention mask, which flash attention cannot
     # consume. The flashmla_cudnn kernel needs SM90+ and GLM-5-sized heads.
     "glm_moe_dsa": {"attn_implementation": "eager"},
+    # GLM-5.3-Flash wires RMS/SwiGLU/MoE/CE around HF KDA/DSA (modeling-local
+    # Ulysses); keep attn eager until a dedicated DSA VeomniOp lands.
+    "glm5_next": {"attn_implementation": "eager"},
+    "glm5_next_text": {"attn_implementation": "eager"},
     # GPT-OSS intentionally does not register a Triton MoE backend because its
     # native interleaved gate/up training layout needs either eager reference
     # math or the dedicated SM90-only Quack path. Keep the shared helper on the
@@ -142,6 +150,20 @@ def _npu_overrides(model_name: Optional[str]) -> Dict[str, str]:
     return merged
 
 
+# The FlashAttention rows are not registered for Intel GPU yet, and every other
+# op resolves to ``eager`` there when unset, so XPU tests pin attention only.
+_XPU_OPS_DEFAULTS: Dict[str, str] = {"attn_implementation": "sdpa"}
+
+
+def _xpu_overrides(model_name: Optional[str]) -> Dict[str, str]:
+    merged = dict(_XPU_OPS_DEFAULTS)
+    # Models whose attention is eager-only on GPU stay eager; the fused kernels
+    # the GPU table names have no XPU build and are left unset.
+    if _GPU_PER_MODEL_OVERRIDES.get(model_name, {}).get("attn_implementation") == "eager":
+        merged["attn_implementation"] = "eager"
+    return merged
+
+
 def resolve_ops_overrides(model_name: Optional[str]) -> List[str]:
     """Return ``--model.ops_implementation.X=Y`` flags for the active hardware.
 
@@ -149,8 +171,11 @@ def resolve_ops_overrides(model_name: Optional[str]) -> List[str]:
     default backend (for example Wan's RoPE and DeepSeek-V4's eager-only
     attention); empty otherwise — the GPU host defaults are used. On NPU
     returns the NPU-supported backend per op, with per-model eager fallbacks for
-    ops without an NPU kernel for that model.
+    ops without an NPU kernel for that model. On Intel GPU returns SDPA
+    attention, or eager attention for models that are eager-only on GPU.
     """
+    if get_device_type() == "xpu":
+        return [f"--model.ops_implementation.{k}={v}" for k, v in _xpu_overrides(model_name).items()]
     if get_device_type() != "npu":
         overrides = _GPU_PER_MODEL_OVERRIDES.get(model_name, {}) if model_name else {}
         return [f"--model.ops_implementation.{k}={v}" for k, v in overrides.items()]
@@ -170,12 +195,20 @@ def make_eager_ops_config(**overrides) -> OpsImplementationConfig:
         moe_implementation=overrides.pop("moe_implementation", "eager"),
         cross_entropy_loss_implementation=overrides.pop("cross_entropy_loss_implementation", "eager"),
         rms_norm_implementation=overrides.pop("rms_norm_implementation", "eager"),
-        swiglu_mlp_implementation=overrides.pop("swiglu_mlp_implementation", "eager"),
+        gated_mlp_implementation=overrides.pop("gated_mlp_implementation", "eager"),
+        linear_implementation=overrides.pop("linear_implementation", "eager"),
+        # `eager` is not "off" for kv_round: it is a real row that rounds stored
+        # tensors, so an eager test config names the `none` row explicitly.
+        kv_round_implementation=overrides.pop("kv_round_implementation", "none"),
         rotary_pos_emb_implementation=overrides.pop("rotary_pos_emb_implementation", "eager"),
+        rotary_pos_emb_vision_implementation=overrides.pop("rotary_pos_emb_vision_implementation", "eager"),
         load_balancing_loss_implementation=overrides.pop("load_balancing_loss_implementation", "eager"),
         rms_norm_gated_implementation=overrides.pop("rms_norm_gated_implementation", "eager"),
         causal_conv1d_implementation=overrides.pop("causal_conv1d_implementation", "eager"),
+        minimax_sparse_attention_implementation=overrides.pop("minimax_sparse_attention_implementation", "eager"),
         chunk_gated_delta_rule_implementation=overrides.pop("chunk_gated_delta_rule_implementation", "eager"),
+        situ_and_mul_implementation=overrides.pop("situ_and_mul_implementation", "eager"),
+        chunk_kda_implementation=overrides.pop("chunk_kda_implementation", "eager"),
         **overrides,
     )
 

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers.cache_utils import StaticCache
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM as HFGlmMoeDsaForCausalLM
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaModel as HFGlmMoeDsaModel
@@ -29,25 +30,30 @@ from tests.models.compare import (
     assert_eager_matches_hf,
     assert_outputs_and_grads_match,
     eager_ops_config,
-    ops_config_scope,
+    pin_eager_attn_implementation,
 )
 from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.auto import build_foundation_model
-from veomni.ops.config import get_ops_config, set_ops_config
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 
 
 def _glm_cls(architecture: str):
-    from veomni.utils.device import IS_NPU_AVAILABLE
+    from veomni.models.transformers.glm_moe_dsa import modeling_glm_moe_dsa as gen
 
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.glm_moe_dsa.generated import patched_modeling_glm_moe_dsa_npu as gen
-    else:
-        from veomni.models.transformers.glm_moe_dsa.generated import patched_modeling_glm_moe_dsa_gpu as gen
     return getattr(gen, architecture)
+
+
+def _build_hf(config: GlmMoeDsaConfig, architecture: str = "GlmMoeDsaForCausalLM"):
+    """Construct an isolated upstream HF reference model pinned to ``eager``."""
+    import copy
+
+    hf_cls = HFGlmMoeDsaForCausalLM if architecture == "GlmMoeDsaForCausalLM" else HFGlmMoeDsaModel
+    model = hf_cls(copy.deepcopy(config))
+    pin_eager_attn_implementation(model)
+    return model
 
 
 def _build_ours(
@@ -55,21 +61,37 @@ def _build_ours(
     ops: SimpleNamespace | None = None,
     architecture: str = "GlmMoeDsaForCausalLM",
 ):
-    with ops_config_scope(ops if ops is not None else eager_ops_config()):
-        return _glm_cls(architecture)(config)
+    config._set_ops_implementation(ops if ops is not None else eager_ops_config())
+    return _glm_cls(architecture)(config)
 
 
 def _assert_dsa_wiring(attn) -> None:
-    """GPU binds DSA attention and indexer; NPU indexer keeps HF scoring."""
+    """DSA attention and the GLM indexer both go through VeomniOp.
+
+    NPU has no cuDNN GLM indexer, so this eager config resolves to the
+    ``eager`` row. That row is the Hugging Face ReLU scoring path.
+    """
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     assert attn.veomni_dsa_attention.variant == "glm"
     assert attn.indexer is not None
     assert attn.indexer.veomni_rope.variant == "interleave"
-    if IS_NPU_AVAILABLE:
-        assert not hasattr(attn.indexer, "veomni_dsa_indexer")
-        return
     assert attn.indexer.veomni_dsa_indexer.variant == "glm"
+    if IS_NPU_AVAILABLE:
+        assert attn.indexer.veomni_dsa_indexer.impl == "eager"
+
+
+def test_glm_moe_dsa_eager_topk_rejects_ulysses(monkeypatch):
+    """Local top-k masks cannot be applied after Ulysses gathers Q/K/V."""
+    from veomni.models.transformers.glm_moe_dsa import modeling_glm_moe_dsa as gen
+
+    monkeypatch.setattr(gen, "should_apply_ulysses", lambda *, skip_ulysses=False: True)
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+    input_ids = torch.randint(3, config.vocab_size, (1, 4))
+    with pytest.raises(ValueError, match="does not support Ulysses"):
+        model(input_ids=input_ids, use_cache=False)
 
 
 def test_glm_moe_dsa_eager_matches_hf():
@@ -84,10 +106,210 @@ def test_glm_moe_dsa_eager_matches_hf():
     assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
 
 
+@pytest.fixture(params=("sdpa", "veomni_sdpa"))
+def sdpa_mask_models(request, monkeypatch, index_topk):
+    # Keep the HF and VeOmni SDPA names distinct while constructing the VeOmni model directly.
+    monkeypatch.setenv("MODELING_BACKEND", "hf")
+    torch.manual_seed(0)
+
+    def build(implementation):
+        config = _tiny_config()
+        config.index_topk = index_topk
+        # Changing unrelated tokens can change MoE expert batch sizes and linear rounding.
+        config.mlp_layer_types = ["dense"] * config.num_hidden_layers
+        ops = eager_ops_config()
+        ops.attn_implementation = implementation
+        model = _build_ours(config, ops).eval()
+        assert model.config._attn_implementation == implementation
+        assert model.model.layers[0].self_attn.veomni_attn.impl == implementation
+        return model
+
+    eager = build("eager")
+    sdpa = build(request.param)
+    sdpa.load_state_dict(eager.state_dict())
+    return eager, sdpa
+
+
+def _logits_and_first_layer_topk(model, input_ids, **kwargs):
+    captured = []
+    indexer = model.model.layers[0].self_attn.indexer
+    with indexer.register_forward_hook(lambda _module, _args, output: captured.append(output)):
+        logits = model(input_ids=input_ids, **kwargs).logits
+    (indices,) = captured
+    return logits, indices
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_padding_and_causality(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[0, 5, 6, 7, 8, 0]])
+    attention_mask = torch.tensor([[0, 1, 1, 1, 1, 0]])
+    kwargs = {"attention_mask": attention_mask, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_padding = torch.tensor([[9, 5, 6, 7, 8, 10]])
+    padding_logits = sdpa(input_ids=changed_padding, **kwargs).logits
+    torch.testing.assert_close(padding_logits[:, 1:5], logits[:, 1:5], rtol=0.0, atol=0.0)
+
+    changed_future = torch.tensor([[0, 5, 6, 11, 12, 0]])
+    future_logits = sdpa(input_ids=changed_future, **kwargs).logits
+    torch.testing.assert_close(future_logits[:, 1:3], logits[:, 1:3], rtol=0.0, atol=0.0)
+
+    expected_counts = torch.tensor([[0, 1, 2, 3, 4, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_packed_document_isolation(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[5, 6, 7, 8, 9, 10]])
+    position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
+    kwargs = {"position_ids": position_ids, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_first_document = torch.tensor([[11, 12, 13, 8, 9, 10]])
+    first_changed_logits = sdpa(input_ids=changed_first_document, **kwargs).logits
+    torch.testing.assert_close(first_changed_logits[:, 3:], logits[:, 3:], rtol=0.0, atol=0.0)
+
+    changed_second_document = torch.tensor([[5, 6, 7, 14, 15, 16]])
+    second_changed_logits = sdpa(input_ids=changed_second_document, **kwargs).logits
+    torch.testing.assert_close(second_changed_logits[:, :3], logits[:, :3], rtol=0.0, atol=0.0)
+
+    expected_counts = torch.tensor([[1, 2, 3, 1, 2, 3]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_shifted_position_ids_stays_causal(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[5, 6, 7, 8]])
+    position_ids = torch.tensor([[5, 6, 7, 8]])
+    kwargs = {"position_ids": position_ids, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_future = torch.tensor([[5, 6, 11, 12]])
+    future_logits = sdpa(input_ids=changed_future, **kwargs).logits
+    torch.testing.assert_close(future_logits[:, :2], logits[:, :2], rtol=0.0, atol=0.0)
+
+    expected_counts = torch.tensor([[1, 2, 3, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_static_cache_prefill_and_decode(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    prefill_ids = torch.tensor([[5, 6]])
+    eager_cache = StaticCache(config=eager.config, max_cache_len=8)
+    sdpa_cache = StaticCache(config=sdpa.config, max_cache_len=8)
+
+    eager_prefill = eager(input_ids=prefill_ids, past_key_values=eager_cache, use_cache=True).logits
+    sdpa_prefill, prefill_indices = _logits_and_first_layer_topk(
+        sdpa, prefill_ids, past_key_values=sdpa_cache, use_cache=True
+    )
+    torch.testing.assert_close(sdpa_prefill, eager_prefill, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_prefill_counts = torch.tensor([[1, 2]]).clamp(max=index_topk)
+    torch.testing.assert_close(prefill_indices.ne(-1).sum(dim=-1), expected_prefill_counts)
+    assert prefill_indices[0, 0, 0].item() == 0
+    assert (prefill_indices[0, 0, 1:] == -1).all()
+
+    changed_prefill_cache = StaticCache(config=sdpa.config, max_cache_len=8)
+    changed_prefill = sdpa(
+        input_ids=torch.tensor([[5, 11]]), past_key_values=changed_prefill_cache, use_cache=True
+    ).logits
+    torch.testing.assert_close(changed_prefill[:, :1], sdpa_prefill[:, :1], rtol=0.0, atol=0.0)
+
+    chunk_ids = torch.tensor([[7, 8]])
+    eager_chunk = eager(input_ids=chunk_ids, past_key_values=eager_cache, use_cache=True).logits
+    # Pass a pre-built None mask mapping (as generate() can) to exercise the non-empty StaticCache fallback.
+    sdpa_chunk, chunk_indices = _logits_and_first_layer_topk(
+        sdpa,
+        chunk_ids,
+        attention_mask={"indexed_attention": None},
+        past_key_values=sdpa_cache,
+        use_cache=True,
+    )
+    torch.testing.assert_close(sdpa_chunk, eager_chunk, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_chunk_counts = torch.tensor([[3, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(chunk_indices.ne(-1).sum(dim=-1), expected_chunk_counts)
+
+    decode_ids = torch.tensor([[9]])
+    eager_decode = eager(input_ids=decode_ids, past_key_values=eager_cache, use_cache=True).logits
+    sdpa_decode, decode_indices = _logits_and_first_layer_topk(
+        sdpa, decode_ids, past_key_values=sdpa_cache, use_cache=True
+    )
+    torch.testing.assert_close(sdpa_decode, eager_decode, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_decode_counts = torch.tensor([[5]]).clamp(max=index_topk)
+    torch.testing.assert_close(decode_indices.ne(-1).sum(dim=-1), expected_decode_counts)
+
+
+@pytest.mark.skipif(
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
+    reason="Accelerator SDPA bool-mask regression requires CUDA or NPU",
+)
+@pytest.mark.parametrize("index_topk", (2,))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_masks_on_accelerator(sdpa_mask_models, index_topk):
+    device = get_device_type()
+    dtype = torch.bfloat16
+    eager, sdpa = (model.to(device=device, dtype=dtype) for model in sdpa_mask_models)
+
+    input_ids = torch.tensor([[0, 5, 6, 7, 8, 0]], device=device)
+    attention_mask = torch.tensor([[0, 1, 1, 1, 1, 0]], device=device)
+    padded_kwargs = {"attention_mask": attention_mask, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **padded_kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **padded_kwargs)
+    assert torch.isfinite(logits).all()
+    if IS_NPU_AVAILABLE:
+        # Ascend FlashAttentionScore does not zero fully-masked rows (token 0 has no visible keys),
+        # unlike eager's _softmax_without_fully_blocked_rows; check parity on all valid tokens.
+        torch.testing.assert_close(logits[:, 1:5], eager_logits[:, 1:5], rtol=5e-2, atol=5e-2)
+    else:
+        torch.testing.assert_close(logits, eager_logits, rtol=5e-2, atol=5e-2)
+
+    changed_padding = torch.tensor([[9, 5, 6, 7, 8, 10]], device=device)
+    padding_logits = sdpa(input_ids=changed_padding, **padded_kwargs).logits
+    torch.testing.assert_close(padding_logits[:, 1:5], logits[:, 1:5], rtol=0.0, atol=0.0)
+
+    changed_future = torch.tensor([[0, 5, 6, 11, 12, 0]], device=device)
+    future_logits = sdpa(input_ids=changed_future, **padded_kwargs).logits
+    torch.testing.assert_close(future_logits[:, 1:3], logits[:, 1:3], rtol=0.0, atol=0.0)
+
+    expected_padded = torch.tensor([[0, 1, 2, 3, 4, 4]], device=device).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_padded)
+
+    packed_ids = torch.tensor([[5, 6, 7, 8, 9, 10]], device=device)
+    packed_pos = torch.tensor([[0, 1, 2, 0, 1, 2]], device=device)
+    packed_kwargs = {"position_ids": packed_pos, "use_cache": False}
+    eager_packed = eager(input_ids=packed_ids, **packed_kwargs).logits
+    packed_logits, packed_indices = _logits_and_first_layer_topk(sdpa, packed_ids, **packed_kwargs)
+    assert torch.isfinite(packed_logits).all()
+    torch.testing.assert_close(packed_logits, eager_packed, rtol=5e-2, atol=5e-2)
+
+    changed_first = torch.tensor([[11, 12, 13, 8, 9, 10]], device=device)
+    torch.testing.assert_close(
+        sdpa(input_ids=changed_first, **packed_kwargs).logits[:, 3:],
+        packed_logits[:, 3:],
+        rtol=0.0,
+        atol=0.0,
+    )
+    expected_packed = torch.tensor([[1, 2, 3, 1, 2, 3]], device=device).clamp(max=index_topk)
+    torch.testing.assert_close(packed_indices.ne(-1).sum(dim=-1), expected_packed)
+
+
 def test_glm_moe_dsa_base_model_eager_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config("GlmMoeDsaModel")
-    hf = HFGlmMoeDsaModel(config)
+    hf = _build_hf(config, architecture="GlmMoeDsaModel")
     ours = _build_ours(config, architecture="GlmMoeDsaModel")
     _assert_dsa_wiring(ours.layers[0].self_attn)
     ours.load_state_dict(hf.state_dict())
@@ -110,7 +332,7 @@ def test_glm_moe_dsa_chunked_prefill_and_independent_decode_matches_hf():
     """Compressed DSA KV lives on past_key_values, not module buffers."""
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config).eval()
+    hf = _build_hf(config).eval()
     ours = _build_ours(config).eval()
     _assert_dsa_wiring(ours.model.layers[0].self_attn)
     ours.load_state_dict(hf.state_dict())
@@ -141,7 +363,7 @@ def test_glm_moe_dsa_chunked_prefill_and_independent_decode_matches_hf():
 def test_glm_moe_dsa_cache_reorder_matches_hf():
     torch.manual_seed(1)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config).eval()
+    hf = _build_hf(config).eval()
     ours = _build_ours(config).eval()
     ours.load_state_dict(hf.state_dict())
 
@@ -204,7 +426,7 @@ def test_glm_moe_dsa_fused_drops_standard_causal_mask_and_rejects_padding():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config)
     model.eval()
@@ -229,7 +451,7 @@ def test_glm_moe_dsa_fused_forward_uses_marked_causal_mask(monkeypatch):
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
 
     def unexpected_scan(*args, **kwargs):
         pytest.fail("GLM fused forward must drop a marked standard causal mask without scanning")
@@ -259,7 +481,7 @@ def test_glm_moe_dsa_fused_cuda_forward_does_not_scan_standard_causal(monkeypatc
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
 
     def unexpected_scan(*args, **kwargs):
         pytest.fail("GLM fused CUDA forward must drop a marked standard causal mask without scanning")
@@ -311,7 +533,7 @@ def test_glm_moe_dsa_eager_dropout_train_eval_seed_and_grads():
 def test_glm_moe_dsa_eager_output_attentions_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config)
+    hf = _build_hf(config)
     ours = _build_ours(config)
     ours.load_state_dict(hf.state_dict())
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
@@ -329,7 +551,7 @@ def test_glm_moe_dsa_fused_rejects_output_attentions():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config)
     model.model.layers[0].self_attn.veomni_dsa_attention = _FusedAttentionSpy()
@@ -341,7 +563,7 @@ def test_glm_moe_dsa_fused_rejects_packed_position_ids():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config).eval()
     attn_spy = _FusedAttentionSpy()
@@ -360,7 +582,7 @@ def test_glm_moe_dsa_fused_rejects_gapped_position_ids():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config).eval()
     attn_spy = _FusedAttentionSpy()
@@ -380,9 +602,6 @@ _TOY_CONFIG = Path(__file__).resolve().parents[2] / "toy_config" / "glm_moe_dsa_
 
 @pytest.fixture
 def build_toy():
-    """``build_foundation_model`` installs the ops config process-wide; restore it afterwards."""
-    previous = get_ops_config()
-
     def build(init_device):
         return build_foundation_model(
             config_path=str(_TOY_CONFIG),
@@ -392,10 +611,7 @@ def build_toy():
             ops_implementation=make_eager_ops_config(),
         )
 
-    try:
-        yield build
-    finally:
-        set_ops_config(previous)
+    yield build
 
 
 def _sparse_layers(config):

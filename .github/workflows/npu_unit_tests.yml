@@ -16,6 +16,7 @@ on:
       - "tests/toy_config/**"
       - "configs/dit/qwen_image_edit_2511.yaml"
       - "configs/dit/qwen_image_sft.yaml"
+      - "configs/dit/qwen_image21_*.yaml"
       - "configs/dit/wan2.2_I2V_5B.yaml"
       - "configs/dit/wan2.2_I2V_14B.yaml"
       - .github/workflows/npu_unit_tests.yml
@@ -31,6 +32,7 @@ on:
       - "tests/toy_config/**"
       - "configs/dit/qwen_image_edit_2511.yaml"
       - "configs/dit/qwen_image_sft.yaml"
+      - "configs/dit/qwen_image21_*.yaml"
       - "configs/dit/wan2.2_I2V_5B.yaml"
       - "configs/dit/wan2.2_I2V_14B.yaml"
       - .github/workflows/npu_unit_tests.yml
@@ -154,7 +156,7 @@ jobs:
           clean: true
       - name: Sync dependencies
         run: |
-          uv sync --frozen --python "$(command -v python3)" --extra npu --group dev
+          uv sync --frozen --python "$(command -v python3)" --extra npu --extra hyper --group dev
           uv pip install --python .venv/bin/python ninja
           uv run --frozen ninja --version
           uv run --frozen python -c "import cann_ops_transformer"
@@ -180,5 +182,6 @@ jobs:
         run: |
           uv pip list
       - name: Run accelerator case tests
-        run: |
-          uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/accelerator/run_suite.sh npu unit

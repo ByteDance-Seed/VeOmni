@@ -25,12 +25,9 @@ real MoE model weights:
 * ``validate_model_for_replay`` accepts declared-supported ``model_type``
   values and fails fast with an actionable message otherwise.
 
-It also includes a patchgen-drift guard: the generated ``patched_modeling_*``
-files for every wired MoE family MUST import and call
-``maybe_replay_indices``. The NPU variant is fragile under solo regeneration
-(see the docstring in ``qwen3_5_moe_npu_patch_gen_config.py``), so a static
-check here prevents the call site silently disappearing on a stale
-``make patchgen``.
+It also includes a static wiring guard: the ``modeling_*.py`` files for every
+wired MoE family MUST import and call ``maybe_replay_indices`` so no edit
+drops a call site silently.
 """
 
 from __future__ import annotations
@@ -119,6 +116,33 @@ class _RecordingManager:
         if self.substitute_indices is None:
             return top_indices
         return self.substitute_indices
+
+
+def test_minimax_router_replays_indices_before_weight_normalization():
+    from veomni.models.transformers.minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLTopKRouter
+
+    router = MiniMaxM3VLTopKRouter(SimpleNamespace(hidden_size=4, num_local_experts=4, num_experts_per_tok=2))
+    with torch.no_grad():
+        router.weight.copy_(torch.eye(4))
+        router.e_score_correction_bias.copy_(torch.tensor([1.0, 1.0, 0.0, 0.0]))
+    inputs = torch.tensor([[-2.0, -1.0, 1.0, 2.0]])
+    _, native_weights, native_indices = router(inputs)
+    assert native_indices.sort().values.tolist() == [[0, 1]]
+    scores = inputs.sigmoid()
+    expected = scores.gather(1, native_indices)
+    torch.testing.assert_close(native_weights, expected / expected.sum(dim=-1, keepdim=True))
+
+    targets = torch.tensor([[3, 1]])
+    manager = _RecordingManager(substitute_indices=targets)
+    set_active_replay(manager)
+    _, weights, indices = router(inputs)
+    assert len(manager.calls) == 1
+    assert manager.calls[0]["module"] is router
+    torch.testing.assert_close(manager.calls[0]["routing_scores"], scores + router.e_score_correction_bias)
+    torch.testing.assert_close(manager.calls[0]["top_indices"], native_indices)
+    torch.testing.assert_close(indices, targets)
+    expected = scores.gather(1, targets)
+    torch.testing.assert_close(weights, expected / expected.sum(dim=-1, keepdim=True))
 
 
 def test_manager_receives_documented_arguments():
@@ -223,13 +247,11 @@ def test_validate_accepts_ddp_style_module_wrapper():
     validate_model_for_replay(wrapper)  # must not raise
 
 
-# --------------------------------------------------- patchgen drift guard
+# --------------------------------------------------- router replay wiring guard
 #
-# The router-replay wiring lives inside generated patched_modeling_*.py files.
-# If `make patchgen` is ever run with a broken shared-state cache (see the
-# NPU gen_config docstring), the `maybe_replay_indices` call site can silently
-# drop out while the import stays — or vice versa. These checks surface such a
-# regression at test time instead of at the first RL step.
+# The router-replay wiring lives inside HF-derived modeling_*.py files.
+# These checks ensure no edit drops a `maybe_replay_indices`
+# import or call site silently.
 
 
 _REPO_ROOT = Path(moe_router_replay.__file__).resolve().parents[2]
@@ -237,7 +259,7 @@ _REPO_ROOT = Path(moe_router_replay.__file__).resolve().parents[2]
 # path -> number of router forwards that must call the hook.
 #
 # The count is asserted exactly, not as a lower bound, because a *missing*
-# call site is silent rather than fatal downstream. Replay consumers match
+# call site is silent rather than fatal downstream. Some replay consumers match
 # recorded routing to routers by fire order, while rollout backends index
 # their recorded tensor by absolute decoder-layer index (vLLM sizes its
 # capture buffer to ``num_hidden_layers`` and writes at
@@ -247,29 +269,28 @@ _REPO_ROOT = Path(moe_router_replay.__file__).resolve().parents[2]
 # three layers are hash-routed (``mlp_layer_types``) and leaving that class
 # unhooked shifts every learned router's target by three layers, which just
 # degrades the trained policy instead of raising.
-_GENERATED_FILES = {
-    _REPO_ROOT / "veomni/models/transformers/qwen3_moe/generated/patched_modeling_qwen3_moe_gpu.py": 1,
-    _REPO_ROOT / "veomni/models/transformers/qwen3_5_moe/generated/patched_modeling_qwen3_5_moe_gpu.py": 1,
-    _REPO_ROOT / "veomni/models/transformers/qwen3_5_moe/generated/patched_modeling_qwen3_5_moe_npu.py": 1,
-    _REPO_ROOT / "veomni/models/transformers/qwen4_exp/generated/patched_modeling_qwen4_exp_gpu.py": 1,
-    _REPO_ROOT / "veomni/models/transformers/qwen4_exp/generated/patched_modeling_qwen4_exp_npu.py": 1,
+_MODELING_FILES = {
+    _REPO_ROOT / "veomni/models/transformers/minimax_m3_vl/modeling_minimax_m3_vl.py": 1,
+    _REPO_ROOT / "veomni/models/transformers/qwen3_moe/modeling_qwen3_moe.py": 1,
+    _REPO_ROOT / "veomni/models/transformers/qwen3_5_moe/modeling_qwen3_5_moe.py": 1,
+    _REPO_ROOT / "veomni/models/transformers/qwen4_exp/modeling_qwen4_exp.py": 1,
     # TopKRouter + HashRouter.
-    _REPO_ROOT / "veomni/models/transformers/deepseek_v4/generated/patched_modeling_deepseek_v4_gpu.py": 2,
-    _REPO_ROOT / "veomni/models/transformers/deepseek_v4/generated/patched_modeling_deepseek_v4_npu.py": 2,
+    _REPO_ROOT / "veomni/models/transformers/deepseek_v4/modeling_deepseek_v4.py": 2,
+    _REPO_ROOT / "veomni/models/seed_omni/modules/deepseek_v41/llm/modeling.py": 1,
 }
 
 
-@pytest.mark.parametrize(("path", "expected_calls"), _GENERATED_FILES.items(), ids=lambda p: getattr(p, "name", p))
+@pytest.mark.parametrize(("path", "expected_calls"), _MODELING_FILES.items(), ids=lambda p: getattr(p, "name", p))
 def test_generated_file_wires_maybe_replay_indices(path: Path, expected_calls: int):
-    assert path.is_file(), f"generated file missing: {path} — run `make patchgen`"
+    assert path.is_file(), f"modeling file missing: {path}"
     src = path.read_text()
     # Import must be present. The patch site imports `maybe_replay_indices`
     # alongside `get_active_replay` (to skip the guarded block on the default
     # path), so match module path + imported name rather than a fixed line.
     assert re.search(
-        r"from\s+veomni\.utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
+        r"from\s+(?:veomni\.|\.+)\s*utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
         src,
-    ), f"{path.name} dropped the maybe_replay_indices import — patchgen state likely stale"
+    ), f"{path.name} dropped the maybe_replay_indices import"
     # Call sites must be present (match arbitrary whitespace/newlines after the name).
     num_calls = len(re.findall(r"\bmaybe_replay_indices\s*\(", src))
     assert num_calls == expected_calls, (

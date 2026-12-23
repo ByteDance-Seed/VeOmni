@@ -65,13 +65,23 @@ result = conv_preprocess("my_custom_source", conversations)
 
 ### 3. Use in Your Config
 
+Point `data.train_path` at a multisource dataset YAML whose `names` entry matches `@PREPROCESSOR_REGISTRY`:
+
+```yaml
+# configs/multimodal/data/my_custom_mixture.yaml
+sources:
+  - /path/to/my/dataset
+names:
+  - my_custom_source  # Matches @PREPROCESSOR_REGISTRY name
+schedule:
+  - schedule_type: const
+    weights: [1.0]
+```
+
 ```yaml
 data:
-  datasets:
-    - name: my_data
-      source_name: my_custom_source  # Matches @PREPROCESSOR_REGISTRY name
-      data_path: /path/to/my/dataset
-      weight: 1.0
+  train_path: ./configs/multimodal/data/my_custom_mixture.yaml
+  data_type: conversation
 ```
 
 ## Architecture
@@ -164,15 +174,15 @@ def adaptive_preprocessor(conversations, mode="caption", **kwargs):
         ]
 ```
 
-Use in config:
+Use in a multisource dataset YAML (`data.train_path`):
 ```yaml
-data:
-  datasets:
-    - name: adaptive_caption
-      source_name: adaptive_source
-      data_path: /path/to/data
-      source_config:
-        mode: caption
+sources:
+  - /path/to/data
+names:
+  - adaptive_source
+schedule:
+  - schedule_type: const
+    weights: [1.0]
 ```
 
 ### Random Sampling

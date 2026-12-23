@@ -152,6 +152,7 @@ def smart_video_nframes(
     frame_factor: int = None,
     min_frames: int = None,
     max_frames: int = None,
+    frame_factor_remainder: int = 0,
     **kwargs,
 ) -> tuple[torch.Tensor, Dict[str, Union[float, int, torch.Tensor]]]:
     """Sample video frames with fps and alignment constraints.
@@ -163,6 +164,8 @@ def smart_video_nframes(
         frame_factor: Align output frame count to multiples of this
         min_frames: Minimum frames to output
         max_frames: Maximum frames to output
+        frame_factor_remainder: Align output frame count to ``frame_factor * k + remainder``
+            (see ``calculate_frame_indices``)
         **kwargs: Additional arguments (e.g., 'frames' for explicit count)
 
     Returns:
@@ -180,6 +183,7 @@ def smart_video_nframes(
             video_fps=video_fps,
             fps=fps,
             frame_factor=frame_factor,
+            frame_factor_remainder=frame_factor_remainder,
             min_frames=target_frames,
             max_frames=target_frames,
         )
@@ -189,6 +193,7 @@ def smart_video_nframes(
             video_fps=video_fps,
             fps=fps,
             frame_factor=frame_factor,
+            frame_factor_remainder=frame_factor_remainder,
             min_frames=min_frames,
             max_frames=max_frames,
         )

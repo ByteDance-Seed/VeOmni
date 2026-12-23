@@ -29,33 +29,22 @@ flowchart LR
     class YAML,CFG f
 ```
 
-Every module also owns its own training unit. `ModuleRuntime` builds,
+Every module also owns its own training unit. `OmniModuleRuntime` builds,
 parallelizes, loads, freezes, optimizes and checkpoints one module on its own
 `ParallelState`, so one job can freeze the ViT, EP-shard the LLM and DDP the VAE.
-`OmniModelRuntime` composes the `ModuleRuntime`s around one `OmniModel`, and
+`OmniModelRuntime` composes the `OmniModuleRuntime`s around one `OmniModel`, and
 `OmniTrainer` is a thin orchestrator: distributed init, dataloader, train loop
 and callbacks.
 
 ## 2. Building blocks
 
-### 2.1 Native and accelerated classes
+### 2.1 One class per module
 
-Every module is defined twice:
-
-- `modeling.py` holds a pure HuggingFace-native class: weights, `forward`, and
-  the FSM `generate()` endpoint. It loads with plain `from_pretrained` /
-  `AutoModel` and needs no VeOmni import.
-- `accelerated/accelerated.py` holds a VeOmni wrapper that composes the
-  training-graph mixins around the native class.
-
-This mirrors HF's own split between a model's `forward` and its
-`GenerationMixin.generate`. `modeling.py` defines the model's `forward` plus an
-in-file `InferenceMixin` (the omni analog of `GenerationMixin`) that owns
-`generate()` and all FSM inference state:
+Every module is defined once, in `modeling.py`:
 
 ```python
-# modeling.py: pure HF-native. InferenceMixin owns generate() + FSM state;
-# the model class owns weights + forward, and inherits both.
+# modeling.py: weights, forward, the FSM generate() endpoint, and the
+# training-graph hooks all on the same class.
 class InferenceMixin:
     """FSM generate(), the analog of HF's GenerationMixin."""
 
@@ -65,46 +54,60 @@ class InferenceMixin:
     def generate(self, conversation_list=None, generation_kwargs=None, **kwargs):
         ...  # one FSM inference step (sample / embed): CFG cache, etc.
 
-class JanusLlama(InferenceMixin, PretrainedOmniModule):
-    def forward(self, ...): ...
+class TrainingMixin(TrainingModuleMixin):
+    """Training-graph hooks the VeOmni runtime dispatches to."""
 
-# accelerated/accelerated.py: VeOmni-only. Owns training-graph hooks; no InferenceMixin.
-class TrainingMixin(TrainingModuleMixin): ...
-class VeOmniMixin(BaseMixin, TrainingMixin, MeterMixin): ...
-class JanusLlamaAccelerated(VeOmniMixin, JanusLlama): ...
+    @pre_forward("forward")
+    def forward_pre(self, conversation_list=None, **kwargs): ...
+    @post_forward("forward")
+    def forward_post(self, **outputs): ...
+
+class JanusLlama(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    def forward(self, ...): ...
 ```
 
 Standalone HuggingFace behavior (weights, `forward`, `generate`,
-`AutoModel.from_pretrained`) lives in `modeling.py`. VeOmni graph-runtime
-hooks (FSDP dummy inputs, sequence-parallel slicing, per-module metric metering,
-training `pre_forward` / `post_forward`) live in `accelerated/accelerated.py`.
+`AutoModel.from_pretrained`) and the VeOmni graph-runtime hooks (FSDP dummy
+inputs, sequence-parallel slicing, per-module metric metering, training
+`pre_forward` / `post_forward`) are the same object. The graph resolves hooks
+with `getattr`, so a module that never appears in a training graph simply never
+has them invoked — there is no second class, and no second registry.
 
-Both classes are registered by `model_type`: `OMNI_MODEL_REGISTRY` maps to the
-native class (`OmniModel.from_pretrained`, eager inference) and
-`OMNI_ACCELERATED_MODEL_REGISTRY` to the accelerated class (`ModuleRuntime`,
-training and distributed inference).
+`OMNI_MODEL_REGISTRY` maps each `model_type` to that single class, so
+`OmniModel.from_pretrained` (eager inference) and `OmniModuleRuntime` (training and
+distributed inference) build the same type.
+
+**Why one class.** The earlier design kept a pure-HF `modeling.py` class plus an
+`accelerated/` subclass. In practice the modules needed VeOmni imports anyway
+(17 of 33 `modeling.py` files imported `veomni.distributed` / `veomni.ops` /
+`veomni.lora` at module scope — 18 imported some `veomni.*`), the subclass was a
+`pass` shell for 28 of 33 modules, and every module had to be kept in step
+across two classes and two registry entries. The separation bought nothing at
+that point.
 
 **List `InferenceMixin` before `PretrainedOmniModule`.** `PretrainedOmniModule`
 provides default no-op `reset_local_inference_state` /
 `reset_global_inference_state` / `finalize` methods for modules without
 inference state, so placing `InferenceMixin` first in the base list ensures the
-module's implementations take precedence in the MRO, and
-`XxxAccelerated(VeOmniMixin, Xxx)` inherits them from `Xxx`.
+module's implementations take precedence in the MRO.
 
-Training-graph hooks on the accelerated class, all optional with safe defaults:
+Training-graph hooks on the module class, all optional with safe defaults (the
+runtime resolves each with `getattr`, so a module that omits one just runs its
+endpoint bare):
 
 | Hook | When | Purpose |
 |------|------|---------|
 | `forward(**kwargs)` | training | the node's main compute; may return one `_loss` |
-| `pre_forward(method, **kwargs)` | training | prepare inputs (the conversation list, or packed tensors for Janus `pack_*` nodes) |
-| `post_forward(method, **outputs)` | training | write results back (the conversation list, or packed features / losses) |
+| `pre_forward(method, **kwargs)` | training | prepare inputs (the conversation list, or packed tensors for a packed graph's `pack_*` nodes — Qwen3-VL only) |
+| `post_forward(method, **outputs)` | training | write results back (the conversation list, or the packed graph's batch keys / losses) |
 | `freeze_model()` | build | freeze a parameter subset |
+| `configure_optimizer(optimizer)` | build | adjust the module's param groups or register step hooks, right after the optimizer is built and before the lr scheduler and any checkpoint load. **May change the param-group count**, which is part of the optimizer-state key space: a checkpoint is only resumable under the same hook. Full contract: [Optimizer Hook](../mixins/configure_optimizer.md) |
 | `get_parallel_plan()` | build | per-module FSDP / SP plan |
 | `get_assets()` | save | processors / tokenizers to checkpoint |
 | `dummy_inputs(...)` | training | zero placeholders that keep FSDP aligned |
 | `metric_meter_set_seqlens(...)` | training | optional per-module token and FLOPs meter, see [Metric Meter](../mixins/metric_meter.md) |
 
-Native hooks in `modeling.py`, used during inference with no VeOmni graph:
+Inference hooks on the same class, used with no VeOmni graph:
 
 | Hook | When | Purpose |
 |------|------|---------|
@@ -118,12 +121,14 @@ native class points `preprocessor_class` at a
 (`ModulePreprocessorBase`, run per sample by `OmniProcessor` in `seedomni_transform`
 during training for worker-side CPU input preparation, `_omni_token_len` tagging,
 and FSDP dummy anchors, and once per request with `inference=True` before the
-generation FSM during inference). Optional capabilities on the model itself are
-mixins on the accelerated class, each with its own page:
+generation FSM during inference). Optional capabilities are mixins on the module
+class, each with its own page:
 [Metric Meter](../mixins/metric_meter.md) (per-module tokens and theoretical
-FLOPs; `OmniModel` has no single `model_type` to estimate FLOPs on) and
+FLOPs; `OmniModel` has no single `model_type` to estimate FLOPs on),
 [Offline Encoding](../mixins/offline_encoding.md) (cache a module's encoder
-output once and train from the cache).
+output once and train from the cache), and
+[Optimizer Hook](../mixins/configure_optimizer.md) (adjust the module's param
+groups or register step hooks once its optimizer is built).
 
 ### 2.2 `ConversationItem`: the data carrier (`utils/conversation.py`)
 
@@ -135,7 +140,7 @@ module call:
 class ConversationItem:
     type: str       # "text" | "image" | "video" | "audio" | "output"
     value: Any      # raw content -> embedding tensor -> hidden state (mutated in place)
-    role: str       # "user" | "assistant"
+    role: str       # "system" | "user" | "assistant"
     is_dummy: bool  # FSDP placeholder, see below
     meta: dict      # data tags (``_img_tag``) + per-module baggage: labels, attention_mask, ...
 ```
@@ -198,7 +203,7 @@ so each module's token count weights its own loss.
 ## 3. Training flow
 
 The default Janus `training_graph`
-(`configs/seed_omni/Janus/janus_1.3b/train/graph_train.yaml`):
+(`configs/seed_omni/Janus/janus/train/graph_train.yaml`):
 
 ```mermaid
 flowchart LR
@@ -325,19 +330,19 @@ Paths are relative to `veomni/models/seed_omni/` unless they start with
 | `mixins/inference_module_mixin.py` | `reset_*` / `finalize` hooks |
 | `mixins/metric_meter_mixin.py` | `MetricMeterMixin`: optional per-module tokens and FLOPs |
 | `mixins/offline_encoding_mixin.py` | `OfflineEncodingMixin`: optional encoder cache |
-| `modules/module_modeling_base.py` | `PretrainedOmniModule`: base of every native class, with no-op inference-state defaults |
+| `modules/module_modeling_base.py` | `PretrainedOmniModule`: base of every module class, with no-op inference-state defaults |
 | `modules/module_configuration_base.py` | `OmniModuleConfig`: per-module HF descriptor |
-| `modules/<family>/<sub>/` | per module: `configuration.py`, `modeling.py` (native, incl. `generate`), `accelerated/` (training hooks), optional `processing.py` |
+| `modules/<family>/<sub>/` | per module: `configuration.py`, `modeling.py` (the class: weights, `forward` / `generate`, training hooks), optional `processing.py`, optional `packed.py` |
 | `utils/conversation.py` | `ConversationItem` and carrier helpers |
 | `utils/convert_registry.py` | HF -> split-checkpoint conversion registry |
 | `utils/checkpoint.py` | `OmniModuleCheckpointManager`: per-module DCP / HF / LoRA |
 | `utils/offline_cache.py` | offline-cache writer and reader |
-| `accelerated/omni_model/omni_model_config.py` | `OmniModelRuntimeArguments`; `.to_hf_config()` -> `OmniConfig` |
-| `accelerated/omni_model/omni_model_runtime.py` | `OmniModelRuntime`: composed graph loops over one `OmniModel` |
-| `accelerated/omni_module/omni_module_config.py` | `OmniModuleRuntimeArguments`: per-module runtime args |
-| `accelerated/omni_module/omni_module_runtime.py` | `ModuleRuntime(VeOmniModelRuntime)`: per-module wrap, optimizer, checkpoint |
-| `accelerated/utils/executor.py` | `TrainNodeRunner`, `execute_train_node` / `execute_generation_node` |
-| `accelerated/utils/dispatch.py` | unwrap FSDP / DDP / LoRA wrappers, `call_graph_endpoint` |
+| `omni_model_runtime.py` | `OmniModelRuntime`: composed graph execution over one `OmniModel` |
+| `omni_module_runtime.py` | `OmniModuleRuntime(VeOmniModelRuntime)`: per-module wrap, optimizer, checkpoint |
+| `utils/executor.py` | `TrainNodeRunner`, `execute_train_node` / `execute_generation_node` |
+| `utils/dispatch.py` | unwrap FSDP / DDP / LoRA wrappers, `call_graph_endpoint` |
+| `utils/modules.py` | `load_omni_module`, `save_module_subdirectory` |
+| `veomni/arguments/omni_model_arguments.py` | `OmniModelRuntimeArguments` (`.to_hf_config()` -> `OmniConfig`), `OmniModuleRuntimeArguments` |
 | `veomni/arguments/omni_arguments_types.py` | launcher schema (`OmniArguments`) and YAML merge into the runtime args |
 | `veomni/data/seed_omni/` | transform, preprocessors and `SeedOmniCollator` |
 | `veomni/trainer/omni/omni_trainer.py` | `OmniTrainer`: build the runtime, drive the loop |

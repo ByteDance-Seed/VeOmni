@@ -93,6 +93,33 @@ def _make_mock_runtime(save_path="/tmp/test_ckpt", save_async=False):
     )
 
 
+def test_due_checkpoint_and_cursor_are_saved_before_moe_logging(monkeypatch):
+    from veomni.trainer.base import BaseTrainer
+
+    trainer = _make_mock_trainer()
+    trainer.args.train.checkpoint.save_hf_weights = False
+    trainer.args.train.moe_load_balance_monitor_interval = 0
+    for name in (
+        "EnvironMeterCallback",
+        "TqdmCallback",
+        "ChannelLossCallback",
+        "ProfileTraceCallback",
+        "WandbTraceCallback",
+    ):
+        monkeypatch.setattr(f"veomni.trainer.base.{name}", MagicMock())
+    base = object.__new__(BaseTrainer)
+    base._init_callbacks(trainer)
+    base.state.global_step = 5
+    monkeypatch.setattr(base.moe_monitor_callback, "on_step_end", MagicMock(side_effect=RuntimeError("image failed")))
+    save_cursor = MagicMock()
+    monkeypatch.setattr(base.global_state_callback, "save_global_state", save_cursor)
+    with pytest.raises(RuntimeError, match="image failed"):
+        base.on_step_end()
+
+    trainer.save_dcp.assert_called_once_with(base.state)
+    save_cursor.assert_called_once_with(base.state)
+
+
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
 class TestCheckpointCallbackDcpLastSavedStep:
     """Tests for CheckpointCallback DCP _last_dcp_step placement."""
@@ -165,6 +192,22 @@ class TestCheckpointCallbackDcpLastSavedStep:
         trainer.save_dcp.reset_mock()
         cb.on_epoch_end(state)
         trainer.save_dcp.assert_not_called()
+
+    def test_epoch_end_skips_when_no_step_ran(self, mock_helper):
+        """Empty resumed epoch skips epoch_end saves without suppressing final train_end HF export."""
+        trainer = _make_mock_trainer()
+        cb = CheckpointCallback(trainer)
+        cb.dcp_every_n_epochs = 1
+        cb.hf_every_n_epochs = 1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        trainer.save_dcp.assert_not_called()
+        trainer.save_hf_or_lora.assert_not_called()
+
+        cb.on_train_end(state)
+        trainer.save_hf_or_lora.assert_called_once_with(state, stage="train_end")
 
 
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
@@ -625,7 +668,9 @@ class TestGlobalStateCallbackJobState:
             "channel_loss_callback": callback_state,
             "torch_rng_state": torch.get_rng_state(),
         }
-        torch.save(payload, tmp_path / "trainer_state_rank_0.pt")
+        extra_path = Path(layout.extra_state_path(str(tmp_path), 0))
+        extra_path.parent.mkdir(parents=True)
+        torch.save(payload, extra_path)
 
         cb = GlobalStateCallback(trainer)
         cb.load_global_state()
@@ -680,6 +725,8 @@ class TestGlobalStateCallbackJobState:
         trainer.args.train.checkpoint.load_path = str(tmp_path)
         trainer.args.train.global_rank = 0
         trainer.train_dataloader = None
+        extra_path = Path(layout.extra_state_path(str(tmp_path), 0))
+        extra_path.parent.mkdir(parents=True)
         torch.save(
             {
                 "global_step": 7,
@@ -688,7 +735,7 @@ class TestGlobalStateCallbackJobState:
                 "channel_loss_callback": {},
                 "torch_rng_state": torch.get_rng_state(),
             },
-            tmp_path / "trainer_state_rank_0.pt",
+            extra_path,
         )
 
         cb = GlobalStateCallback(trainer)
@@ -698,73 +745,42 @@ class TestGlobalStateCallbackJobState:
         mock_dist.all_reduce.assert_called_once()
         assert mock_dist.all_reduce.call_args.kwargs["op"] is torch.distributed.ReduceOp.MIN
 
-    def test_load_restores_0_1_12_extra_state_job_cursor(self, mock_dist, tmp_path):
-        mock_dist.is_initialized.return_value = False
-        trainer = _make_mock_trainer()
-        trainer.args.train.checkpoint.load_path = str(tmp_path)
-        trainer.args.train.global_rank = 0
-        trainer.args.train_steps = 100
-        rng = torch.get_rng_state()
-        extra = tmp_path / "extra_state"
-        extra.mkdir()
-        torch.save(
-            {
-                "global_step": 7,
-                "lr_scheduler": {"last_epoch": 7},
-                "train_dataloader": {"cursor": 3},
-                "environ_meter": {"tokens": 1},
-                "channel_loss_callback": {"source_registry": [(1, "train/a")]},
-                "torch_rng_state": rng,
-            },
-            extra / "extra_state_rank_0.pt",
-        )
+    def test_a_pre_split_job_cursor_is_not_read(self, mock_dist, tmp_path):
+        """Only ``extra_state/rank_{R}.pt`` carries the cursor now.
 
-        cb = GlobalStateCallback(trainer)
-        cb.load_global_state()
-
-        assert trainer.state.global_step == 7
-        assert trainer.start_epoch == 0
-        assert trainer.start_step == 7
-        trainer.train_dataloader.load_state_dict.assert_called_once_with({"cursor": 3})
-        trainer.environ_meter.load_state_dict.assert_called_once_with({"tokens": 1})
-        trainer.channel_loss_callback.load_state_dict.assert_called_once_with({"source_registry": [(1, "train/a")]})
-
-    def test_trainer_state_wins_over_extra_state_job_cursor(self, mock_dist, tmp_path):
+        The pre-split layouts kept it in ``extra_state_rank_{R}.pt`` and
+        ``trainer_state_rank_{R}.pt``. Both are gone with
+        ``veomni/checkpoint/legacy_v0_1_12.py``: the step has no current-layout
+        cursor, so a resume falls back to weights only rather than restoring a
+        step counter from a shape nothing writes any more.
+        """
         mock_dist.is_initialized.return_value = False
         trainer = _make_mock_trainer()
         trainer.args.train.checkpoint.load_path = str(tmp_path)
         trainer.args.train.global_rank = 0
         trainer.train_dataloader = None
-        torch.save(
-            {
-                "global_step": 7,
-                "train_dataloader": None,
-                "environ_meter": {},
-                "channel_loss_callback": {},
-                "torch_rng_state": torch.get_rng_state(),
-            },
-            tmp_path / "trainer_state_rank_0.pt",
-        )
         extra = tmp_path / "extra_state"
         extra.mkdir()
         torch.save(
-            {"global_step": 99, "lr_scheduler": {}, "torch_rng_state": torch.get_rng_state()},
+            {"global_step": 7, "lr_scheduler": {}, "torch_rng_state": torch.get_rng_state()},
             extra / "extra_state_rank_0.pt",
         )
-
-        cb = GlobalStateCallback(trainer)
-        cb.load_global_state()
-        assert trainer.state.global_step == 7
-
-    def test_scheduler_only_extra_state_does_not_restore_job_cursor(self, mock_dist, tmp_path):
-        mock_dist.is_initialized.return_value = False
-        trainer = _make_mock_trainer()
-        trainer.args.train.checkpoint.load_path = str(tmp_path)
-        trainer.args.train.global_rank = 0
-        extra = tmp_path / "extra_state"
-        extra.mkdir()
-        torch.save({"lr_scheduler": {"last_epoch": 3}}, extra / "extra_state_rank_0.pt")
+        torch.save({"global_step": 9, "torch_rng_state": torch.get_rng_state()}, tmp_path / "trainer_state_rank_0.pt")
 
         cb = GlobalStateCallback(trainer)
         assert cb.load_global_state() is None
         assert trainer.state.global_step == 0
+
+    def test_epoch_end_skips_when_no_step_ran(self, mock_dist, tmp_path):
+        """Empty epoch after resume must not overwrite or create a phantom job-state cursor."""
+        mock_dist.is_initialized.return_value = False
+        trainer = _make_mock_trainer(save_path=str(tmp_path))
+        cb = GlobalStateCallback(trainer)
+        cb.dcp_every_n_epochs = 1
+        cb.hf_every_n_epochs = 1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+
+        assert not (tmp_path / "global_step_35").exists()

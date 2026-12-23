@@ -3,8 +3,8 @@
 ## Required Environment
 
 Use a CANN installation compatible with the selected hardware and
-`torch-npu==2.10.0`. VeOmni provides repository images for CANN 8.3.RC2 and
-9.0.0; see the [NPU version compatibility table](../../hardware_support/get_started_npu.md#version-compatibility).
+`torch-npu==2.10.0`. For prebuilt images, see the
+[Ascend Docker overview](../../hardware_support/ascend_npu/AscendDockerUsage/overview.md).
 
 ## Prepare CANN
 
@@ -49,30 +49,16 @@ for the full list.
 git clone https://github.com/ByteDance-Seed/VeOmni.git
 cd VeOmni
 
-pip install -e .[npu]
-pip install transformers==5.16.1
-pip install datasets==2.21.0
+pip install -e ".[npu]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 ### Set up the CANN environment
-Make sure CANN_path is set to your CANN installation directory, e.g., export CANN_path=/usr/local/Ascend
+Set `CANN_path` to your CANN installation directory.
+
 ```bash
-source $CANN_path/ascend-toolkit/set_env.sh
+export CANN_path=/usr/local/Ascend
+source "$CANN_path/ascend-toolkit/set_env.sh"
 ```
-
-To enable the NPU chunked cross-entropy loss, set
-`model.ops_implementation.cross_entropy_loss_implementation: chunk_loss` in your training YAML
-(replaces the legacy `VEOMNI_ENABLE_CHUNK_LOSS` environment variable).
-
-> **Note:** The NPU chunked cross-entropy backs both `ForCausalLM` and
-> `ForConditionalGeneration` (VLMs) — chunk_loss now does the SP reduction
-> itself, so VLMs with Ulysses SP enabled get the correct loss. Only
-> `ForSequenceClassification` stays on the eager wrapper: chunk_loss
-> hard-codes the causal `labels[..., 1:]` shift, which is incompatible
-> with the token-level (no-shift) labels that
-> `ForSequenceClassificationLoss` expects. A `warning_rank0` is logged at
-> install time; expect eager-level numbers for sequence-classification
-> losses during profiling.
 
 The x86 `npu` extra already installs the supported `torchcodec==0.10.0`
 wheel. No separate source build is required; install FFmpeg as shown above

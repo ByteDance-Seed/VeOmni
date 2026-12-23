@@ -19,10 +19,16 @@ import torch
 from transformers.models.gemma3.configuration_gemma3 import Gemma3Config, Gemma3TextConfig
 from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
 
-from tests.models.compare import eager_ops_config, ops_config_scope, stamp_attn_implementation
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.models.compare import eager_ops_config
 from tests.models.tiny_configs import tiny_gemma3_text_config
-from veomni.models.transformers.gemma3.generated import patched_modeling_gemma3_npu as gemma3_modeling
+from veomni.models.configuration_base import as_veomni_config
+from veomni.models.transformers.gemma3 import modeling_gemma3 as gemma3_modeling
 from veomni.ops import VeomniOp
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _build_tiny_gemma3_vlm():
@@ -42,10 +48,15 @@ def _build_tiny_gemma3_vlm():
         image_token_index=120,
         tie_word_embeddings=False,
     )
-    ops = eager_ops_config()
-    stamp_attn_implementation(config, ops.attn_implementation)
-    with ops_config_scope(ops):
-        return gemma3_modeling.Gemma3ForConditionalGeneration(config)
+    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
+    return gemma3_modeling.Gemma3ForConditionalGeneration(config)
+
+
+def test_gemma3_vlm_registry_resolves_without_an_npu():
+    from veomni.models.registry import MODELING_REGISTRY
+
+    resolved = MODELING_REGISTRY["gemma3"]("Gemma3ForConditionalGeneration")
+    assert resolved is gemma3_modeling.Gemma3ForConditionalGeneration
 
 
 def test_gemma3_vlm_binds_instance_local_ops_and_runs_text_loss():
@@ -131,6 +142,88 @@ def test_gemma3_vlm_sdpa_mask_preserves_packed_boundaries():
         assert mask[0, 0, 1, 2]  # Image tokens remain bidirectional within their packed sample.
         assert not mask[0, 0, 3, 2]
         assert mask[0, 0, 4, 3]
+
+
+def test_gemma3_vlm_attention_mask_is_all_ones_hint_skips_only_the_full_mask():
+    config = Gemma3TextConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        vocab_size=32,
+        sliding_window=3,
+    )
+    config._attn_implementation = "sdpa"
+    cu_seq_lens_q = torch.tensor([0, 3, 5], dtype=torch.int32)
+
+    # Without token_type_ids the packed SDPA fast path skips the full-attention
+    # mask; the sliding mask is still materialized.
+    masks = gemma3_modeling.create_gemma3_masks(
+        config=config,
+        inputs_embeds=torch.zeros(1, 5, 8),
+        attention_mask=torch.ones(1, 5),
+        past_key_values=None,
+        position_ids=None,
+        token_type_ids=None,
+        cu_seq_lens_q=cu_seq_lens_q,
+        attention_impl="sdpa",
+        attention_mask_is_all_ones=True,
+    )
+    assert masks["full_attention"] is None
+    assert masks["sliding_attention"] is not None
+
+    # Image tokens stay bidirectional, so both masks are still materialized.
+    masks = gemma3_modeling.create_gemma3_masks(
+        config=config,
+        inputs_embeds=torch.zeros(1, 5, 8),
+        attention_mask=torch.ones(1, 5),
+        past_key_values=None,
+        position_ids=None,
+        token_type_ids=torch.tensor([[0, 1, 1, 0, 0]]),
+        cu_seq_lens_q=cu_seq_lens_q,
+        attention_impl="sdpa",
+        attention_mask_is_all_ones=True,
+    )
+    assert masks["full_attention"] is not None
+    assert masks["sliding_attention"] is not None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
+    reason="Gemma 3 mask hint on a device mask requires a visible CUDA or NPU device",
+)
+def test_gemma3_vlm_attention_mask_is_all_ones_hint_avoids_a_device_reduction():
+    """A device padding mask is trusted through the collator hint, not reduced."""
+    config = Gemma3TextConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        vocab_size=32,
+        sliding_window=3,
+    )
+    config._attn_implementation = "sdpa"
+    device = torch.device(get_device_type())
+
+    masks = gemma3_modeling.create_gemma3_masks(
+        config=config,
+        inputs_embeds=torch.zeros(1, 5, 8, device=device),
+        attention_mask=torch.ones(1, 5, device=device),
+        past_key_values=None,
+        position_ids=None,
+        token_type_ids=None,
+        cu_seq_lens_q=torch.tensor([0, 3, 5], dtype=torch.int32, device=device),
+        attention_impl="sdpa",
+        attention_mask_is_all_ones=True,
+    )
+
+    assert masks["full_attention"] is None
+    assert masks["sliding_attention"] is not None
 
 
 def test_gemma3_vlm_rejects_sequence_parallelism(monkeypatch):

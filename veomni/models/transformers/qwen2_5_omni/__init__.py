@@ -14,7 +14,29 @@
 
 """Qwen2.5-Omni modeling that calls local ``VeomniOp`` handles."""
 
+from typing import Dict, Optional
+
+import torch.nn as nn
+
+from veomni.models.checkpoint.weights import rename_checkpoint_keys
 from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODEL_PROCESSOR_REGISTRY, MODELING_REGISTRY
+
+
+def convert_qwen2_5_omni_fqn_to_index_mapping(
+    fqn_to_index_mapping: Dict[str, int], model: Optional[nn.Module] = None
+) -> Dict[str, int]:
+    """Apply the model's ``_checkpoint_conversion_mapping`` to exported index keys.
+
+    transformers 5.23.0 inserted `*ThinkerModel`, so a released checkpoint's index
+    still spells the towers as `thinker.audio_tower.*` / `thinker.visual.*` and
+    the backbone as `thinker.model.layers.*`. The load path remaps those through
+    `_checkpoint_conversion_mapping`; the export path has to do the same, because
+    `save_safetensor_utils` filters the index against the live `state_dict` and
+    only logs whatever it drops.
+
+    Qwen2.5-Omni has no fused expert parameters, so this is the rename alone.
+    """
+    return rename_checkpoint_keys(fqn_to_index_mapping, model)
 
 
 @MODEL_CONFIG_REGISTRY.register("qwen2_5_omni")
@@ -25,11 +47,23 @@ def register_qwen2_5_omni_config():
 
 
 def _get_qwen2_5_omni_modeling_classes():
-    from .generated.patched_modeling_qwen2_5_omni_gpu import (
+    from .modeling_qwen2_5_omni import (
         Qwen2_5OmniForConditionalGeneration,
         Qwen2_5OmniThinkerForConditionalGeneration,
         Qwen2_5OmniThinkerTextModel,
     )
+
+    # transformers 5.23.0 inserted `*ThinkerModel`, renaming the towers and the
+    # text backbone. `_checkpoint_conversion_mapping` handles the load direction;
+    # the export direction needs the same rename or `save_safetensor_utils`
+    # silently drops every stale index key. Wired here, not in the registering
+    # function, so every registry entry point returns a class that has it.
+    for model_cls in (
+        Qwen2_5OmniForConditionalGeneration,
+        Qwen2_5OmniThinkerForConditionalGeneration,
+        Qwen2_5OmniThinkerTextModel,
+    ):
+        model_cls._convert_fqn_to_index_mapping = staticmethod(convert_qwen2_5_omni_fqn_to_index_mapping)
 
     return (
         Qwen2_5OmniForConditionalGeneration,

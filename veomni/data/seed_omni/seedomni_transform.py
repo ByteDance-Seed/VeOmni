@@ -132,7 +132,7 @@ def _build_conversation_list(
         if not turn:
             continue
         role = turn[0]
-        assert role in ["user", "assistant"], f"role must be user or assistant, got {role}"
+        assert role in ["system", "user", "assistant"], f"role must be system, user, or assistant, got {role}"
         for entry in turn[1:]:
             assert len(entry) in (2, 3), (
                 f"turn entry must be a (type, value) or (type, value, meta) tuple, got {entry}"
@@ -164,8 +164,10 @@ def _build_conversation_list(
                     )
                 meta.update(media_meta)
                 consumed[type_] += 1
-            elif type_ == "text":
-                assert value is not None, "text value must not be None"
+            elif type_ in ("text", "action"):
+                # Action is computed by the preprocessor. It is not a file the
+                # fetchers decode.
+                assert value is not None, f"{type_} value must not be None"
             else:
                 raise ValueError(f"modality type {type_!r} is not yet handled")
             out.append(ConversationItem(type=type_, value=value, role=role, meta=meta))
@@ -191,7 +193,7 @@ def process_seedomni_example(
         example: a dataset sample dict.  Required keys:
             - ``"source_name"`` (or pass ``source_name=...`` via ``kwargs``):
               key into ``SEED_OMNI_PREPROCESSOR_REGISTRY`` from
-              ``veomni/data/seed_omni/preprocess.py``.
+              ``veomni/data/seed_omni/preprocess``.
             - ``"conversations"``: list of message dicts in the source's
               native schema (``conv_preprocess`` translates it).  May be
               JSON-encoded ``bytes`` for parquet/arrow formats.
