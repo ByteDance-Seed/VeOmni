@@ -15,10 +15,10 @@
 """Standard MoE experts blockwise-FP8/FP4 QAT implementation.
 
 Fake-quantizes the expert weights and the token activation, then runs the same
-fused Triton grouped GEMM as the ``fused_triton`` row. ``expert_dtype`` follows
-the checkpoint rather than a global default: a V4-Flash checkpoint stores routed
-experts in FP4 and its dense projections in FP8, so one recipe name cannot
-describe both.
+fused grouped GEMM as ``fused_triton`` on GPU or ``fused_npu`` on Ascend NPU.
+``expert_dtype`` follows the checkpoint rather than a global default: a V4-Flash
+checkpoint stores routed experts in FP4 and its dense projections in FP8, so one
+recipe name cannot describe both.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from torch import Tensor
 
 from ....activation import supported_activations, supports
 from ....qat import FP4_BLOCK_SIZE, fp4_fake_quant_weight, fp8_fake_quant_act, fp8_fake_quant_stacked_weight
+from . import npu as standard_npu
 from . import triton as standard_triton
 
 
@@ -135,7 +136,8 @@ def wrapper(
         dtype=dtype,
         block_size=block_size,
     )
-    return standard_triton.wrapper(
+    backend = standard_npu if hidden_states.device.type == "npu" else standard_triton
+    return backend.wrapper(
         hidden_q,
         routing_weights,
         selected_experts,

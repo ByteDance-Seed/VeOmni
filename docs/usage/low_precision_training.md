@@ -7,13 +7,13 @@ module-swapping patch:
 | Field | Low-precision rows | Supported `dtype` | Execution | Hardware / Extra |
 | --- | --- | --- | --- | --- |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ or Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `gated_mlp_implementation` | `torchao` | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ or Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `gated_mlp_implementation` | `deepgemm` (`standard`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad); SiLU / `swish` only | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `deepgemm` | `fp8` only (today) | Native FP8 grouped GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
-| `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA only |
+| `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton / `torch_npu` grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA SM90+ or Ascend NPU with `tilelang` |
 | `kv_round_implementation` | `triton`, `eager` | — | Stored KV / indexer activation rounding | `triton`: SM89+; `eager`: device-agnostic |
 
 Every projection stays a plain `torch.nn.Linear` (and every expert stack stays
@@ -364,8 +364,9 @@ bash train.sh tasks/train_text.py configs/text/qwen3_nvfp4_qat.yaml
 For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 
 - **TileLang `qat`** (`linear`, `gated_mlp`, `moe_experts`) applies blockwise
-  fake quantization (1x128 activation blocks, 128x128 FP8 weight tiles or
-  1x32 FP4 expert groups) on NVIDIA SM90+ with `tilelang`.
+  fake quantization (1x128 or 1x32 activation blocks, 128x128 or 32x32 FP8 weight
+  tiles, or 1x32 FP4 expert groups) on NVIDIA SM90+ and Ascend NPU with
+  `tilelang`.
 - **`kv_round_implementation: triton`** rounds stored KV / indexer activations
   (SM89+); `none` disables rounding.
 - **`moe_implementation: deepgemm`** runs **native FP8** grouped GEMMs

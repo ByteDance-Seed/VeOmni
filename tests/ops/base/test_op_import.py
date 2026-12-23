@@ -102,6 +102,8 @@ for module in (
     "veomni.ops.kernels.moe_experts.shared._triton_swiglu",
     "veomni.ops.kernels.moe_experts.shared.deepgemm",
     "veomni.ops.qat.quant",
+    "veomni.ops.qat.quant_asc",
+    "veomni.ops.qat.quant_cuda",
 ):
     assert module not in sys.modules
 for variant in ("shared", "independent"):

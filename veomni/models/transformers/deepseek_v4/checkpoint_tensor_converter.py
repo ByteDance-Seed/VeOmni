@@ -370,10 +370,11 @@ def validate_deepseek_v4_export_quant_support(
     should_quantize: Callable[[str], bool] | None = None,
     enable_mtp: bool = False,
 ) -> None:
-    """Validate that the export quantizers run on this GPU when ``.scale`` keys will be quantized on export.
+    """Validate that the export quantizers run on this device when ``.scale`` keys will be quantized on export.
 
-    FP8 weights need an SM90+ NVIDIA or AMD gfx942/gfx950 GPU; FP4 experts, read
-    from ``model.config.expert_dtype``, need an SM90+ NVIDIA GPU.
+    FP8 weights need an SM90+ NVIDIA GPU, AMD gfx942/gfx950 GPU, or Ascend NPU;
+    FP4 experts, read from ``model.config.expert_dtype``, need an SM90+ NVIDIA
+    GPU or Ascend NPU.
     """
     if fqn_to_index_mapping is None and model is not None:
         fqn_to_index_mapping = getattr(model, "_veomni_fqn_to_index_mapping", None)

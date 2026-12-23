@@ -80,6 +80,7 @@ def test_export_fp8_runs_triton_on_gfx942_and_fp4_stays_nvidia_only(monkeypatch)
     backend = ModuleType("veomni.ops.qat.triton_quant")
     backend.fp8_weight_quant = lambda x, *args: calls.append(args) or (x, x)
     monkeypatch.setitem(sys.modules, "veomni.ops.qat.triton_quant", backend)
+    monkeypatch.setattr(quant, "IS_NPU_AVAILABLE", False)
     monkeypatch.setattr(quant, "fp8_quantizer_backend", lambda device=None: "triton")
     monkeypatch.setattr(quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
     error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
@@ -97,6 +98,7 @@ def test_export_fp8_runs_triton_on_gfx942_and_fp4_stays_nvidia_only(monkeypatch)
 def test_export_preflight_checks_selected_backend_package(monkeypatch):
     import veomni.models.transformers.deepseek_v4.export_quant as quant
 
+    monkeypatch.setattr(quant, "IS_NPU_AVAILABLE", False)
     missing_triton = RuntimeError("requires package 'triton'")
     monkeypatch.setattr(
         quant,
