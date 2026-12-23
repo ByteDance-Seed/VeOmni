@@ -112,18 +112,27 @@ def _expand_cos_sin(cos: Tensor, sin: Tensor, batch_size: int) -> tuple[Tensor, 
     return cos_r.contiguous(), sin_r.contiguous()
 
 
-def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> tuple[Tensor, SavedState]:
+def forward(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    unsqueeze_dim: int = 1,
+    inplace: bool = False,
+    conjugate: bool = False,
+) -> tuple[Tensor, SavedState]:
     """Rotate the trailing interleaved slice of ``x`` via Ascend CANN ``inplace_partial_rotary_mul``.
 
     Requires Ascend 910C. Unsupported dtypes/shapes and trainable tables use ``eager.forward``.
     """
+    del inplace
     if cos.device != x.device or sin.device != x.device:
         raise ValueError(f"RoPE tensors must share a device: x={x.device}, cos={cos.device}, sin={sin.device}")
     if _is_npu_tensor(x) and not _is_910c(x.device.index):
         raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
     cos, sin = _saveable_table(cos), _saveable_table(sin)
     if not _supports_fixed_tables(x, cos, sin, unsqueeze_dim):
-        return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim, conjugate=conjugate)
 
     norm_dim = unsqueeze_dim % x.ndim
     rope_dim = cos.shape[-1] * 2
@@ -133,7 +142,8 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     # Save half-width FP32 tables. FSDP2 can feed a direct caller BF16 on the
     # first pass and FP32 on replay. Keep the first-pass dtypes in non-tensor
     # metadata so backward reproduces the coefficients actually used.
-    cos_saved, sin_saved = cos.float(), sin.float()
+    sin_eff = -sin if conjugate else sin
+    cos_saved, sin_saved = cos.float(), sin_eff.float()
     cos_r, sin_r = _expand_cos_sin(cos_saved, sin_saved, x.shape[0])
     # Always clone into a fresh contiguous [B, S, H, D] buffer so caller's ``x`` is never mutated.
     if norm_dim == 1:
