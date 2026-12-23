@@ -33,7 +33,7 @@ from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
-from .base import ComposedTrainer, VeOmniIter
+from .base import BaseTrainer, VeOmniIter, close_on_failure, create_base_trainer
 
 
 logger = logging.get_logger(__name__)
@@ -202,13 +202,17 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         self.model_config = self.model.config
 
 
-class TextDPOTrainer(ComposedTrainer):
+class TextDPOTrainer:
     """Text DPO trainer that composes BaseTrainer with DPO-specific logic."""
 
+    base: BaseTrainer
     policy_model: VeOmniModelRuntime
     reference_model: DPOReferenceModelRuntime
 
-    def _initialize(self, args: VeOmniDPOArguments):
+    @close_on_failure
+    def __init__(self, args: VeOmniDPOArguments):
+        self.base = create_base_trainer(args)
+
         self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
         self.policy_model = self._build_policy_model_runtime()
 
@@ -489,7 +493,8 @@ class TextDPOTrainer(ComposedTrainer):
 
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
-    def _train(self):
+    @close_on_failure
+    def train(self):
         args: VeOmniDPOArguments = self.base.args
         self.on_train_begin()
         logger.info(
@@ -532,3 +537,5 @@ class TextDPOTrainer(ComposedTrainer):
             self.base.data_iterator.stop()
 
         synchronize()
+
+        self.base.destroy_distributed()

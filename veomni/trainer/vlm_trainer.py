@@ -33,7 +33,7 @@ from ..utils import helper
 from ..utils.device import get_device_type, synchronize
 from ..utils.loss_utils import count_loss_token, reduce_global_loss_token
 from ..utils.model_utils import pretty_print_trainable_parameters
-from .base import ComposedTrainer, VeOmniIter, mean_aux_metrics
+from .base import VeOmniIter, close_on_failure, create_base_trainer, mean_aux_metrics
 
 
 logger = helper.create_logger(__name__)
@@ -263,8 +263,10 @@ class VLMModelRuntime(VeOmniModelRuntime):
         return super()._build_optimizer(param_groups=param_groups)
 
 
-class VLMTrainer(ComposedTrainer):
-    def _initialize(self, args: VeOmniVLMArguments):
+class VLMTrainer:
+    @close_on_failure
+    def __init__(self, args: VeOmniVLMArguments):
+        self.base = create_base_trainer(args)
         if (
             args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
             or args.model.optimizer.type == "hyper_muon"
@@ -279,6 +281,7 @@ class VLMTrainer(ComposedTrainer):
                     "HyperParallel is required for the selected backend. Add `--extra hyper` to your uv sync command."
                 ) from exc
             apply_hyper_parallel_patch(args.model)
+
         self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
         self.base.model = self._build_model_runtime()
 
@@ -407,7 +410,8 @@ class VLMTrainer(ComposedTrainer):
             aux_metrics=mean_aux_metrics(total_aux_metrics, num_micro_steps),
         )
 
-    def _train(self):
+    @close_on_failure
+    def train(self):
         args: VeOmniVLMArguments = self.base.args
         self.on_train_begin()
         logger.info(
@@ -450,3 +454,5 @@ class VLMTrainer(ComposedTrainer):
             self.base.data_iterator.stop()
 
         synchronize()
+
+        self.base.destroy_distributed()

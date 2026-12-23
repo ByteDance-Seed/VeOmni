@@ -40,7 +40,7 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
-from .base import ComposedTrainer, VeOmniIter
+from .base import VeOmniIter, close_on_failure, create_base_trainer
 
 
 logger = helper.create_logger(__name__)
@@ -293,7 +293,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
             super().save_model_assets()
 
 
-class DiTTrainer(ComposedTrainer):
+class DiTTrainer:
     """
     DiT Trainer merging BaseTrainer infrastructure with DiT-specific model setup.
     Reuses BaseTrainer's callbacks, dataloader building (with MainCollator/DiTConcatCollator),
@@ -308,11 +308,14 @@ class DiTTrainer(ComposedTrainer):
     # ``forward_backward_step`` call (one micro batch) unweighted.
     micro_batch_loss_weight: float = 1.0
 
-    def _initialize(self, args: VeOmniDiTArguments):
+    @close_on_failure
+    def __init__(self, args: VeOmniDiTArguments):
         if args.train.channel_loss.enable:
             raise ValueError(
                 "train.channel_loss is only supported by causal-LM trainers; DiTTrainer uses diffusion objectives."
             )
+        self.base = create_base_trainer(args)
+
         # rewrite _setup, setup arguments for dit training.
         # ``base._setup`` registers ParallelState; DiT then recomputes
         # dataloader_batch_size from ``dp_size``.
@@ -612,7 +615,8 @@ class DiTTrainer(ComposedTrainer):
 
         self.on_step_end(loss=total_loss, loss_dict=dict(total_loss_dict), grad_norm=grad_norm)
 
-    def _train(self):
+    @close_on_failure
+    def train(self):
         args = self.base.args
         self.on_train_begin()
         if self.training_task == "offline_embedding":
@@ -662,3 +666,5 @@ class DiTTrainer(ComposedTrainer):
 
         if self.training_task == "offline_embedding" and self.offline_embedding_saver is not None:
             self.offline_embedding_saver.save_last()
+
+        self.base.destroy_distributed()

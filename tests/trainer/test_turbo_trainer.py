@@ -27,7 +27,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import ModelArguments
 from veomni.arguments.parser import _instantiate_recursive
 from veomni.models import model_runtime
-from veomni.trainer import base as trainer_base
 from veomni.trainer import text_dpo_trainer, text_trainer, turbo_trainer
 from veomni.trainer.base import BaseTrainer, create_base_trainer
 from veomni.trainer.dit_trainer import DiTModelRuntime, DiTTrainer
@@ -185,7 +184,7 @@ def test_runtime_wraps_only_the_native_parallelization_step(monkeypatch, trainer
     built = builder._build_model_runtime()
     assert isinstance(built, native_cls)
     if enabled:
-        assert isinstance(built, turbo_trainer.FSDPTurboRuntime)
+        assert type(built).__bases__ == (native_cls,)
         assert "_trainer" not in vars(built)
         assert events == ["freeze", "pre", "shard", "post", "optimizer"]
         job.base.close()
@@ -251,7 +250,7 @@ def test_checkpoint_only_no_swap_and_policy_isolation(runtime, monkeypatch):
     base._build_model_runtime = partial(original, runtime_cls=cls)
     policy = job._build_policy_model_runtime()
     assert policy.model_name == "policy"
-    assert isinstance(policy, turbo_trainer.FSDPTurboRuntime)
+    assert type(policy).__bases__ == (cls,)
     args.dpo_config = SimpleNamespace(refer_model_precision="bfloat16")
     ref_cls = text_dpo_trainer.DPOReferenceModelRuntime
     monkeypatch.setattr(text_dpo_trainer, "use_parallel_state", lambda _: nullcontext())
@@ -421,6 +420,14 @@ def test_activation_offload_conflict_only_applies_to_enabled_turbo_memory(runtim
         create_base_trainer(args)
 
 
+@pytest.mark.parametrize("trainer_cls", [text_trainer.TextTrainer, VLMTrainer, TextDPOTrainer])
+def test_incompatible_backend_fails_before_setup(runtime, trainer_cls):
+    args = _args(memory=_memory())
+    args.model.accelerator.fsdp_config.fsdp_mode = "hyper_fsdp2"
+    with pytest.raises(ValueError, match="cannot be combined with HyperParallel"):
+        trainer_cls(args)
+
+
 def test_turbo_moe_conflict_depends_on_the_enabled_recipe(runtime):
     args = _args(quantization=_quant("moe"))
     args.train.moe_ep_load_balance = SimpleNamespace(enabled=True)
@@ -579,7 +586,7 @@ def test_outer_trainer_failure_releases_cache_and_device(cpu, runtime, monkeypat
 
     with pytest.raises(RuntimeError, match="job failed"):
         if phase == "setup":
-            monkeypatch.setattr(trainer_base, "create_base_trainer", lambda args: base)
+            monkeypatch.setattr(text_trainer, "create_base_trainer", lambda args: base)
             monkeypatch.setattr(base, "_setup", lambda args: torch.device("cpu"))
             monkeypatch.setattr(base, "_build_model_runtime", lambda: built)
             monkeypatch.setattr(text_trainer, "use_parallel_state", lambda _: nullcontext())
@@ -612,9 +619,16 @@ def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, m
     previous = torch.accelerator
     events = []
 
-    def initialize(job, args):
-        job.base._build_model_runtime(runtime_cls=cls)
-        events.append("setup")
+    args = _args(memory=_memory())
+    args.train = SimpleNamespace(local_rank=0, num_train_epochs=0)
+    args.train_steps = 0
+    args.data = SimpleNamespace(dataloader=SimpleNamespace(use_background_prefetcher=False))
+    job = TextDPOTrainer.__new__(TextDPOTrainer)
+    job.base = create_base_trainer(args)
+    job.policy_model = job.base._build_model_runtime("policy", runtime_cls=cls)
+    job.start_epoch = job.start_step = 0
+    job.on_train_begin = lambda: events.append("begin")
+    job.on_train_end = lambda: events.append("end")
 
     def wait_for_save():
         assert job.base.swap_manager is not None
@@ -625,14 +639,12 @@ def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, m
         assert base.swap_manager is None
         events.append("destroy")
 
-    monkeypatch.setattr(TextDPOTrainer, "_initialize", initialize)
-    monkeypatch.setattr(TextDPOTrainer, "_train", lambda job: events.append("train"))
+    monkeypatch.setattr(text_dpo_trainer, "synchronize", lambda: None)
     monkeypatch.setattr(DistributedCheckpointer, "wait_for_pending_save", wait_for_save)
     monkeypatch.setattr(BaseTrainer, "destroy_distributed", teardown)
-    job = TextDPOTrainer(_args(memory=_memory()))
     assert torch.accelerator is not previous
     job.train()
-    assert events == ["setup", "train", "save", "destroy"]
+    assert events == ["begin", "end", "save", "destroy"]
 
 
 def test_cleanup_failure_preserves_training_error_and_restores_device(cpu, runtime, monkeypatch):
@@ -643,7 +655,7 @@ def test_cleanup_failure_preserves_training_error_and_restores_device(cpu, runti
     job.base._build_model_runtime(runtime_cls=cls)
     cache = job.base.swap_manager.get_cache("op_replay")
     monkeypatch.setattr(cache, "release_empty_slabs", Mock(side_effect=RuntimeError("close failed")))
-    monkeypatch.setattr(job, "_train", Mock(side_effect=ValueError("train failed")))
+    monkeypatch.setattr(job, "on_train_begin", Mock(side_effect=ValueError("train failed")))
     with pytest.raises(ValueError, match="train failed"):
         job.train()
     cache.release_empty_slabs.assert_called_once_with()

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from torch import nn
 
-from ..arguments import ModelArguments, TrainingArguments, VeOmniArguments
+from ..arguments import VeOmniArguments
 from ..distributed.parallel_state import get_parallel_state
 from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.registry import OpsSelection
@@ -85,33 +85,6 @@ def _validate_compatibility(args: VeOmniArguments, memory: "MemoryConfig", plan:
             raise ValueError("Turbo MoE replaces the expert dispatcher and cannot use train.moe_ep_load_balance.")
 
 
-class FSDPTurboRuntime(VeOmniModelRuntime):
-    """Call the training model's hooks around its native parallelization step."""
-
-    def __init__(
-        self,
-        args: ModelArguments,
-        model_name: str = "base",
-        *,
-        train: TrainingArguments,
-        trainer: "TurboBaseTrainer",
-    ):
-        self._trainer = trainer
-        try:
-            super().__init__(args, model_name=model_name, train=train)
-        finally:
-            # The runtime only needs the trainer while the model is being built.
-            del self._trainer
-
-    def _build_parallelized_model(self) -> None:
-        if self.model is None:
-            # DiT offline embedding only builds the condition model.
-            return super()._build_parallelized_model()
-        state = self._trainer.pre_shard(self.model)
-        super()._build_parallelized_model()
-        self._trainer.post_shard(self.unwrapped_module, state)
-
-
 class TurboBaseTrainer(BaseTrainer):
     """Apply Turbo features to the training model and manage shared SwapCore resources."""
 
@@ -144,16 +117,27 @@ class TurboBaseTrainer(BaseTrainer):
 
     def _build_model_runtime(
         self, model_name: str = "base", *, runtime_cls: type[VeOmniModelRuntime] = VeOmniModelRuntime
-    ) -> FSDPTurboRuntime:
-        turbo_cls = FSDPTurboRuntime
-        if runtime_cls is not VeOmniModelRuntime:
-            # Keep the task runtime's overrides in the super() chain without importing other modalities.
-            class TaskTurboRuntime(FSDPTurboRuntime, runtime_cls):
-                pass
+    ) -> VeOmniModelRuntime:
+        """Wrap only the task runtime's parallelization step during construction."""
 
-            turbo_cls = TaskTurboRuntime
+        class TurboRuntime(runtime_cls):
+            def __init__(self, *args, trainer, **kwargs):
+                self._trainer = trainer
+                try:
+                    super().__init__(*args, **kwargs)
+                finally:
+                    del self._trainer
+
+            def _build_parallelized_model(self) -> None:
+                if self.model is None:
+                    # DiT offline embedding only builds the condition model.
+                    return super()._build_parallelized_model()
+                experts = self._trainer.pre_shard(self.model)
+                super()._build_parallelized_model()
+                self._trainer.post_shard(self.unwrapped_module, experts)
+
         try:
-            return turbo_cls(self._model_args, model_name=model_name, train=self.args.train, trainer=self)
+            return TurboRuntime(self._model_args, model_name=model_name, train=self.args.train, trainer=self)
         except BaseException:
             _close_after_failure(self)
             raise

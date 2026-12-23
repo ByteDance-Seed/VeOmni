@@ -31,10 +31,11 @@ import os
 import queue
 import sys
 import threading
-from abc import ABC, abstractmethod
+from abc import ABC
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import wraps
 from typing import Any, Callable, Dict, List
 
 import torch
@@ -232,7 +233,7 @@ def create_base_trainer(args: VeOmniArguments) -> "BaseTrainer":
     return base
 
 
-def _close_after_failure(base: "BaseTrainer") -> None:
+def _close_after_failure(base: "BaseTrainer | None") -> None:
     # A failed rank must not enter the distributed teardown barrier.
     close = getattr(base, "close", None)
     if close is not None:
@@ -242,29 +243,18 @@ def _close_after_failure(base: "BaseTrainer") -> None:
             logger.exception("Failed to release local trainer resources")
 
 
-class ComposedTrainer(ABC):
-    """Own the base trainer across setup and training, including failed jobs."""
+def close_on_failure(method):
+    """Release local resources if task initialization or training fails."""
 
-    def __init__(self, args: VeOmniArguments):
-        self.base = create_base_trainer(args)
-        self._run_stage(self._initialize, args)
-
-    def train(self):
-        self._run_stage(self._train)
-        self.base.destroy_distributed()
-
-    def _run_stage(self, stage, *args):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
         try:
-            stage(*args)
+            return method(self, *args, **kwargs)
         except BaseException:
-            _close_after_failure(self.base)
+            _close_after_failure(vars(self).get("base"))
             raise
 
-    @abstractmethod
-    def _initialize(self, args): ...
-
-    @abstractmethod
-    def _train(self): ...
+    return wrapped
 
 
 class BaseTrainer(Stateful, ABC):
