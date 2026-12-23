@@ -61,20 +61,26 @@ def _eager_fallback(
 
 
 def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple[tuple[Tensor, Tensor], SavedState]:
-    """NPU residual-add + offset RMSNorm. The affine scale is ``1 + weight``.
+    """NPU fused residual-add + offset RMSNorm. The affine scale is ``1 + weight``.
 
-    Computes ``s = residual + x`` and applies ``torch_npu.npu_rms_norm`` with
-    ``1.0 + weight``, matching ``offset/torch_npu``. Empty tensors and non-NPU
-    activations fall back to the eager pair.
+    Uses ``torch_npu.npu_add_rms_norm`` when ``x``, ``residual``, and
+    ``scale = 1.0 + weight`` share shape/dtype on NPU. When ``scale`` has a
+    different dtype (e.g., caller-cast fp32 weight with bf16 activations),
+    falls back to ``residual + x`` followed by ``torch_npu.npu_rms_norm`` to
+    match ``offset/torch_npu``. Empty or non-NPU activations fall back to eager.
     """
-    s = residual + x
-    scale = 1.0 + weight
-    if s.numel() == 0 or s.device.type != "npu":
+    if x.numel() == 0 or residual.numel() == 0 or x.device.type != "npu" or residual.device != x.device:
         return _eager_fallback(x, residual, weight, eps)
 
     import torch_npu
 
-    output, rstd = torch_npu.npu_rms_norm(s, scale, eps)
+    scale = (1.0 + weight).contiguous()
+    if x.shape == residual.shape and x.dtype == residual.dtype and x.dtype == scale.dtype:
+        output, rstd, s = torch_npu.npu_add_rms_norm(residual.contiguous(), x.contiguous(), scale, eps)
+    else:
+        s = residual + x
+        output, rstd = torch_npu.npu_rms_norm(s, scale, eps)
+
     meta = _Meta(
         empty=False,
         eps=eps,
@@ -110,7 +116,7 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
     else:
         import torch_npu
 
-        scale = 1.0 + weight
+        scale = (1.0 + weight).contiguous()
         grad_s, grad_weight = torch_npu.npu_rms_norm_backward(grad_output.contiguous(), s, scale, rstd)
         if grad_s_out is not None:
             grad_s = grad_s + grad_s_out

@@ -825,22 +825,37 @@ def test_residual_add_triton_matches_eager():
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU residual_add RMSNorm needs NPU")
 @pytest.mark.parametrize("variant", ["residual_add", "residual_add_offset"])
-def test_residual_add_npu_matches_eager(variant: str):
-    """NPU residual_add RMSNorm variants match eager on forward and backward."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_residual_add_npu_matches_eager(variant: str, dtype: torch.dtype, monkeypatch):
+    """NPU fused npu_add_rms_norm variants match eager on forward, full backward, and single-output backward."""
+    import torch_npu
+
+    calls: list[str] = []
+    real_add_rms_norm = torch_npu.npu_add_rms_norm
+
+    def traced_add_rms_norm(*args, **kwargs):
+        calls.append("npu_add_rms_norm")
+        return real_add_rms_norm(*args, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_add_rms_norm", traced_add_rms_norm)
+
     eager = resolve_op("rms_norm", variant, "eager").wrapper
     fused = resolve_op("rms_norm", variant, "torch_npu").wrapper
     torch.manual_seed(0)
     base_variant = "offset" if variant == "residual_add_offset" else "standard"
-    x = torch.randn(2, 16, 128, device="npu", dtype=torch.bfloat16)
-    residual = torch.randn(2, 16, 128, device="npu", dtype=torch.bfloat16)
-    weight = _fused_weight(base_variant, 128, "npu", torch.bfloat16)
+    x = torch.randn(2, 16, 128, device="npu", dtype=dtype)
+    residual = torch.randn(2, 16, 128, device="npu", dtype=dtype)
+    weight = _fused_weight(base_variant, 128, "npu", dtype)
     eps = 1e-6
 
     x_e, r_e, w_e = make_grad_leaves(x, residual, weight)
     x_f, r_f, w_f = make_grad_leaves(x, residual, weight)
     y_e, s_e = eager(x_e, r_e, w_e, eps=eps)
     y_f, s_f = fused(x_f, r_f, w_f, eps=eps)
-    torch.testing.assert_close(y_f.float(), y_e.float(), atol=RMS_NPU_ATOL, rtol=RMS_NPU_RTOL)
+    assert calls == ["npu_add_rms_norm"]
+    atol, rtol = (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if dtype == torch.float32 else (RMS_NPU_ATOL, RMS_NPU_RTOL)
+    grad_atol, grad_rtol = (atol, rtol) if dtype == torch.float32 else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    torch.testing.assert_close(y_f.float(), y_e.float(), atol=atol, rtol=rtol)
     torch.testing.assert_close(s_f, s_e, atol=0.0, rtol=0.0)
 
     grad_y = torch.randn_like(y_e)
@@ -848,7 +863,12 @@ def test_residual_add_npu_matches_eager(variant: str):
     e_grads = torch.autograd.grad((y_e, s_e), (x_e, r_e, w_e), (grad_y, grad_s))
     f_grads = torch.autograd.grad((y_f, s_f), (x_f, r_f, w_f), (grad_y, grad_s))
     for actual, expected in zip(f_grads, e_grads, strict=True):
-        torch.testing.assert_close(actual, expected, atol=RMS_NPU_GRAD_ATOL, rtol=RMS_NPU_GRAD_RTOL)
+        torch.testing.assert_close(actual, expected, atol=grad_atol, rtol=grad_rtol)
+
+    x_only, r_only, w_only = make_grad_leaves(x, residual, weight)
+    y_only, _ = fused(x_only, r_only, w_only, eps=eps)
+    y_only.backward(grad_y)
+    assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
 
 
 @pytest.mark.parametrize(
@@ -880,6 +900,7 @@ def test_residual_add_fused_accepts_cpu_and_empty_tensors(monkeypatch, fused, ea
     except ImportError:
         pass
     else:
+        monkeypatch.setattr(torch_npu, "npu_add_rms_norm", reject_fused, raising=False)
         monkeypatch.setattr(torch_npu, "npu_rms_norm", reject_fused)
         monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", reject_fused)
 

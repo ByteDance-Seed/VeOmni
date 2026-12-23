@@ -61,27 +61,28 @@ def _eager_fallback(
 
 
 def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple[tuple[Tensor, Tensor], SavedState]:
-    """NPU residual-add + standard RMSNorm (offset 0) under a same-dtype contract.
+    """NPU fused residual-add + standard RMSNorm (offset 0) under a same-dtype contract.
 
-    Computes ``s = residual + x`` and applies ``torch_npu.npu_rms_norm``.
-    Non-empty ``s`` and ``weight`` must share one dtype, matching
-    ``standard/torch_npu``. Empty tensors and non-NPU activations fall back
-    to the eager pair.
+    Uses ``torch_npu.npu_add_rms_norm`` when ``x`` and ``residual`` share shape,
+    dtype, and NPU device. Non-empty sum and ``weight`` must share one dtype,
+    matching ``standard/torch_npu``. Empty, non-NPU, or broadcast/mixed-dtype
+    ``x``/``residual`` inputs fall back to the eager pair.
     """
-    s = residual + x
-    if s.numel() == 0:
+    if x.numel() == 0 or residual.numel() == 0:
         return _eager_fallback(x, residual, weight, eps)
-    if s.dtype != weight.dtype:
+    sum_dtype = torch.result_type(x, residual)
+    if sum_dtype != weight.dtype:
         raise TypeError(
             "rms_norm/residual_add/torch_npu requires residual + x and weight to share one dtype "
-            f"(got sum={s.dtype}, weight={weight.dtype}); cast on the caller side."
+            f"(got sum={sum_dtype}, weight={weight.dtype}); cast on the caller side."
         )
-    if s.device.type != "npu":
+    if x.device.type != "npu" or residual.device != x.device or x.shape != residual.shape or x.dtype != residual.dtype:
         return _eager_fallback(x, residual, weight, eps)
 
     import torch_npu
 
-    output, rstd = torch_npu.npu_rms_norm(s, weight, eps)
+    weight_c = weight.contiguous()
+    output, rstd, s = torch_npu.npu_add_rms_norm(residual.contiguous(), x.contiguous(), weight_c, eps)
     meta = _Meta(
         empty=False,
         eps=eps,
@@ -91,7 +92,7 @@ def forward(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float) -> tuple
         residual_dtype=residual.dtype,
         use_eager=False,
     )
-    return (output, s), SavedState((s, weight, rstd), meta)
+    return (output, s), SavedState((s, weight_c, rstd), meta)
 
 
 def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedState) -> tuple[Tensor, Tensor, Tensor]:
@@ -121,9 +122,7 @@ def backward(grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedStat
         if grad_s_out is not None:
             grad_s = grad_s + grad_s_out
 
-    grad_x = grad_s.sum_to_size(meta.x_shape).to(meta.x_dtype)
-    grad_residual = grad_s.sum_to_size(meta.residual_shape).to(meta.residual_dtype)
-    return grad_x, grad_residual, grad_weight
+    return grad_s, grad_s, grad_weight
 
 
 forward, backward = apply_group_size_fallback_residual_add(forward, backward, _eager.forward, _eager.backward)

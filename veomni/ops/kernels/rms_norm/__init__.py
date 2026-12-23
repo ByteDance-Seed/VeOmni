@@ -276,7 +276,7 @@ register_op(
     "torch_npu",
     residual_add_npu.forward,
     residual_add_npu.backward,
-    description="torch_npu residual-add + standard RMSNorm with Llama-style casting",
+    description="torch_npu fused residual-add + standard RMSNorm with Llama-style casting",
     requirement=NpuKernelRequirement(),
     default=True,
 )
@@ -331,7 +331,7 @@ register_op(
     "torch_npu",
     residual_add_offset_npu.forward,
     residual_add_offset_npu.backward,
-    description="torch_npu residual-add + offset-1 RMSNorm with Gemma-style scaling",
+    description="torch_npu fused residual-add + offset-1 RMSNorm with Gemma-style scaling",
     requirement=NpuKernelRequirement(),
     default=True,
 )
