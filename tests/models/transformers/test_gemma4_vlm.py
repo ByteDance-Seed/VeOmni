@@ -125,6 +125,18 @@ def test_gemma4_vlm_bf16_layer_scalar_keeps_hidden_dtype():
     assert torch.isfinite(out.logits).all()
 
 
+def test_gemma4_vlm_shared_kv_states_forwarded():
+    model = _model().eval().to(get_device_type())
+    inputs = _on_device(_sample("text"))
+    default = model(**inputs, use_cache=False)
+    assert default.shared_kv_states is None
+
+    out = model(**inputs, use_cache=False, return_shared_kv_states=True)
+    assert set(out.shared_kv_states) == {"sliding_attention", "full_attention"}
+    backbone = model.model(**inputs, use_cache=False, return_shared_kv_states=True)
+    assert set(backbone.shared_kv_states) == set(out.shared_kv_states)
+
+
 def test_gemma4_vlm_softcap_none_uses_fused_loss_path():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
 

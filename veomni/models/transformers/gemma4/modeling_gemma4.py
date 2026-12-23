@@ -98,6 +98,37 @@ from veomni.utils.model_outputs import FusedLinearAuxOutput, FusedLinearAuxOutpu
 from .configuration_gemma4 import Gemma4Config
 
 
+_SHARED_KV_IGNORED_MODULES = ("k_proj", "v_proj", "k_norm", "v_norm")
+
+
+def _gemma4_text_layers(model):
+    text_model = getattr(model, "model", model)
+    layers = getattr(text_model, "layers", None)
+    if layers is None:
+        layers = getattr(getattr(text_model, "language_model", None), "layers", ())
+    return layers
+
+
+def _is_ignored_shared_kv_key(name: str, layers) -> bool:
+    """Whether ``name`` is a redundant k/v tensor for a KV-sharing reuse layer."""
+    parts = name.split(".")
+    if len(parts) < 5 or parts[0] != "model":
+        return False
+    offset = 2 if len(parts) > 1 and parts[1] == "language_model" else 1
+    if len(parts) <= offset + 3:
+        return False
+    if parts[offset] != "layers" or parts[offset + 2] != "self_attn":
+        return False
+    layer_idx = parts[offset + 1]
+    if not layer_idx.isdigit():
+        return False
+    idx = int(layer_idx)
+    if idx >= len(layers):
+        return False
+    self_attn = getattr(layers[idx], "self_attn", None)
+    return bool(getattr(self_attn, "is_kv_shared_layer", False)) and parts[offset + 3] in _SHARED_KV_IGNORED_MODULES
+
+
 # ======================================================================
 # [HELPERS] Module-level helpers injected via config.add_helper
 # ======================================================================
@@ -136,7 +167,6 @@ def create_gemma4_masks(
         "config": config,
         "inputs_embeds": inputs_embeds,
         "attention_mask": attention_mask,
-        "past_key_values": past_key_values,
         "position_ids": position_ids,
     }
 
@@ -144,7 +174,7 @@ def create_gemma4_masks(
         previous_impl = config._attn_implementation
         config._attn_implementation = attention_impl
         try:
-            return create_masks_for_generate(**mask_kwargs)
+            return create_masks_for_generate(**mask_kwargs, cache=past_key_values)
         finally:
             config._attn_implementation = previous_impl
 
@@ -180,6 +210,7 @@ def create_gemma4_masks(
 
     packed_mask_kwargs = {
         **mask_kwargs,
+        "past_key_values": past_key_values,
         "cu_seq_lens_q": cu_seq_lens_q,
         "attn_implementation": attention_impl,
     }
@@ -206,6 +237,17 @@ class Gemma4CausalLMOutputWithPast(CausalLMOutputWithPast):
 
     shared_kv_states: dict | None = None
     router_logits: tuple[torch.Tensor] | None = None
+
+
+@dataclass
+class Gemma4TextModelOutputWithPast(BaseModelOutputWithPast):
+    r"""
+    shared_kv_states (`dict`, *optional*):
+        Per layer type ``(key_states, value_states)`` pairs produced by the
+        layers that store full-length KV for later reuse.
+    """
+
+    shared_kv_states: dict | None = None
 
 
 @dataclass
@@ -767,6 +809,12 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         self.gradient_checkpointing = False
 
         self.hidden_size_per_layer_input = config.hidden_size_per_layer_input
+        self._keys_to_ignore_on_load_unexpected = [
+            f"layers.{i}.self_attn.{module}"
+            for i, layer in enumerate(self.layers)
+            if layer.self_attn.is_kv_shared_layer
+            for module in _SHARED_KV_IGNORED_MODULES
+        ]
 
         self.post_init()
 
@@ -786,7 +834,7 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> Gemma4TextModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -854,9 +902,10 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
-        return BaseModelOutputWithPast(
+        return Gemma4TextModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=cache,
+            shared_kv_states=shared_kv_states if kwargs.get("return_shared_kv_states", False) else None,
         )
 
 
@@ -887,12 +936,17 @@ class _Gemma4TextCheckpoint:
         self.seen = set()
         self.loaded = set()
         self.num_hidden_layers = model.config.num_hidden_layers
+        self.layers = _gemma4_text_layers(model)
 
     def _is_removed_layer(self, name: str) -> bool:
         return _is_removed_decoder_layer(name, self.num_hidden_layers)
 
     def _is_skipped(self, name: str) -> bool:
-        return name.startswith(_VISION_PREFIXES) or self._is_removed_layer(name)
+        return (
+            name.startswith(_VISION_PREFIXES)
+            or self._is_removed_layer(name)
+            or _is_ignored_shared_kv_key(name, self.layers)
+        )
 
     def can_handle(self, name: str) -> bool:
         # Streaming loaders inspect keys more than once, including EP tensors
@@ -971,6 +1025,8 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         self._text_shapes = {k: v.shape for k, v in self.state_dict().items()}
 
     def _check_text_keys(self, keys: set[str]) -> None:
+        layers = _gemma4_text_layers(self)
+        keys = {key for key in keys if not _is_ignored_shared_kv_key(key, layers)}
         missing = self._text_shapes.keys() - keys
         if self.config.tie_word_embeddings:
             missing = missing - {"lm_head.weight"}
@@ -984,11 +1040,12 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
     def _convert_fqn_to_index_mapping(fqn_to_index_mapping: dict[str, int], model) -> dict[str, int]:
         """Preserve original shard numbers when exporting the text-only HF index."""
         num_hidden_layers = model.config.num_hidden_layers
+        layers = _gemma4_text_layers(model)
         if not any(k.startswith(("model.language_model.", *_VISION_PREFIXES)) for k in fqn_to_index_mapping):
             kept = {
                 key: index
                 for key, index in fqn_to_index_mapping.items()
-                if not _is_removed_decoder_layer(key, num_hidden_layers)
+                if not _is_removed_decoder_layer(key, num_hidden_layers) and not _is_ignored_shared_kv_key(key, layers)
             }
             if len(kept) != len(fqn_to_index_mapping):
                 model._check_text_keys(set(kept))
@@ -998,7 +1055,11 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         mapped = rename_checkpoint_keys(text, model)
         if len(mapped) != len(text):
             raise ValueError("Duplicate Gemma4 text keys after checkpoint prefix conversion.")
-        kept = {key: index for key, index in mapped.items() if not _is_removed_decoder_layer(key, num_hidden_layers)}
+        kept = {
+            key: index
+            for key, index in mapped.items()
+            if not _is_removed_decoder_layer(key, num_hidden_layers) and not _is_ignored_shared_kv_key(key, layers)
+        }
         model._check_text_keys(set(kept))
         return kept
 
@@ -1110,6 +1171,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            shared_kv_states=outputs.shared_kv_states,
             router_logits=getattr(outputs, "router_logits", None),
         )
 
@@ -2058,15 +2120,6 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     loss, _, _ = self.loss_function(
                         logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs
                     )
-            elif kwargs.get("return_log_probs", False):
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.config.text_config.vocab_size,
-                    hidden_states=hidden,
-                    weights=self.lm_head.weight,
-                    **kwargs,
-                )
             else:
                 loss, logits, fused_linear_aux = self.loss_function(
                     logits=None,
@@ -2087,6 +2140,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            shared_kv_states=outputs.shared_kv_states,
             router_logits=getattr(outputs, "router_logits", None),
         )
 

@@ -17,7 +17,6 @@ import math
 import os
 import random
 import traceback
-from collections.abc import Sized
 from functools import partial
 from itertools import islice
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
@@ -28,7 +27,6 @@ from datasets import IterableDataset as HFIterableDataset
 from datasets import interleave_datasets, load_dataset
 from huggingface_hub import hf_hub_download
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
-from torchdata.stateful_dataloader import Stateful
 
 from ..utils.registry import Registry
 
@@ -94,12 +92,18 @@ class MappingDataset(Dataset):
             self._cycle_indices = cycle_indices
         return cycle_indices[index]
 
+    def _transform_sample(self, sample):
+        return self._transform(sample) if self._transform is not None else sample
+
     def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
         mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            return self._transform(self._data[mapped_idx])
-        else:
+        if self._transform is None:
             return self._data[mapped_idx]
+        for offset in range(self.data_len):
+            features = self._transform_sample(self._data[(mapped_idx + offset) % self.data_len])
+            if features:
+                return features
+        raise ValueError("All transformed samples are empty; cannot assemble a sample.")
 
 
 class IterativeDataset(IterableDataset):
@@ -110,7 +114,10 @@ class IterativeDataset(IterableDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                yield self._transform(sample)
+                features = self._transform(sample)
+                if not features:
+                    continue
+                yield features
             else:
                 yield sample
 
@@ -293,6 +300,20 @@ class ShardedIterableDataset(IterableDataset):
             resumed_this_pass = False
 
 
+def _transform_interleaved_sample(transform, sample):
+    ds_idx = sample["ds_idx"]
+    source_name = sample.get("source_name", None)
+    transformed_sample = transform(sample, source_name=source_name)
+    if not transformed_sample:
+        return None
+    if isinstance(transformed_sample, List):
+        for idx in range(len(transformed_sample)):
+            transformed_sample[idx]["ds_idx"] = ds_idx
+    else:
+        transformed_sample["ds_idx"] = ds_idx
+    return transformed_sample
+
+
 class InterleavedIterableDataset(IterativeDataset):
     def __init__(self, data: "HFIterableDataset", transform: Optional[Callable] = None):
         self._data = data
@@ -301,119 +322,16 @@ class InterleavedIterableDataset(IterativeDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                ds_idx = sample["ds_idx"]
-                source_name = sample.get("source_name", None)
-                transformed_sample = self._transform(sample, source_name=source_name)
-                if isinstance(transformed_sample, List):
-                    for idx in range(len(transformed_sample)):
-                        transformed_sample[idx]["ds_idx"] = ds_idx
-                    yield transformed_sample
-                else:
-                    transformed_sample["ds_idx"] = ds_idx
+                transformed_sample = _transform_interleaved_sample(self._transform, sample)
+                if transformed_sample:
                     yield transformed_sample
             else:
                 yield sample
 
 
 class InterleavedMappingDataset(MappingDataset):
-    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            sample = self._data[mapped_idx]
-            ds_idx = sample["ds_idx"]
-            source_name = sample.get("source_name", None)
-            transformed_sample = self._transform(sample, source_name=source_name)
-            if isinstance(transformed_sample, List):
-                for idx in range(len(transformed_sample)):
-                    transformed_sample[idx]["ds_idx"] = ds_idx
-            else:
-                transformed_sample["ds_idx"] = ds_idx
-            return transformed_sample
-        else:
-            return self._data[mapped_idx]
-
-
-class NonEmptyMappingDataset(Dataset):
-    """Replace empty transform results so fixed-size batching never sees ``[]``.
-
-    Each rank's sampler still requests the same number of indices, so replacement
-    stays rank-safe: an empty result advances to the next non-empty sample
-    (wrapping around) instead of changing the fixed batch shape or step count.
-    """
-
-    def __init__(self, dataset: Dataset):
-        self.dataset = dataset
-
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    def __getitem__(self, index):
-        total = len(self.dataset)
-        if total == 0:
-            raise IndexError("Cannot index an empty dataset")
-        for offset in range(total):
-            features = self.dataset[(index + offset) % total]
-            if features:
-                return features
-        raise ValueError("All transformed samples are empty; cannot assemble a fixed-size batch.")
-
-    def __getattr__(self, name):
-        if name == "dataset":
-            raise AttributeError(name)
-        return getattr(self.dataset, name)
-
-
-class NonEmptyIterableDataset(IterableDataset):
-    """Skip empty transform results for fixed-size batching of iterable datasets.
-
-    Preserve the wrapped dataset's ``Stateful`` protocol and ``Sized`` capability
-    only when the underlying dataset provides them. Defining ``state_dict`` on
-    every wrapper would make stateless iterables look stateful to
-    ``StatefulDataLoader`` and skip its fast-forward resume path.
-    """
-
-    def __new__(cls, dataset: Optional[IterableDataset] = None):
-        if cls is NonEmptyIterableDataset and dataset is not None:
-            stateful = isinstance(dataset, Stateful)
-            sized = isinstance(dataset, Sized)
-            if stateful and sized:
-                return super().__new__(_StatefulSizedNonEmptyIterableDataset)
-            if stateful:
-                return super().__new__(_StatefulNonEmptyIterableDataset)
-            if sized:
-                return super().__new__(_SizedNonEmptyIterableDataset)
-        return super().__new__(cls)
-
-    def __init__(self, dataset: IterableDataset):
-        self.dataset = dataset
-
-    def __iter__(self):
-        for features in self.dataset:
-            if features:
-                yield features
-
-    def __getattr__(self, name):
-        if name == "dataset":
-            raise AttributeError(name)
-        return getattr(self.dataset, name)
-
-
-class _SizedNonEmptyIterableDataset(NonEmptyIterableDataset):
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-
-class _StatefulNonEmptyIterableDataset(NonEmptyIterableDataset):
-    def state_dict(self):
-        return self.dataset.state_dict()
-
-    def load_state_dict(self, state_dict):
-        self.dataset.load_state_dict(state_dict)
-
-
-class _StatefulSizedNonEmptyIterableDataset(_StatefulNonEmptyIterableDataset):
-    def __len__(self) -> int:
-        return len(self.dataset)
+    def _transform_sample(self, sample):
+        return _transform_interleaved_sample(self._transform, sample)
 
 
 class EnergonDataset(IterativeDataset):
@@ -470,7 +388,9 @@ class EnergonDataset(IterativeDataset):
                     sample = sample_dict
 
                 if self._transform is not None:
-                    yield self._transform(sample)
+                    transformed_sample = self._transform(sample)
+                    if transformed_sample:
+                        yield transformed_sample
                 else:
                     yield sample
         finally:

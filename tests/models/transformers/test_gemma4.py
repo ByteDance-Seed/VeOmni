@@ -115,6 +115,24 @@ def test_gemma4_eager_matches_hf_softcap():
     _assert_softcap_parity(hf, ours)
 
 
+def test_gemma4_mask_creation_uses_cache_without_deprecated_warning():
+    import warnings
+
+    torch.manual_seed(1)
+    config = _tiny_config()
+    device = get_device_type()
+    model = _build_ours(config).eval().to(device)
+    ids = torch.randint(3, config.vocab_size, (1, 4), device=device)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+    assert not [
+        warning
+        for warning in caught
+        if "create_masks_for_generate" in str(warning.message) and "past_key_values" in str(warning.message)
+    ]
+
+
 def test_gemma4_bf16_layer_scalar_keeps_hidden_dtype():
     """FSDP2 BF16 mixed precision leaves the persistent layer_scalar buffer in fp32."""
     torch.manual_seed(4)
@@ -319,6 +337,54 @@ def test_gemma4_shared_kv_store_and_reuse_matches_hf():
             atol=EAGER_GRAD_ATOL,
             rtol=EAGER_GRAD_RTOL,
             msg=name,
+        )
+
+
+def test_gemma4_shared_kv_states_returned():
+    torch.manual_seed(2)
+    config = _shared_kv_config()
+    device = get_device_type()
+    model = _build_ours(config).eval().to(device)
+    input_ids = torch.randint(3, config.vocab_size, (1, 6), device=device)
+    default = model(input_ids=input_ids, use_cache=False)
+    assert default.shared_kv_states is None
+
+    out = model(input_ids=input_ids, use_cache=False, return_shared_kv_states=True)
+    assert set(out.shared_kv_states) == {"sliding_attention", "full_attention"}
+    for key_states, value_states in out.shared_kv_states.values():
+        assert key_states.shape == value_states.shape
+        assert key_states.shape[0] == 1
+        assert key_states.shape[2] == input_ids.shape[1]
+
+    backbone = model.model(input_ids=input_ids, use_cache=False, return_shared_kv_states=True)
+    assert set(backbone.shared_kv_states) == set(out.shared_kv_states)
+
+
+@_CPU
+def test_gemma4_shared_kv_checkpoint_ignores_redundant_shared_weights(tmp_path):
+    torch.manual_seed(2)
+    hf = HFGemma4ForCausalLM(_shared_kv_config())
+    source = hf.state_dict()
+    extra = {}
+    for shared_idx, producer_idx in ((6, 5), (7, 3)):
+        for module in ("k_proj", "v_proj", "k_norm", "v_norm"):
+            producer_key = f"model.layers.{producer_idx}.self_attn.{module}.weight"
+            key = f"model.language_model.layers.{shared_idx}.self_attn.{module}.weight"
+            extra[key] = source[producer_key].clone() if producer_key in source else torch.ones(2, 4)
+
+    raw = _write_gemma4_input(tmp_path, hf, composite=True, overrides=extra)
+    model = _load_text_model(tmp_path, raw)
+    torch.testing.assert_close(model.state_dict(), source, atol=0, rtol=0)
+
+    expected = {
+        key.replace("model.language_model.", "model.", 1): shard
+        for key, shard in raw.items()
+        if not key.startswith(("model.vision_tower.", "model.embed_vision.")) and key not in extra
+    }
+    assert resolve_fqn_to_index_mapping_for_save(model, raw) == expected
+    with pytest.raises(ValueError, match="unexpected=.*k_proj.bias"):
+        maybe_convert_fqn_to_index_mapping(
+            {**raw, "model.language_model.layers.0.self_attn.k_proj.bias": torch.ones(1)}, model
         )
 
 
