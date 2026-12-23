@@ -751,3 +751,19 @@ def test_gemma4_e2b_audio_ple_matches_hf(tmp_path):
         beams = ours.generate(**gen_inputs, max_new_tokens=2, do_sample=False, num_beams=2)
         assert greedy.shape[1] > ids.shape[1]
         assert beams.shape[1] > ids.shape[1]
+
+        mixed_ids = torch.cat([ids, torch.full_like(ids, 7), torch.tensor([[2, 122, 5, 6, 7, 8, 9]])])
+        mixed_features = torch.cat([features, features[1:2] + 1])
+        mixed_mask = torch.cat([mask, mask[1:2]])
+        _, expanded = ours._expand_inputs_for_generation(
+            expand_size=2, input_ids=mixed_ids, input_features=mixed_features, input_features_mask=mixed_mask
+        )
+        expected_order = torch.tensor([0, 1, 0, 1, 2, 2])
+        torch.testing.assert_close(expanded["input_features"], mixed_features[expected_order])
+        torch.testing.assert_close(expanded["input_features_mask"], mixed_mask[expected_order])
+        with pytest.raises(ValueError, match="Beam expansion requires unpacked"):
+            ours._expand_inputs_for_generation(
+                expand_size=2,
+                input_ids=ids,
+                **batch,
+            )

@@ -975,6 +975,10 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
                 f" support per-layer embeddings. {self.config}"
             )
 
+        expected_shape = (*inputs_embeds.shape[:-1], self.config.num_hidden_layers, self.hidden_size_per_layer_input)
+        if per_layer_inputs is not None and per_layer_inputs.shape != expected_shape:
+            raise ValueError(f"Gemma 4 per_layer_inputs must have shape {expected_shape}.")
+
         per_layer_projection = self.per_layer_model_projection(inputs_embeds) * self.per_layer_model_projection_scale
         per_layer_projection = per_layer_projection.reshape(
             *inputs_embeds.shape[:-1],
@@ -1199,14 +1203,20 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        per_layer_inputs: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
+        r"""
+        per_layer_inputs (`torch.Tensor`, *optional*):
+            Token-identity PLE of shape `(batch, sequence, layers, ple_width)` for an `inputs_embeds` call.
+        """
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
             use_cache=use_cache,
             **kwargs,
         )
@@ -1254,6 +1264,20 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
             shared_kv_states=outputs.shared_kv_states,
             router_logits=getattr(outputs, "router_logits", None),
         )
+
+    def prepare_inputs_for_generation(
+        self, input_ids, use_cache=True, is_first_iteration=False, inputs_embeds=None, **kwargs
+    ):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids,
+            use_cache=use_cache,
+            is_first_iteration=is_first_iteration,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+        if use_cache and not is_first_iteration:
+            inputs.pop("per_layer_inputs", None)
+        return inputs
 
     def get_position_id_func(self):
         return get_gemma4_position_ids
@@ -1523,7 +1547,6 @@ class Gemma4AudioFeedForward(nn.Module):
         return hidden_states
 
 
-# TODO: this could be imported from Voxtral realtime
 class Gemma4AudioCausalConv1d(nn.Conv1d):
     # def __init__(
     #     self,
@@ -1546,7 +1569,6 @@ class Gemma4AudioCausalConv1d(nn.Conv1d):
     def forward(
         self,
         x: torch.Tensor,
-        # padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None,  # TODO: we might want to add a cache?
     ) -> torch.Tensor:
         # if padding_cache is not None:
         #     x = padding_cache.update(x, self.cache_key, self)
@@ -2230,7 +2252,7 @@ class Gemma4AudioModel(Gemma4PreTrainedModel):
         input_features: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.BoolTensor]:
+    ) -> Gemma4AudioModelOutput:
         hidden_states, output_mask = self.subsample_conv_projection(input_features, attention_mask)
         position_embeddings = self.rel_pos_enc(hidden_states)
 
@@ -2706,6 +2728,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         labels=None,
         use_cache=None,
         logits_to_keep=0,
+        per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
     ):
         outputs = self.model(
@@ -2714,6 +2737,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
             use_cache=use_cache,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
@@ -2809,6 +2833,8 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     video_order = video_owners.repeat(expand_size).argsort(stable=True) % counts.shape[0]
                     media["num_frames_per_video"] = counts.index_select(0, video_order)
         if expand_size > 1 and model_kwargs.get("input_features") is not None:
+            if model_kwargs.get("multimodal_metadata") is not None:
+                raise ValueError("Beam expansion requires unpacked Gemma 4 media.")
             audio_mask = model_kwargs.get("audio_mask")
             if audio_mask is None:
                 if input_ids is None:
@@ -2828,9 +2854,15 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         expanded.update(media)
         return input_ids, expanded
 
-    def prepare_inputs_for_generation(self, input_ids, use_cache=True, is_first_iteration=False, **kwargs):
+    def prepare_inputs_for_generation(
+        self, input_ids, use_cache=True, is_first_iteration=False, inputs_embeds=None, **kwargs
+    ):
         inputs = super().prepare_inputs_for_generation(
-            input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
+            input_ids,
+            use_cache=use_cache,
+            is_first_iteration=is_first_iteration,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
         if (
             is_first_iteration

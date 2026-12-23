@@ -417,6 +417,13 @@ def test_gemma4_e2b_dense_ple_and_shared_kv_match_hf():
             ours(input_ids=ids, use_cache=False).logits,
             ours(inputs_embeds=embeds, per_layer_inputs=token_ple, use_cache=False).logits,
         )
+        with pytest.raises(ValueError, match="per_layer_inputs must have shape"):
+            ours(inputs_embeds=embeds, per_layer_inputs=token_ple[:1], use_cache=False)
+        ours.eval()
+        gen = dict(max_new_tokens=2, min_new_tokens=2, do_sample=False, use_cache=True)
+        gen_from_tokens = ours.generate(input_ids=ids, **gen)
+        gen_from_embeds = ours.generate(inputs_embeds=embeds, per_layer_inputs=token_ple, **gen)
+        torch.testing.assert_close(gen_from_tokens[:, -2:], gen_from_embeds[:, -2:])
 
 
 @_CPU
