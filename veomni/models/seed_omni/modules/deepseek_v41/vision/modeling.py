@@ -135,11 +135,7 @@ class DeepseekV41VisionAttention(nn.Module):
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
         rope_impl = config.ops_implementation.get("rotary_pos_emb_vision_implementation")
         if rope_impl is None:
-            candidate = config.ops_implementation.get("rotary_pos_emb_implementation")
-            # ``cann`` is registered only for ``("rope", "deepseek_v4")``; let the vision encoder
-            # resolve its host default when a root config selects ``cann`` for the LLM.
-            if candidate != "cann":
-                rope_impl = candidate
+            rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",

@@ -63,6 +63,36 @@ def test_deepseek_v4_rope_rejects_impls_without_a_v4_kernel(monkeypatch, impl):
         _build_ours(_tiny_config(), ops)
 
 
+@pytest.mark.parametrize("impl", ["eager", "cann"])
+def test_deepseek_v4_shares_fp32_rope_tables(monkeypatch, impl):
+    from veomni.ops import VeomniOp
+    from veomni.ops.kernels.rope.deepseek_v4.cann import Ascend910CRequirement
+
+    if impl == "cann":
+        # Simulate availability only. CPU tensors exercise the real wrapper's eager fallback.
+        monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
+        monkeypatch.setattr(VeomniOp, "_intern", {})
+        monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "npu")
+        monkeypatch.setattr(Ascend910CRequirement, "matches", lambda self: True)
+        monkeypatch.setattr("veomni.ops.registry.is_package_available", lambda name: True)
+    ops = eager_ops_config()
+    ops.rotary_pos_emb_implementation = impl
+    model = _build_ours(_tiny_config(), ops).model
+    seen = []
+
+    def record_tables(module, args, kwargs):
+        seen.append(kwargs["position_embeddings"])
+
+    for layer in model.layers:
+        layer.register_forward_pre_hook(record_tables, with_kwargs=True)
+    model(input_ids=torch.arange(7).unsqueeze(0), use_cache=False)
+    for name in ("main", "compress"):
+        tables = seen[0][name]
+        assert isinstance(tables, _dsv4_module().DeepseekV4RotaryTables)
+        assert all(layer_tables[name] is tables for layer_tables in seen)
+        assert tables[0].dtype == tables[1].dtype == tables.inverse_sin.dtype == torch.float32
+
+
 def test_deepseek_v4_shared_mlp_passes_swiglu_limit():
     config = _tiny_config()
     model = _build_ours(config)
@@ -125,13 +155,12 @@ def test_deepseek_v4_attention_preserves_q_norm_and_rope_dtype_modes():
     rotary = model.model.rotary_emb.train()
     train_cos, train_sin = rotary(hidden_states, position_ids, layer_type="main")
 
-    assert train_cos.dtype == hidden_states.dtype
-    assert train_sin.dtype == hidden_states.dtype
-
     rotary.eval()
     cos, sin = rotary(hidden_states, position_ids, layer_type="main")
-    assert cos.dtype == torch.float32
-    assert sin.dtype == torch.float32
+    assert train_cos.dtype == train_sin.dtype == cos.dtype == sin.dtype == torch.float32
+    torch.testing.assert_close(train_cos, cos, rtol=0, atol=0)
+    torch.testing.assert_close(train_sin, sin, rtol=0, atol=0)
+    assert not torch.equal(train_cos, train_cos.bfloat16().float())
 
     captured = {}
 

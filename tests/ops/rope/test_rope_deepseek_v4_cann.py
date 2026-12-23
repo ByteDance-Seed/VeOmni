@@ -25,7 +25,7 @@ from veomni.ops import OP_REGISTRY, VeomniOp
 from veomni.ops.kernels.rope.deepseek_v4 import cann as dsv4_rope_cann
 from veomni.ops.kernels.rope.deepseek_v4 import eager as dsv4_rope_eager
 from veomni.ops.platform import NpuKernelRequirement
-from veomni.utils.device import IS_NPU_AVAILABLE, get_device_name, get_device_type
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_name, get_device_type, get_torch_device
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -71,7 +71,7 @@ def test_cross_device_tables_never_reach_vendor(other, side):
     vendor.assert_not_called()
 
 
-@pytest.mark.parametrize("soc", ["Ascend950PR", "Ascend910_9500", "Ascend910B4", "Ascend910_9382", "Ascend910C"])
+@pytest.mark.parametrize("soc", [None, "Ascend950PR", "Ascend910_9500", "Ascend910B4", "Ascend910_9382", "Ascend910C"])
 def test_cann_rope_soc_resolution(soc):
     dsv4_rope_cann._is_910c.cache_clear()
     try:
@@ -81,6 +81,7 @@ def test_cann_rope_soc_resolution(soc):
             patch.object(NpuKernelRequirement, "matches", return_value=True),
             patch.object(dsv4_rope_cann, "get_torch_device") as device,
         ):
+            device.return_value.is_available.return_value = soc is not None
             device.return_value.current_device.return_value = 0
             device.return_value.get_device_name.return_value = soc
             if soc in ("Ascend910_9382", "Ascend910C"):
@@ -88,6 +89,10 @@ def test_cann_rope_soc_resolution(soc):
             else:
                 with pytest.raises(RuntimeError, match="requires Ascend 910C"):
                     OP_REGISTRY.resolve("rope", "deepseek_v4", "cann")
+            if soc is None:
+                assert not dsv4_rope_cann.Ascend910CRequirement().matches()
+                assert "cann" not in OP_REGISTRY.list_available("rope", "deepseek_v4")
+                device.return_value.current_device.assert_not_called()
     finally:
         dsv4_rope_cann._is_910c.cache_clear()
 
@@ -139,7 +144,11 @@ def test_cann_rope_compact_tables():
 
 @pytest.fixture
 def cann_910c():
-    if not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None:
+    if (
+        not IS_NPU_AVAILABLE
+        or not get_torch_device().is_available()
+        or importlib.util.find_spec("cann_ops_transformer") is None
+    ):
         pytest.skip("requires Ascend NPU with cann_ops_transformer")
     if not get_device_name().startswith(("Ascend910_93", "Ascend910C")):
         pytest.skip("requires Ascend 910C")
@@ -301,29 +310,14 @@ def test_cann_rope_real_npu_unsupported_head_dim_fallback(head_dim: int, rope_di
     assert torch.equal(gx_c, gx_e)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-def test_v41_vision_attention_ignores_root_cann_rope_and_honors_vision_override():
-    """Root rotary_pos_emb_implementation='cann' must not break V4.1 vision's ('rope', 'full') op."""
+@pytest.mark.parametrize("text_impl", ["cann", "triton"])
+def test_v41_vision_attention_requires_override_for_unsupported_root_rope(text_impl):
     from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionAttention
 
-    cfg_root_cann = SimpleNamespace(
-        num_attention_heads=2,
-        head_dim=16,
-        hidden_size=32,
-        ops_implementation={"rotary_pos_emb_implementation": "cann", "attn_implementation": "sdpa"},
-    )
-    attn = DeepseekV41VisionAttention(cfg_root_cann)
-    assert attn.veomni_rope.impl == VeomniOp("rope", "full").impl
+    ops = {"rotary_pos_emb_implementation": text_impl, "attn_implementation": "sdpa"}
+    config = SimpleNamespace(num_attention_heads=2, head_dim=16, hidden_size=32, ops_implementation=ops)
+    with pytest.raises(KeyError, match=rf"'rope' variant='full' impl='{text_impl}'"):
+        DeepseekV41VisionAttention(config)
 
-    cfg_vision_override = SimpleNamespace(
-        num_attention_heads=2,
-        head_dim=16,
-        hidden_size=32,
-        ops_implementation={
-            "rotary_pos_emb_implementation": "cann",
-            "rotary_pos_emb_vision_implementation": "eager",
-            "attn_implementation": "sdpa",
-        },
-    )
-    attn_override = DeepseekV41VisionAttention(cfg_vision_override)
-    assert attn_override.veomni_rope.impl == "eager"
+    ops["rotary_pos_emb_vision_implementation"] = "eager"
+    assert DeepseekV41VisionAttention(config).veomni_rope.impl == "eager"

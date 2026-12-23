@@ -195,7 +195,7 @@ class DeepseekV4RotaryEmbedding(nn.Module):
         return inv_freq.to(device), attention_factor
 
     # ================================================================
-    # Patch: official RoPE table precision and checkpoint-stable training dtype
+    # Patch: keep RoPE coefficients in FP32 for both training and evaluation
     # ================================================================
     @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
@@ -209,16 +209,14 @@ class DeepseekV4RotaryEmbedding(nn.Module):
             freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
             cos = freqs.cos() * attention_scaling
             sin = freqs.sin() * attention_scaling
-        if self.training:
-            return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
         return cos, sin
 
 
 class DeepseekV4RotaryTables:
-    """Share compact coefficients across layers without FSDP2 recasting the inputs.
+    """Share compact FP32 coefficients across layers for every RoPE backend.
 
-    Widen only after the model has chosen its training precision. A plain
-    object keeps these fixed tables outside tuple/dataclass input casting.
+    A plain object keeps the tables outside FSDP2 input casting so the first
+    forward and checkpoint recomputation use the same coefficients.
     """
 
     __slots__ = ("values", "inverse_sin")
@@ -2154,12 +2152,9 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             causal_mask = isolate_packed_causal_mask_(causal_mask, kwargs["packed_sequence_slices"])
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         position_embeddings = {
-            "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
-            "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
+            name: DeepseekV4RotaryTables(self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name))
+            for name in ("main", "compress")
         }
-
-        if self.config.ops_config.rotary_pos_emb_implementation == "cann":
-            position_embeddings = {name: DeepseekV4RotaryTables(pair) for name, pair in position_embeddings.items()}
 
         run_mtp = len(self.mtp) > 0 and return_mtp_outputs
         if run_mtp:

@@ -60,7 +60,10 @@ class Ascend910CRequirement(NpuKernelRequirement):
 
     def matches(self) -> bool:
         """Check the current NPU without probing devices on other platforms."""
-        return super().matches() and _is_910c(get_torch_device().current_device())
+        if not super().matches():
+            return False
+        device = get_torch_device()
+        return device.is_available() and _is_910c(device.current_device())
 
     def check(self) -> None:
         """Reject explicit selection on unsupported hardware during resolution."""
