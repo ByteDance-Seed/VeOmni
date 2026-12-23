@@ -26,7 +26,7 @@ from ..distributed.parallel_state import get_parallel_state
 from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.registry import OpsSelection
 from ..utils.device import get_torch_device
-from .base import BaseTrainer
+from .base import BaseTrainer, _close_after_failure
 
 
 if TYPE_CHECKING:
@@ -155,7 +155,7 @@ class TurboBaseTrainer(BaseTrainer):
         try:
             return turbo_cls(self._model_args, model_name=model_name, train=self.args.train, trainer=self)
         except BaseException:
-            self.close()
+            _close_after_failure(self)
             raise
 
     def pre_shard(self, model: nn.Module) -> list[nn.Module]:
@@ -203,8 +203,16 @@ class TurboBaseTrainer(BaseTrainer):
                 getattr(module, "experts_forward", None)
             ):
                 continue
-            if not hasattr(module, "gate_up_proj") or not hasattr(module, "down_proj"):
-                raise ValueError(f"Quantized experts {name!r} require merged gate_up_proj and down_proj weights.")
+            gate_up = getattr(getattr(module, "gate_up_proj", None), "shape", ())
+            down = getattr(getattr(module, "down_proj", None), "shape", ())
+            if len(down) != 3 or gate_up != (down[0], 2 * down[2], down[1]):
+                raise ValueError(
+                    f"Quantized experts {name!r} require gate_up_proj [E, 2I, H] and down_proj [E, H, I]."
+                )
+            if getattr(module, "activation", None) not in ("silu", "swish", "swiglu") and not isinstance(
+                getattr(module, "act_fn", None), nn.SiLU
+            ):
+                raise ValueError(f"Quantized experts {name!r} require SwiGLU.")
             experts.append(module)
         if not experts:
             raise ValueError("MoE quantization matched no expert modules. Check quant_apply_modules.")

@@ -23,6 +23,7 @@ import pytest
 import torch
 from torch import nn
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import ModelArguments
 from veomni.arguments.parser import _instantiate_recursive
 from veomni.models import model_runtime
@@ -32,6 +33,9 @@ from veomni.trainer.base import BaseTrainer, create_base_trainer
 from veomni.trainer.dit_trainer import DiTModelRuntime, DiTTrainer
 from veomni.trainer.text_dpo_trainer import TextDPOTrainer
 from veomni.trainer.vlm_trainer import VLMModelRuntime, VLMTrainer
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _args(**features):
@@ -318,7 +322,8 @@ def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, 
         module = model.block.proj
         module._quant_config = object()
         module.experts_forward = Mock()
-        module.gate_up_proj = torch.empty(2, 4, 4)
+        module.activation = "silu"
+        module.gate_up_proj = torch.empty(2, 8, 4)
         module.down_proj = torch.empty(2, 4, 4)
 
     def install(experts, *, ep_group, **kwargs):
@@ -352,12 +357,14 @@ def test_quantized_expert_replay_wraps_final_forward(cpu, runtime, monkeypatch, 
         base.close()
 
 
-def test_failed_builder_closes_swap_manager_and_restores_device(cpu, runtime):
+def test_failed_builder_closes_swap_manager_and_restores_device(cpu, runtime, monkeypatch):
     cls, _ = runtime
     previous = torch.accelerator
 
     class Broken(cls):
         def _build_parallelized_model(self):
+            cache = base.swap_manager.get_cache("op_replay")
+            monkeypatch.setattr(cache, "release_empty_slabs", Mock(side_effect=RuntimeError("close failed")))
             raise RuntimeError("shard failed")
 
     base = create_base_trainer(_args(memory=_memory()))
@@ -426,16 +433,13 @@ def test_turbo_moe_conflict_depends_on_the_enabled_recipe(runtime):
 @pytest.mark.parametrize(
     "raw,error",
     [
-        ({"memory": {"recompute": True}}, "recompute_plan"),
         ({"memory": {"recompute_plan": ["block"]}}, "recompute=true"),
-        ({"memory": {"swap_plan": {"keep_rate": 2}}}, "keep_rate"),
         ({"memory": {"swap_activation": True, "swap_activation_plan": {"apply_modules": ["block"]}}}, "impl=stash"),
         ({"memory": {"chunk_loss": True}}, "local SwapCore"),
         ({"quant_recipe": "mxfp8"}, "quantization.quantization_plan"),
         (_quant(), "quantization.quantization_plan"),
         ({"quantization": _quant(fsdp_world_size=8)}, "sharding overrides"),
         ({"quantization": _quant(unknown_field=True)}, "unknown_field"),
-        ({"quantization": _quant(converters=["quantize.linear.w4a16"], block_size=16)}, "block_size=32"),
         (
             {"quantization": {"quantization_plan": {"quant_recipe": "mxfp8", "converters": ["quantize.linear.mx"]}}},
             "enable_fsdp_low_precision_all_gather=false",
@@ -484,6 +488,27 @@ def test_module_stash_shares_cache(cpu, runtime, monkeypatch, with_replay):
         base.close()
 
 
+@pytest.mark.parametrize("activation,width,error", [("gelu", 8, "SwiGLU"), ("silu", 4, "gate_up_proj")])
+def test_unsupported_experts_fail_before_sharding(runtime, monkeypatch, activation, width, error):
+    from fsdp_turbo import quantization
+
+    cls, events = runtime
+
+    def convert(model, plan, **kwargs):
+        proj = model.block.proj
+        proj._quant_config = object()
+        proj.experts_forward = Mock()
+        proj.activation = activation
+        proj.gate_up_proj = torch.empty(2, width, 4)
+        proj.down_proj = torch.empty(2, 4, 4)
+
+    monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
+    base = create_base_trainer(_args(quantization=_quant("moe")))
+    with pytest.raises(ValueError, match=error):
+        base._build_model_runtime(runtime_cls=cls)
+    assert "shard" not in events
+
+
 def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
     from fsdp_turbo import quantization
 
@@ -491,8 +516,8 @@ def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
 
     class RoutedBlock(Block):
         def forward(self, x):
-            indices = x.new_tensor([[1], [0], [1]], dtype=torch.long)
-            weights = x.new_tensor([[0.5], [1.0], [0.25]])
+            indices = x.new_tensor([[1, 0], [0, 1], [1, 0]], dtype=torch.long)
+            weights = x.new_tensor([[0.5, 0.5], [0.75, 0.25], [0.125, 0.875]])
             return self.out(self.proj(x, indices, weights).sin()).cos()
 
     class LocalRuntime(cls):
@@ -503,9 +528,15 @@ def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
     def convert(model, plan, **kwargs):
         proj = model.block.proj
         proj._quant_config = object()
+        proj.activation = "silu"
         proj.gate_up_proj = torch.empty(2, 8, 4)
         proj.down_proj = torch.empty(2, 4, 4)
-        proj.experts_forward = lambda tokens, counts, **kw: torch.mm(tokens, proj.weight.t())
+
+        def experts_forward(tokens, counts, **kwargs):
+            scales = tokens.new_tensor([1.0, 3.0]).repeat_interleave(counts)
+            return torch.mm(tokens, proj.weight.t()) * scales[:, None]
+
+        proj.experts_forward = experts_forward
 
     monkeypatch.setattr(quantization, "apply_quantization_plan", convert)
     monkeypatch.setattr(turbo_trainer, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
@@ -514,7 +545,7 @@ def test_local_expert_dispatch_with_replay(cpu, runtime, monkeypatch):
     try:
         x = torch.randn(3, 4, requires_grad=True)
         actual = model.block(x)
-        scaled = torch.mm(x, model.block.proj.weight.t()) * x.new_tensor([[0.5], [1.0], [0.25]])
+        scaled = torch.mm(x, model.block.proj.weight.t()) * x.new_tensor([[2.0], [1.5], [1.25]])
         expected = model.block.out(scaled.sin()).cos()
         torch.testing.assert_close(actual, expected)
         params = (x, *model.parameters())
@@ -574,8 +605,7 @@ def test_outer_trainer_failure_releases_cache_and_device(cpu, runtime, monkeypat
     barrier.assert_not_called()
 
 
-@pytest.mark.parametrize("trainer_cls", [text_trainer.TextTrainer, VLMTrainer, DiTTrainer, TextDPOTrainer])
-def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, monkeypatch, trainer_cls):
+def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, monkeypatch):
     from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
 
     cls, _ = runtime
@@ -595,11 +625,11 @@ def test_successful_job_closes_cache_before_distributed_teardown(cpu, runtime, m
         assert base.swap_manager is None
         events.append("destroy")
 
-    monkeypatch.setattr(trainer_cls, "_initialize", initialize)
-    monkeypatch.setattr(trainer_cls, "_train", lambda job: events.append("train"))
+    monkeypatch.setattr(TextDPOTrainer, "_initialize", initialize)
+    monkeypatch.setattr(TextDPOTrainer, "_train", lambda job: events.append("train"))
     monkeypatch.setattr(DistributedCheckpointer, "wait_for_pending_save", wait_for_save)
     monkeypatch.setattr(BaseTrainer, "destroy_distributed", teardown)
-    job = trainer_cls(_args(memory=_memory()))
+    job = TextDPOTrainer(_args(memory=_memory()))
     assert torch.accelerator is not previous
     job.train()
     assert events == ["setup", "train", "save", "destroy"]

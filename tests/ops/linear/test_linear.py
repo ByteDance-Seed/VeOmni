@@ -169,6 +169,19 @@ def test_a_quantizing_row_refuses_a_linear_subclass_projection(quantizing_impl):
     assert shortcut is not None
 
 
+def test_grouped_projection_respects_an_instance_forward():
+    from veomni.ops.kernels.linear._module import resolve_projection
+
+    proj = torch.nn.Linear(8, 4, bias=False)
+    x = torch.randn(2, 8)
+    proj.forward = lambda x: F.linear(x, proj.weight) + 1
+    weight, output = resolve_projection("eager", proj, x, allow_linear_subclass=True)
+    assert weight is None
+    torch.testing.assert_close(output, proj(x))
+    with pytest.raises(ValueError, match="bypass"):
+        resolve_projection("qat", proj, x, allow_linear_subclass=True)
+
+
 class _GroupedProjection(torch.nn.Linear):
     """The grouped layout ``DeepseekV4GroupedLinear`` owns: one flat weight, a bmm forward."""
 

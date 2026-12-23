@@ -232,6 +232,16 @@ def create_base_trainer(args: VeOmniArguments) -> "BaseTrainer":
     return base
 
 
+def _close_after_failure(base: "BaseTrainer") -> None:
+    # A failed rank must not enter the distributed teardown barrier.
+    close = getattr(base, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            logger.exception("Failed to release local trainer resources")
+
+
 class ComposedTrainer(ABC):
     """Own the base trainer across setup and training, including failed jobs."""
 
@@ -247,13 +257,7 @@ class ComposedTrainer(ABC):
         try:
             stage(*args)
         except BaseException:
-            # A failed rank must not enter the distributed teardown barrier.
-            close = getattr(self.base, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:
-                    logger.exception("Failed to release local trainer resources")
+            _close_after_failure(self.base)
             raise
 
     @abstractmethod

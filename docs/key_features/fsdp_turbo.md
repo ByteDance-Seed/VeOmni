@@ -132,5 +132,7 @@ model:
   activation offload to be off. Low precision requires meta initialization
   and FSDP2 with LoRA, native low-precision communication and
   `extra_parallel_only` disabled. Avoid a second quantizing kernel for the
-  same projections. Turbo MoE requires merged expert weights and does not
-  use VeOmni's temporary expert replicas.
+  same projections. Turbo MoE requires SwiGLU experts with merged
+  `gate_up_proj` weights shaped `[E, 2I, H]` and `down_proj` weights shaped
+  `[E, H, I]`, where `E` counts experts, `I` is the intermediate size and `H`
+  is the hidden size. Disable VeOmni's temporary expert replicas.
