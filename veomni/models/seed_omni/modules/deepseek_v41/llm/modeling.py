@@ -571,7 +571,6 @@ class DeepseekV41HyperConnection(nn.Module):
         self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps, config=config)
         mhc_impl = resolve_module_op_impl(config, "mhc_implementation")
         self.veomni_mhc_pre = VeomniOp("mhc", "pre", mhc_impl)
-        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", mhc_impl)
         self.veomni_mhc_post = VeomniOp("mhc", "post", mhc_impl)
         mix = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
@@ -585,8 +584,16 @@ class DeepseekV41HyperConnection(nn.Module):
         nn.init.zeros_(self.base)
         nn.init.ones_(self.scale)
 
-    def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``[B, S, hc, D]`` -> ``pre[B, S, hc]``, ``post[B, S, hc]``, ``comb[B, S, hc, hc]``."""
+    def forward(
+        self, hidden_streams: torch.Tensor, pre_mix: torch.Tensor | None = None
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        """``[B, S, hc, D]`` (and ``pre_mix[B, S, hc]``) -> ``pre``, ``post``, ``comb[B, S, hc, hc]`` (and ``collapsed``).
+
+        ``collapsed`` is the staggered-mHC input of this site: the ``pre_mix``
+        collapse of ``hidden_streams``, fused into the op when it supports it.
+        """
         return self.veomni_mhc_pre(
             hidden_streams,
             self.fn,
@@ -597,6 +604,7 @@ class DeepseekV41HyperConnection(nn.Module):
             self.hc_sinkhorn_iters,
             self.hc_eps,
             collapse=False,
+            pre_mix=pre_mix,
         )
 
 
@@ -785,6 +793,9 @@ class CompressionPlan:
     range_ends: torch.Tensor
     sequence_slices: tuple[tuple[int, int], ...] | None = None
     query_offset: int = 0
+    # Packed-document [start, end) spans of the row for every plan; `sequence_slices` is only
+    # populated for unit-stride position ids.
+    slices: tuple[tuple[int, int], ...] = ()
 
     @property
     def compressed_len(self) -> int:
@@ -811,6 +822,7 @@ class CompressionPlan:
             range_ends=self.range_ends[start:end],
             sequence_slices=self.sequence_slices,
             query_offset=offset,
+            slices=self.slices,
         )
 
 
@@ -914,6 +926,7 @@ def build_compression_plans(
             range_starts=range_starts,
             range_ends=range_ends,
             sequence_slices=seq_slices_tuple,
+            slices=tuple(sequence_slices),
         )
     return plans
 
@@ -1016,6 +1029,9 @@ class DeepseekV41Compressor(nn.Module):
         self.norm = DeepseekV4RMSNorm(config.head_dim, eps=config.rms_norm_eps, config=config)
         self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
         self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False) if self.compress_ratio > 1 else None
+        self.veomni_compressor = VeomniOp(
+            "compressor", "deepseek_v41", resolve_module_op_impl(config, "compressor_implementation")
+        )
 
     def forward(
         self,
@@ -1035,14 +1051,10 @@ class DeepseekV41Compressor(nn.Module):
                 return self.norm(self.wkv(hidden_states[:, plan.window_indices[:, 0]]))
             return self.norm(shard.gather(self.wkv(hidden_states))[:, plan.window_indices[:, 0]])
 
-        x = hidden_states.float()
-        kv = torch.nn.functional.linear(x, self.wkv.weight.float())
-        gate = torch.nn.functional.linear(x, self.wgate.weight.float())
-        if shard is not None:
-            kv, gate = shard.gather(kv), shard.gather(gate)
-        kv, gate = kv[:, plan.window_indices], gate[:, plan.window_indices]
-        pooled = (kv * gate.softmax(dim=2)).sum(dim=2)
-        return self.norm(pooled.to(hidden_states.dtype))
+        pooled = self.veomni_compressor(
+            hidden_states, self.wkv.weight, self.wgate.weight, plan.window_indices, plan.slices, shard=shard
+        )
+        return self.norm(pooled)
 
 
 def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
@@ -1632,7 +1644,6 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
-        self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
     def forward(
@@ -1665,8 +1676,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             hidden_streams = self.engram(hidden_streams, ngram_embed, token_mask)
         draft_input = hidden_streams.mean(dim=2) if capture_draft_input else None
         residual = hidden_streams
-        attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+        attn_pre, attn_post, attn_comb, collapsed = self.attn_hc(hidden_streams, pre_mix)
         attn_out, indexer_loss = self.self_attn(
             self.input_layernorm(collapsed),
             position_ids,
@@ -1678,8 +1688,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
         residual = hidden_streams
-        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+        ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(hidden_streams, attn_pre)
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 

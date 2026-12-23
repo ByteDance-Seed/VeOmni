@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from ..collapse import eager as _collapse
 from ..helper import (
     FUSED_TOKEN_ALIGN,
     POST_MULTIPLIER,
@@ -41,8 +42,13 @@ def wrapper(
     hc_eps: float,
     *,
     collapse: bool = True,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``."""
+    pre_mix: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
+    """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``.
+
+    With ``collapse=False`` and *pre_mix*, the ``mhc/collapse`` eager math of
+    *hidden_streams* by *pre_mix* is appended as a fourth output.
+    """
     if not collapse and not (
         torch.is_grad_enabled()
         and hidden_streams.is_cuda
@@ -53,7 +59,7 @@ def wrapper(
         and sinkhorn_iters >= 1
     ):
         return _eager.wrapper(
-            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False, pre_mix=pre_mix
         )
 
     from tile_kernels.modeling.mhc.ops import (
@@ -108,11 +114,12 @@ def wrapper(
     )
     comb = sinkhorn_normalize(comb, repeat=sinkhorn_iters, eps=hc_eps)
     if not collapse:
-        return (
-            trim_token_axis(pre, seq_len).squeeze(-1),
-            trim_token_axis(post, seq_len).squeeze(-1),
-            trim_token_axis(comb, seq_len),
-        )
+        pre = trim_token_axis(pre, seq_len).squeeze(-1)
+        post = trim_token_axis(post, seq_len).squeeze(-1)
+        comb = trim_token_axis(comb, seq_len)
+        if pre_mix is None:
+            return pre, post, comb
+        return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
     collapsed = mhc_pre_apply_mix(hs, pre)
     post, comb = trim_token_axis(post, seq_len), trim_token_axis(comb, seq_len)
     collapsed = trim_token_axis(collapsed, seq_len)

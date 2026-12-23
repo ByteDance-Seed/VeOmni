@@ -33,15 +33,27 @@ def wrapper(
     hc_eps: float,
     *,
     collapse: bool = True,
+    pre_mix: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return ``(post, comb, collapsed)`` when ``collapse=True`` via CANN, else eager ``(pre, post, comb)``.
 
     *hidden_streams* is ``[B, S, H, D]`` BF16. The kernel reads the module
     parameters in FP32, and ``cann_ops_transformer`` owns the backward.
+    A *pre_mix* input (V4.1 staggered mHC) only exists on the ``cann_premix`` kernel;
+    here it falls back to the eager pre-mix path.
     """
     if not collapse:
         return _eager.wrapper(
-            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+            hidden_streams,
+            fn,
+            scale,
+            base,
+            norm_eps,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            collapse=False,
+            pre_mix=pre_mix,
         )
     return npu_mhc_pre_sinkhorn(
         hidden_streams,
