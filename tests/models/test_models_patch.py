@@ -504,7 +504,10 @@ TEST_CASES = [
     pytest.param("glm_moe_dsa_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="glm_moe_dsa"),
     pytest.param("glm5_next_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="glm5_next"),
     pytest.param("deepseek_v4_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="deepseek_v4"),
-    pytest.param("minimax_m3_vl_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="minimax_m3_vl"),
+    # Fused residual-add + offset RMSNorm accumulates dX + dS_out in fp32 before a single
+    # bf16 cast, which can shift the bf16 gnorm (dominated by the 2-token multimodal
+    # projector grad) by 2-3 bf16 ULPs (~1.2-1.5%) relative to HF eager.
+    pytest.param("minimax_m3_vl_toy", True, 0.02, 0.02, id="minimax_m3_vl"),
 ]
 
 

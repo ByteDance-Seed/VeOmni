@@ -677,6 +677,9 @@ class GlmMoeDsaDecoderLayer(GradientCheckpointingLayer):
 
         self.input_layernorm = GlmMoeDsaRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
         self.post_attention_layernorm = GlmMoeDsaRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
+        self.veomni_rms_norm_residual_add = VeomniOp(
+            "rms_norm", "residual_add", config.ops_config.rms_norm_implementation
+        )
 
     def forward(
         self,
@@ -702,10 +705,12 @@ class GlmMoeDsaDecoderLayer(GradientCheckpointingLayer):
             prev_topk_indices=prev_topk_indices,  # MAIN DIFF with DSV3.2
             **kwargs,
         )
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.veomni_rms_norm_residual_add(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            eps=self.post_attention_layernorm.variance_epsilon,
+        )
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states, topk_indices

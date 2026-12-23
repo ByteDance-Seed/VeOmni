@@ -251,6 +251,9 @@ class LlamaDecoderLayer(GradientCheckpointingLayer):
         self.mlp = LlamaMLP(config, layer_idx=layer_idx)
         self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.veomni_rms_norm_residual_add = VeomniOp(
+            "rms_norm", "residual_add", config.ops_config.rms_norm_implementation
+        )
 
     def forward(
         self,
@@ -274,11 +277,13 @@ class LlamaDecoderLayer(GradientCheckpointingLayer):
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        hidden_states = residual + hidden_states
-
         # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.veomni_rms_norm_residual_add(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            eps=self.post_attention_layernorm.variance_epsilon,
+        )
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
