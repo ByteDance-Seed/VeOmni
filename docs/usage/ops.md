@@ -2,6 +2,10 @@
 
 VeOmni selects tensor-level kernel implementations through `OpsImplementationConfig` (`model.ops_implementation.*` in YAML) defined in `veomni/arguments/arguments_types.py`. Modeling classes construct instance-local `VeomniOp` handles (`veomni/ops/registry.py`) from `self.config.ops_config`; explicit selections fail clearly rather than falling back silently to `eager`.
 
+On Ascend, `rms_norm_implementation: torch_npu` also accelerates grouped offset RMSNorm
+for Qwen4-Exp PLE. BF16 and FP32 inputs use FP32 normalization per group and a separate
+scale per channel. Empty tensors and other dtypes use the eager grouped implementation.
+
 ## Quick Reference
 
 | Op | Config field (`model.ops_implementation.*`) | Common values | Default |
