@@ -69,7 +69,6 @@ from veomni.ops import VeomniOp
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs
 from veomni.utils.moe_monitor import record_router_indices
-from veomni.utils.seqlen_pos_transform_utils import packed_sequence_slices_from_cu_seqlens
 
 
 # ======================================================================
@@ -221,49 +220,6 @@ def _reject_fused_dsa_dense_mask(
             "masks are not forwarded to the fused rows. Use dsa_attention_implementation='eager' and "
             "dsa_indexer_implementation='eager' with a dense mask."
         )
-
-
-def _validate_glm_packed_sequence_slices(
-    slices: tuple[tuple[int, int], ...],
-    sequence_length: int,
-) -> tuple[tuple[int, int], ...]:
-    """Validate host TND slices for GLM-5.3-Flash with model-specific errors."""
-    if not slices:
-        raise ValueError(f"glm5_next packed sequence slices cannot be empty for length {sequence_length}.")
-    boundaries = [slices[0][0], *(end for _, end in slices)]
-    if boundaries[0] != 0 or boundaries[-1] != sequence_length:
-        raise ValueError(
-            f"glm5_next packed sequence slices must span the full sequence length {sequence_length}; got {boundaries}."
-        )
-    if any(end <= start for start, end in slices):
-        raise ValueError(f"glm5_next packed sequence slices must be non-empty; got {slices}.")
-    if any(slices[index][1] != slices[index + 1][0] for index in range(len(slices) - 1)):
-        raise ValueError(f"glm5_next packed sequence slices must be contiguous; got {slices}.")
-    return slices
-
-
-def _resolve_glm_packed_sequence_slices(kwargs: dict, sequence_length: int) -> tuple[tuple[int, int], ...] | None:
-    """Resolve packed TND slices from host tuples, copying accelerator cu_seqlens at most once.
-
-    The model boundary calls this once before the DSA layers so an accelerator
-    ``cu_seq_lens_q`` fallback cannot synchronize on every layer; layers receive
-    the validated host tuples through ``kwargs``.
-    """
-    slices = kwargs.get("packed_sequence_slices")
-    if slices is not None:
-        resolved = tuple((int(start), int(end)) for start, end in slices)
-    else:
-        cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
-        if cu_seq_lens_q is None:
-            return None
-        if not isinstance(cu_seq_lens_q, torch.Tensor):
-            cu_seq_lens_q = torch.as_tensor(cu_seq_lens_q, dtype=torch.long)
-        host = cu_seq_lens_q if cu_seq_lens_q.device.type == "cpu" else cu_seq_lens_q.detach().cpu()
-        try:
-            resolved = packed_sequence_slices_from_cu_seqlens(host)
-        except ValueError as exc:
-            raise ValueError(f"glm5_next packed cu_seq_lens_q is invalid: {exc}") from exc
-    return _validate_glm_packed_sequence_slices(resolved, sequence_length)
 
 
 def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
@@ -1638,17 +1594,22 @@ class Glm5NextTextAttention(nn.Module):
         self.next_skip_topk = (
             not self.skip_topk and config.indexer_types[min(layer_idx + 1, len(config.indexer_types) - 1)] == "shared"
         )
-        # ``eager`` keeps Hugging Face's own math; ``cann`` consumes absorbed
-        # MLA latents and runs sparse FlashMLA on the index list.
+        # ``eager`` keeps Hugging Face's own math; fused rows consume absorbed
+        # MLA latents and run the selected sparse attention kernel on the index list.
         self.veomni_dsa_attention = VeomniOp(
             "dsa_attention",
             "glm",
             config.ops_config.dsa_attention_implementation,
         )
-        if self.veomni_dsa_attention.impl not in {"eager", "cann"}:
+        if (
+            self.veomni_dsa_attention.impl != "eager"
+            and not config.index_kpool_always_select_tail
+            and config.index_kpool > 1
+        ):
             raise ValueError(
-                "Glm5NextTextAttention supports dsa_attention_implementation 'eager' or 'cann', "
-                f"got {self.veomni_dsa_attention.impl!r}."
+                "GLM fused dsa_attention requires index_kpool_always_select_tail=True when "
+                "index_kpool > 1: early query rows cannot see any complete pool and would have zero "
+                "selected keys. Use dsa_attention_implementation='eager'."
             )
 
     def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1787,19 +1748,7 @@ class Glm5NextTextAttention(nn.Module):
             # Keep full-sequence top-k for the next shared indexer layer.
             return attn_output, attn_weights, topk_indices if self.next_skip_topk else None
 
-        if dsa_attn_impl == "cann":
-            # Fused rows: check the model contract here rather than letting the
-            # operator drop arguments it cannot honour.
-            if self.qk_rope_head_dim:
-                raise ValueError(
-                    "GLM fused dsa_attention has no fused RoPE and requires qk_rope_head_dim=0; "
-                    f"got {self.qk_rope_head_dim}. Use dsa_attention_implementation='eager'."
-                )
-            if past_key_values is not None:
-                raise ValueError(
-                    "GLM fused dsa_attention covers training forward/backward only and takes no inference cache; "
-                    "use dsa_attention_implementation='eager'."
-                )
+        if dsa_attn_impl != "eager":
             if attention_mask is None:
                 raise ValueError(
                     "GLM fused dsa_attention needs the indexer's [B, S] validity mask to exclude padding."
@@ -1809,24 +1758,11 @@ class Glm5NextTextAttention(nn.Module):
                     "GLM fused dsa_attention only supports a 2-D [B, S] padding mask; dense masks require "
                     "dsa_attention_implementation='eager'."
                 )
-            if not self.config.index_kpool_always_select_tail and self.config.index_kpool > 1:
-                raise ValueError(
-                    "GLM fused dsa_attention requires index_kpool_always_select_tail=True when "
-                    "index_kpool > 1: early query rows cannot see any complete pool and would have zero "
-                    "selected keys. Use dsa_attention_implementation='eager'."
-                )
             output_attentions = bool(kwargs.get("output_attentions", False)) or bool(
                 getattr(self.config, "output_attentions", False)
             )
-            if output_attentions:
-                raise ValueError(
-                    "GLM fused dsa_attention does not return attention weights; "
-                    "use dsa_attention_implementation='eager'."
-                )
             # The operator takes no dense mask: the indexer already encoded causality
-            # and padding as ``-1`` slots. A *padded* batch would additionally hand it a
-            # fully masked query row with no keys to select, which this path does not
-            # validate, so refuse it instead of guessing. The model boundary resolves
+            # and padding as ``-1`` slots. The model boundary resolves
             # ``attention_mask_is_all_ones`` once; CPU callers without the hint validate
             # locally, accelerator callers must supply the host flag instead of syncing.
             if mask_all_ones is None:
@@ -1837,11 +1773,6 @@ class Glm5NextTextAttention(nn.Module):
                         "attention_mask_is_all_ones=True/False."
                     )
                 mask_all_ones = bool(attention_mask.all())
-            if not mask_all_ones:
-                raise ValueError(
-                    "GLM fused dsa_attention requires an unpadded batch: the operator takes no dense mask and a "
-                    "fully masked query row would select no keys. Use dsa_attention_implementation='eager'."
-                )
 
             if self.indexer is not None:
                 topk_indices = self.indexer(
@@ -1874,39 +1805,21 @@ class Glm5NextTextAttention(nn.Module):
             )
             k_nope_weight = kv_b_weight[:, : self.qk_nope_head_dim, :]
             value_weight = kv_b_weight[:, self.qk_nope_head_dim :, :]
-            q_nope_absorbed = torch.einsum("bhsd,hdr->bshr", query_states, k_nope_weight).contiguous()
+            q_nope, q_pe = torch.split(query_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+            q_nope_absorbed = torch.einsum("bhsd,hdr->bshr", q_nope, k_nope_weight).contiguous()
             kv_cache = k_pass.transpose(1, 2).contiguous()
-            # A packed batch's document boundaries travel as host tuples from the
-            # collator; the device-tensor fallback may synchronize, which is why the
-            # training path supplies the tuples.
-            packed_sequence_slices = _resolve_glm_packed_sequence_slices(kwargs, batch_size * seq_length)
-            # The GLM indexer has no document boundaries: it scores the whole row as one
-            # cache, so a truly packed batch hands the operator indices that belong to a
-            # different document and the operator rejects them. One document per batch
-            # row is what the collator emits for an unpacked batch and is accepted;
-            # anything narrower is refused here rather than producing garbage.
-            if packed_sequence_slices is not None:
-                per_row = tuple((row * seq_length, (row + 1) * seq_length) for row in range(batch_size))
-                if tuple(packed_sequence_slices) != per_row:
-                    raise ValueError(
-                        "GLM fused dsa_attention cannot isolate packed documents: the indexer scores the whole row "
-                        "as a single cache, so its indices would point across document boundaries. Got "
-                        f"packed_sequence_slices={tuple(packed_sequence_slices)}, expected one document per batch "
-                        f"row {per_row}. Use dsa_attention_implementation='eager'."
-                    )
-            attention_dropout = 0.0 if not self.training else self.attention_dropout
             compressed_attn_output = self.veomni_dsa_attention(
-                query_states.new_empty(batch_size, seq_length, self.num_heads, 0),
-                k_pass.new_empty(batch_size, seq_length, 1, 0),
+                q_pe.transpose(1, 2).contiguous(),
+                k_rot.transpose(1, 2).contiguous(),
                 kv_cache,
                 q_nope_absorbed,
                 topk_indices,
                 softmax_scale=self.scaling,
-                attention_mask=None,
-                use_cache=False,
+                attention_mask=None if mask_all_ones else attention_mask,
+                use_cache=past_key_values is not None,
                 training=self.training,
-                attention_dropout=attention_dropout,
-                packed_sequence_slices=packed_sequence_slices,
+                attention_dropout=0.0 if not self.training else self.attention_dropout,
+                return_attn_weights=output_attentions,
             )
             attn_output = torch.einsum("bshr,hvr->bshv", compressed_attn_output, value_weight)
             attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
@@ -2232,13 +2145,6 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-
-        # Resolve packed TND boundaries once at the entry so a direct caller
-        # passing only accelerator cu_seq_lens_q does not sync in every DSA layer.
-        if dsa_attention_impl == "cann" and not get_parallel_state().ulysses_enabled:
-            kwargs["packed_sequence_slices"] = _resolve_glm_packed_sequence_slices(
-                kwargs, inputs_embeds.shape[0] * inputs_embeds.shape[1]
-            )
 
         # Collator keeps attention_mask full-sequence (sp_slice=False) while
         # input_ids / embeds are local. Slice the mask to the local shard so

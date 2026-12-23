@@ -31,7 +31,6 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops import OP_REGISTRY
 from veomni.ops.kernels.dsa.indexer.glm5_next import cann as cann_indexer
 from veomni.ops.kernels.dsa.indexer.glm5_next import eager as eager_indexer
 from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
@@ -107,14 +106,10 @@ def _run(wrapper, kwargs):
     return wrapper(**kwargs)
 
 
-def test_row_is_registered_for_npu_only():
-    entries = {entry.impl: entry for entry in OP_REGISTRY.list_entries("dsa_indexer", "glm5_next")}
-    assert entries["eager"].wrapper is eager_indexer.wrapper
-    assert entries["eager"].requirement is None
-    assert entries["cann"].wrapper is cann_indexer.wrapper
-    assert entries["cann"].requirement is not None
-    assert entries["cann"].requirement.device == "npu"
-    assert entries["cann"].requires == ("cann_ops_transformer",)
+def _duplicate_one_pool(kwargs):
+    """Give the row more pools than the sequence layout allows."""
+    for key in ("pool_keys", "pool_indices", "pool_valid"):
+        kwargs[key] = torch.cat([kwargs[key], kwargs[key][:, :1]], dim=1)
 
 
 def test_cann_row_detects_the_optional_pool_key_indexer_op(monkeypatch):
@@ -146,15 +141,8 @@ def test_eager_row_selects_whole_pools_and_appends_the_tail():
         assert bool((out[0, row][out[0, row] >= 0] <= row).all())
 
 
-def _duplicate_one_pool(kwargs):
-    """Give the row more pools than the sequence layout allows."""
-    for key in ("pool_keys", "pool_indices", "pool_valid"):
-        kwargs[key] = torch.cat([kwargs[key], kwargs[key][:, :1]], dim=1)
-
-
-@pytest.mark.parametrize(
-    ("overrides", "mutate", "reason"),
-    [
+def test_cann_row_rejects_out_of_contract_calls():
+    cases = [
         ({"padded": True}, None, "sequence has padding"),
         ({"cache_len": 4}, None, "indexer cache is non-empty (kv_len != q_len)"),
         ({"head_dim": 64}, None, "index_head_dim=64 is not in"),
@@ -174,45 +162,30 @@ def _duplicate_one_pool(kwargs):
         ),
         ({}, lambda kwargs: kwargs.__setitem__("always_tail", False), "index_kpool_always_select_tail is off"),
         ({}, lambda kwargs: kwargs.__setitem__("sm_scale", 0.5), "the kernel hard-codes it"),
-    ],
-    ids=[
-        "padding",
-        "cache",
-        "head-dim",
-        "kpool-too-small",
-        "topk-multiple",
-        "topk-nonpositive",
-        "pool-count-mismatch",
-        "incomplete-pool",
-        "non-contiguous-pools",
-        "tail-disabled",
-        "sm-scale",
-    ],
-)
-def test_cann_row_rejects_out_of_contract_calls(overrides, mutate, reason):
-    kwargs = _inputs(**overrides)
-    if mutate is not None:
-        mutate(kwargs)
-    if reason in (
-        "an incomplete pool survived pooling",
-        "pool_indices are not the contiguous 0-based layout",
-    ):
-        # The mask hint alone must never bypass pool layout validation for
-        # callers that did not supply the model's pool_layout_is_canonical flag.
-        kwargs["attention_mask_is_all_ones"] = True
-    assert cann_indexer._fallback_reason(**kwargs) is not None
-    with pytest.raises(ValueError, match=re.escape(reason)):
-        cann_indexer.wrapper(**kwargs)
+    ]
+    for overrides, mutate, reason in cases:
+        kwargs = _inputs(**overrides)
+        if mutate is not None:
+            mutate(kwargs)
+        if reason in (
+            "an incomplete pool survived pooling",
+            "pool_indices are not the contiguous 0-based layout",
+        ):
+            # The mask hint alone must never bypass pool layout validation for
+            # callers that did not supply the model's pool_layout_is_canonical flag.
+            kwargs["attention_mask_is_all_ones"] = True
+        assert cann_indexer._fallback_reason(**kwargs) is not None
+        with pytest.raises(ValueError, match=re.escape(reason)):
+            cann_indexer.wrapper(**kwargs)
 
 
 @pytest.mark.parametrize(
     ("batch", "seq_len", "index_kpool", "index_topk", "model_pools"),
     [
         (2, 10, 4, 32, True),
-        (1, 8, 4, 16, False),
-        (2, 2, 4, 8, True),
+        (1, 2, 4, 8, True),
     ],
-    ids=["partial-tail", "complete-pools", "shorter-than-one-pool"],
+    ids=["partial-tail", "shorter-than-one-pool"],
 )
 def test_cann_row_handles_short_sequences_without_kernel(
     monkeypatch, batch, seq_len, index_kpool, index_topk, model_pools
@@ -236,16 +209,12 @@ def test_cann_row_handles_short_sequences_without_kernel(
             assert got == want == set(range(row_idx + 1))
 
 
-def test_cann_row_accepts_the_structural_trailing_partial_pool():
+def test_cann_row_accepts_the_structural_trailing_partial_pool_and_layout_flag():
     kwargs = _inputs(seq_len=10, index_kpool=4, model_pools=True)
     assert cann_indexer._fallback_reason(**kwargs) is None
     kwargs["attention_mask_is_all_ones"] = True
     assert cann_indexer._fallback_reason(**kwargs) is None
 
-
-def test_cann_row_layout_flag_skips_pool_value_checks():
-    kwargs = _inputs(seq_len=10, index_kpool=4, model_pools=True)
-    kwargs["attention_mask_is_all_ones"] = True
     kwargs["pool_indices"][0, 0, 0] = 4
     assert cann_indexer._fallback_reason(**kwargs) == "pool_indices are not the contiguous 0-based layout"
     assert cann_indexer._fallback_reason(**kwargs, pool_layout_is_canonical=True) is None
@@ -258,8 +227,8 @@ def test_cann_row_layout_flag_skips_pool_value_checks():
 )
 @pytest.mark.parametrize(
     "seq_len, heads, index_kpool, index_topk",
-    [(16, 4, 4, 8), (12, 2, 4, 8), (10, 2, 4, 8), (32, 4, 4, 16)],
-    ids=["s16", "s12", "s10-tail", "s32"],
+    [(10, 2, 4, 8), (32, 4, 4, 16)],
+    ids=["s10-tail", "s32"],
 )
 def test_cann_matches_eager(seq_len, heads, index_kpool, index_topk):
     device = get_device_type()

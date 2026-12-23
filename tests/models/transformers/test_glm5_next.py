@@ -155,6 +155,8 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_glm5_next_fused_dsa_rejects_dense_mask():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_fused_dsa_dense_mask
+
     config = _tiny_config()
     config._set_ops_implementation(eager_ops_config())
     model = Glm5NextTextModel(config)
@@ -166,6 +168,10 @@ def test_glm5_next_fused_dsa_rejects_dense_mask():
     dense_mask[0, 0, 4, 0] = False  # blocks an otherwise causal key
     with pytest.raises(ValueError, match="2-D"):
         model(input_ids=input_ids, attention_mask=dense_mask, use_cache=False)
+    # Unset (None) DSA selections resolve to eager and remain mask-compatible.
+    _reject_fused_dsa_dense_mask(dense_mask, None, None)
+    with pytest.raises(ValueError, match="2-D"):
+        _reject_fused_dsa_dense_mask(dense_mask, None, "cann")
 
 
 def test_glm5_next_text_ep_plan_shards_routed_experts():
@@ -309,31 +315,6 @@ def test_glm5_next_rejects_packed_multi_sample():
         assert "packed multi-sample" in str(exc)
     else:
         raise AssertionError("expected packed multi-sample rejection")
-
-
-def test_glm5_next_none_dsa_implementations_are_treated_as_eager_for_dense_masks():
-    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_fused_dsa_dense_mask
-
-    dense_mask = torch.ones(1, 1, 4, 4, dtype=torch.bool)
-    _reject_fused_dsa_dense_mask(dense_mask, None, None)
-    with pytest.raises(ValueError, match="2-D"):
-        _reject_fused_dsa_dense_mask(dense_mask, None, "cann")
-
-
-def test_glm5_next_resolves_glm_packed_sequence_slices_with_glm_errors():
-    from veomni.models.transformers.glm5_next.modeling_glm5_next import _resolve_glm_packed_sequence_slices
-
-    assert _resolve_glm_packed_sequence_slices({"packed_sequence_slices": ((0, 2), (2, 8))}, 8) == (
-        (0, 2),
-        (2, 8),
-    )
-    assert _resolve_glm_packed_sequence_slices({"cu_seq_lens_q": torch.tensor([0, 8], dtype=torch.int32)}, 8) == (
-        (0, 8),
-    )
-    with pytest.raises(ValueError, match="glm5_next packed sequence slices"):
-        _resolve_glm_packed_sequence_slices({"packed_sequence_slices": ((0, 4),)}, 8)
-    with pytest.raises(ValueError, match="glm5_next packed sequence slices"):
-        _resolve_glm_packed_sequence_slices({"packed_sequence_slices": ((0, 4), (6, 8))}, 8)
 
 
 def test_glm5_next_lora_targets_keep_dense_mlp_names():
