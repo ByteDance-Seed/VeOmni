@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 import veomni.ops.platform.gpu as gpu_mod
@@ -111,6 +113,84 @@ def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = Fa
     monkeypatch.setattr(registry_mod, "is_package_available", lambda _package: True)
     if host == "gpu":
         monkeypatch.setattr(gpu_mod, "get_gpu_compute_capability", lambda: 90)
+
+
+@pytest.mark.parametrize("family", ["linear", "gated_mlp"])
+def test_native_npu_projection_selection(monkeypatch, family):
+    kwargs = {"dtype": "mxfp8", "recipe": "hybrid", "block_size": 32}
+    field = f"{family}_implementation"
+    selection = {field: {"name": "torch_npu", "kwargs": kwargs}}
+    _set_host(monkeypatch, "npu")
+    _mock_ascend(monkeypatch, "Ascend950DT")
+    config = OpsImplementationConfig(**selection)
+    op = VeomniOp(family, "standard", getattr(config, field))
+    assert op.impl == "torch_npu" and op.kwargs == kwargs
+    assert op.entry.requires == ()
+    _set_host(monkeypatch, "gpu")
+    with pytest.raises(ValueError, match="requires Ascend NPU"):
+        OpsImplementationConfig(**selection)
+
+
+def _mock_ascend(monkeypatch, name):
+    npu = SimpleNamespace(device_count=lambda: int(name is not None), get_device_name=lambda index: name)
+    monkeypatch.setattr(requirement_mod, "get_torch_device", lambda: npu)
+
+
+@pytest.mark.parametrize("family", ["linear", "gated_mlp"])
+@pytest.mark.parametrize("name", ["Ascend950PR", "Ascend910_95", "Ascend910B", None])
+def test_native_npu_hardware_requirement(monkeypatch, family, name):
+    _set_host(monkeypatch, "npu")
+    _mock_ascend(monkeypatch, name)
+    registry = registry_mod.OP_REGISTRY
+    assert registry.default_impl(family, "standard") == "eager"
+    available = registry.list_available(family, "standard")
+    if name in ("Ascend950PR", "Ascend910_95"):
+        assert "torch_npu" in available
+        assert registry.resolve(family, "standard", "torch_npu").impl == "torch_npu"
+    else:
+        assert "torch_npu" not in available
+        with pytest.raises(RuntimeError, match="Ascend 950"):
+            registry.resolve(family, "standard", "torch_npu")
+
+
+@pytest.mark.parametrize(
+    ("family", "variant"), [("linear", "standard"), ("linear", "grouped"), ("gated_mlp", "standard")]
+)
+def test_ascend_qat_projection_selection(monkeypatch, family, variant):
+    _set_host(monkeypatch, "npu")
+    _mock_ascend(monkeypatch, "Ascend950DT")
+    field = f"{family}_implementation"
+    config = OpsImplementationConfig(**{field: "qat"})
+    op = VeomniOp(family, variant, getattr(config, field))
+    assert op.impl == "qat"
+    assert op.entry.requires == ("triton.backends.ascend",)
+
+    registry = registry_mod.OP_REGISTRY
+    assert registry.default_impl(family, variant) == "eager"
+    monkeypatch.setattr(registry_mod, "is_package_available", lambda package: package != "triton.backends.ascend")
+    with pytest.raises(RuntimeError, match="triton.backends.ascend"):
+        registry.resolve(family, variant, "qat")
+    _mock_ascend(monkeypatch, "Ascend910B")
+    with pytest.raises(RuntimeError, match="Ascend 950"):
+        registry.resolve(family, variant, "qat")
+
+
+def test_native_npu_variant_overrides(monkeypatch):
+    _set_host(monkeypatch, "npu")
+    _mock_ascend(monkeypatch, "Ascend950DT")
+    selection = OpsImplementationConfig(
+        linear_implementation={
+            "name": "torch_npu",
+            "kwargs": {"dtype": "mxfp8"},
+            "overrides": [{"site": r"layers\.\d+\.o_a_proj", "name": "eager"}],
+        }
+    ).linear_implementation
+    grouped = VeomniOp("linear", "grouped", selection, site="layers.1.o_a_proj")
+    assert grouped.impl == "eager" and not grouped.kwargs
+    assert VeomniOp("linear", "standard", selection, site="layers.1.q_a_proj").impl == "torch_npu"
+    for op, variant in (("linear", "grouped"), ("gated_mlp", "geglu")):
+        with pytest.raises(KeyError, match="Unknown op"):
+            VeomniOp(op, variant, "torch_npu")
 
 
 def test_host_fields_default_to_none():

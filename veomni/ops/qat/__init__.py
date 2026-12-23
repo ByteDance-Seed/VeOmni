@@ -20,7 +20,7 @@ quantization recipe rather than a selectable op implementation.
 
 The recipes implemented here are DeepSeek-V4's: block-wise FP8 everywhere except
 the routed experts of a V4-Flash checkpoint, whose weights are FP4. NVIDIA uses
-the TileLang quantizers and AMD gfx942/gfx950 uses their Triton FP8 port.
+the TileLang quantizers. AMD gfx942/gfx950 and Ascend 950 use the Triton FP8 port.
 
 These are *primitives*, not a selection mechanism. Which tensor is rounded, at
 what block width, is chosen by the op row that calls them -- ``linear`` /
@@ -49,7 +49,7 @@ from .fp8_blockwise import (
 
 
 def act_quant(*args, **kwargs):
-    """Run this GPU's FP8 activation quantizer lazily."""
+    """Run this device's FP8 activation quantizer lazily."""
     return fp8_blockwise.act_quant(*args, **kwargs)
 
 
@@ -62,7 +62,7 @@ def fp4_act_quant(*args, **kwargs):
 
 
 def fp8_weight_quant(*args, **kwargs):
-    """Run this GPU's FP8 weight quantizer lazily."""
+    """Run this device's FP8 weight quantizer lazily."""
     return fp8_blockwise.fp8_weight_quant(*args, **kwargs)
 
 

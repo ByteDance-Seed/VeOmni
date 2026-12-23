@@ -25,11 +25,13 @@ branches on the row itself.
 
 The ``qat`` row sits next to the eager reference: it fake-quantizes both GEMM
 operands and keeps the multiply in the model dtype, which is what an emulated
-low-precision deployment GEMM computes. NVIDIA uses TileLang; AMD gfx942/gfx950
-uses the equivalent Triton quantizers.
+low-precision deployment GEMM computes. NVIDIA uses TileLang. AMD gfx942/gfx950 and
+Ascend 950 use the equivalent Triton quantizers.
 ``torchao`` serves TorchAO's dynamic FP8 and block-scaled MXFP8 GEMMs plus FP4 fake
 quantization. It is ``standard`` only, so a model that also binds ``grouped`` (DeepSeek-V4) uses it
 only on ``standard`` sites.
+``torch_npu`` serves native FP8, MXFP8 and HiFloat8 GEMMs on Ascend 950 with the same
+``standard`` site restriction.
 
 ``deepgemm`` is not a recipe at all: it *is* the deployment GEMM, running forward,
 input gradient and weight gradient on the FP8 tensor cores via DeepGEMM. ``qat``
@@ -40,7 +42,7 @@ The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
 FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 """
 
-from ...platform import GpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import Ascend950Requirement, GpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
@@ -49,6 +51,7 @@ from .grouped import qat as grouped_qat
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import qat as standard_qat
+from .standard import torch_npu as standard_torch_npu
 from .standard import torchao as standard_torchao
 
 
@@ -81,6 +84,16 @@ register_op(
 register_op(
     "linear",
     "standard",
+    "qat",
+    description="Blockwise FP8 fake-quantized dense linear projection",
+    wrapper=standard_qat.wrapper,
+    requirement=Ascend950Requirement(),
+    requires=("triton.backends.ascend",),
+)
+
+register_op(
+    "linear",
+    "standard",
     "torchao",
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) dense linear projection",
     wrapper=standard_torchao.wrapper,
@@ -103,6 +116,25 @@ register_op(
     description="Blockwise FP8 fake-quantized grouped linear projection",
     wrapper=grouped_qat.module_wrapper,
     requirement=_QAT_GPU,
+)
+
+register_op(
+    "linear",
+    "grouped",
+    "qat",
+    description="Blockwise FP8 fake-quantized grouped linear projection",
+    wrapper=grouped_qat.module_wrapper,
+    requirement=Ascend950Requirement(),
+    requires=("triton.backends.ascend",),
+)
+
+register_op(
+    "linear",
+    "standard",
+    "torch_npu",
+    description="Ascend 950 FP8, MXFP8 or HiFloat8 linear projection",
+    wrapper=standard_torch_npu.wrapper,
+    requirement=Ascend950Requirement(),
 )
 
 register_op(

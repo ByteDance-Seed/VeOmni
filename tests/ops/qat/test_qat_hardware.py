@@ -28,7 +28,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OpsSelection, SiteOverride
 from veomni.ops.platform import GpuKernelRequirement
 from veomni.ops.qat import _hardware
-from veomni.ops.qat._hardware import reject_qat_without_native_bf16
+from veomni.ops.qat._hardware import FP8CastMode, reject_qat_without_native_bf16
 
 
 # The device is monkeypatched: these cases never touch an accelerator.
@@ -163,6 +163,19 @@ def test_bound_handles_are_authoritative_for_unused_families(monkeypatch, dtype,
     model.veomni_q_proj = VeomniOp("linear", "standard", fp8, site="layers.0.q_proj")
     with pytest.raises(RuntimeError, match=f"SM{minimum}"):
         reject_qat_without_native_bf16(model)
+
+
+@pytest.mark.parametrize(
+    ("device", "arch", "expected"),
+    [
+        (torch.device("cuda:0"), "gfx942", FP8CastMode.FNUZ),
+        (torch.device("cuda:0"), "gfx950", FP8CastMode.NATIVE),
+        (SimpleNamespace(type="npu"), None, FP8CastMode.BITCAST),
+    ],
+)
+def test_triton_fp8_cast_mode(monkeypatch, device, arch, expected):
+    monkeypatch.setattr(_hardware, "get_rocm_gcn_arch", lambda _device: arch)
+    assert _hardware.get_fp8_cast_mode(device) is expected
 
 
 @pytest.mark.parametrize(("backend", "package"), (("tilelang", "tilelang"), ("triton", "triton")))

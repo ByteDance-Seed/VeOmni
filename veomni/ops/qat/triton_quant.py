@@ -12,31 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton block-wise FP8 quantizers for AMD ROCm.
+"""Triton block-wise FP8 quantizers for AMD ROCm and Ascend 950.
 
 Drop-in counterparts of ``act_quant`` and ``fp8_weight_quant`` in
 :mod:`veomni.ops.qat.quant` with the same arguments, outputs and numerics:
 ``amax`` floored at ``1e-4``, scale ``amax * (1 / 448)`` (optionally rounded up
 to a power of two), ``x / scale`` clamped to ``±448`` and rounded to nearest
 even E4M3FN. Both the stored bytes and the dequantized values are E4M3FN's on
-every supported GPU, signed zeros included.
+every supported device, signed zeros included.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-from ...utils.device import get_rocm_gcn_arch, get_torch_device
-from ._hardware import TRITON_FP8_ARCHS
+from ...utils.device import get_torch_device
+from ._hardware import FP8CastMode, get_fp8_cast_mode, quantizer_backend
 from .scale import validate_fp8_scale_pairing
 
 
 __all__ = ["act_quant", "fp8_weight_quant"]
 
-# gfx942 only casts natively to E4M3FNUZ, whose bits encode half the E4M3FN value
-# of the same bits on an identically spaced grid. Casting v / 2 there rounds
-# exactly like E4M3FN, except that FNUZ has no negative zero.
 _ACT_BLOCK_M = 32
+_CAST_FNUZ = tl.constexpr(FP8CastMode.FNUZ.value)
+_CAST_BITCAST = tl.constexpr(FP8CastMode.BITCAST.value)
 
 
 @triton.jit
@@ -63,8 +62,16 @@ def _clamped_ratio(x, amax, ROUND_SCALE: tl.constexpr):
 
 
 @triton.jit
-def _e4m3fn_value(v, FNUZ_CAST: tl.constexpr):
-    if FNUZ_CAST:
+def _e4m3fn_value(v, CAST_MODE: tl.constexpr):
+    if CAST_MODE == _CAST_BITCAST:
+        # Decode the rounded magnitude and restore the sign, including negative zero.
+        packed = v.to(tl.float8e4nv, fp_downcast_rounding="rtne").to(tl.uint8, bitcast=True)
+        mag = (packed & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        sign = v.to(tl.uint32, bitcast=True) & 0x80000000
+        return (mag.to(tl.uint32, bitcast=True) | sign).to(tl.float32, bitcast=True)
+    if CAST_MODE == _CAST_FNUZ:
+        # The FNUZ exponent bias is one higher, and FNUZ has no negative zero.
+        # Halve before rounding, then restore the magnitude and original sign.
         q = (v * 0.5).to(tl.float8e4b8).to(tl.float32) * 2.0
         sign = v.to(tl.uint32, bitcast=True) & 0x80000000
         q = (q.to(tl.uint32, bitcast=True) | sign).to(tl.float32, bitcast=True)
@@ -73,8 +80,8 @@ def _e4m3fn_value(v, FNUZ_CAST: tl.constexpr):
 
 
 @triton.jit
-def _e4m3fn_byte(v, FNUZ_CAST: tl.constexpr):
-    if FNUZ_CAST:
+def _e4m3fn_byte(v, CAST_MODE: tl.constexpr):
+    if CAST_MODE == _CAST_FNUZ:
         byte = (v * 0.5).to(tl.float8e4b8).to(tl.uint8, bitcast=True)
         sign = ((v.to(tl.int32, bitcast=True) >> 24) & 0x80).to(tl.uint8)
         return tl.where(_is_nan(v), 0x7F | sign, byte | sign)
@@ -93,7 +100,7 @@ def _act_quant_kernel(
     ROUND_SCALE: tl.constexpr,
     DEQUANT: tl.constexpr,
     E8M0_SCALE: tl.constexpr,
-    FNUZ_CAST: tl.constexpr,
+    CAST_MODE: tl.constexpr,
 ):
     block = tl.program_id(1).to(tl.int64)
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
@@ -105,10 +112,10 @@ def _act_quant_kernel(
     amax = tl.max(magnitude_bits, axis=1, keep_dims=True).to(tl.float32, bitcast=True)
     v, scale = _clamped_ratio(x, amax, ROUND_SCALE)
     if DEQUANT:
-        y = (_e4m3fn_value(v, FNUZ_CAST) * scale).to(Y_PTR.dtype.element_ty)
+        y = (_e4m3fn_value(v, CAST_MODE) * scale).to(Y_PTR.dtype.element_ty)
         tl.store(Y_PTR + offsets, y, mask=row_mask[:, None])
     else:
-        tl.store(Y_PTR + offsets, _e4m3fn_byte(v, FNUZ_CAST), mask=row_mask[:, None])
+        tl.store(Y_PTR + offsets, _e4m3fn_byte(v, CAST_MODE), mask=row_mask[:, None])
         row_scale = tl.reshape(scale, (BLOCK_M,))
         scale_offsets = rows * (N // BLOCK_SIZE) + block
         if E8M0_SCALE:
@@ -128,7 +135,7 @@ def _weight_quant_kernel(
     ROUND_SCALE: tl.constexpr,
     DEQUANT: tl.constexpr,
     E8M0_SCALE: tl.constexpr,
-    FNUZ_CAST: tl.constexpr,
+    CAST_MODE: tl.constexpr,
 ):
     tile_row = tl.program_id(0).to(tl.int64)
     tile_col = tl.program_id(1).to(tl.int64)
@@ -140,9 +147,9 @@ def _weight_quant_kernel(
     amax = tl.max(tl.max(magnitude_bits, axis=1), axis=0).to(tl.float32, bitcast=True)
     v, scale = _clamped_ratio(x, amax, ROUND_SCALE)
     if DEQUANT:
-        tl.store(Y_PTR + offsets, (_e4m3fn_value(v, FNUZ_CAST) * scale).to(Y_PTR.dtype.element_ty))
+        tl.store(Y_PTR + offsets, (_e4m3fn_value(v, CAST_MODE) * scale).to(Y_PTR.dtype.element_ty))
     else:
-        tl.store(Y_PTR + offsets, _e4m3fn_byte(v, FNUZ_CAST))
+        tl.store(Y_PTR + offsets, _e4m3fn_byte(v, CAST_MODE))
         scale_offset = tile_row * (N // BLOCK_SIZE) + tile_col
         if E8M0_SCALE:
             tl.store(S_PTR + scale_offset, ((scale.to(tl.int32, bitcast=True) >> 23) & 0xFF).to(tl.uint8))
@@ -155,13 +162,11 @@ def _storage(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.uint8) if t.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu) else t
 
 
-def _validate_operand(x: torch.Tensor, what: str) -> bool:
-    arch = get_rocm_gcn_arch(x.device)
-    if not x.is_cuda or arch not in TRITON_FP8_ARCHS:
-        raise ValueError(f"Triton FP8 {what} quantization requires a tensor on AMD gfx942/gfx950")
+def _validate_operand(x: torch.Tensor, what: str) -> None:
+    if quantizer_backend(x.device) != "triton":
+        raise ValueError(f"Triton FP8 {what} quantization requires AMD gfx942/gfx950 or Ascend 950")
     if x.dtype != torch.bfloat16:
         raise TypeError(f"{what} quantization expects bfloat16, got {x.dtype}")
-    return arch == "gfx942"
 
 
 def _validate_block_size(block_size: int) -> None:
@@ -180,7 +185,7 @@ def act_quant(
 
     When scale_fmt is set, scales are rounded up to a power of two.
     """
-    fnuz_cast = _validate_operand(x, "activation")
+    _validate_operand(x, "activation")
     _validate_block_size(block_size)
     if x.dim() == 0 or x.size(-1) == 0:
         raise ValueError(f"activation must have a nonzero last dimension, got shape {tuple(x.shape)}")
@@ -205,7 +210,7 @@ def act_quant(
                 ROUND_SCALE=scale_fmt is not None,
                 DEQUANT=dequant,
                 E8M0_SCALE=scale_dtype == torch.float8_e8m0fnu,
-                FNUZ_CAST=fnuz_cast,
+                CAST_MODE=get_fp8_cast_mode(z.device).value,
             )
     if dequant:
         return y
@@ -225,7 +230,7 @@ def fp8_weight_quant(
     ``dequant`` the BF16 round trip alone, otherwise the E4M3FN weight and one
     ``scale_dtype`` scale per tile. ``x`` is only read.
     """
-    fnuz_cast = _validate_operand(x, "weight")
+    _validate_operand(x, "weight")
     _validate_block_size(block_size)
     if x.dim() != 2:
         raise ValueError(f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}")
@@ -247,7 +252,7 @@ def fp8_weight_quant(
                 ROUND_SCALE=scale_fmt is not None,
                 DEQUANT=dequant,
                 E8M0_SCALE=scale_dtype == torch.float8_e8m0fnu,
-                FNUZ_CAST=fnuz_cast,
+                CAST_MODE=get_fp8_cast_mode(z.device).value,
                 num_warps=8,
             )
     if dequant:

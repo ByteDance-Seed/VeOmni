@@ -1680,8 +1680,8 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "gated_mlp_implementation": frozenset(),
-    "linear_implementation": frozenset(),
+    "gated_mlp_implementation": frozenset({"qat", "torch_npu"}),
+    "linear_implementation": frozenset({"qat", "torch_npu"}),
     "kv_round_implementation": frozenset({"none"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
@@ -1692,6 +1692,8 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 }
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
+    "gated_mlp_implementation": frozenset({"torch_npu"}),
+    "linear_implementation": frozenset({"torch_npu"}),
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
@@ -1854,21 +1856,22 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
-            "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
+            "'qat' (dtype='fp8', SM90+, ROCm gfx942/gfx950 or Ascend 950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
-            "SiLU only, SM90/SM100) | 'eager'. "
-            "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
+            "SiLU only, SM90/SM100) | 'torch_npu' (Ascend 950, standard FP8, MXFP8 or HiFloat8) | 'eager'. "
+            "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
     linear_implementation: Optional[str] | OpsSelection = field(
         default=None,
         metadata={
             "help": "Dense projection. 'qat' (fake quantization of both GEMM operands, dtype='fp8', "
-            "SM90+ or ROCm gfx942/gfx950) | "
+            "SM90+, ROCm gfx942/gfx950 or Ascend 950) | "
             "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
             "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
-            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
+            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'torch_npu' (Ascend 950, standard FP8, MXFP8 or "
+            "HiFloat8) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
         },

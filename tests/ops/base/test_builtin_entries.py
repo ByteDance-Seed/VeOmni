@@ -21,6 +21,7 @@ import pytest
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY
 from veomni.ops.platform import (
+    Ascend950Requirement,
     GpuKernelRequirement,
     MluKernelRequirement,
     NpuKernelRequirement,
@@ -52,6 +53,7 @@ _GPU_NVIDIA_SM100 = ("gpu", (("nvidia", 100, None),))
 _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
+_ASCEND_950 = ("npu", ("950",))
 _MLU = ("mlu", ())
 _XPU = ("xpu", ())
 
@@ -238,10 +240,13 @@ _BUILTIN_ENTRIES = (
     ("layer_norm", "standard", "apex", "cuda", _GPU, ("fused_layer_norm_cuda",)),
     ("linear", "standard", "eager", "any", _ANY, ()),
     ("linear", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("linear", "standard", "qat", "npu", _ASCEND_950, ("triton.backends.ascend",)),
     ("linear", "standard", "torchao", "any", _ANY, ("torchao",)),
+    ("linear", "standard", "torch_npu", "npu", _ASCEND_950, ()),
     ("linear", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
     ("linear", "grouped", "eager", "any", _ANY, ()),
     ("linear", "grouped", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("linear", "grouped", "qat", "npu", _ASCEND_950, ("triton.backends.ascend",)),
     ("linear", "grouped", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
     ("rms_norm", "standard", "eager", "any", _ANY, ()),
     ("rms_norm", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
@@ -280,7 +285,9 @@ _BUILTIN_ENTRIES = (
     ("gated_mlp", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("gated_mlp", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("gated_mlp", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("gated_mlp", "standard", "qat", "npu", _ASCEND_950, ("triton.backends.ascend",)),
     ("gated_mlp", "standard", "torchao", "any", _ANY, ("torchao",)),
+    ("gated_mlp", "standard", "torch_npu", "npu", _ASCEND_950, ()),
     ("gated_mlp", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
     ("gated_mlp", "geglu", "eager", "any", _ANY, ()),
     ("gated_mlp", "geglu", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
@@ -302,6 +309,8 @@ def _requirement_metadata(requirement):
             else:
                 raise AssertionError(f"unexpected GPU platform type: {type(platform).__name__}")
         return "gpu", tuple(platforms)
+    if isinstance(requirement, Ascend950Requirement):
+        return _ASCEND_950
     if isinstance(requirement, NpuKernelRequirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):

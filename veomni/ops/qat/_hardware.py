@@ -15,22 +15,30 @@
 """Hardware checks shared by the low-precision rows and quantizer facades.
 
 FP8 quantizers run the TileLang kernels on SM90+ NVIDIA GPUs and the Triton
-kernels on AMD gfx942/gfx950; both are bit-exact with the same reference. The
+kernels on AMD gfx942/gfx950 and Ascend 950. All use the same reference. The
 FP4 quantizer exists only in TileLang and stays NVIDIA-only.
 """
 
 from __future__ import annotations
 
+from enum import IntEnum
+
 import torch
 from torch import nn
 
-from ...utils.device import get_gpu_compute_capability, get_rocm_gcn_arch, normalize_cuda_device
+from ...utils.device import IS_NPU_AVAILABLE, get_gpu_compute_capability, get_rocm_gcn_arch, normalize_cuda_device
 from ...utils.import_utils import is_package_available
-from ..platform import NVIDIA_SM90_PLUS, NVIDIA_SM100_PLUS, ROCM_GFX942_GFX950, GpuKernelRequirement
+from ..platform import (
+    NVIDIA_SM90_PLUS,
+    NVIDIA_SM100_PLUS,
+    ROCM_GFX942_GFX950,
+    Ascend950Requirement,
+    GpuKernelRequirement,
+)
 
 
 TRITON_FP8_ARCHS = ROCM_GFX942_GFX950.architectures
-FP8_QUANTIZER_GPUS = "an SM90 or later NVIDIA CUDA GPU or an AMD ROCm gfx942/gfx950 GPU"
+FP8_QUANTIZER_GPUS = "an SM90 or later NVIDIA CUDA GPU, an AMD ROCm gfx942/gfx950 GPU or an Ascend 950 NPU"
 
 
 _TORCHAO_ROW = "torchao"
@@ -166,8 +174,28 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
         )
 
 
+class FP8CastMode(IntEnum):
+    """How the Triton quantizers produce E4M3FN values on a given device."""
+
+    NATIVE = 0
+    FNUZ = 1
+    BITCAST = 2
+
+
+def get_fp8_cast_mode(device: torch.device) -> FP8CastMode:
+    """Select the E4M3FN conversion for a validated Triton FP8 device."""
+    if device.type == "npu":
+        # Triton-Ascend can fold consecutive FP32 -> FP8 -> FP32 casts away.
+        return FP8CastMode.BITCAST
+    if get_rocm_gcn_arch(device) == "gfx942":
+        return FP8CastMode.FNUZ
+    return FP8CastMode.NATIVE
+
+
 def quantizer_backend(device: torch.types.Device | int | None = None) -> str | None:
     """Return the FP8 backend for ``device``, or ``None`` when that device is unsupported."""
+    if IS_NPU_AVAILABLE and (device is None or isinstance(device, int) or torch.device(device).type == "npu"):
+        return "triton" if Ascend950Requirement().matches() else None
     device = normalize_cuda_device(device)
     if device is None:
         return None
@@ -185,7 +213,7 @@ def require_tilelang_sm90(device: torch.types.Device | int | None = None) -> Non
 
 
 def fp8_quantizer_backend(device: torch.types.Device | int | None = None) -> str:
-    """Return the FP8 quantizer backend for this GPU, rejecting unsupported hardware first."""
+    """Return the FP8 quantizer backend for this device, rejecting unsupported hardware first."""
     backend = quantizer_backend(device)
     if backend is None:
         raise RuntimeError(f"QAT FP8 quantizers require {FP8_QUANTIZER_GPUS}")
