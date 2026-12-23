@@ -65,7 +65,7 @@ from veomni.distributed.sequence_parallel import (
 )
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
-from veomni.ops import VeomniOp
+from veomni.ops import OpsSelection, VeomniOp
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs
 from veomni.utils.moe_monitor import record_router_indices
@@ -192,10 +192,17 @@ def _resolve_attention_mask_all_ones(attention_mask, hint: bool | None) -> bool 
     return None
 
 
+def _is_eager_dsa_selection(selection: str | OpsSelection | None) -> bool:
+    """Return True when every reachable implementation in ``selection`` is ``None`` or ``"eager"``."""
+    if isinstance(selection, OpsSelection):
+        return all(impl in (None, "eager") for impl in selection.all_impls())
+    return selection in (None, "eager")
+
+
 def _reject_fused_dsa_dense_mask(
     attention_mask,
-    dsa_attention_implementation: str,
-    dsa_indexer_implementation: str,
+    dsa_attention_implementation: str | OpsSelection | None,
+    dsa_indexer_implementation: str | OpsSelection | None,
 ) -> None:
     """Refuse dense masks the fused DSA rows cannot consume without silently dropping them.
 
@@ -204,7 +211,7 @@ def _reject_fused_dsa_dense_mask(
     attend keys the caller explicitly blocked. Fused rows therefore require a
     plain 2-D ``[B, S]`` padding mask.
     """
-    if dsa_attention_implementation in (None, "eager") and dsa_indexer_implementation in (None, "eager"):
+    if _is_eager_dsa_selection(dsa_attention_implementation) and _is_eager_dsa_selection(dsa_indexer_implementation):
         return
     if attention_mask is None:
         return
@@ -1232,6 +1239,7 @@ class Glm5NextTextIndexer(nn.Module):
             "dsa_indexer",
             "glm5_next",
             config.ops_config.dsa_indexer_implementation,
+            site=f"layers.{layer_idx}.indexer",
         )
 
     @torch.no_grad()
@@ -1600,6 +1608,7 @@ class Glm5NextTextAttention(nn.Module):
             "dsa_attention",
             "glm",
             config.ops_config.dsa_attention_implementation,
+            site=f"layers.{layer_idx}.attn",
         )
         if (
             self.veomni_dsa_attention.impl != "eager"
@@ -2127,7 +2136,7 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
         dsa_attention_impl = self.config.ops_config.dsa_attention_implementation
         dsa_indexer_impl = self.config.ops_config.dsa_indexer_implementation
         _reject_fused_dsa_dense_mask(attention_mask, dsa_attention_impl, dsa_indexer_impl)
-        if dsa_attention_impl in (None, "eager") and dsa_indexer_impl in (None, "eager"):
+        if _is_eager_dsa_selection(dsa_attention_impl) and _is_eager_dsa_selection(dsa_indexer_impl):
             # Eager rows discard the host padding flag; do not read a device mask.
             mask_all_ones = kwargs.get("attention_mask_is_all_ones")
         else:
