@@ -210,7 +210,7 @@ def create_gemma4_masks(
 
     packed_mask_kwargs = {
         **mask_kwargs,
-        "past_key_values": past_key_values,
+        "cache": past_key_values,
         "cu_seq_lens_q": cu_seq_lens_q,
         "attn_implementation": attention_impl,
     }
