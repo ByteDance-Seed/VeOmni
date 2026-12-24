@@ -317,6 +317,7 @@ def _merge_module_layer(merged: dict[str, Any], layer: dict[str, Any]) -> None:
             elif (
                 isinstance(previous, dict)
                 and "name" in update
+                and update["name"] != previous.get("name")
                 and OpsImplementationConfig._canonical_implementation_name(key, update["name"])
                 != OpsImplementationConfig._canonical_implementation_name(key, previous.get("name"))
             ):

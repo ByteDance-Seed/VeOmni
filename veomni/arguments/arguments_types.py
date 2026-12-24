@@ -20,7 +20,7 @@ from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
-from ..ops.registry import OpsSelection
+from ..ops.registry import OP_REGISTRY, OpsSelection
 from ..utils import logging
 from ..utils.env import get_env
 
@@ -2121,12 +2121,12 @@ class OpsImplementationConfig:
         self.attn_implementation = self.normalize_attention_backend(self.attn_implementation)
         self._validate_implementations()
 
-    _PER_SITE_FIELDS = (
-        "moe_implementation",
-        "gated_mlp_implementation",
-        "linear_implementation",
-        "kv_round_implementation",
-    )
+    _PER_SITE_FIELDS = {
+        "moe_implementation": "moe_experts",
+        "gated_mlp_implementation": "gated_mlp",
+        "linear_implementation": "linear",
+        "kv_round_implementation": "kv_round",
+    }
 
     def _normalize_selections(self) -> None:
         """Convert mapping-form per-site op fields into ``OpsSelection``."""
@@ -2139,9 +2139,11 @@ class OpsImplementationConfig:
         """Serialize non-None op implementation selections to a dict."""
         return {k: v for k, v in asdict(self).items() if v is not None}
 
-    @staticmethod
-    def _canonical_implementation_name(field_name: str, name: Any) -> Any:
-        """Resolve deprecated aliases to their canonical backend name without logging."""
+    @classmethod
+    def _canonical_implementation_name(cls, field_name: str, name: Any) -> Any:
+        """Compare per-site defaults and aliases without rewriting an unset selection."""
+        if name is None:
+            return OP_REGISTRY.default_impl(cls._PER_SITE_FIELDS[field_name], "standard")
         if not isinstance(name, str):
             return name
         resolved = _DEPRECATED_IMPLEMENTATION_ALIASES.get(field_name, {}).get(name, name)

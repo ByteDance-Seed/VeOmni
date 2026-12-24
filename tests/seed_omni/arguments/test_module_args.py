@@ -510,14 +510,17 @@ def test_partial_selections_keep_backend_names_without_mutating_inputs(cpu_modul
     cpu_module_args.ops_implementation.kv_round_implementation = OpsSelection(
         name="triton", overrides=[SiteOverride("window_kv", "eager")]
     )
+    site = "layers.0.q_a_proj"
     checkpoint = _module_ops(
         gated_mlp_implementation="qat",
-        linear_implementation={"name": "qat", "kwargs": {"dtype": "fp8"}},
+        moe_implementation={"name": "qat", "kwargs": {"dtype": "fp8"}},
+        linear_implementation={"overrides": [{"site": site, "name": "qat", "kwargs": {"dtype": "fp8"}}]},
         kv_round_implementation={"name": "none"},
     )
     launcher = _module_ops(
         gated_mlp_implementation={"kwargs": {"block_size": 64}},
-        linear_implementation={"kwargs": {"block_size": 64}},
+        moe_implementation={"kwargs": {"block_size": 64}},
+        linear_implementation={"name": "eager"},
     )
     before = deepcopy((cpu_module_args, checkpoint, launcher))
     modules = build_omni_module_runtime_args(
@@ -525,7 +528,9 @@ def test_partial_selections_keep_backend_names_without_mutating_inputs(cpu_modul
     )
     ops = modules[MODULE_A].ops_implementation
     assert ops.gated_mlp_implementation == OpsSelection(name="qat", kwargs={"block_size": 64})
-    assert ops.linear_implementation == OpsSelection(name="qat", kwargs={"dtype": "fp8", "block_size": 64})
+    assert ops.moe_implementation == OpsSelection(name="qat", kwargs={"dtype": "fp8", "block_size": 64})
+    assert ops.linear_implementation.resolve(site) == ("qat", {"dtype": "fp8"})
+    assert ops.linear_implementation.resolve("lm_head") == ("eager", {})
     assert ops.kv_round_implementation == OpsSelection(name="none")
     assert (cpu_module_args, checkpoint, launcher) == before
 
