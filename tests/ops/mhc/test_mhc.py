@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -43,6 +44,7 @@ from veomni.ops.kernels.mhc.head import triton as head_triton
 from veomni.ops.kernels.mhc.post import triton as post_triton
 from veomni.ops.kernels.mhc.pre import cann as pre_cann
 from veomni.ops.kernels.mhc.pre import triton as pre_triton
+from veomni.ops.kernels.mhc.vendor import npu_mhc
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
@@ -563,38 +565,58 @@ def test_mhc_cann_pre_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_mhc_cann_pre_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest.MonkeyPatch):
-    calls = []
-    monkeypatch.setattr(pre_cann, "npu_mhc_pre_sinkhorn_premix", lambda *args: calls.append(args) or (args[0],) * 4)
+    kernel_calls = []
+    hc_mult, hidden = 4, 8
+
+    def fake_kernel(x, phi, alpha, bias, *scalars, pre_mix=None):
+        kernel_calls.append((x, phi, alpha, bias, scalars, pre_mix))
+        shape = (1, 3, hidden)
+        return (
+            torch.zeros(*shape, dtype=torch.bfloat16),
+            torch.zeros(*shape, dtype=torch.float32),
+            torch.zeros(1, 3, hc_mult * hc_mult, dtype=torch.float32),
+            torch.zeros(*shape, dtype=torch.float32),
+        )
+
+    # The real vendor adapter runs so its pre_mix.contiguous() is exercised.
+    monkeypatch.setattr(npu_mhc, "_mhc_ops", lambda: SimpleNamespace(mhc_pre_sinkhorn=fake_kernel))
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: True)
     collapse_calls = []
     monkeypatch.setattr(pre_cann, "npu_mhc_pre_sinkhorn", lambda *args: collapse_calls.append(args) or (args[0],) * 3)
     eager_calls = []
     monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 3)
-    hc_mult, hidden = 4, 8
     mix = (2 + hc_mult) * hc_mult
     x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16)
     fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t()
     scale = torch.randn(3, dtype=torch.bfloat16)
     base = torch.randn(mix, dtype=torch.bfloat16)
-    pre_mix = torch.rand(3, 1, hc_mult).transpose(0, 1)  # [1, 3, hc_mult], non-contiguous
+    # A transposed size-1 axis would still be contiguous, so transpose the hidden axis instead.
+    pre_mix = torch.rand(1, hc_mult, 3).transpose(1, 2)  # [1, 3, hc_mult]
+    assert not pre_mix.is_contiguous()
 
-    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
-    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False)
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
 
-    ((kernel_x, kernel_fn, kernel_scale, kernel_base, *rest),) = calls
+    assert len(out) == 4
+    ((kernel_x, kernel_fn, kernel_scale, kernel_base, scalars, kernel_pre_mix),) = kernel_calls
     assert kernel_x is x
     assert all(tensor.dtype == torch.float32 for tensor in (kernel_fn, kernel_scale, kernel_base))
     assert kernel_fn.is_contiguous()
-    assert rest[-1].is_contiguous()
-    assert rest[-1].shape == pre_mix.shape
+    assert kernel_pre_mix.is_contiguous()
+    torch.testing.assert_close(kernel_pre_mix, pre_mix)
     # The kernel takes hc_eps before norm_eps, the reverse of the op contract.
-    assert rest[:-1] == [hc_mult, 20, 2e-3, 1e-6]
-    # Without pre_mix the three-tensor form is the eager pre transform, as before.
-    assert eager_calls == [{"collapse": False, "pre_mix": None}]
+    assert scalars == (hc_mult, 20, 2e-3, 1e-6)
     assert collapse_calls == []
+    # Without pre_mix the three-tensor form is the eager pre transform, as before.
+    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False)
+    assert eager_calls == [{"collapse": False, "pre_mix": None}]
+    # Builds without the pre-mix kernel keep the eager pre transform for V4.1 too.
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: False)
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 3 and len(kernel_calls) == 1
+    assert eager_calls[-1]["collapse"] is False and eager_calls[-1]["pre_mix"] is pre_mix
     # The DeepSeek-V4 collapsed form keeps the collapsed CANN kernel and its three-tensor contract.
     out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
     assert len(out) == 3 and len(collapse_calls) == 1
-    assert len(calls) == 1
 
 
 @pytest.mark.skipif(not _CANN_AVAILABLE, reason="CANN mHC requires Ascend NPU and cann_ops_transformer")
@@ -641,7 +663,7 @@ def test_mhc_cann_head_is_the_eager_math():
 
 
 @pytest.mark.skipif(
-    not _CANN_AVAILABLE,
+    not (_CANN_AVAILABLE and pre_cann.premix_supported()),
     reason="CANN mHC pre-mix requires Ascend NPU and cann_ops_transformer with mhc_pre_sinkhorn(pre_mix=...)",
 )
 def test_mhc_cann_pre_premix_matches_eager():
@@ -668,8 +690,10 @@ def test_mhc_cann_pre_premix_matches_eager():
     )
     for actual, expected in zip(outputs_o, outputs_e, strict=True):
         torch.testing.assert_close(actual.float(), expected.float(), rtol=MHC_CANN_RTOL, atol=MHC_CANN_ATOL)
-    # The next layer feeds `pre` back as `pre_mix`, which must stay fp32.
+    # The next layer feeds `pre` back as `pre_mix`, which must stay fp32; `collapsed` joins the
+    # residual stream in the hidden dtype, like the eager collapse.
     assert outputs_o[0].dtype == torch.float32
+    assert outputs_o[3].dtype == outputs_e[3].dtype == x.dtype
 
     grad_outputs = tuple(torch.randn_like(t) for t in outputs_o)
     other_grads = torch.autograd.grad(outputs_o, (x_o, fn_o, scale_o, base_o, pm_o), grad_outputs)

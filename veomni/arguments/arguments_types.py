@@ -2037,7 +2037,8 @@ class OpsImplementationConfig:
             "'cann' enables the Ascend CANN fused pre/post path "
             "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
             "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
-            "cann_ops_transformer build with the pre_mix kernel); 'eager' uses PyTorch."
+            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre transform); "
+            "'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(

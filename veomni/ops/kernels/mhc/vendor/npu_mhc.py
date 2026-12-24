@@ -92,7 +92,7 @@ def npu_mhc_pre_sinkhorn_premix(
     post = _view_mhc_output(post, batch_size, seq_length, None, "post")
     comb = _view_mhc_output(comb, batch_size, seq_length, hc_mult, "comb")
     pre = _view_mhc_output(pre, batch_size, seq_length, None, "pre")
-    return pre, post, comb, collapsed
+    return pre, post, comb, collapsed.to(hidden_streams.dtype)
 
 
 def npu_mhc_post(

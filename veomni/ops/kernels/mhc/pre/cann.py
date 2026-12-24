@@ -16,10 +16,22 @@
 
 from __future__ import annotations
 
+import inspect
+from functools import lru_cache
+
 from torch import Tensor
 
-from ..vendor.npu_mhc import npu_mhc_pre_sinkhorn, npu_mhc_pre_sinkhorn_premix
+from ..vendor.npu_mhc import _mhc_ops, npu_mhc_pre_sinkhorn, npu_mhc_pre_sinkhorn_premix
 from . import eager as _eager
+
+
+@lru_cache(maxsize=1)
+def premix_supported() -> bool:
+    """Whether the installed ``cann_ops_transformer`` ships the pre-mix kernel (CANN 9.3.0-beta.2 or newer)."""
+    try:
+        return "pre_mix" in inspect.signature(_mhc_ops().mhc_pre_sinkhorn).parameters
+    except ValueError:
+        return False
 
 
 def wrapper(
@@ -46,21 +58,24 @@ def wrapper(
     site's ``pre``) into one call, exposes this site's ``pre`` as ``h_pre`` and
     returns ``(pre, post, comb, collapsed)``. The gradient flowing into *pre_mix*
     goes through ``mhc_pre_sinkhorn_backward`` inside the kernel's autograd function.
+    ``cann_ops_transformer`` builds without that kernel (CANN 9.2.1) keep the eager
+    pre transform; ``mhc_post`` still runs on CANN.
     Without *pre_mix* the ``collapse=False`` form is the eager pre transform, and
     ``collapse=True`` (DeepSeek-V4) the collapsed CANN kernel with a three-tensor contract.
     """
     if pre_mix is not None and not collapse:
-        return npu_mhc_pre_sinkhorn_premix(
-            hidden_streams,
-            fn.float().contiguous(),
-            scale.float().contiguous(),
-            base.float().contiguous(),
-            hc_mult,
-            sinkhorn_iters,
-            hc_eps,
-            norm_eps,
-            pre_mix,
-        )
+        if premix_supported():
+            return npu_mhc_pre_sinkhorn_premix(
+                hidden_streams,
+                fn.float().contiguous(),
+                scale.float().contiguous(),
+                base.float().contiguous(),
+                hc_mult,
+                sinkhorn_iters,
+                hc_eps,
+                norm_eps,
+                pre_mix,
+            )
     if not collapse:
         return _eager.wrapper(
             hidden_streams,

@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops.kernels.compressor.deepseek_v41 import cann, eager
-from veomni.utils.device import IS_NPU_AVAILABLE
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -143,7 +143,7 @@ def test_cann_matches_eager_forward_on_npu():
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
     x, wkv, wgate, window_indices = _packed_batch(lengths, ratio, hidden, dim)
     slices = ((0, 12), (12, 19), (19, 24))
-    device = torch.device("npu:0")
+    device = torch.device(get_device_type())
     x, wkv, wgate = x.to(device), wkv.to(device), wgate.to(device)
     with torch.no_grad():
         outputs = {
@@ -162,7 +162,7 @@ def test_cann_matches_eager_backward_on_npu():
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
     x, wkv, wgate, window_indices = _packed_batch(lengths, ratio, hidden, dim)
     slices = ((0, 12), (12, 19), (19, 24))
-    device = torch.device("npu:0")
+    device = torch.device(get_device_type())
     x, wkv, wgate = x.to(device), wkv.to(device), wgate.to(device)
     window_indices = window_indices.to(device)
     if not _cann_tracks_grad(x, wkv, wgate, window_indices, slices):

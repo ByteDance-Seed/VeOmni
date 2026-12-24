@@ -24,7 +24,8 @@ and ``head`` only.
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
 For the V4.1 staggered mHC the ``pre`` kernel is ``mhc_pre_sinkhorn(pre_mix=...)``,
 which fuses the projection, the Sinkhorn normalization and the pre-mix collapse
-(with backward).
+(with backward); ``cann_ops_transformer`` builds without that kernel keep the
+eager pre transform.
 """
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement

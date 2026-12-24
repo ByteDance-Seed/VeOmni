@@ -51,7 +51,8 @@ pre/post path from `cann_ops_transformer` on NPU BF16; the final head collapse
 stays in PyTorch. On DeepSeek-V4.1 staggered mHC the pre site passes `pre_mix`,
 and `cann` fuses the pre-mix collapse into `mhc_pre_sinkhorn(pre_mix=...)`, which
 needs a `cann_ops_transformer` build with the pre-mix kernel (validated on CANN
-9.3.0-beta.2).
+9.3.0-beta.2); older builds such as the CANN 9.2.1 image keep the eager pre
+transform while `mhc_post` still runs on CANN.
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
