@@ -19,9 +19,18 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from .....utils.device import get_torch_device, is_nvidia_cuda_device
+from .....utils.device import is_nvidia_cuda_device
 from ....registry import SavedState
 from . import eager as _eager
+
+
+def _is_triton_supported_device(device: torch.device) -> bool:
+    return is_nvidia_cuda_device(device) or device.type == "npu"
+
+
+def _pow2_block(block_size: int) -> bool:
+    """Whether ``block_size`` is a power of two, i.e. usable as a kernel extent."""
+    return block_size > 0 and not (block_size & (block_size - 1))
 
 
 def _row_stride_if_1d_rows(t: Tensor, last: int, n_rows: int) -> int | None:
@@ -44,7 +53,7 @@ def triton_fp8_roundtrip(
     inplace: bool = False,
     out: Tensor | None = None,
 ) -> Tensor:
-    """Run Triton FP8 storage round-trip on CUDA or fall back to eager on CPU/other dtypes.
+    """Run Triton FP8 storage round-trip on CUDA/Ascend NPU or fall back to eager elsewhere.
 
     ``quant_features`` limits the round trip to the leading channels; ``-1``
     quantizes the whole last dimension. The split is handled before the kernel
@@ -61,6 +70,10 @@ def triton_fp8_roundtrip(
             )
     elif last % block_size != 0:
         raise ValueError(f"last dim {last} is not divisible by FP8 block size {block_size}")
+    if x.numel() == 0:
+        if out is not None:
+            return out
+        return x if inplace else x.clone()
     if quant_features != -1 and quant_features < last:
         quantized = triton_fp8_roundtrip(
             x[..., :quant_features].contiguous(), block_size, inplace=inplace and out is None
@@ -70,8 +83,12 @@ def triton_fp8_roundtrip(
             out.copy_(res)
             return out
         return res
-    if is_nvidia_cuda_device(x.device) and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        from .._triton_kernels import _triton_fp8_roundtrip_kernel
+    if (
+        _is_triton_supported_device(x.device)
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and _pow2_block(block_size)
+    ):
+        from .._triton_kernels import launch_fp8_roundtrip
 
         n_rows = x.numel() // last
         n_blocks = last // block_size
@@ -79,9 +96,15 @@ def triton_fp8_roundtrip(
         z = x if x_stride is not None else x.contiguous()
         if x_stride is None:
             x_stride = last
+        copy_to_out = False
         if out is not None:
-            y = out
-            y_stride = _row_stride_if_1d_rows(y, last, n_rows) or last
+            y_stride = _row_stride_if_1d_rows(out, last, n_rows)
+            if y_stride is not None:
+                y = out
+            else:
+                y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+                y_stride = last
+                copy_to_out = True
         elif inplace and z is x:
             y = x
             y_stride = x_stride
@@ -89,15 +112,18 @@ def triton_fp8_roundtrip(
             y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
             y_stride = last
         if n_rows > 0:
-            with get_torch_device().device(z.device):
-                _triton_fp8_roundtrip_kernel[(n_rows, n_blocks)](
-                    z, y, x_stride, y_stride, n_blocks, BLOCK_SIZE=block_size
-                )
+            launch_fp8_roundtrip(z, y, n_rows, n_blocks, x_stride, y_stride, block_size)
+        if copy_to_out:
+            out.copy_(y)
+            return out
         return y
     res = _eager.fp8_roundtrip(x, block_size=block_size, quant_features=quant_features)
     if out is not None:
         out.copy_(res)
         return out
+    if inplace:
+        x.copy_(res)
+        return x
     return res
 
 

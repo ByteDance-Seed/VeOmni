@@ -235,8 +235,8 @@ class InferenceMixin:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        image_items = [p for p in conversation_list if p.type == "image" and p.role == "user"]
-        video_items = [p for p in conversation_list if p.type == "video" and p.role == "user"]
+        image_items = [p for p in conversation_list if p.type == "image" and p.role != "assistant"]
+        video_items = [p for p in conversation_list if p.type == "video" and p.role != "assistant"]
         if not image_items and not video_items:
             return {"conversation_list": conversation_list}
 
@@ -311,8 +311,8 @@ class TrainingMixin(TrainingModuleMixin):
         # sibling module's keys from failing the call.
         del kwargs
         self._conversation_carrier = conversation_list
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
-        video_items = list(iter_desired_items(conversation_list, types=["video"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
+        video_items = list(iter_desired_items(conversation_list, types=["video"], exclude_roles=["assistant"]))
         real_image_items = [it for it in image_items if not it.is_dummy]
         # Metering: this rank's own merged visual tokens, stashed BEFORE any SP
         # slice so the count does not depend on `sp_size`.

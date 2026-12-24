@@ -30,6 +30,7 @@ from veomni.utils.device import IS_NPU_AVAILABLE
 # ``ops_implementation`` (rather than a single ``config.ops_config`` tree).
 _NPU_CP_SEED_OMNI_MODEL_TYPES = frozenset(
     {
+        "deepseek_v41",
         "deepseek_v41_llm",
         "deepseek_v41_mtp",
         "deepseek_v41_ngram",

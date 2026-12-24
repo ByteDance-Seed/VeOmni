@@ -60,6 +60,7 @@ logger = logging.get_logger(__name__)
 CONTEXT_PARALLEL_MODEL_TYPES = frozenset(
     {
         "deepseek_v4",
+        "deepseek_v41",
         "deepseek_v41_llm",
         "deepseek_v41_mtp",
         "deepseek_v41_ngram",

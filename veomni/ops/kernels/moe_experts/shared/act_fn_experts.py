@@ -155,7 +155,10 @@ def merged_experts_act_fn_forward(
     slot_ids = order // num_tokens
     token_ids = order % num_tokens
     start = 0
-    for expert_idx, count in enumerate(counts.cpu().tolist()):
+    # Break the Dynamo graph directly on ``tolist()`` rather than ``.cpu().tolist()``;
+    # tracing ``scatter_add_`` followed by a device-to-host ``.cpu()`` copy in Inductor
+    # can miscompile the copy to read zeros before the scatter completes.
+    for expert_idx, count in enumerate(counts.tolist()):
         if not count:
             continue
         top_k_pos = slot_ids[start : start + count]

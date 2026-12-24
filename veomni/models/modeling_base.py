@@ -51,6 +51,16 @@ class VeOmniPreTrainedModel(PreTrainedModel):
     def __init__(self, config, *args, **kwargs):
         super().__init__(as_veomni_config(config), *args, **kwargs)
 
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        # transformers>=5.27 defaults ``use_kernels=True`` whenever ``kernels``
+        # is installed, downloading Hub kernels on every ``from_pretrained`` call
+        # and bypassing VeOmni's own ``VeomniOp`` dispatch. Default it off unless
+        # the caller explicitly opts in.
+        if kwargs.get("use_kernels") is None:
+            kwargs["use_kernels"] = False
+        return super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+
     @property
     def device(self) -> torch.device:
         param_device = super().device
