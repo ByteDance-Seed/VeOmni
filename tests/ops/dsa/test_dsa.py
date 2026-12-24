@@ -1395,7 +1395,7 @@ def test_dsa_indexer_flashmla_mlu_matches_eager(shards, split):
     actual_ids, actual_order = actual_indices.sort()
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(
-        actual_scores.gather(-1, actual_order), expected_scores.gather(-1, expected_order), rtol=2e-2, atol=2e-2
+        actual_scores.gather(-1, actual_order), expected_scores.gather(-1, expected_order), rtol=2e-4, atol=2e-4
     )
     with pytest.raises(ValueError, match="compressed causal ranges"):
         fused(*inputs, compress, topk, packed_sequence_slices=((0, 256), (256, seq_len)))

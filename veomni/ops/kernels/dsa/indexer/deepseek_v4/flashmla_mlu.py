@@ -20,6 +20,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ...topk import mask_unselectable_topk_indices
+
 
 @torch.no_grad()
 def wrapper(
@@ -117,7 +119,8 @@ def wrapper(
     selected = indexer_top_k_wrapper(logits, lengths.int(), size)
     ids = selected.indices
     if sharded:
-        ids = ids.masked_fill(ids < cu_seqlen_ks[:, None], -1)
+        # A short range can leave masked prefix slots in the top-k result.
+        ids = mask_unselectable_topk_indices(selected["values"], ids)
     elif cu_seqlen_ks is not None:
         ids = torch.where(ids >= 0, ids + cu_seqlen_ks[:, None].int(), -1)
     values = selected["values"].masked_fill(ids < 0, -torch.inf)
