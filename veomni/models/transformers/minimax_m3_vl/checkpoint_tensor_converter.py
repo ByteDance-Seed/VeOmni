@@ -148,7 +148,9 @@ def _export_m3_tensor(name, tensor, config):
             shape = (hidden, inter) if proj == "down_proj" else (inter, hidden)
             _check_shape(name, tensor, shape)
             public_proj = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[proj]
-            yield prefix + f"block_sparse_moe.experts.{match[1]}.{public_proj}.weight", tensor.contiguous()
+            # Buffered rollout consumers must not retain a view into the reused EP broadcast buffer.
+            target = prefix + f"block_sparse_moe.experts.{match[1]}.{public_proj}.weight"
+            yield target, tensor.clone(memory_format=torch.contiguous_format)
             return
         if suffix in (
             "mlp.shared_experts.gate_up_proj.weight",
@@ -161,8 +163,8 @@ def _export_m3_tensor(name, tensor, config):
             mlp_prefix = prefix + ("block_sparse_moe.shared_experts." if shared else "mlp.")
             if suffix.endswith("gate_up_proj.weight"):
                 _check_shape(name, tensor, (2 * inter, hidden))
-                yield mlp_prefix + "gate_proj.weight", tensor[:inter].contiguous()
-                yield mlp_prefix + "up_proj.weight", tensor[inter:].contiguous()
+                yield mlp_prefix + "gate_proj.weight", tensor[:inter].clone(memory_format=torch.contiguous_format)
+                yield mlp_prefix + "up_proj.weight", tensor[inter:].clone(memory_format=torch.contiguous_format)
                 return
             _check_shape(name, tensor, (hidden, inter))
             target = mlp_prefix + "down_proj.weight"

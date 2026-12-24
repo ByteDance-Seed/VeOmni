@@ -2561,6 +2561,15 @@ class TestMiniMaxM3VLExport:
         native_index = dict.fromkeys(params, 0)
         assert convert_minimax_m3_vl_fqn_to_index_mapping(native_index) == native_index
 
+    @pytest.mark.parametrize("mlp,inter", [("layers.0.mlp", 6), ("layers.1.mlp.shared_experts", 3)])
+    def test_split_mlp_weights_are_independent(self, export, mlp, inter):
+        fused = torch.ones(2 * inter, 4)
+        values = dict(export({f"model.language_model.{mlp}.gate_up_proj.weight": fused}))
+        fused.zero_()
+        assert len(values) == 2
+        for weight in values.values():
+            torch.testing.assert_close(weight, torch.ones(inter, 4))
+
     @pytest.mark.parametrize("rank", [0, 1, 2])
     @pytest.mark.parametrize("proj,shape", [("gate_up_proj", (6, 6, 4)), ("down_proj", (6, 4, 3))])
     def test_ep_reconstructs_experts_in_order(self, export, minimax_export_config, monkeypatch, rank, proj, shape):
@@ -2577,8 +2586,8 @@ class TestMiniMaxM3VLExport:
         name = f"model.language_model.layers.1.mlp.experts.{proj}"
         params = {name: full[rank * 2 : (rank + 1) * 2].clone()}
         state = SimpleNamespace(ep_enabled=True, ep_size=3, ep_rank=rank, ep_group=group)
-        # Consume/copy before advancing: the EP iterator reuses a remote-rank buffer.
-        values = {key: value.clone() for key, value in export(params, state)}
+        # A buffered consumer must retain earlier experts across subsequent broadcasts.
+        values = dict(export(params, state))
         assert calls == [(index, group) for index in range(3)]
         assert len(values) == (12 if proj == "gate_up_proj" else 6)
         for expert in range(6):
