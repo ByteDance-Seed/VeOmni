@@ -559,7 +559,8 @@ class VeomniOp:
     ):
         """Return the interned handle for the resolved row and its kwargs."""
         kwargs: dict[str, Any] = {}
-        if isinstance(impl, _VariantOpsSelection):
+        # Some models read the checkpoint mapping directly, without argument normalization.
+        if isinstance(impl, _VariantOpsSelection) and op == "kv_round":
             impl = impl._variants.get(variant, impl)
         if isinstance(impl, OpsSelection):
             default_name = OP_REGISTRY.default_impl(op, variant) if impl.name is None else None

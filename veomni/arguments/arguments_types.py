@@ -2133,6 +2133,9 @@ class OpsImplementationConfig:
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)
             if isinstance(value, dict):
+                # Only KV rounding exports per-variant checkpoint state.
+                if field_name != "kv_round_implementation" and "_variants" in value:
+                    value = {key: item for key, item in value.items() if key != "_variants"}
                 setattr(self, field_name, OpsSelection.from_config_value(value))
 
     def to_dict(self) -> Dict[str, Any]:
