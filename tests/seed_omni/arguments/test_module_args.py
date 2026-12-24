@@ -685,3 +685,22 @@ def test_encode_only_mapping_run_allows_a_non_truncating_max_steps():
 
 def test_training_max_steps_remains_a_debug_cap():
     assert _steps_for("online_training", 18 / 4, max_steps=3) == 3
+
+
+def test_root_load_keys_filtered_from_root_defaults_but_preserved_per_module():
+    from veomni.arguments.omni_arguments_types import _to_module_global_args
+    from veomni.arguments.omni_model_arguments import OmniModelRuntimeArguments, OmniModuleRuntimeArguments
+
+    root = OmniModelRuntimeArguments(
+        model_path="/fake/root",
+        model_config={"device_map": "cuda:0", "torch_dtype": "bfloat16", "dtype": "bfloat16", "max_seq_len": 1024},
+    )
+    global_defaults = _to_module_global_args(root)
+    assert global_defaults.model_config == {"dtype": "bfloat16", "max_seq_len": 1024}
+
+    mod = OmniModuleRuntimeArguments(
+        model_path="/fake/root/mod_a",
+        model_config={"torch_dtype": "float32", "device_map": "cpu", "dtype": "float32"},
+    )
+    hf_entry = mod.to_hf_config()
+    assert hf_entry["model_config"] == {"torch_dtype": "float32", "device_map": "cpu", "dtype": "float32"}

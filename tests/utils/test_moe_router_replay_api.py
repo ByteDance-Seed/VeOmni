@@ -118,6 +118,33 @@ class _RecordingManager:
         return self.substitute_indices
 
 
+def test_minimax_router_replays_indices_before_weight_normalization():
+    from veomni.models.transformers.minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLTopKRouter
+
+    router = MiniMaxM3VLTopKRouter(SimpleNamespace(hidden_size=4, num_local_experts=4, num_experts_per_tok=2))
+    with torch.no_grad():
+        router.weight.copy_(torch.eye(4))
+        router.e_score_correction_bias.copy_(torch.tensor([1.0, 1.0, 0.0, 0.0]))
+    inputs = torch.tensor([[-2.0, -1.0, 1.0, 2.0]])
+    _, native_weights, native_indices = router(inputs)
+    assert native_indices.sort().values.tolist() == [[0, 1]]
+    scores = inputs.sigmoid()
+    expected = scores.gather(1, native_indices)
+    torch.testing.assert_close(native_weights, expected / expected.sum(dim=-1, keepdim=True))
+
+    targets = torch.tensor([[3, 1]])
+    manager = _RecordingManager(substitute_indices=targets)
+    set_active_replay(manager)
+    _, weights, indices = router(inputs)
+    assert len(manager.calls) == 1
+    assert manager.calls[0]["module"] is router
+    torch.testing.assert_close(manager.calls[0]["routing_scores"], scores + router.e_score_correction_bias)
+    torch.testing.assert_close(manager.calls[0]["top_indices"], native_indices)
+    torch.testing.assert_close(indices, targets)
+    expected = scores.gather(1, targets)
+    torch.testing.assert_close(weights, expected / expected.sum(dim=-1, keepdim=True))
+
+
 def test_manager_receives_documented_arguments():
     module, scores, indices = _make_routing()
     mgr = _RecordingManager()
@@ -232,7 +259,7 @@ _REPO_ROOT = Path(moe_router_replay.__file__).resolve().parents[2]
 # path -> number of router forwards that must call the hook.
 #
 # The count is asserted exactly, not as a lower bound, because a *missing*
-# call site is silent rather than fatal downstream. Replay consumers match
+# call site is silent rather than fatal downstream. Some replay consumers match
 # recorded routing to routers by fire order, while rollout backends index
 # their recorded tensor by absolute decoder-layer index (vLLM sizes its
 # capture buffer to ``num_hidden_layers`` and writes at
@@ -243,11 +270,13 @@ _REPO_ROOT = Path(moe_router_replay.__file__).resolve().parents[2]
 # unhooked shifts every learned router's target by three layers, which just
 # degrades the trained policy instead of raising.
 _MODELING_FILES = {
+    _REPO_ROOT / "veomni/models/transformers/minimax_m3_vl/modeling_minimax_m3_vl.py": 1,
     _REPO_ROOT / "veomni/models/transformers/qwen3_moe/modeling_qwen3_moe.py": 1,
     _REPO_ROOT / "veomni/models/transformers/qwen3_5_moe/modeling_qwen3_5_moe.py": 1,
     _REPO_ROOT / "veomni/models/transformers/qwen4_exp/modeling_qwen4_exp.py": 1,
     # TopKRouter + HashRouter.
     _REPO_ROOT / "veomni/models/transformers/deepseek_v4/modeling_deepseek_v4.py": 2,
+    _REPO_ROOT / "veomni/models/seed_omni/modules/deepseek_v41/llm/modeling.py": 1,
 }
 
 
@@ -259,7 +288,7 @@ def test_generated_file_wires_maybe_replay_indices(path: Path, expected_calls: i
     # alongside `get_active_replay` (to skip the guarded block on the default
     # path), so match module path + imported name rather than a fixed line.
     assert re.search(
-        r"from\s+veomni\.utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
+        r"from\s+(?:veomni\.|\.+)\s*utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
         src,
     ), f"{path.name} dropped the maybe_replay_indices import"
     # Call sites must be present (match arbitrary whitespace/newlines after the name).

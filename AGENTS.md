@@ -1,11 +1,17 @@
 # VeOmni Agent Guide
 
-VeOmni is a modular distributed training framework for multi-modality models (text, vision, audio, diffusion, omni) across GPUs and Ascend NPUs (Python `>=3.11, <3.13`, `transformers==5.24.1`, FSDP2).
+VeOmni is a modular distributed training framework for multi-modality models (text, vision, audio, diffusion, omni) across GPUs and Ascend NPUs (Python `>=3.11, <3.13`, `transformers==5.27.0`, FSDP2).
 
 ## Setup & Commands
 
+Choose exactly one accelerator-specific sync command, then activate the venv.
+For an existing ROCm `.venv` with source-built flash-attn or aiter, use
+`uv sync --inexact --extra rocm --dev` instead so the sync preserves them.
+
 ```bash
-uv sync --extra gpu --dev && source .venv/bin/activate
+uv sync --extra gpu --dev                              # NVIDIA GPU
+uv sync --extra rocm --dev                             # AMD ROCm (gfx942 / gfx950)
+source .venv/bin/activate
 make style && make quality && make check-agent-docs     # ruff + doc path checks (CPU-only)
 python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
 pytest tests/<mod>/                                     # module tests (tests/{models,ops,data,checkpoints,ci}/ run in CI)

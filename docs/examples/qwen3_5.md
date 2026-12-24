@@ -110,6 +110,10 @@ bash train.sh tasks/train_text.py configs/text/qwen3_5_sft.yaml \
     --train.checkpoint.output_dir ./exp/qwen3_5_35b_a3b_sft
 ```
 
+> **Note.** Both commands set `fsdp_mode: fsdp2` with `init_device: meta`, which need more than
+> one rank. A single-process run (`NPROC_PER_NODE=1`) uses the settings in
+> [Single-rank runs](../usage/arguments.md#single-rank-runs).
+
 ### FlashQLA GatedDeltaNet backend on Hopper/Blackwell GPUs
 
 On SM90-SM100 NVIDIA GPUs where `flash_qla` is installed, you can select the FlashQLA
@@ -126,10 +130,10 @@ decode mode), Qwen3.5 and Qwen3.5-MoE pass grouped `query` and `key` heads
 (`num_k_heads < num_v_heads`) directly to `flash_qla` instead of materializing `repeat_interleave`
 copies before the kernel. Other backends (`fla`, `eager`, NPU `triton`) and recurrent decode
 paths keep the expanded Q/K layout; Qwen3.5 and Qwen3.5-MoE still expand for `fla_npu` too.
-Qwen4-Exp is the exception: it passes grouped Q/K to `fla_npu` as well, because the AscendC
-chunk kernel supports grouped value attention (`Hv/Hk in {1, 2, 3, 4}`, with `g`/`beta` staying in
-value-head space). Grouped value heads require a v26.9.1+ build that ships both AscendC GDN
-entries. The installs below for Atlas A2 training products and Atlas A3 training products pin the v26.10 line.
+Qwen4-Exp also passes grouped Q/K to `fla_npu` for `Hv/Hk in {1, 2, 3, 4}`, with `g`/`beta`
+staying in value-head space. Larger ratios use expanded Q/K. Grouped value heads require a
+v26.9.1+ build that ships both AscendC GDN entries. The installs below for Atlas A2 training
+products and Atlas A3 training products pin the v26.10 line.
 
 ## Start training on NPU
 

@@ -66,7 +66,7 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         # MOE Step 3-1: compute the token num for each expert
         # splits shape (num_experts)
         """Scatter, split fc1 GEMMs, SwiGLU, fc2, gather."""
-        from ..shared.dispatch import expert_histogram, moe_gather, moe_scatter
+        from ..shared.dispatch import expert_histogram, moe_scatter, moe_weighted_gather
         from ..shared.group_gemm import group_gemm_same_nk, same_nk_tile_schedule
 
         splits = expert_histogram(expert_index, num_experts)
@@ -148,13 +148,9 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         # MOE Step 7: compute final result of linear layer 1
         fc1_activation = fc1_1_activation * fc1_2_output
 
-        # MOE Step 8: compute scattered_gate_weight, shape is (batch_size * sequence_len * topk, 1)
-        reshaped_gate_weight = gate_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
-
-        # MOE Step 9: compute linear layer 2 before applying routing weights so
-        # the BF16 down-projection sees the same unweighted activation as EP.
+        # MOE Step 8-10: compute linear layer 2 before applying routing weights so
+        # the BF16 down-projection sees the same unweighted activation as EP, then
+        # fuse weighting and top-k gather without materializing [T * topk, H].
         fc2_output = group_gemm_same_nk(
             a=fc1_activation,
             b=fc2_weight,
@@ -165,10 +161,7 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             tile_total_M=tile_total_M,
         )
-        fc2_weighted_output = fc2_output * scattered_gate_weight
-
-        # MOE Step 10: gather the final token result by averaging the top-k token results
-        expert_output = moe_gather(fc2_weighted_output, scatter_index)
+        expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
 
         # reshape the output with input shape
         output = expert_output.reshape(hidden_states.shape)
@@ -189,7 +182,6 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             mask_fc1_1 if mask_fc1_1 is not None else torch.empty(0, device=hidden_states.device),
             mask_fc1_2 if mask_fc1_2 is not None else torch.empty(0, device=hidden_states.device),
@@ -201,7 +193,7 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """Split-fc1 grads through gather/scatter and grouped GEMM."""
-        from ..shared.dispatch import moe_gather, moe_scatter
+        from ..shared.dispatch import moe_gather, moe_weighted_gather_backward
         from ..shared.group_gemm import group_gemm_same_mn, group_gemm_same_nk
 
         (
@@ -216,7 +208,6 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             mask_fc1_1,
             mask_fc1_2,
@@ -225,20 +216,22 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         tile_total_M = ctx.tile_prefix_total
         swiglu_limit = ctx.swiglu_limit
         hidden_dim = grad_output.shape[-1]
-        grad_output = grad_output.view(-1, hidden_dim)
+        grad_output = grad_output.reshape(-1, hidden_dim)
 
-        # MOE Step 10
-        grad_unweighted_output = moe_scatter(grad_output, scatter_index)
+        # MOE Step 8-10: fused weighted-gather backward computes scattered
+        # grad_fc2_output and router grad_gate_weight without an intermediate
+        # [T * topk, H] unweighted gradient buffer.
+        grad_fc2_output, grad_gate_weight = moe_weighted_gather_backward(
+            grad_output,
+            fc2_output,
+            gate_weights,
+            scatter_index,
+            need_weights_grad=ctx.needs_input_grad[1],
+        )
         # ``max_M`` for grouped GEMM is a per-expert launch bound. Duplicate
         # top-k routes can make one expert receive more rows than the original
         # token count, so the total scattered row count is a safe bound.
-        num_scattered_tokens = grad_unweighted_output.shape[0]
-        grad_fc2_output = grad_unweighted_output * scattered_gate_weight
-
-        # MOE Step 8-1
-        grad_scattered_gate_weight = torch.sum(fc2_output * grad_unweighted_output, dim=-1)
-        grad_gate_weight = grad_scattered_gate_weight[scatter_index.flatten()]
-        grad_gate_weight = grad_gate_weight.reshape(gate_weights.shape)
+        num_scattered_tokens = grad_fc2_output.shape[0]
 
         # MOE Step 9
         # dgrad
@@ -389,7 +382,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         swiglu_alpha=None,
     ):
         """Scatter, merged fc1 GEMM, gated activation, fc2, gather."""
-        from ..shared.dispatch import expert_histogram, moe_gather, moe_scatter
+        from ..shared.dispatch import expert_histogram, moe_scatter, moe_weighted_gather
         from ..shared.group_gemm import group_gemm_same_nk, same_nk_tile_schedule
 
         splits = expert_histogram(expert_index, num_experts)
@@ -434,10 +427,6 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         else:
             fc1_activation = _expert_activation(fc1_1_output, activation) * fc1_2_output
 
-        reshaped_gate_weight = gate_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
-
         fc2_output = group_gemm_same_nk(
             a=fc1_activation,
             b=fc2_weight,
@@ -448,9 +437,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             transpose_b=True,
             tile_total_M=tile_total_M,
         )
-        fc2_weighted_output = fc2_output * scattered_gate_weight
-
-        expert_output = moe_gather(fc2_weighted_output, scatter_index)
+        expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
 
         ctx.num_experts = num_experts
@@ -481,7 +468,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """Merged-fc1 grads through gather/scatter and grouped GEMM."""
-        from ..shared.dispatch import moe_gather, moe_scatter
+        from ..shared.dispatch import moe_gather, moe_scatter, moe_weighted_gather_backward
         from ..shared.group_gemm import group_gemm_same_mn, group_gemm_same_nk
 
         (
@@ -502,24 +489,20 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         swiglu_limit = ctx.swiglu_limit
         max_expert_tokens = ctx.max_expert_tokens
         hidden_dim = grad_output.shape[-1]
-        grad_output = grad_output.view(-1, hidden_dim)
+        grad_output = grad_output.reshape(-1, hidden_dim)
 
-        reshaped_gate_weight = gate_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
-
-        # MOE Step 10
-        grad_unweighted_output = moe_scatter(grad_output, scatter_index)
+        # MOE Step 8-10: fused weighted-gather backward computes scattered
+        # grad_fc2_output and router grad_gate_weight in a single pass.
+        grad_fc2_output, grad_gate_weight = moe_weighted_gather_backward(
+            grad_output,
+            fc2_output,
+            gate_weights,
+            scatter_index,
+            need_weights_grad=ctx.needs_input_grad[1],
+        )
         # Same-MN weight gradients retain the total scattered row count as
         # their K bound; same-NK dgrad reuses the forward launch bound.
-        num_scattered_tokens = grad_unweighted_output.shape[0]
-        grad_fc2_output = grad_unweighted_output * scattered_gate_weight
-
-        # MOE Step 8-1
-        grad_scattered_gate_weight = torch.sum(fc2_output * grad_unweighted_output, dim=-1)
-        grad_gate_weight = grad_scattered_gate_weight[scatter_index.flatten()]
-        grad_gate_weight = grad_gate_weight.reshape(gate_weights.shape)
-        del fc2_output, grad_unweighted_output, grad_scattered_gate_weight, scattered_gate_weight
+        num_scattered_tokens = grad_fc2_output.shape[0]
 
         # MOE Step 9 - dgrad
         grad_fc1_activation = group_gemm_same_nk(
@@ -617,6 +600,20 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         )
 
 
+def _balanced_experts(tokens, gate, down, plan, group, gate_transfer, down_transfer, memory, limit, activation):
+    from ..shared.ep import BalancedEPMergedFc1GroupGemm, EPMergedFc1GroupGemm
+
+    cumsum = plan.tokens_per_local_physical_expert.sum(dim=0).cumsum(dim=0).to(tokens.device)
+    if gate_transfer is None:
+        return EPMergedFc1GroupGemm.apply(tokens, cumsum, gate, down, limit, activation, None)
+    replica_gate = gate_transfer.wait()
+    replica_down = down_transfer.wait()
+    transfers = (gate_transfer, down_transfer) if memory else None
+    return BalancedEPMergedFc1GroupGemm.apply(
+        tokens, cumsum, gate, down, replica_gate, replica_down, plan, group, limit, activation, transfers
+    )
+
+
 def group_gemm_fused_moe_forward(
     num_experts: int,
     routing_weights: torch.Tensor,
@@ -630,6 +627,8 @@ def group_gemm_fused_moe_forward(
     assume_distinct_experts: bool = False,
     activation: str = "silu",
     swiglu_alpha: float | None = None,
+    *,
+    load_balancer=None,
 ):
     """Triton grouped-gemm fused MoE forward pass.
 
@@ -658,7 +657,32 @@ def group_gemm_fused_moe_forward(
     device tile prefix without a host scalar read, including EP-local GEMMs.
     This flag does not change EP's original fallback row bounds.
     """
+    if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
+        raise ValueError(
+            "routing_weights must have 2-D shape [B*S, topk] matching selected_experts "
+            f"{tuple(selected_experts.shape)}, got {tuple(routing_weights.shape)}."
+        )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
+    if load_balancer is not None:
+        if torch.version.hip is not None:
+            raise ValueError("EP load balancing with fused_triton requires NVIDIA CUDA.")
+        if swiglu_alpha is not None:
+            raise ValueError("Qwen3.5 EP load balancing requires standard SwiGLU.")
+        from .....distributed.moe.moe_layer import dispatch_to_ep_with_replicas
+
+        gate = fc1_1_2_weight if fc1_1_weight is None and fc1_2_weight is None else None
+        return dispatch_to_ep_with_replicas(
+            _balanced_experts,
+            num_experts,
+            routing_weights,
+            selected_experts,
+            hidden_states,
+            gate,
+            fc2_weight,
+            load_balancer,
+            swiglu_limit,
+            activation,
+        )
     # EP comm is outside the Function so all2all is not under no_grad.
     if get_parallel_state().ep_enabled:
         from .....distributed.moe import dispatch_to_ep_class
@@ -743,6 +767,7 @@ def wrapper(
     block_size: int = 128,
     dtype: str = "fp8",
     activation: str = "silu",
+    load_balancer=None,
 ) -> Tensor:
     """Call the Triton fused MoE Function. Empty weights are ``None``.
 
@@ -764,4 +789,5 @@ def wrapper(
         swiglu_limit=swiglu_limit,
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
+        load_balancer=load_balancer,
     )

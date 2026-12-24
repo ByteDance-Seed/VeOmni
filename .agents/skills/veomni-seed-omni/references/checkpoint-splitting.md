@@ -140,10 +140,34 @@ Validate layouts with a round trip: load the upstream root, export via
      `tie_word_embeddings = False` so shared post-load tying does not call
      `get_output_embeddings()`.
 
-5. **Safetensors vs `.bin`.** `safe_open` cannot read PyTorch pickle `.bin`
-   files. Either load `.bin` through `torch.load` or detect it up front with an
-   actionable error naming conversion or `safe_serialization=True`. Note in docs
-   that `save_hf_weights` export requires safetensors source weights.
+5. **Dimension-padded sharded weights.**
+   - When a module zero-pads a weight dimension at load time for parallel
+     divisibility, check both checkpoint paths before writing hooks:
+     - **Streaming load & DCP training checkpoints** use converter hooks
+       (`is_dim0_zero_pad()`, `checkpoint_row_counts()`) and
+       `veomni/checkpoint/row_crop.py` (`RowCropSavePlanner`); verify that any
+       direct-HF wrapper (`HFSourceKeyConverter` in
+       `veomni/models/seed_omni/utils/hf_layout.py`) surfaces row counts if
+       that path is used.
+     - **Source-layout HF export** (`save_hf_source_checkpoint` in
+       `veomni/models/seed_omni/utils/hf_layout.py`) uses `dcp.save`'s default
+       planner (offsets derived from global `DTensor` shape/placements), so do
+       **not** locally narrow a padded `Shard(0)` `DTensor` in `export_state`.
+       Emit a layout matching logical global shapes, refuse unsafe export of
+       trained padded weights, and only omit tensors (or fully frozen modules)
+       that remain unmodified relative to the source checkpoint.
+     - Validate logical-vs-padded bounds in `validate_module_state`, and test
+       with independent fixtures where `padded_rows > logical_rows` (checking
+       saved values and row order).
+
+6. **Safetensors vs `.bin` & upstream config aliases.**
+   - `safe_open` cannot read PyTorch pickle `.bin` files. Either load `.bin`
+     through `torch.load` or detect it up front with an actionable error naming
+     conversion or `safe_serialization=True`. Note in docs that
+     `save_hf_weights` export requires safetensors source weights.
+   - Register each supported root `model_type` alias in `OMNI_HF_LAYOUT_REGISTRY`
+     and normalize config fields or custom remote-code tokenizer/processor
+     schemas in `hf_layout.py`.
 
 ## Validation
 

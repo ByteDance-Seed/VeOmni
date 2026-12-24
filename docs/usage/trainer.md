@@ -145,6 +145,7 @@ VeOmni includes several built-in callbacks:
 - **[OmniStepMetricsCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/omni_callbacks/step_metrics_callback.py)**: The `OmniTrainer` counterpart. Each SeedOmni module that mixes in `MetricMeterMixin` reports its own tokens (via `metric_meter_set_seqlens` in `pre_forward`, before any SP slice) and FLOPs (`estimate_flops`); `OmniEnvironMeter` sums the FLOPs into one MFU and logs tokens per module under `trace/<module>/`. MFU is omitted while no module is metered. See [Metric Meter](../seed_omni/mixins/metric_meter.md) for what a module implements.
 - **[TqdmCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/trace_callback.py)**: Displays a progress bar with per-step training metrics and, when available in `step_env_metrics`, efficiency metrics (`mfu(%)`, `tflops_per_gpu`, `flops_achieved(T)`, `step_time(s)`).
 - **[WandbTraceCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/trace_callback.py)**: Logs metrics to wandb, flattening config dicts and hash-trimming any key longer than W&B's 64-character limit.
+- **[TensorBoardTraceCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/trace_callback.py)**: Logs scalar metrics locally to TensorBoard when `train.tensorboard.enable=true` (lazily importing `torch.utils.tensorboard` only when enabled; defaults to `<train.checkpoint.output_dir>/tensorboard` if `train.tensorboard.dir` is omitted).
 - **[ProfileTraceCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/trace_callback.py)**: Handles profiling.
 - **[ChannelLossCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/channel_loss_callback.py)**: Logs detached per-channel causal-LM loss metrics when `train.channel_loss.enable=true`.
 - **[CheckpointCallback](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/callbacks/checkpoint_callback.py)**: Saves resumable DCP checkpoints, exports HuggingFace / LoRA weights, and writes the config / tokenizer sidecars.
@@ -171,7 +172,7 @@ trainer._callbacks.append(MyCustomCallback(trainer))
 
 ## Customizing the Trainer
 
-To implement a specific training task (like VLM training), compose a `BaseTrainer` and override the step that differs. Model-bound differences belong on a `VeOmniModelRuntime` subclass, not on the trainer. [`VLMTrainer`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/vlm_trainer.py) is the in-tree example.
+To implement a specific training task (like VLM training), compose a `BaseTrainer` and override the step that differs. Model-bound differences belong on a `VeOmniModelRuntime` subclass, not on the trainer. [`VLMTrainer`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/vlm_trainer.py) is the in-tree example. Discrete-diffusion LMs go one step further and are not trainers at all: each dLLM family (LLaDA family and DiffusionGemma) is a SeedOmni model under [`OmniTrainer`](../../veomni/trainer/omni/omni_trainer.py), launched from `tasks/omni/train_omni.py`. See [LLaDA](../seed_omni/models/llada.md) and [DiffusionGemma](../seed_omni/models/diffusion_gemma.md).
 
 ### Key Methods to Override
 

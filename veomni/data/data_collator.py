@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -64,11 +65,12 @@ def add_flash_attention_kwargs_from_position_ids(
     Args:
         batch: The batch dictionary containing position_ids. Will be modified in-place to add
                cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k,
-               linear_attn_cu_seq_lens_q, packed_sequence_slices, and
+               linear_attn_cu_seq_lens_q, packed_sequence_slices, packed_sequence_slices_k, and
                attention_mask_is_all_ones. When ``linear_attn_tail_padding_length > 0``,
-               also stores ``tail_padding_length`` (0-d ``torch.int32`` tensor) so
-               downstream valid-seqlens helpers can strip the coalesced pad segment and
-               distributed/PP stages preserve the metadata.
+               also stores ``tail_padding_length`` (0-d ``torch.int32`` tensor) and
+               ``tail_padding_length_host`` (Python ``int``) so downstream valid-seqlens
+               / packing guards can strip the coalesced pad segment without device sync,
+               while distributed/PP stages still preserve the tensor metadata.
         linear_attn_tail_padding_length: Number of known padding tokens appended at the tail by
                collators (``pad_to_length`` / SP pad). ``position_ids == 0`` encodes each pad
                token as its own 1-token boundary; both FlashAttention and linear-attention
@@ -95,6 +97,9 @@ def add_flash_attention_kwargs_from_position_ids(
             dtype=torch.int32,
             device=cu_seq_lens_q.device,
         )
+        # Python int survives ``preforward`` device moves; packing guards must
+        # read this instead of ``int(tail_padding_length)`` on an accelerator tensor.
+        batch["tail_padding_length_host"] = int(linear_attn_tail_padding_length)
 
     batch["cu_seq_lens_q"] = cu_seq_lens_q
     batch["cu_seq_lens_k"] = cu_seq_lens_k
@@ -105,6 +110,9 @@ def add_flash_attention_kwargs_from_position_ids(
     # ``cu_seq_lens_q``; copy rather than reject, matching DSV4's fallback.
     host_cu = cu_seq_lens_q if cu_seq_lens_q.device.type == "cpu" else cu_seq_lens_q.detach().cpu()
     batch["packed_sequence_slices"] = packed_sequence_slices_from_cu_seqlens(host_cu)
+    # ``prepare_fa_kwargs_from_position_ids`` always returns the same tensor for
+    # query and key, so both adapters can use the same host slices.
+    batch["packed_sequence_slices_k"] = batch["packed_sequence_slices"]
     attention_mask = batch.get("attention_mask")
     if not isinstance(attention_mask, torch.Tensor):
         batch["attention_mask_is_all_ones"] = True
@@ -209,7 +217,10 @@ class MakeMicroBatchCollator(DataCollator):
     internal_data_collator: "DataCollator"
 
     def __call__(self, features: Sequence[Tuple[Dict[str, "torch.Tensor"]]]) -> List[Dict[str, "torch.Tensor"]]:
-        micro_batch_size = len(features) // self.num_micro_batch
+        # The last batch is smaller when ``drop_last=False``, so round the split
+        # size up: every sample lands in a non-empty micro batch and the split
+        # never emits more than ``num_micro_batch`` chunks.
+        micro_batch_size = math.ceil(len(features) / self.num_micro_batch)
         for i in range(len(features)):
             features[i] = features[i][0]  # 1-to-N inverse transform
 

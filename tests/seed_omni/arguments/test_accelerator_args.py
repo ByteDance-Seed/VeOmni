@@ -466,6 +466,22 @@ def test_build_omni_model_runtime_args_rejects_a_launcher_compile_under_the_comp
         build_omni_model_runtime_args(args)
 
 
+def test_only_a_composed_wrap_rejects_child_low_precision_all_gather_override():
+    args = _fake_args(
+        modules_override={
+            MODULE_B: {"accelerator": {"fsdp_config": {"fsdp_mode": "fsdp2", "low_precision_all_gather": ["mxfp8"]}}}
+        }
+    )
+    args.model.accelerator.fsdp_config.fsdp_scope = "model"
+    with pytest.raises(ValueError, match=rf"low_precision_all_gather.*{MODULE_B}"):
+        build_omni_model_runtime_args(args)
+
+    # An eager parent leaves the distributed inference module to own its wrap.
+    args.model.accelerator.fsdp_config.fsdp_mode = "eager"
+    resolved = build_omni_model_runtime_args(args, for_inference=True)
+    assert resolved.modules[MODULE_B].accelerator.fsdp_config.low_precision_all_gather == ["mxfp8"]
+
+
 def test_build_omni_model_runtime_args_rejects_extra_parallel_only_under_composed_wrap():
     """``fsdp_scope='model'`` rejects both top-level and per-module ``extra_parallel_only=True``."""
     # Root extra_parallel_only=True must be rejected even when every child overrides it to False,
@@ -619,3 +635,23 @@ def test_skip_sp_gather_between_modules_is_global_and_propagates_to_modules(monk
         assert ps.skip_sp_gather_between_modules is True
     finally:
         clear_parallel_state()
+
+
+def test_extra_parallel_only_disables_fsdp_offload():
+    """``extra_parallel_only`` under ``fsdp2`` disables ``fsdp_config.offload``."""
+    global_args = OmniModuleRuntimeArguments(
+        model_path="/tmp/model",
+        accelerator=AcceleratorConfig(fsdp_config=FSDPConfig(fsdp_mode="fsdp2", offload=True)),
+    )
+    modules = build_omni_module_runtime_args(
+        global_args,
+        "/tmp/model",
+        {
+            "wrapped": {},
+            "ep_only": {"accelerator": {"fsdp_config": {"extra_parallel_only": True}}},
+            "ddp_ignored": {"accelerator": {"fsdp_config": {"fsdp_mode": "ddp", "extra_parallel_only": True}}},
+        },
+    )
+    assert modules["wrapped"].accelerator.fsdp_config.offload is True
+    assert modules["ep_only"].accelerator.fsdp_config.offload is False
+    assert modules["ddp_ignored"].accelerator.fsdp_config.offload is True

@@ -26,15 +26,18 @@ from typing import Any, Dict, Mapping, Optional, Sequence
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
 
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import TrainingModuleMixin, packed_post_forward, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len
+from ...base.packing import shift_packed_labels
+from ...base.sp_shard import sp_local_len, sp_valid_in_window
 from ...text_encoder.modeling import TextEncoder
 from ..llm.modeling import resolve_module_op_impl
 from .chat_template import DeepseekV41ChatTemplate
@@ -342,21 +345,50 @@ class TrainingMixin(TrainingModuleMixin):
         mtp_local = 0
         for mb in micro_batches:
             conv = mb.get("conversation_list")
-            shift_labels = self._build_decode_shift_labels(conv, ps if sp_sharded else None)
-            if shift_labels.numel() == 0:
-                continue
-            ce_local += int((shift_labels != IGNORE_INDEX).sum().item())
-            mtp_labels = (
-                self._mask_sharded_dspark_labels(shift_labels, conv, ps)
-                if sp_sharded
-                else self._mask_dspark_labels(shift_labels, conv)
-            )
-            mtp_local += int((mtp_labels != IGNORE_INDEX).sum().item())
+            if conv is not None:
+                shift_labels = self._build_decode_shift_labels(conv, ps if sp_sharded else None)
+                if shift_labels.numel() == 0:
+                    continue
+                ce_local += int((shift_labels != IGNORE_INDEX).sum().item())
+                mtp_labels = (
+                    self._mask_sharded_dspark_labels(shift_labels, conv, ps)
+                    if sp_sharded
+                    else self._mask_dspark_labels(shift_labels, conv)
+                )
+                mtp_local += int((mtp_labels != IGNORE_INDEX).sum().item())
+            elif mb.get("labels") is not None:
+                flat_labels = mb["labels"].reshape(-1)
+                shift_labels = shift_packed_labels(flat_labels.unsqueeze(0)).reshape(-1)
+                if sp_sharded:
+                    decode_len = int(shift_labels.size(0))
+                    rows = sp_valid_in_window(decode_len, ps.sp_rank, ps.sp_size)
+                    local_len = sp_local_len(decode_len, ps.sp_size)
+                    padded = F.pad(shift_labels, (0, local_len * ps.sp_size - decode_len), "constant", IGNORE_INDEX)
+                    shard_start = ps.sp_rank * local_len
+                    shift_labels = padded[shard_start : shard_start + rows]
+                ce_local += int((shift_labels != IGNORE_INDEX).sum().item())
         counts = torch.tensor([ce_local, mtp_local], device=self.device, dtype=torch.int64)
         reduce_group = self._loss_reduce_group(ps)
         if reduce_group is not None and dist.is_available() and dist.is_initialized():
             dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=reduce_group)
         return {"ce_loss": counts[0], "mtp_loss": counts[1]}
+
+    @packed_post_forward("decode")
+    def packed_decode_post(
+        self,
+        loss: Optional[torch.Tensor],
+        logits: Optional[torch.Tensor] = None,
+        loss_tokens: Optional[torch.Tensor] = None,
+        **outputs: Any,
+    ) -> Dict[str, Any]:
+        forwarded = super().packed_decode_post(loss=loss, logits=logits, loss_tokens=loss_tokens, **outputs)
+        ce_loss = forwarded.get("_loss")
+        ce_loss_tokens = forwarded.pop("_loss_tokens", None)
+        if ce_loss is not None:
+            forwarded["_loss"] = {"ce_loss": ce_loss}
+            if ce_loss_tokens is not None:
+                forwarded["_loss_tokens"] = {"ce_loss": ce_loss_tokens}
+        return forwarded
 
     @post_forward("decode")
     def decode_post(

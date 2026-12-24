@@ -293,3 +293,33 @@ def wrapper(
     weights = routing_weights.reshape(-1).index_select(0, order)
     weighted = (y * weights[:, None]).to(hidden_states.dtype)
     return torch.zeros_like(hidden_states).index_add(0, token_indices, weighted)
+
+
+def all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op):
+    """Declare FP8 FSDP2 parameter all-gather for DeepGEMM routed experts.
+
+    Checks the handle's resolved ``dtype`` (defaulting to ``"fp8"``) rather than
+    assuming every DeepGEMM handle is FP8, so future dtypes on the same op row
+    never inherit FP8 hooks silently.
+    """
+    dtype = op.kwargs.get("dtype", "fp8")
+    if dtype != "fp8":
+        return None
+
+    from .....distributed.fsdp2.low_precision_all_gather import build_deepgemm_fp8_expert_hook
+    from ....registry import AllGatherSpec
+
+    def collect_targets():
+        params = list(owner.named_parameters(recurse=False))
+        if len(params) != 2 or any(p.ndim != 3 for _, p in params):
+            raise ValueError(f"FP8 all-gather requires two merged expert weights: {path}.")
+        prefix = f"{path}." if path else ""
+        return tuple((f"{prefix}{param_name}", param) for param_name, param in params)
+
+    return AllGatherSpec(
+        dtype="fp8",
+        collect_targets=collect_targets,
+        build_hook=build_deepgemm_fp8_expert_hook,
+        key=("deepgemm_moe", "fp8"),
+        reject_unselected_aliases=True,
+    )

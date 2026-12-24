@@ -152,7 +152,7 @@ class TestAcceleratedHooks:
         import veomni.distributed.context_parallel.support as cp_support_module
         import veomni.models.auto as auto_module
         from veomni.models.auto import CONTEXT_PARALLEL_MODEL_TYPES, check_context_parallel_supported
-        from veomni.models.seed_omni.modules.deepseek_v41.convert_model import MODULES
+        from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import MODULES
 
         cp_modules = {"deepseek_v41_llm", "deepseek_v41_mtp", "deepseek_v41_ngram", "deepseek_v41_text_encoder"}
         assert set(MODULES) == cp_modules | {"deepseek_v41_vision"}

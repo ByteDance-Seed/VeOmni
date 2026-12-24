@@ -86,7 +86,7 @@ class GptOssQuackFusedMoeExpertFunction(torch.autograd.Function):
         """Non-EP fused experts: grouped GEMM, activation, routing multiply, gather."""
         from quack.gemm_interface import gemm
 
-        from ..shared.dispatch import moe_gather
+        from ..shared.dispatch import moe_weighted_gather
 
         cu_seqlens_m, A_idx, scatter_index = build_moe_indices(selected_experts, num_experts)
 
@@ -102,12 +102,7 @@ class GptOssQuackFusedMoeExpertFunction(torch.autograd.Function):
 
         fc2_output = gemm(fc1_activation, down_proj, bias=down_proj_bias, cu_seqlens_m=cu_seqlens_m, tuned=False)
 
-        reshaped_gate_weight = routing_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
-        fc2_weighted_output = fc2_output * scattered_gate_weight
-
-        expert_output = moe_gather(fc2_weighted_output, scatter_index)
+        expert_output = moe_weighted_gather(fc2_output, routing_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
 
         ctx.num_experts = num_experts
@@ -124,7 +119,6 @@ class GptOssQuackFusedMoeExpertFunction(torch.autograd.Function):
             gate_up,
             fc1_activation,
             fc2_output,
-            scattered_gate_weight,
         )
         return output
 
@@ -133,7 +127,7 @@ class GptOssQuackFusedMoeExpertFunction(torch.autograd.Function):
         """Non-EP grads for hidden, routing weights, and expert projections."""
         from quack.gemm_interface import gemm
 
-        from ..shared.dispatch import moe_gather, moe_scatter
+        from ..shared.dispatch import moe_gather, moe_scatter, moe_weighted_gather_backward
 
         (
             routing_weights,
@@ -146,17 +140,17 @@ class GptOssQuackFusedMoeExpertFunction(torch.autograd.Function):
             gate_up,
             fc1_activation,
             fc2_output,
-            scattered_gate_weight,
         ) = ctx.saved_tensors
         hidden_dim = grad_output.shape[-1]
-        grad_output = grad_output.view(-1, hidden_dim)
+        grad_output = grad_output.reshape(-1, hidden_dim)
 
-        grad_fc2_weighted_output = moe_scatter(grad_output, scatter_index)
-
-        grad_scattered_gate_weight = torch.sum(fc2_output * grad_fc2_weighted_output, dim=-1)
-        grad_routing_weights = grad_scattered_gate_weight[scatter_index.flatten()].reshape(routing_weights.shape)
-
-        grad_fc2_output = grad_fc2_weighted_output * scattered_gate_weight
+        grad_fc2_output, grad_routing_weights = moe_weighted_gather_backward(
+            grad_output,
+            fc2_output,
+            routing_weights,
+            scatter_index,
+            need_weights_grad=ctx.needs_input_grad[1],
+        )
         grad_down_proj_bias = _segment_sum(grad_fc2_output, cu_seqlens_m)
 
         _assert_contiguous(down_proj, "down_proj")
@@ -288,6 +282,11 @@ def quack_gemm_gpt_oss_fused_moe_forward(
     limit: float = 7.0,
 ):
     """GPT-OSS quack MoE forward with native interleaved gate/up layout."""
+    if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
+        raise ValueError(
+            "routing_weights must have 2-D shape [B*S, topk] matching selected_experts "
+            f"{tuple(selected_experts.shape)}, got {tuple(routing_weights.shape)}."
+        )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     # EP comm is outside the Function so all2all is not under no_grad. The shared
     # helper owns that sequencing, so this row keeps only its per-rank math.

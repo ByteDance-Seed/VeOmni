@@ -64,6 +64,7 @@ from .arguments_types import (
     DataloaderConfig,
     ModelArguments,
     ProfileConfig,
+    TensorBoardConfig,
     WandbConfig,
 )
 from .omni_model_arguments import (
@@ -360,6 +361,13 @@ def build_omni_module_runtime_args(
         merged_acc = merged.setdefault("accelerator", {})
         if isinstance(merged_acc, dict):
             merged_acc["skip_sp_gather_between_modules"] = global_skip_sp_gather
+            fsdp_cfg = merged_acc.get("fsdp_config")
+            if (
+                isinstance(fsdp_cfg, dict)
+                and fsdp_cfg.get("fsdp_mode") == "fsdp2"
+                and fsdp_cfg.get("extra_parallel_only")
+            ):
+                fsdp_cfg["offload"] = False
         runtime_modules[name] = _instantiate_recursive(OmniModuleRuntimeArguments, merged)
     return runtime_modules
 
@@ -382,7 +390,7 @@ def _to_module_global_args(model_runtime: OmniModelRuntimeArguments) -> OmniModu
     """Project omni-model defaults onto :class:`OmniModuleRuntimeArguments` for per-module merging."""
     shared_fields = {f.name for f in fields(ModelArguments)}
     model_kwargs = {name: getattr(model_runtime, name) for name in shared_fields}
-    model_kwargs["model_config"] = hf_module_model_config(model_kwargs.get("model_config"))
+    model_kwargs["model_config"] = hf_module_model_config(model_kwargs.get("model_config"), drop_root_load_keys=True)
     return OmniModuleRuntimeArguments(**model_kwargs)
 
 
@@ -751,12 +759,25 @@ class OmniTrainingArguments:
             "cache; every module that mixes in OfflineEncodingMixin is built on meta."
         },
     )
+    hook_prefix: str = field(
+        default="carrier",
+        metadata={
+            "help": (
+                "Global training graph hook family & CPU preprocessor mode. "
+                "'carrier' (default) runs over conversation_list carriers via "
+                "`@pre_forward` / `@post_forward`; 'packed' runs over flat packed "
+                "tensors via `@packed_pre_forward` / `@packed_post_forward`; any "
+                "custom identifier dispatches `@pre_forward(..., prefix=<name>)`."
+            )
+        },
+    )
     offline_cache_dir: Optional[str] = field(
         default=None,
         metadata={"help": "Output directory for training_task='offline_embedding'."},
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
@@ -765,6 +786,15 @@ class OmniTrainingArguments:
         if self.training_task not in get_args(OmniTrainingTask):
             known = ", ".join(get_args(OmniTrainingTask))
             raise ValueError(f"Unknown train.training_task {self.training_task!r}; expected one of: {known}.")
+        if not isinstance(self.hook_prefix, str) or not self.hook_prefix or not self.hook_prefix.isidentifier():
+            raise ValueError(
+                f"Invalid train.hook_prefix {self.hook_prefix!r}; expected a non-empty Python identifier."
+            )
+        if self.hook_prefix != "carrier" and self.training_task in ("offline_embedding", "offline_training"):
+            raise ValueError(
+                f"`train.hook_prefix={self.hook_prefix!r}` is incompatible with "
+                f"`train.training_task={self.training_task!r}` (offline cache requires 'carrier')."
+            )
         if self.training_task == "offline_embedding" and not self.offline_cache_dir:
             raise ValueError(
                 "`train.offline_cache_dir` is required when `train.training_task` is 'offline_embedding'."
@@ -906,12 +936,9 @@ def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArg
 def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, OmniModuleRuntimeArguments]) -> None:
     """Reject settings that a top-level ``fsdp_scope='model'`` wrap cannot honour.
 
-    Three of them: ``torch_compile`` (a module cannot wrap itself inside the
-    parent that owns the wrap, and the parent cannot compile blocks that are its
-    children), an ``eager`` module (nothing would build it sharded), and
-    ``extra_parallel_only`` (it removes the wrap the composed parent owns, so the
-    per-module plan would be left applying to a parent that is also sharded for
-    storage).
+    The parent owns compilation, FSDP wrapping and low-precision AllGather transport.
+    Children cannot compile inside that wrap, bypass it with eager or ExtraParallel-only
+    execution, or override its low-precision AllGather transport policy.
     """
     fsdp_config = accelerator.fsdp_config
     if fsdp_config.fsdp_scope != "model":
@@ -930,6 +957,16 @@ def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, O
         )
     if fsdp_config.fsdp_mode == "eager":
         return
+    conflicting = [
+        name
+        for name, module in modules.items()
+        if module.accelerator.fsdp_config.low_precision_all_gather != fsdp_config.low_precision_all_gather
+    ]
+    if conflicting:
+        raise ValueError(
+            f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
+            f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
+        )
     if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so top-level "

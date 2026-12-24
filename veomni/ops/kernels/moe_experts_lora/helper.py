@@ -150,4 +150,5 @@ def npu_ep_forward(
         fc2_weight,
         gate_up_delta,
         down_delta,
+        token_permute_impl="torch_npu",
     )

@@ -1651,12 +1651,19 @@ def test_audio_reference_packing_matches_serial_loss_and_gradients(cfg, checkpoi
     expected = serial(first, samples)
     entries = {id(block): 0 for block in packed_model.dit.blocks}
 
-    def record(module, inputs):
-        """Count gradient-enabled block entries, including checkpoint recomputation."""
-        if torch.is_grad_enabled():
-            entries[id(module)] += 1
+    def make_record(block):
+        def record(module, inputs):
+            """Count gradient-enabled block entries, including checkpoint recomputation."""
+            if torch.is_grad_enabled():
+                entries[id(block)] += 1
 
-    handles = [block.register_forward_pre_hook(record) for block in packed_model.dit.blocks]
+        return record
+
+    # Hook each block's `adaln_proj` child rather than the block itself: transformers
+    # 5.23.0 moved `GradientCheckpointingLayer` checkpointing from `__call__` into a
+    # `forward` wrapper, so hooks on the checkpointed module no longer fire on the
+    # backward replay. Hooks inside it still see every recomputation.
+    handles = [block.adaln_proj.register_forward_pre_hook(make_record(block)) for block in packed_model.dit.blocks]
     actual = packed_model(**batch(samples))
     assert set(entries.values()) == {1}
     assert expected[1].loss["mse_audio"].item() == 0

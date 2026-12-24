@@ -92,6 +92,30 @@ model:
 - **Shapes**: Plain `nn.Linear` projections with `in_features` and `out_features` divisible by 16.
 - **Implementation**: [`veomni/ops/torchao.py`](../../veomni/ops/torchao.py), invoked by [`veomni/ops/kernels/linear/standard/torchao.py`](../../veomni/ops/kernels/linear/standard/torchao.py) and [`veomni/ops/kernels/gated_mlp/standard/torchao.py`](../../veomni/ops/kernels/gated_mlp/standard/torchao.py).
 
+### Tensorwise FP8 parameter AllGather
+
+Set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
+projections above and add `low_precision_all_gather: [fp8]` under
+`model.accelerator.fsdp_config`. The `auto` mode also selects these weights.
+With an empty list, FSDP2 keeps ordinary mixed-precision AllGather.
+The rowwise recipes keep ordinary AllGather.
+
+For each unshard, each rank casts its local master weight to BF16. A
+scalar MAX AllReduce on the shard mesh gives all ranks the same absolute
+maximum for that projection. Each rank quantizes with the common scale
+and gathers one E4M3 byte per element. Forward and input gradients share
+the same weights and scalar scale. This halves the weight payload relative
+to BF16 before padding.
+
+The extra MAX AllReduce per projection adds latency on every unshard.
+For short sequences, that latency can outweigh the savings from the
+smaller payload. Benchmark against BF16 AllGather on your target workload.
+
+Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
+no tensor parallelism, no partial resharding and no parameter offload.
+Shared consumers must use the same recipe and emulation mode in the same
+FSDP unit. Optimizers and checkpoints still use the original master shards.
+
 ### Rollout parity of float8 checkpoints
 
 A float8 checkpoint holds plain floating-point weights, so a rollout backend that serves it in FP8
@@ -123,7 +147,7 @@ How the recipes line up with the two vLLM schemes:
 
 The two tests `test_float8_tensorwise_weight_codes_match_rollout_per_tensor_fp8` and
 `test_float8_rowwise_weight_codes_use_power_of_two_scales` in
-[`tests/models/test_float8_training.py`](../../tests/models/test_float8_training.py) pin these
+[`tests/models/test_low_precision_training.py`](../../tests/models/test_low_precision_training.py) pin these
 relationships on the training side: each one compares the codes the training forward casts with a
 reference cast written in the test, not with vLLM itself, so a change in vLLM is not caught by them.
 
@@ -191,9 +215,10 @@ scored the same way:
 The other three pairings stay close together at 2.2e-2 to 2.3e-2. On this checkpoint every float8
 KL is lower than on the pretrained weights (the single float8 paths score 1.09e-2 to 1.28e-2 against
 its BF16 forward), while that BF16 forward itself has moved: it differs from the pretrained one by
-0.94 mean \|Δlog p\| on the same prompts. The run was a standalone single-GPU job that follows the
-stock Qwen3 SFT recipe (`fsdp_mode: ddp`, `init_device: cuda`, mixed precision off), so the weights
-stayed BF16 instead of an FSDP float32 master copy.
+0.94 mean \|Δlog p\| on the same prompts. The run was a standalone single-GPU job: the stock Qwen3
+SFT recipe with the [single-rank settings](arguments.md#single-rank-runs) (`fsdp_mode: ddp`,
+`init_device: cuda`, mixed precision off), so the weights stayed BF16 instead of an FSDP float32
+master copy.
 
 These are forward-path numbers for two small models, one prompt set and one GPU generation; the
 multi-GPU FSDP2 setup was not measured. A QAT recipe trains against its own rounding and is not
@@ -243,7 +268,7 @@ and keeps the supplied BF16 or FP32 weight precision. The model-facing
 projection returns the active autocast dtype, or the input dtype when autocast
 is off. This also allows an FP32 model
 to enable MXFP8 on a single attention projection. FSDP2 uses its ordinary
-floating-point AllGather.
+floating-point AllGather by default.
 
 A manual B200 comparison with PyTorch 2.11 found that CUDA Inductor
 preserved the MXFP8 linear weight and input gradients. Fusing the bias
@@ -253,6 +278,38 @@ emulated execution. Use eager or `backend: aot_eager` for that row. For native
 MXFP8 on a Janus LLM with variable-length inputs, keep that module eager to
 avoid Dynamo's recompilation limit. CPU Inductor lacks the E8M0 scale lowering. See the
 [compiler measurements and reproducer](../key_features/torch_compile.md#what-stays-refused).
+
+### Optional FSDP2 AllGather
+
+To quantize weights before the collective, add this setting alongside the
+MXFP8 op selections above.
+
+```yaml
+model:
+  accelerator:
+    fsdp_config:
+      low_precision_all_gather: [mxfp8]   # or [auto] to match all supported low-precision ops
+```
+
+Only the dense weights consumed by a selected MXFP8 linear or gated MLP use
+this transport. Biases, embeddings, the LM head and eager projections use
+ordinary FSDP. The optimizer, distributed checkpoints and HF export see the
+original master parameters. The frozen DPO reference uses ordinary AllGather.
+
+Each rank rounds its local master shard to BF16 and independently quantizes
+rows of the weight and its transpose. Forward uses the row layout, and the
+input gradient uses the transposed layout. Both are gathered with their E8M0
+scales. Together they carry 2.0625 bytes per weight element before collective
+padding, compared with 2 bytes for BF16. This moves weight quantization onto
+the local shard and avoids quantizing the gathered weight on each rank.
+
+Use eager native FSDP2 (`fsdp_size > 1`) with BF16 mixed precision and
+accelerator-resident parameters. Each weight must be evenly sharded on dimension
+0, with both local dimensions divisible by 32. All aliases of a shared projection weight
+must belong to the same FSDP unit and use MXFP8 with the same emulation setting.
+Unselected tied embeddings and heads keep their ordinary FSDP behavior.
+Partial resharding and model compilation are unsupported with this option.
+Per-site MXFP8 selections still apply.
 
 ---
 
@@ -324,7 +381,7 @@ For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yaml)
 for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
 for DeepGEMM requirements, `expert_fsdp_shard_dim`, and optional
-`expert_weight_fp8_all_gather` (which requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
+`low_precision_all_gather: [fp8]` (or `[auto]`; requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 
 ---
 
@@ -352,7 +409,8 @@ and the complete example in
   `torchao` or `qat` (`FSDPLinear` subclasses cannot have their weights read
   directly); use `eager` (or per-site `overrides`) for those layers.
 - **Sequence / context parallel & CPU offload**: Supported (see the `nvfp4`
-  rank-local `amax` note above).
+  rank-local `amax` note above). Optional tensorwise FP8 and MXFP8 AllGather require master
+  shards on the accelerator.
 - **LoRA**: Quantizing rows (`torchao`, `qat`, `deepgemm`) read base weights
   directly and refuse LoRA-wrapped projections (`LoraLinear` / MoE-LoRA) rather
   than silently bypassing adapters. Use `eager` (or `liger_kernel` for
@@ -376,6 +434,6 @@ training, DCP resume, HF export, rollout weight-code parity) require the `float8
 
 ```bash
 uv sync --locked --extra gpu --extra float8 --dev
-pytest tests/models/test_float8_training.py tests/models/test_qat_fsdp.py \
+pytest tests/models/test_low_precision_training.py tests/models/test_qat_fsdp.py tests/models/test_low_precision_fsdp.py \
   tests/ops/linear/ tests/ops/gated_mlp/ tests/models/transformers/qwen/test_qwen3.py -q
 ```

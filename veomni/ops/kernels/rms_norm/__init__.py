@@ -15,10 +15,13 @@
 """RMSNorm kernel family.
 
 Variants: ``standard`` (offset 0, llama-style cast), ``deepseek_v4`` (offset 0,
-fp32 affine scale), ``offset`` (offset 1, gemma-style fp32 scale), and
-``unweighted`` (no affine weight). Each exported pair accepts optional
-``group_size`` to reduce last-dim chunks independently. Each variant
-registers an eager row plus optional CUDA / NPU adapters.
+fp32 affine scale), ``offset`` (offset 1, gemma-style fp32 scale), ``unweighted``
+(no affine weight, ``rstd`` rounded before the multiply), ``gemma4`` (no affine
+weight, single cast on the final product), ``residual_add`` (fused residual add
++ standard RMSNorm), and ``residual_add_offset`` (fused residual add + offset
+RMSNorm). Every variant accepts optional ``group_size`` to reduce last-dim
+chunks independently. Each variant registers an eager row plus optional CUDA /
+MLU / NPU adapters.
 """
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
@@ -26,9 +29,17 @@ from ...registry import register_op
 from .deepseek_v4 import eager as deepseek_v4_eager
 from .deepseek_v4 import liger_kernel as deepseek_v4_liger
 from .deepseek_v4 import torch_npu as deepseek_v4_npu
+from .gemma4 import eager as gemma4_eager
 from .offset import eager as offset_eager
 from .offset import liger_kernel as offset_liger
 from .offset import torch_npu as offset_npu
+from .residual_add import eager as residual_add_eager
+from .residual_add import liger_kernel as residual_add_liger
+from .residual_add import torch_npu as residual_add_npu
+from .residual_add import triton as residual_add_triton
+from .residual_add_offset import eager as residual_add_offset_eager
+from .residual_add_offset import liger_kernel as residual_add_offset_liger
+from .residual_add_offset import torch_npu as residual_add_offset_npu
 from .standard import eager as standard_eager
 from .standard import liger_kernel as standard_liger
 from .standard import torch_npu as standard_npu
@@ -186,6 +197,15 @@ register_op(
 
 register_op(
     "rms_norm",
+    "gemma4",
+    "eager",
+    gemma4_eager.forward,
+    gemma4_eager.backward,
+    description="PyTorch RMSNorm without an affine weight, casting once on the final product",
+)
+
+register_op(
+    "rms_norm",
     "unweighted",
     "eager",
     unweighted_eager.forward,
@@ -214,5 +234,104 @@ register_op(
     description="Liger Kernel RMSNorm without an affine weight",
     requirement=_MLU,
     requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add",
+    "eager",
+    residual_add_eager.forward,
+    residual_add_eager.backward,
+    description="PyTorch fused residual-add + standard RMSNorm with Llama-style casting",
+)
+
+register_op(
+    "rms_norm",
+    "residual_add",
+    "liger_kernel",
+    residual_add_liger.forward,
+    residual_add_liger.backward,
+    description="Liger Kernel fused residual-add + standard RMSNorm with Llama-style casting",
+    requirement=_GPU,
+    requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add",
+    "liger_kernel",
+    residual_add_liger.forward,
+    residual_add_liger.backward,
+    description="Liger Kernel fused residual-add + standard RMSNorm with Llama-style casting",
+    requirement=_MLU,
+    requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add",
+    "torch_npu",
+    residual_add_npu.forward,
+    residual_add_npu.backward,
+    description="torch_npu fused residual-add + standard RMSNorm with Llama-style casting",
+    requirement=NpuKernelRequirement(),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add",
+    "triton",
+    residual_add_triton.forward,
+    residual_add_triton.backward,
+    description="Triton fused residual-add + standard RMSNorm with Llama-style casting",
+    requirement=_GPU,
+    requires=("triton",),
+)
+
+register_op(
+    "rms_norm",
+    "residual_add_offset",
+    "eager",
+    residual_add_offset_eager.forward,
+    residual_add_offset_eager.backward,
+    description="PyTorch fused residual-add + offset-1 RMSNorm with Gemma-style scaling",
+)
+
+register_op(
+    "rms_norm",
+    "residual_add_offset",
+    "liger_kernel",
+    residual_add_offset_liger.forward,
+    residual_add_offset_liger.backward,
+    description="Liger Kernel fused residual-add + offset-1 RMSNorm with Gemma-style scaling",
+    requirement=_GPU,
+    requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add_offset",
+    "liger_kernel",
+    residual_add_offset_liger.forward,
+    residual_add_offset_liger.backward,
+    description="Liger Kernel fused residual-add + offset-1 RMSNorm with Gemma-style scaling",
+    requirement=_MLU,
+    requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "residual_add_offset",
+    "torch_npu",
+    residual_add_offset_npu.forward,
+    residual_add_offset_npu.backward,
+    description="torch_npu fused residual-add + offset-1 RMSNorm with Gemma-style scaling",
+    requirement=NpuKernelRequirement(),
     default=True,
 )

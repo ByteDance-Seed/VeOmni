@@ -37,7 +37,7 @@ addition to `ASCEND_VISIBLE_DEVICES`. A plain runc container with raw
 K3-specific operators need extra packages (inside the container):
 
 ```bash
-pip install transformers==5.24.1
+pip install transformers==5.27.0
 pip install ruff==0.13.2 pytest expecttest rich
 # KDA AscendC kernels (chunked KDA fwd/bwd): local build of fla-npu; its
 # setup.py also builds and installs the AscendC OPP custom-op pack (needs
@@ -268,7 +268,7 @@ performance.
 Table provenance — NPU: CANN 9.1.0, torch_npu 2.10.0.post2,
 `flash-linear-attention-npu-a2 26.10.0+main.dev3f4c016`; GPU: an offline
 environment (torch 2.11.0+cu130, transformers 5.16.1 at the time of measurement,
-now 5.24.1, tokenizers 0.23.3),
+now 5.27.0, tokenizers 0.23.3),
 KDA pinned to the eager reference. Cross-machine data identity is
 enforced by a fingerprint protocol (dataset manifest hashes,
 order-critical library pins, and a first-batch `input_ids` diff), so a

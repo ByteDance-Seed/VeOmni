@@ -128,6 +128,23 @@ def test_module_name_is_read_only_so_the_two_names_cannot_diverge():
         _unbuilt().module_name = "something_else"
 
 
+def test_parallel_state_prefix_isolates_name_and_rejects_colon():
+    runtime = _unbuilt()
+    assert runtime.parallel_state_name == "vision_encoder"
+    runtime._parallel_state_prefix = "ref"
+    assert runtime.parallel_state_name == "ref:vision_encoder"
+
+    for bad_prefix, bad_name in [("a:b", "c"), ("a", "b:c"), ("", "a:b")]:
+        with pytest.raises(ValueError, match="must not contain ':'"):
+            OmniModuleRuntime(
+                args=SimpleNamespace(),
+                module_name=bad_name,
+                module_config=SimpleNamespace(),
+                global_accelerator=SimpleNamespace(),
+                parallel_state_prefix=bad_prefix,
+            )
+
+
 @pytest.mark.parametrize(
     "member",
     [
@@ -671,26 +688,37 @@ def test_the_recompute_apply_is_a_no_op_when_checkpointing_is_off(monkeypatch):
     assert calls == []
 
 
-def test_distributed_inference_wraps_lora_before_loading_weights(monkeypatch):
+def test_distributed_inference_prepares_precision_and_lora_before_loading_weights(monkeypatch):
     """With ``lora_config`` set the loader maps base keys onto ``base_model.model.*``;
     an unwrapped model has no such names, so its base weights would never load."""
     calls = []
-    for step in ("setup", "_build_model_assets", "_setup_lora", "_build_parallelized_model"):
+
+    def parallelize(runtime):
+        fsdp = runtime.args.accelerator.fsdp_config
+        assert fsdp.mixed_precision.enable is False
+        assert fsdp.low_precision_all_gather == []
+        calls.append("_build_parallelized_model")
+
+    monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", parallelize)
+    for step in ("setup", "_build_model_assets", "_setup_lora"):
         monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
     monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
     monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
     accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
+    accelerator.fsdp_config.low_precision_all_gather = ["fp8", "mxfp8"]
 
     OmniModuleRuntime(
         SimpleNamespace(accelerator=accelerator),
         "llm",
         module_config=SimpleNamespace(),
-        global_accelerator=_fsdp("module"),
+        global_accelerator=accelerator,
         for_inference=True,
     )
 
     assert calls.index("_setup_lora") < calls.index("_build_parallelized_model")
+    assert accelerator.fsdp_config.mixed_precision.enable is True
+    assert accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
 
 
 def test_a_module_the_lora_config_missed_stays_frozen_instead_of_failing():
@@ -884,7 +912,13 @@ def test_a_composed_wrap_module_leaves_the_wrap_to_the_composed_model(monkeypatc
 
 
 def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(monkeypatch):
-    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_accelerator`` disables mixed precision."""
+    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_accelerator`` disables mixed precision.
+
+    The override must reach the parent wrap (``mesh_accelerator``) without being
+    written back into the caller's module config: the same ``args`` object is
+    reused for the training build, so mutating it would leave mixed precision
+    off for a run that only asked for an inference build.
+    """
     observed: dict = {}
 
     def fake_build_model(self):
@@ -925,5 +959,8 @@ def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(
 
     assert observed["mesh_acc"] is global_acc
     assert observed["mixed_precision_enable"] is False
-    assert module_acc.fsdp_config.mixed_precision.enable is False
+    # The override is applied to this module's own copy of the arguments, so the
+    # caller's shared ``args`` (also used for the training build) keeps mixed
+    # precision on, while the parent wrap it actually builds under is updated.
+    assert module_acc.fsdp_config.mixed_precision.enable is True
     assert global_acc.fsdp_config.mixed_precision.enable is False

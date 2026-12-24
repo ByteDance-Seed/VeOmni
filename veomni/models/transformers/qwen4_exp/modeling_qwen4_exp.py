@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen4_exp.modeling_qwen4_exp
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import itertools
 import math
@@ -672,10 +672,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         # --- Patch.1 ---
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
@@ -703,14 +704,20 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(packed_seq_lens, batch_size, sequence_length)
         # --- Patch.2 ---
 
-        if sp_enabled and cache_params is not None:
+        if sp_enabled and cache is not None:
             raise NotImplementedError(
                 "Qwen4-Exp GatedDeltaNet does not support KV/recurrent cache state under Ulysses/CP."
             )
+        if (
+            cache is not None
+            and callable(getattr(cache, "is_recording_past", None))
+            and cache.is_recording_past(self.layer_idx)
+        ):
+            raise NotImplementedError(
+                "Qwen4-Exp GatedDeltaNet does not support cache past-recording / assisted decoding rollback."
+            )
 
-        use_precomputed_states = cache_params is not None and cache_params.has_previous_state(
-            self.layer_idx, state_idx=0
-        )
+        use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0)
         mixed_qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
         b = self.in_proj_b(hidden_states)
@@ -799,7 +806,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             local_key_dim = self.key_dim
             local_value_dim = self.value_dim
             if packed_seq_lens is not None:
-                if cache_params is not None:
+                if cache is not None:
                     raise ValueError("Qwen4-Exp packed GDN training does not support recurrent cache state.")
                 conv_weight = self.conv1d.weight.squeeze(1)
                 if self.veomni_causal_conv1d.impl == "eager":
@@ -829,8 +836,10 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         seq_idx=None,
                         backend="triton",
                     )
-            elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
-                conv_state = cache_params.layers[self.layer_idx].conv_states[0]
+            elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
+                if hasattr(cache, "increase_count"):
+                    cache.increase_count(self.layer_idx, 0)
+                conv_state = cache.layers[self.layer_idx].conv_states[0]
                 mixed_qkv = self.veomni_causal_conv1d_update(
                     mixed_qkv,
                     conv_state,
@@ -839,8 +848,8 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                     activation=self.activation,
                 )
             else:
-                if cache_params is not None:
-                    mixed_qkv = cache_params.update_conv_state(
+                if cache is not None:
+                    mixed_qkv = cache.update_conv_state(
                         mixed_qkv.transpose(1, 2), self.layer_idx, conv_kernel_size=self.conv_kernel_size
                     ).transpose(1, 2)
                 mixed_qkv = self.veomni_causal_conv1d(
@@ -852,7 +861,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                     seq_idx=None,
                     backend="triton",
                 )
-                if cache_params is not None:
+                if cache is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
         query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
@@ -869,12 +878,14 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
         if self.num_v_heads // self.num_k_heads > 1 and not (
-            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS and not use_precomputed_states
+            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS
+            and not use_precomputed_states
+            and (self.veomni_chunk_gated_delta_rule.impl != "fla_npu" or self.num_v_heads // self.num_k_heads <= 4)
         ):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
+        recurrent_state = cache.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
         if sp_enabled or (packed_seq_lens is not None and self.veomni_chunk_gated_delta_rule.impl != "eager"):
             core_attn_out, last_recurrent_state = self.veomni_chunk_gated_delta_rule(
                 query,
@@ -921,7 +932,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 beta,
                 recurrent_state,
                 kwargs.pop("cu_seq_lens_q", None),
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
         else:
@@ -933,12 +944,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 beta,
                 recurrent_state,
                 kwargs.pop("cu_seq_lens_q", None),
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
 
-        if cache_params is not None:
-            cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         if sp_enabled:
             core_attn_out = gather_heads_scatter_seq(
@@ -992,7 +1003,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        past_key_values: Cache,
+        cache: Cache,
     ) -> torch.Tensor:
         """Vectorized causal QSA selection for cached inference (prefill and decode)."""
         batch_size, seq_len, _ = hidden_states.shape
@@ -1012,7 +1023,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         q = self.q_layernorm(q.reshape(batch_size, seq_len, self.index_n_heads, self.index_head_dim))
         q, _ = self.veomni_rope(q, q, current_cos, current_sin, unsqueeze_dim=2)
 
-        raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
+        raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
         kv_len = raw_keys.shape[1]
         past_len = kv_len - seq_len
         output_width = self.token_budget + self.compress_ratio - 1
@@ -1083,12 +1094,13 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             )
         return selected_local[..., :output_width].to(torch.int32).contiguous()
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         qsa_metadata: PreparedQSAMetadata | None = None,
@@ -1099,7 +1111,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         del attention_mask
         parallel_state = get_parallel_state()
         sp_enabled, group, rank, world_size = _qwen4_exp_sequence_parallel_state(parallel_state)
-        if past_key_values is not None:
+        if cache is not None:
             if sp_enabled:
                 raise NotImplementedError("Qwen4-Exp compact QSA does not support a KV/indexer cache under SP/CP.")
             if (packed_seq_lens is not None and len(packed_seq_lens) > 1) or (
@@ -1108,7 +1120,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 raise NotImplementedError(
                     "Qwen4-Exp compact QSA does not support packed multi-segment inputs with a KV/indexer cache."
                 )
-            return self._forward_cached(hidden_states, position_embeddings, past_key_values)
+            return self._forward_cached(hidden_states, position_embeddings, cache)
         batch_size, local_seq_len, _ = hidden_states.shape
         global_seq_len = local_seq_len * world_size
         if global_seq_len + self.compress_ratio > torch.iinfo(torch.int32).max:
@@ -1293,18 +1305,19 @@ class Qwen4ExpTextAttention(nn.Module):
             "qsa_attention", "standard", self.config.ops_config.qsa_attention_implementation
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # --- Patch.1 ---
         parallel_state = get_parallel_state()
         sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
-        if sp_enabled and past_key_values is not None:
+        if sp_enabled and cache is not None:
             raise NotImplementedError("Qwen4-Exp QSA does not support a KV cache under Ulysses/CP.")
         if sp_enabled:
             # Every rank must reject an unsupported mask shape before the indexer
@@ -1323,7 +1336,7 @@ class Qwen4ExpTextAttention(nn.Module):
             hidden_states,
             position_embeddings,
             attention_mask,
-            past_key_values,
+            cache,
             cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
             packed_seq_lens=kwargs.get("packed_seq_lens"),
             qsa_metadata=kwargs.pop("qsa_metadata", None),
@@ -1348,8 +1361,8 @@ class Qwen4ExpTextAttention(nn.Module):
         query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin, unsqueeze_dim=2)
         # --- Patch.2 ---
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(
+        if cache is not None:
+            key_states, value_states = cache.update(
                 key_states.transpose(1, 2),
                 value_states.transpose(1, 2),
                 self.layer_idx,
@@ -1815,10 +1828,11 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         return returned_output
         # --- Patch.3 ---
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.Tensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         output_dtype: torch.dtype | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
@@ -1836,12 +1850,12 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                 sp_size=sp_size if sp_enabled else 1,
                 device=input_ids.device,
             )
-        if packed_positions is not None and past_key_values is not None:
+        if packed_positions is not None and cache is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached n-gram history.")
         input_ids = input_ids.long()
         parallel_state = get_parallel_state()
         sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
-        if sp_enabled and past_key_values is not None:
+        if sp_enabled and cache is not None:
             raise NotImplementedError("Qwen4-Exp PLE n-gram history does not support cache state under Ulysses/CP.")
         if sp_enabled and self.context_len > 0:
             if input_ids.shape[1] < self.context_len:
@@ -1857,20 +1871,17 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                 if sp_rank == 0
                 else gathered_tails[sp_rank - 1]
             )
-        elif past_key_values is not None and past_key_values.has_previous_state(self.layer_idx, state_idx=2):
-            previous_context = past_key_values.layers[self.layer_idx].conv_states[2].clone()
+        elif cache is not None and cache.has_previous_state(self.layer_idx, state_idx=2):
+            previous_context = cache.layers[self.layer_idx].conv_states[2].clone()
         else:
             previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), self.eos_token_id)
-        if past_key_values is not None:
+        if cache is not None:
             input_ids_to_cache = input_ids
-            if (
-                not past_key_values.has_previous_state(self.layer_idx, state_idx=2)
-                and input_ids.shape[1] < self.context_len
-            ):
+            if not cache.has_previous_state(self.layer_idx, state_idx=2) and input_ids.shape[1] < self.context_len:
                 input_ids_to_cache = torch.nn.functional.pad(
                     input_ids_to_cache, (self.context_len - input_ids.shape[1], 0), value=self.eos_token_id
                 )
-            _ = past_key_values.update_conv_state(
+            _ = cache.update_conv_state(
                 input_ids_to_cache, self.layer_idx, state_idx=2, conv_kernel_size=self.context_len
             )
 
@@ -1957,10 +1968,11 @@ class Qwen4ExpTextPLELayer(nn.Module):
             bias=False,
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def _short_conv(
         self,
         hidden_states: torch.Tensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         packed_positions: torch.Tensor | None = None,
@@ -1987,15 +1999,15 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 device=hidden_states.device,
                 packed_seq_lens=packed_seq_lens,
             )
-        if packed_positions is not None and past_key_values is not None:
+        if packed_positions is not None and cache is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached convolution state.")
         if (packed_positions is None) != (packed_boundary_indices is None):
             raise ValueError("Packed PLE positions and boundary indices must be provided together.")
         if not sp_enabled:
             seq_len = hidden_states.shape[1]
             hidden_states = hidden_states.transpose(1, 2)
-            if past_key_values is not None:
-                hidden_states = past_key_values.update_conv_state(
+            if cache is not None:
+                hidden_states = cache.update_conv_state(
                     hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
                 )
             hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
@@ -2007,7 +2019,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 )
             return F.silu(conv_output).transpose(1, 2)
 
-        if past_key_values is not None:
+        if cache is not None:
             raise NotImplementedError(
                 "Qwen4-Exp PLE dilated convolution does not support cache state under Ulysses/CP."
             )
@@ -2043,11 +2055,12 @@ class Qwen4ExpTextPLELayer(nn.Module):
             )
         return F.silu(conv_output).transpose(1, 2)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         conv_mask: torch.Tensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
@@ -2055,13 +2068,13 @@ class Qwen4ExpTextPLELayer(nn.Module):
         packed_boundary_indices: torch.Tensor | None = None,
         ple_embeddings: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if packed_positions is not None and past_key_values is not None:
+        if packed_positions is not None and cache is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
-        if past_key_values is not None:
-            ple_sources = getattr(past_key_values, "_qwen4_ple_sources", None)
+        if cache is not None:
+            ple_sources = getattr(cache, "_qwen4_ple_sources", None)
             if ple_sources is None:
                 ple_sources = {}
-                past_key_values._qwen4_ple_sources = ple_sources
+                cache._qwen4_ple_sources = ple_sources
             source_mode = "external" if ple_embeddings is not None else "internal"
             prev_mode = ple_sources.get(self.layer_idx)
             if prev_mode is not None and prev_mode != source_mode:
@@ -2078,7 +2091,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         else:
             embeddings = self.ple_embedding(
                 input_ids,
-                past_key_values,
+                cache,
                 output_dtype=hidden_states.dtype,
                 cu_seq_lens_q=cu_seq_lens_q,
                 packed_seq_lens=packed_seq_lens,
@@ -2098,7 +2111,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
             gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
         output = gated_value + self._short_conv(
             gated_value_normed,
-            past_key_values,
+            cache,
             cu_seq_lens_q=cu_seq_lens_q,
             packed_seq_lens=packed_seq_lens,
             packed_positions=packed_positions,
@@ -2137,13 +2150,14 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
     #    the device tensor, so the PLE mixers reuse them instead of re-deriving
     #    them (GPU->CPU sync) from the on-device cu_seq_lens_q.
     # ================================================================
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         ple_input_ids: torch.LongTensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
@@ -2154,17 +2168,15 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
         # --- Patch.1: Thread the packed boundaries into the PLE token mixers. ---
+        # A cached forward with one segment is ordinary decode/prefill, not a
+        # packed batch. Keep the cache path's implicit history while retaining
+        # cu_seq_lens_q for the attention layers below.
+        cached_single_segment = cache is not None and packed_seq_lens is not None and len(packed_seq_lens) == 1
         if self.ple is not None:
-            # A cached forward with one segment is ordinary decode/prefill, not a
-            # packed batch. Keep the cache path's implicit history while retaining
-            # cu_seq_lens_q for the attention layers below.
-            cached_single_segment = (
-                past_key_values is not None and packed_seq_lens is not None and len(packed_seq_lens) == 1
-            )
             hidden_states = hidden_states + self.ple(
                 hidden_states,
                 ple_input_ids,
-                past_key_values,
+                cache,
                 conv_mask=conv_mask,
                 cu_seq_lens_q=None if cached_single_segment else cu_seq_lens_q,
                 packed_seq_lens=packed_seq_lens,
@@ -2178,10 +2190,10 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(
                 hidden_states,
-                cache_params=past_key_values,
+                cache=cache,
                 attention_mask=conv_mask,
-                cu_seq_lens_q=cu_seq_lens_q,
-                packed_seq_lens=packed_seq_lens,
+                cu_seq_lens_q=None if cached_single_segment else cu_seq_lens_q,
+                packed_seq_lens=None if cached_single_segment else packed_seq_lens,
                 **kwargs,
             )
         else:
@@ -2189,7 +2201,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 position_embeddings,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
                 cu_seq_lens_q=cu_seq_lens_q,
                 packed_seq_lens=packed_seq_lens,
                 qsa_metadata=qsa_metadata,
@@ -2213,7 +2225,7 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = None  # will be set on text and vision separately
-    _skip_keys_device_placement = ["past_key_values"]
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True
     _keys_to_ignore_on_load_unexpected = [r"^mtp.*"]
@@ -2307,12 +2319,13 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
@@ -2340,7 +2353,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # sequence-local M-RoPE embeddings under Ulysses/CP.
         parallel_state = get_parallel_state()
         sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
-        if sp_enabled and (use_cache or past_key_values is not None):
+        if sp_enabled and (use_cache or cache is not None):
             raise NotImplementedError("Qwen4-Exp does not support cache prefill or decode under Ulysses/CP.")
         # --- Patch.1 ---
         # --- Patch.5: Export host-side packed lengths once per forward. ---
@@ -2355,7 +2368,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
                 cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
             )
-        cache_active = bool(use_cache or past_key_values is not None)
+        cache_active = bool(use_cache or cache is not None)
         cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
         has_qsa_layers = any(
             layer_type != "linear_attention" for layer_type in getattr(self.config, "layer_types", ())
@@ -2369,8 +2382,8 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             )
         if cache_active and self.config.ple_layer_ids and cu_seq_lens_q is not None and not cached_single_segment:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
-        if past_key_values is not None:
-            ple_sources = getattr(past_key_values, "_qwen4_ple_sources", None)
+        if cache is not None:
+            ple_sources = getattr(cache, "_qwen4_ple_sources", None)
             if ple_sources:
                 for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
                     if decoder_layer.ple is None:
@@ -2420,15 +2433,15 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 packed_seq_lens=packed_seq_lens,
             )
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if position_ids is None:
             # --- Patch.2: Pass the VeOmni attention mask contract to decoder layers. ---
             if sp_enabled:
                 raise ValueError("Qwen4-Exp Ulysses/CP requires collator-provided sequence-local position_ids.")
             # --- Patch.2 ---
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
         elif position_ids.ndim == 2:
@@ -2443,11 +2456,11 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         else:
             text_position_ids = None
 
-        if past_key_values is not None:
-            if hasattr(past_key_values, "position_ids"):
-                previous_positions = past_key_values.position_ids
+        if cache is not None:
+            if hasattr(cache, "position_ids"):
+                previous_positions = cache.position_ids
                 position_ids = torch.cat([previous_positions, position_ids], dim=-1)
-            past_key_values.position_ids = position_ids
+            cache.position_ids = position_ids
 
         # --- Patch.3: Preserve the VeOmni sequence-parallel decoder layout. ---
         if not isinstance(causal_mask_mapping := attention_mask, dict):
@@ -2460,7 +2473,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 "config": self.config,
                 "inputs_embeds": mask_inputs,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "position_ids": text_position_ids,
                 "allow_is_causal_skip": False,
             }
@@ -2523,7 +2536,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 attention_mask=None,
                 # --- Patch.1 ---
                 conv_mask=conv_mask,
-                past_key_values=past_key_values,
+                cache=cache,
                 ple_input_ids=ple_input_ids,
                 packed_seq_lens=packed_seq_lens,
                 ple_packed_positions=ple_packed_positions,
@@ -2540,12 +2553,12 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         if return_pre_mixer_hidden_states:
             return Qwen4ExpModelOutputWithPast(
                 last_hidden_state=hidden_states,
-                past_key_values=past_key_values,
+                cache=cache,
                 pre_mixer_hidden_states=pre_mixer_hidden_states,
             )
         return Qwen4ExpModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
     def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
@@ -2660,12 +2673,13 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -2705,7 +2719,7 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
@@ -2736,18 +2750,19 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
         )
 
     @staticmethod
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def create_masks_for_generate(
         config: PreTrainedConfig,
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         position_ids: torch.Tensor | None,
         **kwargs,
     ) -> dict:
@@ -2756,7 +2771,7 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
             "config": config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
+            "cache": cache,
             "position_ids": position_ids,
             # Due to the indexer, we always want to create a mask to then simply overlay the indexer mask in each layer - otherwise
             # we may have to recreate it in each layer if it gets skipped
@@ -3456,7 +3471,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -3539,6 +3554,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             )
         return special_image_mask, special_video_mask
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def compute_3d_position_ids(
         self,
         input_ids: torch.Tensor | None,
@@ -3546,10 +3562,10 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         image_grid_thw: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: torch.Tensor | None = None,
+        cache: torch.Tensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
     ) -> torch.Tensor | None:
-        past_key_values_length = 0 if past_key_values is None else past_key_values.get_seq_length()
+        past_key_values_length = 0 if cache is None else cache.get_seq_length()
         has_multimodal = image_grid_thw is not None or video_grid_thw is not None
         if has_multimodal and mm_token_type_ids is None and input_ids is not None:
             raise ValueError(
@@ -3590,12 +3606,13 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
 
     @auto_docstring
     @can_return_tuple
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.FloatTensor | None = None,
@@ -3606,7 +3623,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
     ) -> tuple | Qwen4ExpModelOutputWithPast:
         parallel_state = get_parallel_state()
         sp_enabled, sp_group, _, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
-        if sp_enabled and past_key_values is not None:
+        if sp_enabled and cache is not None:
             raise NotImplementedError("Qwen4-Exp does not support cache prefill or decode under Ulysses/CP.")
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -3768,7 +3785,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                 video_grid_thw=video_grid_thw,
                 inputs_embeds=inputs_embeds,
                 attention_mask=tensor_attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
                 mm_token_type_ids=mm_token_type_ids,
             )
         # --- Patch.5: Accept VeOmni batch-first precomputed position ids. ---
@@ -3830,7 +3847,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             input_ids=None,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             ple_input_ids=ple_input_ids,
             **kwargs,
@@ -3929,12 +3946,13 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
@@ -3943,8 +3961,12 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen4ExpCausalLMOutputWithLogProbs:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
         # --- Patch.1: Forward the packed position-id layout to the VLM model. ---
         position_ids_layout = kwargs.pop("qwen4_exp_position_ids_layout", None)
         # --- Patch.1 ---
@@ -3957,9 +3979,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             mm_token_type_ids=mm_token_type_ids,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             qwen4_exp_position_ids_layout=position_ids_layout,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -3989,8 +4012,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # the sequence-local padding mask that matches local router logits under
         # Ulysses, consistent with Qwen3.5-MoE.
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
-            router_attention_mask = attention_mask
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
             parallel_state = get_parallel_state()
             sp_enabled, sp_group, _, _ = _qwen4_exp_sequence_parallel_state(parallel_state)
             if (
@@ -4020,7 +4045,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             rope_deltas=outputs.rope_deltas,
@@ -4033,11 +4058,14 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
         text_positions = super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
 
-        # Early exit in case we are continuing generation from past kv
+        # Early exit in case we are continuing generation from past kv. The stored `rope_deltas` come from an earlier
+        # call, so if the uncached tokens hold new images or videos their 3D positions have to be computed below.
         past_length = 0
-        if (cache := model_kwargs.get("past_key_values")) is not None:
+        if (cache := model_kwargs.get("cache")) is not None:
             past_length = cache.get_seq_length()
-        if past_length != 0 and self.model.rope_deltas is not None:
+        mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
+        has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
+        if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
             return position_ids
 
@@ -4214,11 +4242,12 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         return input_ids, model_kwargs
 
     @staticmethod
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def create_masks_for_generate(
         config: PreTrainedConfig,
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         position_ids: torch.Tensor | None,
         **kwargs,
     ) -> dict:
@@ -4227,7 +4256,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             "config": config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
+            "cache": cache,
             "position_ids": position_ids,
             # Due to the indexer, we always want to create a mask to then simply overlay the indexer mask in each layer - otherwise
             # we may have to recreate it in each layer if it gets skipped

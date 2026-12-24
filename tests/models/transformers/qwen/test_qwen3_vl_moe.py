@@ -110,13 +110,14 @@ def test_qwen3_vl_moe_eager_matches_hf_image_and_text():
 def test_qwen3_vl_moe_eager_matches_hf_aux_loss():
     torch.manual_seed(0)
     config = _tiny_config()
+    config.text_config.output_router_logits = False
     hf = HFQwen3VLMoeForConditionalGeneration(config)
     ours = _build_ours(config)
     ours.load_state_dict(hf.state_dict())
     pin_eager_attn_implementation(hf)
     pin_eager_attn_implementation(ours)
 
-    input_ids = torch.randint(3, 100, (2, 8))
+    input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
     labels = input_ids.clone()
     hf_out = hf(input_ids=input_ids, labels=labels, use_cache=False, output_router_logits=True)
     ours_out = ours(input_ids=input_ids, labels=labels, use_cache=False, output_router_logits=True)
@@ -124,6 +125,20 @@ def test_qwen3_vl_moe_eager_matches_hf_aux_loss():
     assert hf_out.aux_loss is not None
     torch.testing.assert_close(ours_out.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(ours_out.loss, hf_out.loss, atol=1e-6, rtol=1e-6)
+
+    # Config-driven fallback (omitted and explicit None), explicit False override, and router grads.
+    config.text_config.output_router_logits = True
+    disabled = ours(input_ids=input_ids, labels=labels, use_cache=False, output_router_logits=False)
+    assert disabled.router_logits is None and disabled.aux_loss is None
+    for router_kwargs in ({}, {"output_router_logits": None}):
+        fallback = ours(input_ids=input_ids, labels=labels, use_cache=False, **router_kwargs)
+        torch.testing.assert_close(fallback.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(fallback.loss, hf_out.loss, atol=1e-6, rtol=1e-6)
+    unlabeled = ours(input_ids=input_ids, use_cache=False)
+    assert unlabeled.loss is None and unlabeled.aux_loss is not None
+    unlabeled.aux_loss.backward()
+    router_grad = ours.model.language_model.layers[0].mlp.gate.weight.grad
+    assert router_grad is not None and torch.isfinite(router_grad).all() and (router_grad != 0).any()
 
 
 def test_qwen3_vl_moe_npu_generated_attention_binds_ops_and_runs_eager_forward(monkeypatch):

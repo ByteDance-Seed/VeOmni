@@ -15,13 +15,14 @@
 """Shared helpers for attention adapters and mask builders."""
 
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 
 
 _SDPA_CU_SEQLENS_KEYS = ("cu_seqlens", "cu_seqlens_q", "cu_seqlens_k", "cu_seq_lens_q", "cu_seq_lens_k")
 _SDPA_PACKED_METADATA_KEYS = (*_SDPA_CU_SEQLENS_KEYS, "max_length_q", "max_length_k", "max_seqlen_q", "max_seqlen_k")
+_HOST_SLICE_KEYS = ("packed_sequence_slices", "packed_sequence_slices_k")
 _FA_CU_SEQLENS_KEYS = ("cu_seq_lens_q", "cu_seq_lens_k", "cu_seqlens_q", "cu_seqlens_k")
 # One forward usually carries one or two distinct cu_seqlens tensors, shared by
 # Q and K and reused across layers. 16 is that budget, not a prefix-cache size.
@@ -93,6 +94,44 @@ def has_isolating_attention_mask(attention_mask: torch.Tensor | None) -> bool:
     return torch.is_tensor(attention_mask) and attention_mask.ndim >= 3
 
 
+def _strip_host_slices(kwargs: dict) -> dict:
+    """Drop the host slice metadata on the paths that do not split by segment.
+
+    ``packed_split_attention_forward`` pops both keys itself; stripping them on
+    the single-forward paths keeps the kwargs handed to the backend identical
+    whether or not the batch was split.
+    """
+    if not any(key in kwargs for key in _HOST_SLICE_KEYS):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key not in _HOST_SLICE_KEYS}
+
+
+def _lengths_from_packed_slices(
+    slices: Sequence[tuple[int, int]],
+    *,
+    cu_seqlens: torch.Tensor,
+    name: str,
+) -> list[int]:
+    """Validate host slices against ``cu_seqlens`` without a device sync.
+
+    ``cu_seqlens.numel()`` is host-side shape metadata, so stale, overlapping or
+    shifted slices cannot silently replace the segments the tensors describe.
+    """
+    expected = cu_seqlens.numel() - 1
+    if len(slices) != expected:
+        raise ValueError(f"{name} has {len(slices)} segments, but cu_seqlens has {expected}.")
+    lengths: list[int] = []
+    cursor = 0
+    for start, end in slices:
+        if start != cursor or end <= start:
+            raise ValueError(
+                f"{name} must be contiguous positive slices starting at 0; got {(start, end)} at offset {cursor}."
+            )
+        lengths.append(end - start)
+        cursor = end
+    return lengths
+
+
 def strip_sdpa_packed_metadata(
     kwargs: dict,
     *,
@@ -109,7 +148,7 @@ def strip_sdpa_packed_metadata(
     """
     packed = [name for name in _SDPA_PACKED_METADATA_KEYS if kwargs.get(name) is not None]
     if not packed:
-        return kwargs
+        return _strip_host_slices(kwargs)
     multi_segment = [
         name
         for name in _SDPA_CU_SEQLENS_KEYS
@@ -122,7 +161,7 @@ def strip_sdpa_packed_metadata(
             + ") but no dense attention mask that isolates them. Build one with "
             "packed_causal_mask or use a packed-capable attention implementation."
         )
-    return {key: value for key, value in kwargs.items() if key not in packed}
+    return _strip_host_slices({key: value for key, value in kwargs.items() if key not in packed})
 
 
 def extract_packed_varlen_cu_seqlens(
@@ -144,7 +183,7 @@ def extract_packed_varlen_cu_seqlens(
     """
     packed = [name for name in _SDPA_PACKED_METADATA_KEYS if kwargs.get(name) is not None]
     if not packed:
-        return kwargs, None
+        return _strip_host_slices(kwargs), None
 
     multi_segment = [
         name
@@ -152,7 +191,7 @@ def extract_packed_varlen_cu_seqlens(
         if torch.is_tensor(kwargs.get(name)) and kwargs[name].numel() - 1 > batch_size
     ]
     if not multi_segment or has_isolating_attention_mask(attention_mask):
-        return {key: value for key, value in kwargs.items() if key not in packed}, None
+        return _strip_host_slices({key: value for key, value in kwargs.items() if key not in packed}), None
 
     if attention_mask is not None or batch_size != 1:
         return strip_sdpa_packed_metadata(kwargs, batch_size=batch_size, dense_mask=attention_mask), None
@@ -197,7 +236,13 @@ def packed_split_attention_forward(
     scaling: float | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Split packed ``[1, H, S, D]`` Q/K/V by ``cu_seqlens`` and run ``forward_fn`` per segment."""
+    """Split packed ``[1, H, S, D]`` Q/K/V by ``cu_seqlens`` and run ``forward_fn`` per segment.
+
+    The collator also passes host ``packed_sequence_slices`` /
+    ``packed_sequence_slices_k`` metadata; when present it drives the split so
+    no GPU ``cu_seqlens`` tensor is copied back to the host per layer. The
+    ``.tolist()`` fallback only runs for callers without that metadata.
+    """
     if kwargs.get("position_bias") is not None:
         raise ValueError("Packed varlen attention splitting does not support position_bias.")
     if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
@@ -221,8 +266,23 @@ def packed_split_attention_forward(
         cu_seqlens_q = shared
         cu_seqlens_k = shared
 
-    lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
-    lengths_k = lengths_q if cu_seqlens_k is cu_seqlens_q else (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+    slices_q = kwargs.pop("packed_sequence_slices", None)
+    slices_k = kwargs.pop("packed_sequence_slices_k", None)
+    if slices_q is not None:
+        lengths_q = _lengths_from_packed_slices(slices_q, cu_seqlens=cu_seqlens_q, name="packed_sequence_slices")
+    else:
+        lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
+    if slices_k is not None:
+        lengths_k = _lengths_from_packed_slices(slices_k, cu_seqlens=cu_seqlens_k, name="packed_sequence_slices_k")
+    elif cu_seqlens_k is cu_seqlens_q:
+        lengths_k = lengths_q
+    else:
+        lengths_k = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+    if len(lengths_q) != len(lengths_k):
+        raise ValueError(
+            "Packed varlen attention requires the same number of query and key segments, "
+            f"got {len(lengths_q)} and {len(lengths_k)}."
+        )
     if any(length <= 0 for length in lengths_q) or any(length <= 0 for length in lengths_k):
         raise ValueError("Packed varlen cu_seqlens segment lengths must be positive.")
     if sum(lengths_q) != query.shape[2]:
@@ -250,7 +310,7 @@ def packed_split_attention_forward(
             scaling=scaling,
             **kwargs,
         )[0]
-        for q_chunk, k_chunk, v_chunk in zip(q_splits, k_splits, v_splits)
+        for q_chunk, k_chunk, v_chunk in zip(q_splits, k_splits, v_splits, strict=True)
     ]
     return torch.cat(attn_outputs, dim=1), None
 

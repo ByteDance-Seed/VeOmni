@@ -21,7 +21,7 @@ Reordering stages 3–5 corrupts `cu_seq_lens`, misaligns positions/labels, or h
 - `IGNORE_INDEX` (`-100`) masks loss on non-target turns and pack boundaries; all custom transforms must preserve it.
 - `train.dyn_bsz_count_mode` (`veomni/data/dynamic_batching.py`, `veomni/data/data_loader.py`, `veomni/data/dataset.py`):
   - `"total"` (default): counts `attention_mask.sum()` (`input_ids` fallback).
-  - `"effective"`: `get_length_by_labels_fn` counts supervised tokens (`!= IGNORE_INDEX`) before packing and SP label shifts, checking `labels`, then `packed_labels`, then `conversation_list` metadata, and falling back to total length (`get_length_fn`) when absent. Enforces a physical-token cap of `ceil(micro_batch_size * max_seq_len * dyn_bsz_physical_overflow_ratio)` (`dyn_bsz_physical_overflow_ratio` defaults to `1.5`; `DynBszBuffer.get_samples()` still admits a single first sample if it alone exceeds the cap).
+  - `"effective"`: `get_length_by_labels_fn` counts supervised tokens (`!= IGNORE_INDEX`) before packing and SP label shifts, checking `labels`, then `conversation_list` metadata, and falling back to total length (`get_length_fn`) when absent. Enforces a physical-token cap of `ceil(micro_batch_size * max_seq_len * dyn_bsz_physical_overflow_ratio)` (`dyn_bsz_physical_overflow_ratio` defaults to `1.5`; `DynBszBuffer.get_samples()` still admits a single first sample if it alone exceeds the cap).
 - With FA varlen, `attention_mask` remains all-ones over packed length; sample visibility comes from `position_ids` / `cu_seq_lens`.
 
 ## Multimodal Preprocessing & CPU Metadata Precompute
@@ -34,6 +34,7 @@ Reordering stages 3–5 corrupts `cu_seq_lens`, misaligns positions/labels, or h
   - `Model.forward` pops `multimodal_metadata` and passes per-modality `vit_metadata` to `get_image_features` / `get_video_features`; `dummy_forward` builds `vit_metadata` host-side.
   - Every consumer **must** retain a runtime fallback when `multimodal_metadata` or `vit_metadata` is absent (for third-party collators and inference scripts).
   - Regression gates: `tests/data/test_mm_metadata.py` and `tests/models/transformers/test_model_forward_no_implicit_sync.py`.
+  - Wired consumers include qwen2/2.5/3 VL(+MoE), qwen2.5/3 omni, minimax_m3_vl, and `glm5_next` (same temporal-unroll cu_seqlens formula as qwen3_vl; no M-RoPE — `get_position_id_func` returns 1D arange).
 
 ## DiT Fixed Microbatches & Resume Cursors
 

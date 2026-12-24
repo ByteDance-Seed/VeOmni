@@ -16,12 +16,17 @@ import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from operator import index
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from ..ops.registry import OpsSelection
 from ..utils import logging
 from ..utils.env import get_env
+
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 logger = logging.get_logger(__name__)
@@ -58,6 +63,7 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── tensorboard.*        → TensorBoardConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -351,6 +357,29 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class TensorBoardConfig:
+    """train.tensorboard.* — TensorBoard local logging."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable TensorBoard logging."},
+    )
+    dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Directory to save TensorBoard event files. Defaults to "
+                "`<train.checkpoint.output_dir>/tensorboard` when omitted."
+            )
+        },
+    )
+
+    def __post_init__(self):
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.tensorboard.enable must be a boolean (true or false), got {self.enable!r}.")
 
 
 @dataclass
@@ -668,15 +697,21 @@ class MixedPrecisionConfig:
         _check_dtype(self.output_dtype)
 
 
+DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES = 64 * 1024**2
+
+
 def validate_low_precision_reduce_scatter_comm(
     enabled: bool,
     mixed_precision: MixedPrecisionConfig,
     *,
     fsdp_mode: str = "fsdp2",
+    hccl_min_input_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
 ) -> bool:
     """Validate the opt-in flag and precision settings; return whether a custom path is needed."""
     if not isinstance(enabled, bool):
         raise ValueError("low_precision_reduce_scatter_comm must be a boolean (true or false).")
+    if type(hccl_min_input_bytes) is not int or hccl_min_input_bytes < 0:
+        raise ValueError("low_precision_reduce_scatter_min_bytes must be a non-negative integer.")
     if not enabled:
         return False
     if (
@@ -698,6 +733,56 @@ def validate_low_precision_reduce_scatter_comm(
             "parameter and reduction dtypes for the native path."
         )
     return True
+
+
+SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8")
+
+
+def normalize_low_precision_all_gather(value) -> tuple[str, ...]:
+    """Validate and normalize ``low_precision_all_gather`` into canonical mode names.
+
+    Returns ``()`` when disabled (standard ``mixed_precision.param_dtype`` all-gather).
+    Accepts ``None``, ``"none"``/``["none"]``, a single mode string (e.g. ``"mxfp8"``), or
+    a sequence of mode strings (e.g. ``["fp8", "mxfp8"]``). Rejects booleans and unknown modes.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, bool):
+        raise ValueError(
+            "low_precision_all_gather must be a mode name or list of mode names "
+            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), not a boolean."
+        )
+    if isinstance(value, str):
+        raw_items = [value]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        raise ValueError(
+            "low_precision_all_gather must be a mode name or list of mode names "
+            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), got {type(value).__name__}."
+        )
+    if not raw_items:
+        return ()
+    modes: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise ValueError(f"low_precision_all_gather entries must be strings, got {type(item).__name__}.")
+        mode = item.strip().lower()
+        if mode == "none":
+            if len(raw_items) > 1:
+                raise ValueError("low_precision_all_gather cannot combine 'none' with other modes.")
+            return ()
+        if mode not in SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES:
+            raise ValueError(
+                f"Unsupported low_precision_all_gather mode {item!r}; expected one of "
+                f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty to use "
+                "mixed_precision.param_dtype such as bfloat16)."
+            )
+        if mode not in modes:
+            modes.append(mode)
+    if "auto" in modes:
+        return ("auto",)
+    return tuple(sorted(modes))
 
 
 def validate_expert_fsdp_shard_dim(dim, *, fsdp_mode="fsdp2"):
@@ -789,10 +874,17 @@ class FSDPConfig:
             "help": "Override EP expert FSDP sharding: 0 keeps whole experts, 1 splits hidden dimensions. Null preserves existing placement/Muon policy. Dim 0 requires evenly divisible local expert stacks."
         },
     )
-    expert_weight_fp8_all_gather: bool = field(
-        default=False,
+    low_precision_all_gather: List[str] = field(
+        default_factory=list,
         metadata={
-            "help": "Use FP8 payloads plus block scales for FSDP2 all-gather of DeepGEMM routed expert weights. Does not change EP token communication, gradient reduction or other parameters. Ignored without matching experts; requires BF16 mixed precision, block-aligned shards and no parameter CPU offload."
+            "help": (
+                "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
+                "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
+                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
+                "projections), 'auto' (all supported low-precision ops bound on the model), or 'none' "
+                "to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed precision, "
+                "no CPU offload, and no torch.compile."
+            )
         },
     )
     low_precision_reduce_scatter_comm: bool = field(
@@ -801,13 +893,17 @@ class FSDPConfig:
             "help": (
                 "Use mixed_precision.param_dtype for node-local FSDP2 ReduceScatter communication, while "
                 "keeping FP32 reduction buffers and accumulation. Disabled by default. Equal parameter and "
-                "reduction dtypes retain native communication. The custom path requires enabled mixed precision, "
-                "bfloat16 or float16 parameters, and float32 reduction. "
-                "Cross-node or unknown-placement shard groups fall back to native communication; "
-                "HSDP replica-linked groups make a consistent choice. FP32 modules excluded from mixed "
-                "precision keep native communication."
+                "reduction dtypes retain native communication. The custom path requires enabled mixed precision "
+                "and float32 reduction. CUDA/NCCL supports bfloat16 or float16 parameters and HSDP "
+                "replica-linked groups. Ascend/HCCL supports bfloat16 parameters with no HSDP replicas. "
+                "Cross-node or unknown-placement shard groups fall back to native communication. "
+                "FP32 modules excluded from mixed precision keep native communication."
             )
         },
+    )
+    low_precision_reduce_scatter_min_bytes: int = field(
+        default=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+        metadata={"help": "Minimum per-rank FP32 input size in bytes for BF16 ReduceScatter transport on Ascend."},
     )
     max_load_broadcast_size: float = field(
         default=20.0,
@@ -842,11 +938,13 @@ class FSDPConfig:
             )
         if self.fsdp_scope not in ("module", "model"):
             raise ValueError(f"Unsupported fsdp_scope={self.fsdp_scope!r}; expected 'module' or 'model'.")
-        if not isinstance(self.expert_weight_fp8_all_gather, bool):
-            raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
+        self.low_precision_all_gather = list(normalize_low_precision_all_gather(self.low_precision_all_gather))
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
-            self.low_precision_reduce_scatter_comm, self.mixed_precision, fsdp_mode=self.fsdp_mode
+            self.low_precision_reduce_scatter_comm,
+            self.mixed_precision,
+            fsdp_mode=self.fsdp_mode,
+            hccl_min_input_bytes=self.low_precision_reduce_scatter_min_bytes,
         )
 
 
@@ -1080,7 +1178,15 @@ class AcceleratorConfig:
 
     def _validate_init_device(self):
         if self.fsdp_config.fsdp_mode in ("fsdp2", "hyper_fsdp2"):
-            assert self.init_device == "meta", "Please use model.accelerator.init_device: meta for FSDP2 training"
+            # FSDP2 is applied only with more than one rank. On a single rank no
+            # ``init_device`` satisfies this rule and the parallelize step, so the
+            # message names the configuration that does start.
+            assert self.init_device == "meta", (
+                "Please use model.accelerator.init_device: meta for FSDP2 training. "
+                "FSDP2 is applied only with more than one rank; on a single rank use "
+                "fsdp_config.fsdp_mode: ddp with an accelerator init_device and "
+                "fsdp_config.mixed_precision.enable: false."
+            )
         else:
             # DDP wraps with ``device_ids=[local_rank]``, which torch refuses for a
             # CPU-resident module, and only rank0 would hold weights anyway. Fail
@@ -1089,6 +1195,101 @@ class AcceleratorConfig:
             assert self.init_device != "cpu", (
                 "model.accelerator.init_device: cpu is not supported with fsdp_mode: ddp. "
                 "Use meta or an accelerator device."
+            )
+
+
+@dataclass
+class MoEEPBalanceConfig:
+    """train.moe_ep_load_balance.* — Temporary expert-replica load balancing."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Enable temporary expert replicas to balance MoE expert-parallel token load."},
+    )
+    max_replicas_per_rank: int = field(
+        default=1,
+        metadata={"help": "Maximum temporary expert replicas allocated on each EP rank when enabled."},
+    )
+    optimize_memory: bool = field(
+        default=False,
+        metadata={"help": "Use separate local/replica expert weights and reusable replica buffers (experimental)."},
+    )
+
+    def validate(self, model: "ModelArguments", *, load_path: Optional[str]) -> None:
+        """Apply the same EP restrictions to job configs and standalone model builds."""
+        for flag in ("enabled", "optimize_memory"):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"train.moe_ep_load_balance.{flag} must be a boolean.")
+        if not self.enabled:
+            if self.optimize_memory:
+                raise ValueError("train.moe_ep_load_balance.optimize_memory requires load balancing enabled.")
+            return
+
+        from torch import version
+
+        from ..utils.import_utils import is_torch_mlu_available
+
+        if version.hip is not None:
+            raise ValueError("train.moe_ep_load_balance.enabled is unsupported on ROCm.")
+        if is_torch_mlu_available():
+            raise ValueError("train.moe_ep_load_balance.enabled is unsupported on Cambricon MLU.")
+        replicas = self.max_replicas_per_rank
+        error = "train.moe_ep_load_balance.max_replicas_per_rank must be a positive integer when load balancing is enabled."
+        try:
+            max_replicas = index(replicas)
+        except TypeError as exc:
+            raise ValueError(error) from exc
+        if isinstance(replicas, bool) or max_replicas <= 0:
+            raise ValueError(error)
+        self.max_replicas_per_rank = max_replicas
+
+        accelerator = model.accelerator
+        names, sizes, placement_innermost = accelerator.resolved_extra_parallel
+        ep_index = names.index("ep")
+        if sizes[ep_index] <= 1:
+            raise ValueError("train.moe_ep_load_balance.enabled requires ep_size > 1 in the resolved EP topology.")
+        if accelerator.fsdp_config.fsdp_mode != "fsdp2":
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.fsdp_mode='fsdp2'."
+            )
+        if accelerator.fsdp_config.extra_parallel_only:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires FSDP2 wrapping (fsdp_config.extra_parallel_only=False)."
+            )
+        if accelerator.dp_replicate_size != 1:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires resolved "
+                "model.accelerator.dp_replicate_size == 1; HSDP is unsupported."
+            )
+        if placement_innermost[ep_index]:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires ep_outside=False in the resolved EP topology."
+            )
+        if accelerator.fsdp_config.offload:
+            raise ValueError("train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.offload=False.")
+        if accelerator.offload_config.enable_activation:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.accelerator.offload_config.enable_activation=False."
+            )
+        if accelerator.offload_config.enable_async_activation:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires "
+                "model.accelerator.offload_config.enable_async_activation=False."
+            )
+        if load_path:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires train.checkpoint.load_path=None; "
+                "checkpoint resume is unsupported."
+            )
+        if model.lora_config:
+            raise ValueError("train.moe_ep_load_balance.enabled requires full (non-LoRA) training.")
+        moe_impl = model.ops_implementation.moe_implementation
+        if isinstance(moe_impl, OpsSelection):
+            moe_impl = moe_impl.name
+        if moe_impl not in (None, "fused_npu", "fused_triton"):
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.ops_implementation.moe_implementation "
+                "to be 'fused_npu' or 'fused_triton'."
             )
 
 
@@ -1338,8 +1539,10 @@ class TrainingArguments:
     )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
+    moe_ep_load_balance: MoEEPBalanceConfig = field(default_factory=MoEEPBalanceConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
@@ -1367,6 +1570,22 @@ class TrainingArguments:
                 "Make sure that `train.checkpoint.output_dir` is shared by all nodes. "
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
+
+    @property
+    def _singleton_grad_scaling_groups(self) -> tuple[str, ...]:
+        """Opt in only the balanced expert axis to owned-output gradient scaling."""
+        return ("ep",) if self.moe_ep_load_balance.enabled else ()
+
+    def _prepare_model_setup(self, model: "ModelArguments") -> Optional[Callable[["nn.Module"], None]]:
+        """Validate optional job settings and prepare setup for the wrapped model."""
+        balance = self.moe_ep_load_balance
+        balance.validate(model, load_path=self.checkpoint.load_path)
+        if not balance.enabled:
+            return None
+
+        from ..distributed.moe.ep_load_balance.replicas import make_ep_balance_setup
+
+        return make_ep_balance_setup(balance.max_replicas_per_rank, optimize_memory=balance.optimize_memory)
 
     def _derive_batch_config(self, accelerator: AcceleratorConfig):
         """Derive batch/accumulation sizes from the model's accelerator topology.
@@ -1459,7 +1678,7 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset(),
     "linear_implementation": frozenset(),
@@ -1474,7 +1693,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
@@ -1658,7 +1877,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (Ascend, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },
@@ -1769,24 +1989,47 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
+            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang"] = field(
+    dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "dLLM hole attention over packed canvases with a shared clean encoder prefix "
+            "(DiffusionGemma `attn_dg_prefix=True`). 'eager' uses PyTorch SDPA with an explicit "
+            "boolean hole mask (portable across CPU/GPU/NPU/MLU). 'triton' uses the fused GPU "
+            "Triton kernel that reads the shared prefix KV cache in place (requires CUDA + triton)."
+        },
+    )
+    wide_varlen_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Packed varlen causal attention for wide head dimensions exceeding FlashAttention's "
+            "limit (DiffusionGemma full-attention encoder layers with head_dim=512). 'eager' uses "
+            "PyTorch SDPA with a block-diagonal causal mask (portable across CPU/GPU/NPU/MLU). "
+            "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
+        },
+    )
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'cann' enables the "
-            "Ascend CANN fused pre/post path with a PyTorch final-head collapse (requires NPU BF16 "
-            "and cann_ops_transformer); 'eager' uses PyTorch."
+            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
+            "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
+            "'cann' enables the Ascend CANN fused pre/post path "
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
+            "uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
@@ -2000,6 +2243,11 @@ class OpsImplementationConfig:
                         seen.append(candidate)
                 return seen
             return [value]
+
+        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+            value = getattr(self, field_name)
+            if value not in ("eager", "triton"):
+                raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):
@@ -2394,6 +2642,7 @@ class VeOmniArguments:
 
     def __post_init__(self):
         self.train._derive_batch_config(self.model.accelerator)
+        self.train.moe_ep_load_balance.validate(self.model, load_path=self.train.checkpoint.load_path)
 
         if self.train.pad_to_length:
             if not self.train.dyn_bsz:
