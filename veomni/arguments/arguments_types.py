@@ -1691,7 +1691,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "kv_round_implementation": frozenset({"none"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
-    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "fused_npu_allgather"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
@@ -1701,7 +1701,7 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "fused_npu_allgather"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
 
@@ -1833,6 +1833,7 @@ class OpsImplementationConfig:
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
             "'fused_hyper_megamoe' (NPU, EP > 1, megamoe extra) | "
+            "'fused_npu_allgather' (NPU EP all-gather/reduce-scatter) | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
             "and 'fused_triton' otherwise."

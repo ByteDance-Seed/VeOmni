@@ -246,6 +246,15 @@ register_op(
 
 register_op(
     "moe_experts",
+    "standard",
+    "fused_npu_allgather",
+    description="torch_npu grouped-GEMM routed SwiGLU MoE experts with EP all-gather/reduce-scatter dispatch",
+    wrapper=standard_npu.allgather_wrapper,
+    requirement=NpuKernelRequirement(),
+)
+
+register_op(
+    "moe_experts",
     "gpt_oss",
     "eager",
     description="PyTorch GPT-OSS MoE experts with interleaved gate/up weights and bias",

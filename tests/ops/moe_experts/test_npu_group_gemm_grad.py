@@ -176,3 +176,98 @@ def _check_ep_gradients(rank, frozen, empty_rank):
 @pytest.mark.parametrize("empty_rank", [False, True], ids=["balanced", "empty_rank"])
 def test_ep_grouped_gemm_gradients(world_size, frozen, empty_rank):
     torchrun(_ep_grad_worker, world_size, frozen, empty_rank)
+
+
+def _ep_allgather_grad_worker():
+    from veomni.ops import VeomniOp
+
+    rank = dist.get_rank()
+    world = dist.get_world_size()
+    _init_parallel_state(dp_size=world, dp_shard_size=world, extra_parallel_sizes=(world,))
+    try:
+        op = VeomniOp("moe_experts", "standard", "fused_npu_allgather")
+        num_experts, hidden_size, intermediate, top_k = 4, 32, 32, 2
+        owned = slice(2 * rank, 2 * (rank + 1))
+        empty = torch.empty(0, device="npu", dtype=torch.bfloat16)
+
+        for case_idx, (frozen, mode) in enumerate(
+            (frozen, mode) for frozen in (False, True) for mode in ("balanced", "uneven", "empty_rank")
+        ):
+            generator = torch.Generator().manual_seed(97 + case_idx)
+
+            def values(*shape, gen=generator):
+                return (torch.randn(shape, generator=gen) * 0.25).bfloat16().to("npu")
+
+            rank_counts = (6, 10) if mode == "uneven" else (8, 8)
+            total_tokens = sum(rank_counts)
+            start = sum(rank_counts[:rank])
+            token_slice = slice(start, start + rank_counts[rank])
+
+            hidden = values(total_tokens, hidden_size)
+            grad_output = values(total_tokens, hidden_size)
+            gate_up = values(num_experts, 2 * intermediate, hidden_size)
+            down = values(num_experts, hidden_size, intermediate)
+            token_ids = torch.arange(total_tokens, device="npu")
+            if mode == "empty_rank":
+                routes = torch.stack((token_ids % 2, (token_ids + 1) % 2), dim=1)
+            else:
+                routes = torch.stack((token_ids % num_experts, (token_ids + 1) % num_experts), dim=1)
+            routing = (
+                torch.tensor([0.75, 0.25], device="npu", dtype=torch.float32).expand(total_tokens, top_k).contiguous()
+            )
+
+            upstream = hidden[token_slice].detach().requires_grad_()
+            local_routing = routing[token_slice].detach().requires_grad_()
+            local_gate_up = gate_up[owned].detach().requires_grad_(not frozen)
+            local_down = down[owned].detach().requires_grad_(not frozen)
+
+            actual = op(
+                upstream * 0.5,
+                local_routing,
+                routes[token_slice],
+                empty,
+                empty,
+                local_down,
+                local_gate_up,
+                num_experts=num_experts,
+            )
+            actual.backward(grad_output[token_slice])
+
+            ref_hidden = hidden.float().requires_grad_()
+            ref_gate_up = gate_up.float().requires_grad_(not frozen)
+            ref_down = down.float().requires_grad_(not frozen)
+            ref_routing = routing.float().requires_grad_()
+            gate, up = ref_gate_up.chunk(2, dim=1)
+            reference = standard_ep_reference(
+                ref_hidden * 0.5,
+                ref_routing,
+                routes,
+                gate,
+                up,
+                ref_down,
+                num_experts=num_experts,
+            )
+            reference.backward(grad_output.float())
+
+            comparisons = [
+                (actual, reference[token_slice]),
+                (upstream.grad, ref_hidden.grad[token_slice]),
+                (local_routing.grad, ref_routing.grad[token_slice]),
+            ]
+            if frozen:
+                assert local_gate_up.grad is None and local_down.grad is None
+            else:
+                comparisons.extend(
+                    [(local_gate_up.grad, ref_gate_up.grad[owned]), (local_down.grad, ref_down.grad[owned])]
+                )
+            for got, want in comparisons:
+                torch.testing.assert_close(got.float(), want, atol=5e-4, rtol=4e-2)
+            assert torch.count_nonzero(upstream.grad).item() > 0
+    finally:
+        clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=from_parameter("world_size"))
+@pytest.mark.parametrize("world_size", [2])
+def test_ep_allgather_gradients(world_size):
+    torchrun(_ep_allgather_grad_worker, world_size)

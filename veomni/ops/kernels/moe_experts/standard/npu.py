@@ -22,7 +22,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 
-from .....distributed.moe import cumsum_to_counts, dispatch_to_ep_class
+from .....distributed.moe import (
+    allgather_tokens_in_ep,
+    cumsum_to_counts,
+    dispatch_to_ep_class,
+    gather_ep_rank_token_counts,
+    reduce_scatter_tokens_in_ep,
+)
 from .....distributed.parallel_state import get_parallel_state
 from ..shared.activation import is_silu
 from ..shared.swiglu import swiglu_oai
@@ -389,6 +395,196 @@ def wrapper(
     del block_size, dtype
     # Empty tensor = unused layout. Registry args stay tensors.
     return npu_fused_moe_forward(
+        num_experts,
+        routing_weights,
+        selected_experts,
+        hidden_states,
+        fc1_1_weight if fc1_1_weight.numel() else None,
+        fc1_2_weight if fc1_2_weight.numel() else None,
+        fc2_weight,
+        fc1_1_2_weight if fc1_1_2_weight.numel() else None,
+        swiglu_limit=swiglu_limit,
+        assume_distinct_experts=assume_distinct_experts,
+        load_balancer=load_balancer,
+    )
+
+
+def npu_ep_allgather_fused_moe_forward(
+    num_experts: int,
+    routing_weights: torch.Tensor,
+    selected_experts: torch.Tensor,
+    hidden_states: torch.Tensor,
+    fc1_1_weight: torch.Tensor | None,
+    fc1_2_weight: torch.Tensor | None,
+    fc2_weight: torch.Tensor,
+    fc1_1_2_weight: torch.Tensor | None = None,
+    ep_group: dist.ProcessGroup | None = None,
+    swiglu_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+    *,
+    load_balancer=None,
+) -> torch.Tensor:
+    """NPU expert-parallel fused MoE forward pass using all-gather and reduce-scatter.
+
+    Gathers ``selected_experts``, ``routing_weights``, and ``hidden_states``
+    across ``ep_group`` (handling equal or uneven per-rank token counts), runs
+    Ascend grouped GEMMs on local experts, and combines partial outputs via
+    reduce-scatter.
+    """
+    import torch_npu
+
+    if load_balancer is not None:
+        raise ValueError("NPU EP load balancing is not supported with moe_implementation='fused_npu_allgather'.")
+    if ep_group is None:
+        ep_group = get_parallel_state().ep_group
+
+    ep_size = dist.get_world_size(ep_group)
+    if num_experts % ep_size != 0:
+        raise ValueError(f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size}).")
+
+    orig_shape = hidden_states.shape
+    hidden_states = hidden_states.reshape(-1, orig_shape[-1])
+    token_counts = gather_ep_rank_token_counts(hidden_states.shape[0], ep_group, hidden_states.device)
+
+    selected_experts = allgather_tokens_in_ep(selected_experts, ep_group, token_counts)
+    routing_weights = allgather_tokens_in_ep(routing_weights, ep_group, token_counts)
+    hidden_states = allgather_tokens_in_ep(hidden_states, ep_group, token_counts)
+
+    ep_rank = dist.get_rank(ep_group)
+    num_experts_local = num_experts // ep_size
+    start_expert_id = ep_rank * num_experts_local
+    end_expert_id = start_expert_id + num_experts_local
+
+    mask = (selected_experts >= start_expert_id) & (selected_experts < end_expert_id)
+    local_selected_experts = torch.where(mask, selected_experts - start_expert_id, num_experts_local)
+    tokens_per_expert = torch.bincount(local_selected_experts.reshape(-1), minlength=num_experts_local + 1)[
+        :num_experts_local
+    ]
+    num_out_tokens = int(tokens_per_expert.sum().item())
+
+    fc1_weight = _fc1_weight(fc1_1_weight, fc1_2_weight, fc1_1_2_weight).transpose(1, 2)
+    fc2_weight_t = fc2_weight.transpose(1, 2)
+
+    if num_out_tokens == 0:
+        # Keep every differentiable input attached to the graph so backward still
+        # joins EP collectives across all ranks and yields zero weight grads.
+        zero = hidden_states.new_zeros(())
+        for tensor in (hidden_states, routing_weights, fc1_weight, fc2_weight_t):
+            if tensor.requires_grad and tensor.numel() > 0:
+                zero = zero + (tensor.reshape(-1)[0].float() * 0.0).to(hidden_states.dtype)
+        output = hidden_states.new_zeros(hidden_states.shape) + zero
+    else:
+        # ``npu_moe_token_unpermute`` indexes ``permuted_tokens`` across all
+        # ``tokens * top_k`` slots using ``row_ids_map`` (values in
+        # ``[0, tokens * top_k)``). Keep the full permute layout, slice the
+        # ``num_out_tokens`` local rows into grouped GEMMs, and zero-pad
+        # non-local sentinel rows back before unpermute so neither forward nor
+        # backward reads out of bounds and non-local routing grads stay zero.
+        permuted_hidden_states, row_ids_map = torch_npu.npu_moe_token_permute(
+            hidden_states, local_selected_experts.to(torch.int32)
+        )
+        local_permuted_hidden_states = permuted_hidden_states[:num_out_tokens]
+        intermediate_hidden_states = npu_group_gemm(local_permuted_hidden_states, fc1_weight, tokens_per_expert)
+        intermediate_activations = _swiglu(intermediate_hidden_states, swiglu_limit, swiglu_alpha)
+        expert_output = npu_group_gemm(intermediate_activations, fc2_weight_t, tokens_per_expert)
+        total_slots = selected_experts.numel()
+        if num_out_tokens < total_slots:
+            expert_output = F.pad(expert_output, (0, 0, 0, total_slots - num_out_tokens))
+        output = torch_npu.npu_moe_token_unpermute(expert_output, row_ids_map, probs=routing_weights)
+
+    output = reduce_scatter_tokens_in_ep(output, ep_group, token_counts)
+    return output.reshape(orig_shape)
+
+
+def npu_allgather_fused_moe_forward(
+    num_experts: int,
+    routing_weights: torch.Tensor,
+    selected_experts: torch.Tensor,
+    hidden_states: torch.Tensor,
+    fc1_1_weight: torch.Tensor | None,
+    fc1_2_weight: torch.Tensor | None,
+    fc2_weight: torch.Tensor,
+    fc1_1_2_weight: torch.Tensor | None = None,
+    swiglu_limit: float | None = None,
+    assume_distinct_experts: bool = False,
+    swiglu_alpha: float | None = None,
+    *,
+    load_balancer=None,
+) -> torch.Tensor:
+    """NPU all-gather fused MoE entry. Branches on EP."""
+    routing_weights = routing_weights.to(dtype=hidden_states.dtype)
+    del assume_distinct_experts
+    if get_parallel_state().ep_enabled:
+        return npu_ep_allgather_fused_moe_forward(
+            num_experts,
+            routing_weights,
+            selected_experts,
+            hidden_states,
+            fc1_1_weight,
+            fc1_2_weight,
+            fc2_weight,
+            fc1_1_2_weight,
+            ep_group=get_parallel_state().ep_group,
+            swiglu_limit=swiglu_limit,
+            swiglu_alpha=swiglu_alpha,
+            load_balancer=load_balancer,
+        )
+    if load_balancer is not None:
+        raise ValueError("NPU EP load balancing is not supported with moe_implementation='fused_npu_allgather'.")
+    return _npu_fused_moe_forward(
+        num_experts,
+        routing_weights,
+        selected_experts,
+        hidden_states,
+        fc1_1_weight,
+        fc1_2_weight,
+        fc2_weight,
+        fc1_1_2_weight,
+        swiglu_limit=swiglu_limit,
+        swiglu_alpha=swiglu_alpha,
+    )
+
+
+def allgather_wrapper(
+    hidden_states: Tensor,
+    routing_weights: Tensor,
+    selected_experts: Tensor,
+    fc1_1_weight: Tensor,
+    fc1_2_weight: Tensor,
+    fc2_weight: Tensor,
+    fc1_1_2_weight: Tensor,
+    *,
+    num_experts: int,
+    swiglu_limit: float | None = None,
+    assume_distinct_experts: bool = False,
+    block_size: int = 128,
+    dtype: str = "fp8",
+    activation: str = "silu",
+    load_balancer=None,
+) -> Tensor:
+    """Call the NPU all-gather fused MoE path. Empty weights are ``None``."""
+    if not is_silu(activation):
+        if load_balancer is not None:
+            raise ValueError("NPU EP load balancing is not supported with moe_implementation='fused_npu_allgather'.")
+        from . import eager as _eager
+
+        return _eager.wrapper(
+            hidden_states,
+            routing_weights,
+            selected_experts,
+            fc1_1_weight,
+            fc1_2_weight,
+            fc2_weight,
+            fc1_1_2_weight,
+            num_experts=num_experts,
+            swiglu_limit=swiglu_limit,
+            assume_distinct_experts=assume_distinct_experts,
+            block_size=block_size,
+            dtype=dtype,
+            activation=activation,
+        )
+    del block_size, dtype
+    return npu_allgather_fused_moe_forward(
         num_experts,
         routing_weights,
         selected_experts,

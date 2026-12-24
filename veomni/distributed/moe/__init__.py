@@ -15,6 +15,7 @@
 
 # Temporary: ops and older tests still import these from distributed.moe.
 from ...ops.kernels.moe_experts.shared.ep import EPGroupGemm, EPMergedFc1GroupGemm
+from .comm import allgather_tokens_in_ep, gather_ep_rank_token_counts, reduce_scatter_tokens_in_ep
 from .moe_layer import (
     cumsum_to_counts,
     dispatch_to_ep_class,
@@ -34,4 +35,7 @@ __all__ = [
     "expert_parallel_size",
     "EPGroupGemm",
     "EPMergedFc1GroupGemm",
+    "gather_ep_rank_token_counts",
+    "allgather_tokens_in_ep",
+    "reduce_scatter_tokens_in_ep",
 ]

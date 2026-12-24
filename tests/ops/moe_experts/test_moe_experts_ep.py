@@ -821,3 +821,54 @@ def test_selected_weight_gradients_extend_the_fp32_prefix_in_order():
             a[start:end], b[start:end], output, ends, len(a), accumulate=start > 0, group_indices=chosen
         )
     assert torch.all(output[0] == 7) and torch.all(output[1] == 1)
+
+
+def _ep_allgather_comm_worker(rank, cases, endpoint):
+    import torch.distributed as dist
+
+    from veomni.distributed.moe import (
+        allgather_tokens_in_ep,
+        gather_ep_rank_token_counts,
+        reduce_scatter_tokens_in_ep,
+    )
+    from veomni.utils.device import get_dist_comm_backend
+
+    world = _EP_DISPATCH_PLAN.nproc
+    get_torch_device().set_device(rank)
+    dist.init_process_group(get_dist_comm_backend(), store=endpoint.connect(), rank=rank, world_size=world)
+    try:
+        device = torch.device(get_device_type(), rank)
+        rank_scales = torch.tensor([1.5, -0.75], dtype=torch.float32, device=device)
+        expected_scale = rank_scales.sum()
+
+        for case_idx, (counts, tail_shape) in enumerate(cases):
+            generator = torch.Generator().manual_seed(20261224 + case_idx)
+            total = sum(counts)
+            full = torch.randn((total, *tail_shape), generator=generator, dtype=torch.float32).to(device)
+            grad_out_full = torch.randn((total, *tail_shape), generator=generator, dtype=torch.float32).to(device)
+
+            start = sum(counts[:rank])
+            end = start + counts[rank]
+            local_x = full[start:end].detach().clone().requires_grad_()
+            token_counts = gather_ep_rank_token_counts(local_x.shape[0], dist.group.WORLD, device)
+            assert token_counts == list(counts)
+
+            gathered = allgather_tokens_in_ep(local_x, dist.group.WORLD, token_counts)
+            torch.testing.assert_close(gathered, full)
+
+            scattered = reduce_scatter_tokens_in_ep(gathered * rank_scales[rank], dist.group.WORLD, token_counts)
+            torch.testing.assert_close(scattered, full[start:end] * expected_scale)
+
+            scattered.backward(grad_out_full[start:end])
+            torch.testing.assert_close(local_x.grad, grad_out_full[start:end] * expected_scale)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=_EP_DISPATCH_PLAN)
+def test_ep_allgather_reduce_scatter_autograd():
+    """Verify shape-generic EP all-gather and reduce-scatter forward/backward on equal and uneven lengths."""
+    if runner_device_count() < _EP_DISPATCH_PLAN.nproc:
+        pytest.skip("Distributed EP comm test requires 2 accelerator devices.")
+    cases = [(counts, tail_shape) for counts in ((8, 8), (5, 11), (0, 7)) for tail_shape in ((), (16,), (2, 8))]
+    spawn_with_rendezvous(_ep_allgather_comm_worker, args=(cases,), nprocs=_EP_DISPATCH_PLAN.nproc)
