@@ -28,9 +28,7 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 # The CI Ascend image (CANN 9.1.0, cann_ops_transformer 1.0.0) has no compressor kernel, so these
 # kernel parity tests only run where the kernel exists (CANN 9.3.0-beta.2 or newer).
-_CANN_COMPRESSOR = (
-    IS_NPU_AVAILABLE and find_spec("cann_ops_transformer") is not None and cann.compressor_supported()
-)
+_CANN_COMPRESSOR = IS_NPU_AVAILABLE and find_spec("cann_ops_transformer") is not None and cann.compressor_supported()
 
 
 def _packed_batch(lengths, ratio, hidden, dim, seed=0):
