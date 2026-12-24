@@ -96,6 +96,9 @@ def build_native_dataloader(
     collate_fn_kwargs: Optional[Dict[str, Any]] = None,
     multiprocessing_context=None,
     save_steps: int = 0,
+    hf_save_steps: int = 0,
+    save_hf_weights: bool = True,
+    save_epochs: int = 1,
 ) -> "DistributedDataloader":
     """Build the native training dataloader.
 
@@ -248,11 +251,22 @@ def build_native_dataloader(
             "data.dataloader.in_order=False can improve throughput for uneven worker loads, "
             "but StatefulDataLoader does not guarantee exact checkpoint/resume ordering in this mode."
         )
-    # Snapshot is only consumed at save; widen to save_steps in worker mode (1:1 next/step), else keep the every-step default so resume sees a fresh snapshot.
-    if save_steps and save_steps > 0 and not (dyn_bsz and dyn_bsz_runtime == "main"):
-        snapshot_every_n_steps = save_steps
-    else:
+    if dyn_bsz and dyn_bsz_runtime == "main":
         snapshot_every_n_steps = 1
+        if num_workers > 0:
+            logger.warning_rank0(
+                "dyn_bsz=True with train.dyn_bsz_runtime='main' decouples inner dataloader batches from "
+                "training steps, so StatefulDataLoader keeps snapshot_every_n_steps=1 and snapshots every "
+                "inner batch. Set train.dyn_bsz_runtime='worker' to align snapshots with the checkpoint cadence."
+            )
+    else:
+        step_cadences = [n for n in (save_steps, hf_save_steps if save_hf_weights else 0) if n and n > 0]
+        if step_cadences:
+            snapshot_every_n_steps = math.gcd(*step_cadences)
+        elif save_epochs > 0 or save_hf_weights:
+            snapshot_every_n_steps = max(train_steps, 1)
+        else:
+            snapshot_every_n_steps = None
     dataloader = DistributedDataloader(
         dataset,
         batch_size=dataloader_batch_size,

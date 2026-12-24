@@ -73,6 +73,10 @@ class BaseRLTrainer(BaseTrainer):
             dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
             seed=args.train.seed,
             build_collate_fn=False,
+            save_steps=args.train.checkpoint.save_steps,
+            hf_save_steps=args.train.checkpoint.hf_save_steps,
+            save_hf_weights=args.train.checkpoint.save_hf_weights,
+            save_epochs=args.train.checkpoint.save_epochs,
             **dataloader_kwargs,
         )
 

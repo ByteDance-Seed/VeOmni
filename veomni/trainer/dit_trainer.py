@@ -463,6 +463,9 @@ class DiTTrainer:
                 shuffle=args.data.dataloader.shuffle,
                 collate_fn=DiTDataCollator(),
                 save_steps=args.train.checkpoint.save_steps,
+                hf_save_steps=args.train.checkpoint.hf_save_steps,
+                save_hf_weights=args.train.checkpoint.save_hf_weights,
+                save_epochs=args.train.checkpoint.save_epochs,
             )
         else:
             self.base.train_dataloader = None
