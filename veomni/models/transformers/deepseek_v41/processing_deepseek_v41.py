@@ -172,10 +172,10 @@ class DeepseekV41Processor(ProcessorMixin):
             image_token = resolved if isinstance(resolved, str) and resolved else DEFAULT_IMAGE_TOKEN
         self.image_token = image_token
         self.chat_template = getattr(tokenizer, "chat_template", None)
-        # Deterministic RL/inference templating: never randomly drop history reasoning.
+        # Deterministic RL/inference templating: preserve history reasoning by default.
         self._veomni_chat_template = DeepseekV41ChatTemplate(
             tokenizer,
-            history_reasoning_drop_rate=0.0,
+            drop_thinking=False,
         )
 
     @classmethod
