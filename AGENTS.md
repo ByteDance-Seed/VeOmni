@@ -42,5 +42,6 @@ pytest tests/<mod>/                                     # module tests (tests/{m
 | Add/optimize op or kernel (GPU Triton/QuACK or Ascend NPU) | `/veomni-new-op` |
 | Profile traces, MFU/HFU, throughput, or memory bottlenecks | `/veomni-profile` |
 | Pre-PR subagent review gate + open/update PR | `/veomni-pr` |
+| Maintainer-style PR or branch code review | `/veomni-pr-review` |
 | Update `uv`, `torch`, `transformers`, or lockfile / Docker pins | `/veomni-dep-update` |
 | Add/modify SeedOmni V2 modules, mixins, or training/infer graphs | `/veomni-seed-omni` |
