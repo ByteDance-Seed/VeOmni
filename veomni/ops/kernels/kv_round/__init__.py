@@ -50,7 +50,7 @@ so its backward is the same approximation a deployment kernel makes when it read
 back the rounded values.
 """
 
-from ...platform import NVIDIA_SM89_PLUS, ROCM_GPU, GpuKernelRequirement
+from ...platform import NVIDIA_SM89_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .deepseek_v4 import eager as dsv4_eager
 from .deepseek_v4 import none as dsv4_none
@@ -74,6 +74,31 @@ _GPU_FP8 = GpuKernelRequirement(platforms=(NVIDIA_SM89_PLUS, ROCM_GPU))
 #: the silent fallback a ``requirement`` exists to prevent. NVIDIA-only until
 #: there is a ROCm kernel. The eager row stays available everywhere.
 _GPU_FP4_TRITON = GpuKernelRequirement(platforms=(NVIDIA_SM89_PLUS,))
+
+
+def _is_triton_ascend_available() -> bool:
+    """Return whether the installed Triton runtime includes the Ascend backend."""
+    try:
+        from triton._C import libtriton
+    except ImportError:
+        return False
+    return hasattr(libtriton, "ascend")
+
+
+class _TritonAscendRequirement(NpuKernelRequirement):
+    """An importable Triton package alone does not guarantee the Ascend backend."""
+
+    def matches(self) -> bool:
+        """Require both an NPU and the Ascend Triton backend."""
+        return super().matches() and _is_triton_ascend_available()
+
+    def check(self) -> None:
+        """Reject explicit Triton requests when a generic build shadows Triton-Ascend."""
+        if not self.matches():
+            raise RuntimeError("The Ascend NPU kv_round Triton backend requires Triton-Ascend.")
+
+
+_NPU_TRITON = _TritonAscendRequirement()
 
 register_op(
     "kv_round",
@@ -101,6 +126,20 @@ register_op(
     standard_triton.backward,
     description="Triton blockwise FP8 (E4M3 + UE8M0 scale) storage round-trip with straight-through backward",
     requirement=_GPU_FP8,
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
+    "standard",
+    "triton",
+    standard_triton.forward,
+    standard_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend blockwise FP8 (E4M3 + UE8M0 scale) storage round-trip with straight-through backward"
+    ),
+    requirement=_NPU_TRITON,
     requires=("triton",),
     default=True,
 )
@@ -143,6 +182,21 @@ register_op(
 
 register_op(
     "kv_round",
+    "deepseek_v4",
+    "triton",
+    dsv4_triton.forward,
+    dsv4_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend DeepSeek-V4 storage rounding: the same two geometries as the "
+        "eager row on the Triton-Ascend round trip, straight-through backward"
+    ),
+    requirement=_NPU_TRITON,
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
     "fp4",
     "none",
     fp4_none.forward,
@@ -171,6 +225,21 @@ register_op(
         "Triton blockwise FP4 (E2M1 + E4M3 or UE8M0 scale) storage round-trip with straight-through backward"
     ),
     requirement=_GPU_FP4_TRITON,
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
+    "fp4",
+    "triton",
+    fp4_triton.forward,
+    fp4_triton.backward,
+    description=(
+        "Ascend NPU Triton-Ascend blockwise FP4 (E2M1 + E4M3 or UE8M0 scale) storage round-trip "
+        "with straight-through backward"
+    ),
+    requirement=_NPU_TRITON,
     requires=("triton",),
     default=True,
 )

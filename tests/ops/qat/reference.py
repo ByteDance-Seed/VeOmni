@@ -27,6 +27,13 @@ FP4_MAX_INV = torch.tensor(1.0 / FP4_MAX, dtype=torch.float32)
 FP4_POSITIVE_VALUES = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), dtype=torch.float32)
 
 
+def _to_scale_dtype(scales: Tensor, scale_dtype: torch.dtype) -> Tensor:
+    """Cast FP32 scales to ``scale_dtype``, working around missing NPU E8M0 cast ops."""
+    if scale_dtype == torch.float8_e8m0fnu and scales.device.type == "npu":
+        return scales.cpu().to(scale_dtype).to(scales.device)
+    return scales.to(scale_dtype)
+
+
 def reference_scale(amax: Tensor, scale_fmt: str | None) -> Tensor:
     """Reproduce the kernel's FP32 reciprocal multiply and optional E8M0 rounding."""
     scaled = amax * FP8_MAX_INV.to(amax.device)
@@ -45,7 +52,8 @@ def _reference_fp4_scale(amax: Tensor) -> Tensor:
     bits = scaled.view(torch.int32)
     exponent = ((bits >> 23) & 0xFF) - 127
     log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
-    return ((log2_ceil + 127) << 23).view(torch.float32)
+    rounded = ((log2_ceil + 127) << 23).view(torch.float32)
+    return torch.where(torch.isnan(scaled), scaled, rounded)
 
 
 def _encode_fp4_e2m1(values: Tensor) -> Tensor:
@@ -86,7 +94,10 @@ def reference_fp4_act_quant(
     flat_codes = codes.reshape(*x.shape[:-1], features)
     packed = flat_codes[..., 0::2] | (flat_codes[..., 1::2] << 4)
     quantized = packed.contiguous().view(torch.float4_e2m1fn_x2)
-    return quantized, scales.squeeze(-1).reshape(*x.shape[:-1], features // block_size).to(torch.float8_e8m0fnu)
+    return quantized, _to_scale_dtype(
+        scales.squeeze(-1).reshape(*x.shape[:-1], features // block_size),
+        torch.float8_e8m0fnu,
+    )
 
 
 def reference_act_quant(
@@ -107,7 +118,7 @@ def reference_act_quant(
         return (quantized.float() * scales).reshape(x.shape).to(x.dtype)
     return (
         quantized.reshape(x.shape),
-        scales.reshape(*x.shape[:-1], features // block_size).to(scale_dtype),
+        _to_scale_dtype(scales.reshape(*x.shape[:-1], features // block_size), scale_dtype),
     )
 
 
@@ -127,4 +138,4 @@ def reference_fp8_weight_quant(
     quantized = (tiles / scales[:, None, :, None]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
     if dequant:
         return (quantized.float() * scales[:, None, :, None]).view(rows, cols).to(x.dtype)
-    return quantized.view(rows, cols), scales.to(scale_dtype)
+    return quantized.view(rows, cols), _to_scale_dtype(scales, scale_dtype)

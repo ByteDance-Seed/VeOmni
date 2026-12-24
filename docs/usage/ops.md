@@ -93,7 +93,7 @@ This backend supports BF16 SwiGLU experts with merged gate/up weights and no cla
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
-- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` is NVIDIA SM90+ only). Example (`configs/text/deepseek_v4_qat.yaml`):
+- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Ascend NPU, or Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` uses TileLang on NVIDIA SM90+ and Ascend NPU). Example (`configs/text/deepseek_v4_qat.yaml`):
   ```yaml
   model:
     ops_implementation:
