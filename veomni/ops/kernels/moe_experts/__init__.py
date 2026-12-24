@@ -215,6 +215,16 @@ register_op(
 register_op(
     "moe_experts",
     "standard",
+    "qat",
+    description="Blockwise FP8/FP4 fake-quantized torch_npu grouped-GEMM routed SwiGLU MoE experts",
+    wrapper=standard_qat.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("tilelang",),
+)
+
+register_op(
+    "moe_experts",
+    "standard",
     "deepgemm",
     description="DeepGEMM blockwise FP8 expert forward, input gradients and weight gradients",
     wrapper=standard_deepgemm.wrapper,

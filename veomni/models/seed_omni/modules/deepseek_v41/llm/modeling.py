@@ -750,6 +750,11 @@ class DeepseekV41EngramConnection(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
+        self.veomni_engram_gate = VeomniOp(
+            "engram",
+            "gate",
+            config.ops_config.engram_implementation,
+        )
 
     def forward(
         self,
@@ -758,17 +763,15 @@ class DeepseekV41EngramConnection(nn.Module):
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         kv = dispatch_linear(self.veomni_wkv, self.wkv, ngram_embeds.flatten(-2))
-        key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
-
-        weight = self.q_weight.float() * self.k_weight.float()
-        stream = hidden_streams.float()
-        rstd = torch.rsqrt(stream.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
-        dot = (stream * weight * key).sum(-1) * rstd * self.hidden_size**-0.5
-        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot))
-        if token_mask is not None:
-            gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        return (stream + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden_streams.dtype)
+        return self.veomni_engram_gate(
+            hidden_streams,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            token_mask=token_mask,
+        )
 
 
 def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
@@ -1921,6 +1924,11 @@ class DeepseekV41TopKRouter(nn.Module):
         self.e_score_correction_bias_vl = (
             nn.Buffer(torch.zeros(self.num_experts)) if config.enable_vision_routing_bias else None
         )
+        self.veomni_moe_router = VeomniOp(
+            "moe_router",
+            "deepseek_v41",
+            config.ops_config.moe_router_implementation,
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -1937,6 +1945,22 @@ class DeepseekV41TopKRouter(nn.Module):
             logits = F.linear(flat.float(), self.weight.float())
             if self.gate_temp != 1.0:
                 logits = logits / self.gate_temp
+
+        uniform_route = bool(image_mask is not None and getattr(self, "_uniform_route_image_mask", False))
+        if get_active_replay() is None:
+            weights, indices = self.veomni_moe_router(
+                logits,
+                self.e_score_correction_bias,
+                top_k=self.top_k,
+                scoring_func=self.scoring_func_name,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+                image_bias=self.e_score_correction_bias_vl,
+                image_mask=image_mask,
+                uniform_route_image_mask=uniform_route,
+            )
+            return logits, weights, indices
+
         scores = self.score_fn(logits)
 
         bias = self.e_score_correction_bias.float()
@@ -1948,13 +1972,12 @@ class DeepseekV41TopKRouter(nn.Module):
             )
 
         indices = torch.topk(scores + bias, self.top_k, dim=-1, sorted=False).indices
-        if get_active_replay() is not None:
-            indices = maybe_replay_indices(self, scores, indices)
+        indices = maybe_replay_indices(self, scores, indices)
         weights = scores.gather(1, indices)
         if self.norm_topk_prob and self.top_k > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + TOPK_NORM_EPS)
         weights = weights * self.routed_scaling_factor
-        if image_mask is not None and getattr(self, "_uniform_route_image_mask", False):
+        if uniform_route:
             img_flat = image_mask.reshape(-1, 1)
             ar = torch.arange(indices.shape[0], device=indices.device, dtype=indices.dtype).unsqueeze(1)
             ks = torch.arange(self.top_k, device=indices.device, dtype=indices.dtype).unsqueeze(0)
@@ -2132,16 +2155,24 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
 class DeepseekV41Backbone(nn.Module):
     """The 40-layer decoder stack, separated from the OmniModule wrapper around it."""
 
-    def __init__(self, config: DeepseekV41LlmConfig) -> None:
+    def __init__(self, config: DeepseekV41LlmConfig | None = None) -> None:
         super().__init__()
+        if config is not None:
+            self.config = config
+            self._init_backbone_modules(config)
+
+    def _init_backbone_modules(self, config: DeepseekV41LlmConfig) -> None:
         validate_deepinfer_gemm_ops(config)
-        self.config = config
         self.layers = nn.ModuleList(
             [DeepseekV41DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
         self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", config.ops_config.mhc_implementation)
+
+    @property
+    def _backbone_config(self) -> DeepseekV41LlmConfig:
+        return self.config
 
     @property
     def has_engram(self) -> bool:
@@ -2161,6 +2192,7 @@ class DeepseekV41Backbone(nn.Module):
         decode_position: int | None = None,
         return_rollback: bool = False,
     ) -> dict[str, Any]:
+        cfg = self._backbone_config
         if capture is not None and decode_cache is not None:
             raise ValueError("capture and decode_cache are mutually exclusive.")
         if capture is not None and len(capture) != len(self.layers):
@@ -2171,15 +2203,15 @@ class DeepseekV41Backbone(nn.Module):
             )
         if ngram_embeds is None and self.has_engram:
             raise ValueError(
-                f"this backbone has Engram connections at layers {list(self.config.engram_layer_ids)} but no "
+                f"this backbone has Engram connections at layers {list(cfg.engram_layer_ids)} but no "
                 "ngram_embeds were passed. The deepseek_v41_ngram node must run before this one in the graph; "
                 "its absence would train the connections' wkv on nothing while the loss still fell."
             )
-        if ngram_embeds is not None and len(ngram_embeds) != len(self.config.engram_layer_ids):
+        if ngram_embeds is not None and len(ngram_embeds) != len(cfg.engram_layer_ids):
             raise ValueError(
                 f"ngram_embeds has {len(ngram_embeds)} entries but engram_layer_ids names "
-                f"{len(self.config.engram_layer_ids)} layers. They are positional -- entry i belongs to "
-                f"layer {list(self.config.engram_layer_ids)[:1]}... -- so a length mismatch silently "
+                f"{len(cfg.engram_layer_ids)} layers. They are positional -- entry i belongs to "
+                f"layer {list(cfg.engram_layer_ids)[:1]}... -- so a length mismatch silently "
                 "pairs a layer with another layer's table."
             )
 
@@ -2189,7 +2221,7 @@ class DeepseekV41Backbone(nn.Module):
         if decode_cache is None:
             row_position_ids = position_ids if shard is None else shard.position_ids
             seq_slices = sequence_slices_from_positions(row_position_ids)
-            plans = build_compression_plans(self.config, row_position_ids, seq_slices)
+            plans = build_compression_plans(cfg, row_position_ids, seq_slices)
             if capture is not None:
                 seq_len = int(inputs_embeds.shape[1])
                 valid = seq_len if capture_seq_len is None else capture_seq_len
@@ -2214,12 +2246,12 @@ class DeepseekV41Backbone(nn.Module):
             shared.main_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=False))
             shared.compress_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=True))
 
-        hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
-        pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
+        hidden_streams = expand_to_streams(inputs_embeds, cfg.hc_mult)
+        pre_mix = identity_pre_mix(hidden_streams, cfg.hc_mult)
 
         router_logits: list[torch.Tensor] = []
         indexer_terms: list[IndexerLossTerms] = []
-        draft_targets = set(self.config.dspark_target_layer_ids)
+        draft_targets = set(cfg.dspark_target_layer_ids)
         draft_inputs: dict[int, torch.Tensor] = {}
         rollbacks: list[Callable[[int], None]] | None = [] if decode_cache is not None else None
         start_pos: int | None = None
@@ -2270,10 +2302,10 @@ class DeepseekV41Backbone(nn.Module):
             if indexer_loss is not None:
                 indexer_terms.append(indexer_loss)
 
-        if self.config.dsa_indexer_loss and decode_cache is None and not indexer_terms:
+        if cfg.dsa_indexer_loss and decode_cache is None and not indexer_terms:
             raise RuntimeError(
                 "dsa_indexer_loss is enabled but no layer built an indexer KL: index_source_layer_ids="
-                f"{list(self.config.index_source_layer_ids)} selects no layer that owns an indexer, or "
+                f"{list(cfg.index_source_layer_ids)} selects no layer that owns an indexer, or "
                 "dsa_indexer_loss_coef is non-positive. The flag would be accepted and train nothing."
             )
 
@@ -2312,7 +2344,7 @@ class DeepseekV41Backbone(nn.Module):
             outputs["indexer_kl_layers"] = len(indexer_terms)
             outputs["indexer_query_tokens"] = query_tokens
         if return_draft_hiddens:
-            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in self.config.dspark_target_layer_ids]
+            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in cfg.dspark_target_layer_ids]
         return outputs
 
 

@@ -26,7 +26,13 @@ can read the projection weights or has to run the projection modules. See
 ``._module`` for that decision and why it belongs to the row.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...platform import (
+    NVIDIA_SM90_PLUS,
+    GpuKernelRequirement,
+    MluKernelRequirement,
+    NpuKernelRequirement,
+    NvidiaGpuPlatform,
+)
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
@@ -36,11 +42,13 @@ from .standard import deepinfer as standard_deepinfer
 from .standard import eager as standard_eager
 from .standard import liger_kernel as standard_liger
 from .standard import qat as standard_qat
+from .standard import tilelang as standard_tilelang
 from .standard import torchao as standard_torchao
 
 
 _GPU = GpuKernelRequirement()
 _MLU = MluKernelRequirement()
+_NPU = NpuKernelRequirement()
 _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 _NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 #: DeepGEMM ships Hopper and Blackwell kernels only; see the ``linear`` family.
@@ -90,6 +98,16 @@ register_op(
 register_op(
     "gated_mlp",
     "standard",
+    "qat",
+    description="Blockwise FP8 fake-quantized gated MLP with optional activation clamping on Ascend NPU",
+    wrapper=standard_qat.wrapper,
+    requirement=_NPU,
+    requires=("tilelang",),
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
     "torchao",
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) gated MLP with optional activation clamping",
     wrapper=standard_torchao.wrapper,
@@ -115,6 +133,16 @@ register_op(
     wrapper=standard_deepinfer.wrapper,
     requirement=_NVIDIA_SM90_PLUS,
     requires=("triton",),
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
+    "tilelang",
+    description="TileKernels fused clamped SwiGLU MLP on Ascend NPU",
+    wrapper=standard_tilelang.wrapper,
+    requirement=_NPU,
+    requires=("tile_kernels",),
 )
 
 

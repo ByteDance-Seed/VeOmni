@@ -189,7 +189,7 @@ register_op(
     dsv4_cann.forward,
     dsv4_cann.backward,
     description="Ascend CANN DeepSeek-V4 rotary embedding over a trailing interleaved slice",
-    requirement=dsv4_cann.Ascend910CRequirement(),
+    requirement=dsv4_cann.AscendCannRopeRequirement(),
     requires=("cann_ops_transformer",),
 )
 

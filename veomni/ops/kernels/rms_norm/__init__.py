@@ -48,6 +48,7 @@ from .standard import triton as standard_triton
 from .unweighted import deepinfer as unweighted_deepinfer
 from .unweighted import eager as unweighted_eager
 from .unweighted import liger_kernel as unweighted_liger
+from .unweighted import torch_npu as unweighted_npu
 
 
 _GPU = GpuKernelRequirement()
@@ -257,6 +258,17 @@ register_op(
     wrapper=unweighted_deepinfer.wrapper,
     requirement=_GPU,
     requires=("triton",),
+)
+
+register_op(
+    "rms_norm",
+    "unweighted",
+    "torch_npu",
+    unweighted_npu.forward,
+    unweighted_npu.backward,
+    description="torch_npu RMSNorm without an affine weight",
+    requirement=NpuKernelRequirement(),
+    default=True,
 )
 
 register_op(

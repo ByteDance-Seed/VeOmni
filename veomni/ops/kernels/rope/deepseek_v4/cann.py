@@ -48,27 +48,30 @@ def _ops():
     return ops
 
 
+_SUPPORTED_SOC_PREFIXES = ("Ascend910_93", "Ascend910C", "Ascend950", "Ascend910_95")
+
+
 @lru_cache(maxsize=16)
-def _is_910c(device_index: int | None) -> bool:
-    """Only the 910C BS1D table layout has been validated (not 950PR/DT)."""
+def _is_supported_soc(device_index: int | None) -> bool:
+    """Ascend 910C (A3) and Ascend 950 (A5, CANN >= 9.3.0) support the BS1D table layout."""
     name = get_torch_device().get_device_name(device_index)
-    return name.startswith(("Ascend910_93", "Ascend910C"))
+    return name.startswith(_SUPPORTED_SOC_PREFIXES)
 
 
-class Ascend910CRequirement(NpuKernelRequirement):
-    """Require the Ascend 910C layout supported by CANN RoPE."""
+class AscendCannRopeRequirement(NpuKernelRequirement):
+    """Require an Ascend SoC (910C or 950) supported by CANN RoPE."""
 
     def matches(self) -> bool:
         """Check the current NPU without probing devices on other platforms."""
         if not super().matches():
             return False
         device = get_torch_device()
-        return device.is_available() and _is_910c(device.current_device())
+        return device.is_available() and _is_supported_soc(device.current_device())
 
     def check(self) -> None:
         """Reject explicit selection on unsupported hardware during resolution."""
         if not self.matches():
-            raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
+            raise RuntimeError("CANN RoPE requires Ascend 910C (A3) or Ascend 950 (A5)")
 
 
 def _saveable_table(table: Tensor) -> Tensor:
@@ -123,13 +126,13 @@ def forward(
 ) -> tuple[Tensor, SavedState]:
     """Rotate the trailing interleaved slice of ``x`` via Ascend CANN ``inplace_partial_rotary_mul``.
 
-    Requires Ascend 910C. Unsupported dtypes/shapes and trainable tables use ``eager.forward``.
+    Requires Ascend 910C or Ascend 950. Unsupported dtypes/shapes and trainable tables use ``eager.forward``.
     """
     del inplace
     if cos.device != x.device or sin.device != x.device:
         raise ValueError(f"RoPE tensors must share a device: x={x.device}, cos={cos.device}, sin={sin.device}")
-    if _is_npu_tensor(x) and not _is_910c(x.device.index):
-        raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
+    if _is_npu_tensor(x) and not _is_supported_soc(x.device.index):
+        raise RuntimeError("CANN RoPE requires Ascend 910C (A3) or Ascend 950 (A5)")
     cos, sin = _saveable_table(cos), _saveable_table(sin)
     if not _supports_fixed_tables(x, cos, sin, unsqueeze_dim):
         return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim, conjugate=conjugate)
