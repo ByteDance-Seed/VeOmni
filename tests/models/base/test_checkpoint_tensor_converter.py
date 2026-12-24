@@ -2667,18 +2667,30 @@ class TestMiniMaxM3VLExport:
                 )
             )
 
+    def test_head_dim_none(self, export, minimax_export_config):
+        minimax_export_config.text_config.head_dim = None
+        weight = torch.randn(4, 4)
+        values = dict(export({"model.language_model.layers.0.self_attn.q_proj.weight": weight}))
+        torch.testing.assert_close(values["language_model.model.layers.0.self_attn.q_proj.weight"], weight)
+
     def test_wrapped_model_export(self, monkeypatch, minimax_export_config):
         from veomni.models.checkpoint import convert as loading
 
+        class SelfReferencingModel(torch.nn.Module):
+            @property
+            def module(self):
+                return self
+
         monkeypatch.setattr(loading.parallel_state, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
         monkeypatch.setattr(loading, "get_device_type", lambda: "cpu")
-        model = torch.nn.Module()
+        model = SelfReferencingModel()
         model.config = minimax_export_config
         weight = torch.randn(4, 3)
         model.state_dict = lambda: {"model.language_model.layers.1.mlp.shared_experts.down_proj.weight": weight}
         wrapper = torch.nn.Module()
         wrapper.module = model
-        converter = create_minimax_m3_vl_checkpoint_tensor_converter(model)
+        model._create_checkpoint_tensor_converter = create_minimax_m3_vl_checkpoint_tensor_converter
+        converter = get_checkpoint_tensor_converter(wrapper)
         [(key, value)] = converter.export_weights(wrapper)
         assert key == "language_model.model.layers.1.block_sparse_moe.shared_experts.down_proj.weight"
         torch.testing.assert_close(value, weight)

@@ -65,6 +65,10 @@ class CheckpointTensorConverter(Protocol):
     Implementations consume one tensor at a time and can choose to:
     - emit a converted tensor immediately, or
     - return ``None`` to keep accumulating internal state until ready.
+
+    Hugging Face saves use the converter's optional ``export_weights`` method by
+    default. Set ``use_export_weights_for_hf_save = False`` on the converter to
+    keep the native save layout when ``export_weights`` targets rollout engines.
     """
 
     def can_handle(self, name: str) -> bool:
@@ -278,12 +282,18 @@ def checkpoint_converter_fused_expert_target(
     return converter.fused_expert_target(name)
 
 
+def unwrap_checkpoint_model(model: nn.Module) -> nn.Module:
+    """Unwrap ``.module`` wrappers, stopping at a self-reference."""
+    while isinstance(inner := getattr(model, "module", None), nn.Module) and inner is not model:
+        model = inner
+    return model
+
+
 def get_checkpoint_tensor_converter(
     model: Union["nn.Module", "PreTrainedModel"],
 ) -> Optional["CheckpointTensorConverter"]:
     """Return the checkpoint tensor converter registered on *model*, or ``None``."""
-    while isinstance(getattr(model, "module", None), nn.Module):
-        model = model.module
+    model = unwrap_checkpoint_model(model)
     factory = getattr(model, "_create_checkpoint_tensor_converter", None)
     if factory is None:
         return None
@@ -457,6 +467,11 @@ def split_moe_params(name, tensor, ep_rank=0):
 _process_moe_params = split_moe_params
 
 
+def _get_export_device() -> torch.device:
+    device_type = get_device_type()
+    return torch.device("cpu") if device_type == "cpu" else torch.device(device_type, get_device_id())
+
+
 def export_weights(
     model: torch.nn.Module,
     *,
@@ -479,11 +494,7 @@ def export_weights(
     from veomni.models.frozen_ple import is_ple_table
 
     ps = parallel_state.get_parallel_state()
-    while isinstance(getattr(model, "module", None), torch.nn.Module):
-        next_model = model.module
-        if next_model is model:
-            break
-        model = next_model
+    model = unwrap_checkpoint_model(model)
     params = model.state_dict()
     frozen_ple_names = (
         {name for name, param in model.named_parameters() if is_ple_table(name) and not param.requires_grad}
@@ -502,8 +513,7 @@ def export_weights(
         # consumers (EP broadcast, quantization kernels), which require device tensors.
         if isinstance(param, DTensor):
             if device is None:
-                device_type = get_device_type()
-                device = torch.device(device_type, get_device_id()) if device_type != "cpu" else torch.device("cpu")
+                device = _get_export_device()
             unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
         else:
             unsharded_tensor = param
@@ -523,7 +533,9 @@ def export_weights(
 
         if needs_ep_gather:
             ep_rank, ep_size = ps.ep_rank, ps.ep_size
-            unsharded_tensor = unsharded_tensor.to(device or get_device_type(), non_blocking=True).contiguous()
+            if device is None:
+                device = _get_export_device()
+            unsharded_tensor = unsharded_tensor.to(device, non_blocking=True).contiguous()
             buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
             for src_ep_rank in range(ep_size):
                 tensor = unsharded_tensor if src_ep_rank == ep_rank else buffer

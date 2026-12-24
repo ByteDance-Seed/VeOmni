@@ -44,9 +44,15 @@ callers without that argument retain the EP-local-stack convention.
 M3 then reverses the public checkpoint mapping: expert `gate/up/down` become
 `w1/w3/w2`, dense and shared `gate_up` are split, and language, indexer, vision,
 and projector names are restored. Unsupported names and shapes raise errors.
-Tensors retain their dtypes and the model state dict is not mutated. All ranks
-must consume the generator in the same order. Consume or copy each yielded
-tensor before advancing, because EP broadcasts reuse temporary buffers.
+
+The hook preserves training dtypes and leaves the model state dict unchanged.
+When syncing FP32 weights to a BF16 vLLM or SGLang rollout, the consumer must
+cast them to BF16. The model ignores unexpected `mtp.*` keys on load and does
+not export MTP weights. The export includes the frozen `self_attn.indexer.*`
+weights under their public names.
+
+All ranks must consume the generator in the same order. Consumers can buffer
+exported expert tensors across EP broadcasts without copying them.
 
 This hook does not replace VeOmni's native DCP or HF writers. Training saves
 still use internal names and fused tensors; their existing dtype policy and

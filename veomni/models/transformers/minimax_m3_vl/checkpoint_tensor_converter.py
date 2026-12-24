@@ -47,7 +47,7 @@ from typing import Dict, Generator, List, Optional, Tuple
 
 import torch
 
-from ...checkpoint.convert import ConvertedCheckpointTensor, export_weights
+from ...checkpoint.convert import ConvertedCheckpointTensor, export_weights, unwrap_checkpoint_model
 
 
 _EXPERT_PATTERN = re.compile(
@@ -130,7 +130,7 @@ def _export_m3_tensor(name, tensor, config):
         if not 0 <= layer < text.num_hidden_layers:
             raise ValueError(f"M3 export: layer outside config: {name}")
         prefix = f"language_model.model.layers.{layer}."
-        head_dim = getattr(text, "head_dim", hidden // text.num_attention_heads)
+        head_dim = getattr(text, "head_dim", None) or hidden // text.num_attention_heads
         attn_shapes = {
             "q_proj.weight": (text.num_attention_heads * head_dim, hidden),
             "k_proj.weight": (text.num_key_value_heads * head_dim, hidden),
@@ -257,8 +257,7 @@ class MiniMaxM3VLCheckpointTensorConverter:
         the generic iterator. Only the checkpoint layout is model-specific here.
         VeOmni's native checkpoint writers do not call this export hook.
         """
-        while isinstance(getattr(model, "module", None), torch.nn.Module):
-            model = model.module
+        model = unwrap_checkpoint_model(model)
         for name, tensor in export_weights(model, num_experts=self.num_experts):
             yield from _export_m3_tensor(name, tensor, model.config)
 
