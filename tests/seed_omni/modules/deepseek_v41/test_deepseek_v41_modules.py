@@ -1489,7 +1489,7 @@ def test_cann_two_stage_indexer_modules_on_npu():
         cann_out, shared = run(cann_modules)
     assert dense.call_count == 2 and sparse.call_count == 4 and eager.call_count == 0
     assert shared.candidates.shape == (1, seq_len, -(-compressed_len // block_size))
-    assert shared.candidates._cann_native_spans == ((0, 2048), (2048, 4096))
+    assert [(a, b) for a, b, _ in shared.candidates._cann_native_spans] == [(0, 2048), (2048, 4096)]
 
     eager_modules = build("eager")
     for cann_module, eager_module in zip(cann_modules, eager_modules):

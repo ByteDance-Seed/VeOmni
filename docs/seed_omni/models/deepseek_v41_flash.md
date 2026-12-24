@@ -212,9 +212,17 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   On Ascend NPU, set `dsa_indexer_implementation: eager` (or `cann` with
   `cann_ops_transformer` for eligible BF16 selections on 910C; the two-stage
   candidate-source / candidate-consumer layers additionally need the paired
+<<<<<<< HEAD
   kernels shipped with CANN 9.3.0-beta.2 and fall back to `eager` otherwise),
   `dsa_attention_implementation: eager`, `kv_round_implementation: triton` (or
   `eager`, or `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
+=======
+  kernels shipped with CANN 9.3.0-beta.2 and fall back to `eager` otherwise,
+  while `candidate_block_size` / `candidate_topk_blocks` outside the kernel
+  limits raise),
+  `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
+  `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
+>>>>>>> 1488b26cf ([ops] refactor: trim the CANN two-stage indexer after review)
   GPU-only op selections in the shipped recipes with NPU-supported values:
   - `deepseek_v41_llm` / `deepseek_v41_mtp`: `linear_implementation` (`eager`),
     `mhc_implementation`, `gated_mlp_implementation`,
