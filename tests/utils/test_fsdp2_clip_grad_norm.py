@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.clip_grad_norm import (
     veomni_clip_grad_norm,
     veomni_omni_model_clip_grad_norm,
@@ -134,6 +135,7 @@ def _make_model_with_grads() -> tuple[torch.nn.Linear, list[torch.Tensor]]:
     return model, [param.grad.detach().clone() for param in model.parameters()]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 @pytest.mark.parametrize("dp_mode", ["fsdp2", "ddp"])
 def test_veomni_clip_grad_norm_disabled_skips_clip_and_preserves_grads(monkeypatch, max_norm, dp_mode):
@@ -154,6 +156,7 @@ def test_veomni_clip_grad_norm_disabled_skips_clip_and_preserves_grads(monkeypat
         torch.testing.assert_close(param.grad, original_grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 def test_veomni_clip_grad_norm_disabled_still_allreduces_ddp_sp_grads(monkeypatch, max_norm):
     model, original_grads = _make_model_with_grads()
@@ -178,6 +181,7 @@ def test_veomni_clip_grad_norm_disabled_still_allreduces_ddp_sp_grads(monkeypatc
         torch.testing.assert_close(param.grad, original_grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 def test_fsdp2_clip_grad_norm_disabled_still_averages_extra_parallel_only_grads(monkeypatch, max_norm):
     model, original_grads = _make_model_with_grads()
@@ -211,6 +215,7 @@ def test_fsdp2_clip_grad_norm_disabled_still_averages_extra_parallel_only_grads(
         torch.testing.assert_close(param.grad, original_grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 @pytest.mark.parametrize(
     ("dp_mode", "sp_size", "extra_parallel_only", "expected_sync"),
@@ -254,6 +259,7 @@ def test_veomni_omni_module_clip_grad_norm_disabled_preserves_required_sync(
         torch.testing.assert_close(param.grad, original_grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 def test_veomni_omni_model_clip_grad_norm_global_disabled_skips_norm_reduction(max_norm):
     calls: dict[str, list[float]] = {"a": [], "b": []}

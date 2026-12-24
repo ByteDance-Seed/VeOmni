@@ -149,7 +149,8 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "Clip value for gradient norm. Values <= 0 (or None) disable gradient clipping, "
-                "skip the grad-norm reduction pass, and report 0.0 as grad_norm."
+                "skip the grad-norm reduction pass (including non-finite grad-norm checks), and "
+                "report 0.0 as grad_norm; use inf to disable scaling while still computing grad_norm."
             )
         },
     )
