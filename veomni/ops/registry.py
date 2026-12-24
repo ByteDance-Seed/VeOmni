@@ -493,13 +493,36 @@ class OpsSelection:
             return cls(name=raw)
         if isinstance(raw, OpsSelection):
             return raw
-        return cls(
+        selection = cls(
             name=raw.get("name"),
             kwargs=dict(raw.get("kwargs") or {}),
             overrides=[
                 SiteOverride(**item) if isinstance(item, dict) else item for item in raw.get("overrides") or ()
             ],
         )
+        # Compare normalized selections: omitted kwargs and an empty dict are equivalent.
+        variants = {}
+        for variant, value in raw.get("_variants", {}).items():
+            branch = cls.from_config_value(value)
+            if branch != selection:
+                variants[variant] = branch
+        if variants:
+            return _VariantOpsSelection(selection.name, selection.kwargs, selection.overrides, _variants=variants)
+        return selection
+
+
+@dataclass
+class _VariantOpsSelection(OpsSelection):
+    """Only split selections add a field to the serialized checkpoint."""
+
+    _variants: dict[str, OpsSelection] = field(kw_only=True)
+
+    def all_impls(self) -> list[str | None]:
+        """List the implementations used by the base selection and its variants."""
+        names = super().all_impls()
+        for selection in self._variants.values():
+            names.extend(name for name in selection.all_impls() if name not in names)
+        return names
 
 
 def _kwargs_cache_key(kwargs: dict[str, Any]) -> tuple | None:
@@ -536,6 +559,8 @@ class VeomniOp:
     ):
         """Return the interned handle for the resolved row and its kwargs."""
         kwargs: dict[str, Any] = {}
+        if isinstance(impl, _VariantOpsSelection):
+            impl = impl._variants.get(variant, impl)
         if isinstance(impl, OpsSelection):
             default_name = OP_REGISTRY.default_impl(op, variant) if impl.name is None else None
             impl, kwargs = impl.resolve(site, default_name=default_name)

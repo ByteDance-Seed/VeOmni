@@ -302,11 +302,38 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
     )
 
 
+def _merge_selection(key: str, previous: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    """Merge each consuming variant before matching any site regexes."""
+
+    def merge(lower, upper, variant="standard"):
+        old = lower.get("name")
+        new = upper.get("name", old)
+        canonical = OpsImplementationConfig._canonical_implementation_name
+        if old != new and canonical(key, old, variant) != canonical(key, new, variant):
+            lower = {}
+        return _deep_update(lower, upper)
+
+    if key != "kv_round_implementation":
+        return merge(previous, update)
+
+    # The same compress_kv site constructs both handles. On ROCm the FP4
+    # default can be eager even when the standard (FP8) default is Triton.
+    update = update.copy()
+    lower_fp4 = previous.pop("_variants", {}).get("fp4", previous)
+    upper_fp4 = update.pop("_variants", {}).get("fp4", update)
+    fp4 = merge(deepcopy(lower_fp4), upper_fp4, "fp4")
+    result = merge(previous, update)
+    if fp4 != result:
+        result["_variants"] = {"fp4": fp4}
+    return result
+
+
 def _merge_module_layer(merged: dict[str, Any], layer: dict[str, Any]) -> None:
     """Inherit per-site kwargs and overrides only while the backend stays the same."""
     current = merged.get("ops_implementation")
     incoming = layer.get("ops_implementation")
     if isinstance(current, dict) and isinstance(incoming, dict):
+        incoming = incoming.copy()
         for key in OpsImplementationConfig._PER_SITE_FIELDS:
             update = incoming.get(key)
             if not isinstance(update, dict):
@@ -314,14 +341,9 @@ def _merge_module_layer(merged: dict[str, Any], layer: dict[str, Any]) -> None:
             previous = current.get(key)
             if isinstance(previous, str) and "name" not in update:
                 current[key] = {"name": previous}
-            elif (
-                isinstance(previous, dict)
-                and "name" in update
-                and update["name"] != previous.get("name")
-                and OpsImplementationConfig._canonical_implementation_name(key, update["name"])
-                != OpsImplementationConfig._canonical_implementation_name(key, previous.get("name"))
-            ):
-                del current[key]
+            elif isinstance(previous, dict):
+                current[key] = _merge_selection(key, previous, incoming.pop(key))
+        layer = {**layer, "ops_implementation": incoming}
     _deep_update(merged, layer)
 
 

@@ -2140,10 +2140,10 @@ class OpsImplementationConfig:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
     @classmethod
-    def _canonical_implementation_name(cls, field_name: str, name: Any) -> Any:
+    def _canonical_implementation_name(cls, field_name: str, name: Any, variant: str = "standard") -> Any:
         """Compare per-site defaults and aliases without rewriting an unset selection."""
         if name is None:
-            return OP_REGISTRY.default_impl(cls._PER_SITE_FIELDS[field_name], "standard")
+            return OP_REGISTRY.default_impl(cls._PER_SITE_FIELDS[field_name], variant)
         if not isinstance(name, str):
             return name
         resolved = _DEPRECATED_IMPLEMENTATION_ALIASES.get(field_name, {}).get(name, name)

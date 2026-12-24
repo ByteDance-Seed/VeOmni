@@ -560,6 +560,37 @@ def test_moe_alias_layering_compares_canonical_backend_names(
     assert modules[MODULE_A].ops_implementation.moe_implementation == expected
 
 
+def test_kv_round_inheritance_follows_the_consuming_variant(cpu_module_args, monkeypatch):
+    from veomni.ops import OP_REGISTRY
+    from veomni.ops.platform import GpuKernelRequirement
+
+    # ROCm with Triton defaults to Triton for FP8 but eager for FP4.
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: GpuKernelRequirement.device)
+    monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr("veomni.ops.registry.is_package_available", lambda package: package == "triton")
+    assert [OP_REGISTRY.default_impl("kv_round", v) for v in ("standard", "fp4")] == ["triton", "eager"]
+
+    def load(checkpoint, **selection):
+        return build_omni_module_runtime_args(
+            cpu_module_args,
+            cpu_module_args.model_path,
+            _module_ops(kv_round_implementation=selection),
+            checkpoint_modules=checkpoint,
+        )[MODULE_A]
+
+    rule = {"site": r"layers\.0\.(window_kv|compress_kv|indexer)", "name": "none"}
+    checkpoint = _module_ops(kv_round_implementation={"name": None, "overrides": [rule]})
+    module = load(checkpoint, name="eager")
+    saved = {MODULE_A: json.loads(json.dumps(module.to_hf_config()))}
+    for runtime in (module, load(saved)):
+        selection = runtime.ops_implementation.kv_round_implementation
+        site = "layers.0.compress_kv"  # The same site constructs both handles.
+        assert VeomniOp("kv_round", "standard", selection, site=site).impl == "eager"
+        assert VeomniOp("kv_round", "fp4", selection, site=site).impl == "none"
+    assert load(saved, overrides=[]).ops_implementation.kv_round_implementation == OpsSelection(name="eager")
+
+
 def test_a_checkpoint_accelerator_overlay_reaches_training(tmp_path):
     """Parallelism layers like everything else, and the YAML still wins."""
     exported = _exported_root(tmp_path)
