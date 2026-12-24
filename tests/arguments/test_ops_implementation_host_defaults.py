@@ -113,6 +113,30 @@ def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = Fa
         monkeypatch.setattr(gpu_mod, "get_gpu_compute_capability", lambda: 90)
 
 
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation", "moe_implementation"])
+def test_torchao_ascend_selection_requires_npu_and_forwards_recipe(monkeypatch, field):
+    recipe = {"weight_dtype": "mxfp4", "act_dtype": "bf16"}
+    setting = {field: {"name": "torchao_ascend", "kwargs": recipe}}
+    _set_host(monkeypatch, "gpu")
+    with pytest.raises(ValueError, match="requires Ascend NPU"):
+        OpsImplementationConfig(**setting)
+    _set_host(monkeypatch, "npu")
+    config = OpsImplementationConfig(**setting)
+    handle = VeomniOp(*_FIELD_OP_VARIANTS[field], getattr(config, field))
+    assert handle.impl == "torchao_ascend" and handle.kwargs == recipe
+    assert handle.entry.requires == ("torchao_ascend", "torchao")
+
+
+@pytest.mark.parametrize("missing", ["torchao_ascend", "torchao"])
+def test_npu_defaults_work_without_torchao_ascend_packages(monkeypatch, missing):
+    _set_host(monkeypatch, "npu")
+    monkeypatch.setattr(registry_mod, "is_package_available", lambda package: package != missing)
+    for op, default in (("linear", "eager"), ("gated_mlp", "eager"), ("moe_experts", "fused_npu")):
+        assert VeomniOp(op, "standard").impl == default
+        with pytest.raises(RuntimeError, match=rf"requires unavailable package\(s\): '{missing}'"):
+            VeomniOp(op, "standard", "torchao_ascend")
+
+
 def test_host_fields_default_to_none():
     defaults = {name: f.default for name, f in OpsImplementationConfig.__dataclass_fields__.items()}
     assert {name: defaults[name] for name in _HOST_FIELDS} == dict.fromkeys(_HOST_FIELDS)
