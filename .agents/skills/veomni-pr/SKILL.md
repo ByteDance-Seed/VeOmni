@@ -23,18 +23,18 @@ Run once per PR (and before substantive updates to an open PR — not per commit
 - **Required** when `<base>...HEAD` touches `veomni/`, `tasks/`, `tests/`, `.github/workflows/`, `scripts/ci/`, `Makefile`, `pyproject.toml`, `uv.lock`, `docker/`, `configs/`, or multi-file / `>50`-line `docs/` changes.
 - **Skip subagent (self-check only)** for single-file typo/comment edits in `docs/`, Markdown-only `.agents/` tweaks, or clean exact reverts; state why in the summary.
 
-Launch a **fresh read-only subagent** given ONLY `git diff <base>...HEAD`, `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`, and the `CONTRACT.md` file(s) for touched directories (`veomni/{models,ops,distributed,data}/CONTRACT.md` or `.agents/knowledge/veomni-seed-omni.md`) — never pass your own reasoning.
+Launch a **fresh read-only subagent** given ONLY `git diff <base>...HEAD`, `tests/AGENTS.md`, `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`, and the `CONTRACT.md` file(s) for touched directories (`veomni/{models,ops,distributed,data}/CONTRACT.md` or `.agents/knowledge/veomni-seed-omni.md`) — never pass your own reasoning.
 
 ### Subagent Review Prompt
 
 ```text
 You are reviewing a VeOmni PR diff. Find real bugs, contract violations, hollow/bloated tests, CI waste, and doc/config drift.
-Read `git diff <base>...HEAD`, `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`, and touched `CONTRACT.md` files:
+Read `git diff <base>...HEAD`, `tests/AGENTS.md`, `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`, and touched `CONTRACT.md` files:
 1. Real bugs & multi-file consistency: tensor shapes, FSDP2/SP/EP/DDP paths, composed trainers (TextDPOTrainer/DiTTrainer override forward_backward_step), English comments.
 2. Runtime Anti-Bloat (CRITICAL — flag as `needs-attention` for DELETION):
    - Thread locks, asyncio checks, epoch tokens, or cross-rank SHA-256/pickle preflight collectives on synchronous per-rank state.
    - Tensor-cloning mutation guards around trusted internal hooks, 0-token/complex64/hostile-import solvers, or oversized defensive scaffolding.
-3. Test Necessity, Substance, Guards & CI Cost (`references/doc-ci-anti-bloat.md`):
+3. Test Necessity, Substance, Guards & CI Cost (`tests/AGENTS.md` & `references/doc-ci-anti-bloat.md`):
    - **Necessity first**: flag unnecessary new test files/cases added for straightforward wiring, config plumbing, logging, refactors, or fixes already covered by existing CI for deletion; only keep concise tests protecting non-obvious distributed/numerical/checkpoint/regression invariants (prefer extending existing files).
    - Reject shallow `yaml.safe_load()`-only config tests, tests that `monkeypatch` away the target kernel/model while claiming coverage, AST/skip meta-tests, and coupling to private PyTorch/FSDP internals (`_fsdp_state`, `_make_subclass`).
    - Require `LaunchSpec(device="cpu")` on non-accelerator tests, dual capability + optional-package (`importorskip`/ROCm) guards, `IS_NPU_AVAILABLE` for NPU branches (never `not IS_CUDA_AVAILABLE` as an NPU proxy), and suite manifest wiring (`scripts/ci/accelerator/suites/`).
