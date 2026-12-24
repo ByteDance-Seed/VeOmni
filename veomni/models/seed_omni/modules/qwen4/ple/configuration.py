@@ -37,7 +37,7 @@ class Qwen4PLEConfig(OmniModuleConfig):
         ngram_vocab_size_base: int = 10000000,
         make_ngram_vocab_size_divisible_by: int = 512,
         split_ngram_parts: int = 128,
-        seed: int = 42,
+        seed: int = 1234,
         eos_token_id: int = 248044,
         image_token_id: int = 248056,
         video_token_id: int = 248057,

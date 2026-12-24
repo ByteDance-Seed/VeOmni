@@ -24,8 +24,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 import yaml
+from transformers import Qwen4MoeTextConfig
 from transformers.cache_utils import DynamicCache
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
 import veomni.models.seed_omni.modules  # noqa: F401
 from scripts.ci.accelerator.launch_plan import LaunchSpec
@@ -78,7 +78,7 @@ class FakeTokenizer:
         return " ".join(str(i) for i in ids)
 
 
-def tiny_qwen4_text_config(**overrides: Any) -> Qwen4ExpTextConfig:
+def tiny_qwen4_text_config(**overrides: Any) -> Qwen4MoeTextConfig:
     kwargs: Dict[str, Any] = dict(
         vocab_size=256,
         hidden_size=64,
@@ -124,7 +124,7 @@ def tiny_qwen4_text_config(**overrides: Any) -> Qwen4ExpTextConfig:
         use_cache=True,
     )
     kwargs.update(overrides)
-    cfg = Qwen4ExpTextConfig(**kwargs)
+    cfg = Qwen4MoeTextConfig(**kwargs)
     as_veomni_config(cfg, validate=False)._set_ops_implementation(eager_ops_config())
     return cfg
 
@@ -143,7 +143,6 @@ def tiny_vision_dict(out_hidden_size: int = 64) -> Dict[str, Any]:
         "temporal_patch_size": 2,
         "out_hidden_size": out_hidden_size,
         "num_position_embeddings": 16,
-        "deepstack_visual_indexes": [],
         "initializer_range": 0.02,
     }
 
@@ -162,7 +161,9 @@ def build_tiny_qwen4_suite(
     torch.manual_seed(seed)
     text_cfg = tiny_qwen4_text_config(**(text_overrides or {}))
     text_dict = text_cfg.to_dict()
-    text_dict["mtp"] = {"num_hidden_layers": 1, "layer_types": ["full_attention"], "rope_theta": 10000000}
+    text_dict["num_mtp_layers"] = 1
+    text_dict["mtp_layer_types"] = ["indexed_attention"]
+    text_dict["mtp"] = {"num_hidden_layers": 1, "layer_types": ["indexed_attention"], "rope_theta": 10000000}
     ops = eager_ops_config()
 
     vis_cfg = Qwen4VisionEncoderConfig(vision_config=tiny_vision_dict(text_cfg.hidden_size))
@@ -281,7 +282,7 @@ def clone_sample(sample: List[ConversationItem]) -> List[ConversationItem]:
     return cloned
 
 
-def _init_deterministic_exp_model(cfg: Qwen4ExpTextConfig) -> Qwen4ExpTextModel:
+def _init_deterministic_exp_model(cfg: Qwen4MoeTextConfig) -> Qwen4ExpTextModel:
     torch.manual_seed(42)
     model = Qwen4ExpTextModel(cfg).eval()
     with torch.no_grad():

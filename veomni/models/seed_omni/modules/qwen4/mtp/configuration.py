@@ -18,21 +18,20 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+from transformers import Qwen4MoeTextConfig
 
 from ...module_configuration_base import OmniModuleConfig
-from ..llm.configuration import normalize_qwen4_text_config_dict
 
 
 def build_mtp_layer_config(
     text_config: Dict[str, Any],
     mtp_config: Optional[Dict[str, Any]] = None,
-) -> Qwen4ExpTextConfig:
-    """Build the ``Qwen4ExpTextConfig`` used to construct MTP's decoder layer(s)."""
-    cfg = normalize_qwen4_text_config_dict(text_config)
+) -> Qwen4MoeTextConfig:
+    """Build the ``Qwen4MoeTextConfig`` used to construct MTP's ``MtpLayerHC`` layer(s)."""
+    cfg = dict(text_config)
     mtp = dict(mtp_config or {})
-    num_layers = int(mtp.get("num_hidden_layers", 1))
-    layer_types = list(mtp.get("layer_types", ["full_attention"] * num_layers))
+    num_layers = int(mtp.get("num_hidden_layers") or cfg.get("num_mtp_layers") or 1)
+    layer_types = list(mtp.get("layer_types") or cfg.get("mtp_layer_types") or ["indexed_attention"] * num_layers)
     cfg["num_hidden_layers"] = num_layers
     cfg["layer_types"] = layer_types
     # MTP never owns PLE layers.
@@ -41,14 +40,14 @@ def build_mtp_layer_config(
         rope_params = dict(cfg.get("rope_parameters") or {})
         rope_params["rope_theta"] = mtp["rope_theta"]
         cfg["rope_parameters"] = rope_params
-    return Qwen4ExpTextConfig(**cfg)
+    return Qwen4MoeTextConfig(**cfg)
 
 
 class Qwen4MTPConfig(OmniModuleConfig):
     """Top-level SeedOmni config for Qwen4's standalone Multi-Token Prediction module."""
 
     model_type = "qwen4_mtp"
-    sub_configs = {"text_config": Qwen4ExpTextConfig}
+    sub_configs = {"text_config": Qwen4MoeTextConfig}
 
     def __init__(
         self,
@@ -58,14 +57,14 @@ class Qwen4MTPConfig(OmniModuleConfig):
         freeze: bool = False,
         **kwargs: Any,
     ):
-        if isinstance(text_config, Qwen4ExpTextConfig):
+        if isinstance(text_config, Qwen4MoeTextConfig):
             self.text_config = text_config
         elif text_config:
             self.text_config = build_mtp_layer_config(text_config, mtp_config)
         else:
-            self.text_config = Qwen4ExpTextConfig(
+            self.text_config = Qwen4MoeTextConfig(
                 num_hidden_layers=1,
-                layer_types=["full_attention"],
+                layer_types=["indexed_attention"],
                 ple_layer_ids=[],
                 eos_token_id=248044,
             )

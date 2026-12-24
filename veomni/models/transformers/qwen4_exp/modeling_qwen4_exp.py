@@ -49,6 +49,7 @@ from transformers.modeling_outputs import (
     MoeModelOutputWithPast,
 )
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
+from transformers.models.glm5_next.modeling_glm5_next import prepare_compression_groups
 from transformers.models.qwen4_exp.configuration_qwen4_exp import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
@@ -837,8 +838,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         backend="triton",
                     )
             elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
-                if hasattr(cache, "increase_count"):
-                    cache.increase_count(self.layer_idx, 0)
+                cache.increase_count(self.layer_idx, 0)
                 conv_state = cache.layers[self.layer_idx].conv_states[0]
                 mixed_qkv = self.veomni_causal_conv1d_update(
                     mixed_qkv,
@@ -999,33 +999,13 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
 
-    @staticmethod
-    def _update_cached_indexer_keys(cache: Cache, layer_idx: int, raw_keys: torch.Tensor) -> torch.Tensor:
-        if hasattr(cache, "update_indexer"):
-            return cache.update_indexer(raw_keys, layer_idx)
-        layer = cache.layers[layer_idx]
-        if hasattr(layer, "compressed_states"):
-            prev = layer.compressed_states.get("indexer_raw_keys")
-            updated = raw_keys.contiguous() if prev is None else torch.cat((prev, raw_keys), dim=1)
-            layer.compressed_states["indexer_raw_keys"] = updated
-            layer.device = updated.device
-            return updated
-        store = getattr(cache, "_qwen4_indexer_raw_keys", None)
-        if store is None:
-            store = {}
-            cache._qwen4_indexer_raw_keys = store
-        prev = store.get(layer_idx)
-        updated = raw_keys.contiguous() if prev is None else torch.cat((prev, raw_keys), dim=1)
-        store[layer_idx] = updated
-        return updated
-
     def _forward_cached(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cache: Cache,
     ) -> torch.Tensor:
-        """Vectorized causal QSA selection for cached inference (prefill and decode)."""
+        """Vectorized causal QSA selection for cached inference using DynamicCompressedLayer."""
         batch_size, seq_len, _ = hidden_states.shape
         device = hidden_states.device
         if self.index_kv_heads != 1:
@@ -1033,43 +1013,41 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 f"Qwen4-Exp compact QSA currently requires one indexer KV head; got {self.index_kv_heads}."
             )
 
-        full_cos, full_sin = position_embeddings
-        current_cos = full_cos[:, -seq_len:, :]
-        current_sin = full_sin[:, -seq_len:, :]
-
+        cos, sin = (tensor[:, -seq_len:, :] for tensor in position_embeddings)
         qk = self.index_qk_proj(hidden_states)
         q_width = self.index_n_heads * self.index_head_dim
         q, raw_keys = torch.split(qk, [q_width, self.index_head_dim], dim=-1)
         q = self.q_layernorm(q.reshape(batch_size, seq_len, self.index_n_heads, self.index_head_dim))
-        q, _ = self.veomni_rope(q, q, current_cos, current_sin, unsqueeze_dim=2)
+        q, _ = self.veomni_rope(q, q, cos, sin, unsqueeze_dim=2)
 
-        raw_keys = self._update_cached_indexer_keys(cache, self.layer_idx, raw_keys)
-        kv_len = raw_keys.shape[1]
-        past_len = kv_len - seq_len
+        past_len = cache.get_seq_length(self.layer_idx)
+        kv_len = past_len + seq_len
+        counts = torch.arange(kv_len + 1, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+
+        rope_dim = cos.shape[-1]
+        states = torch.cat((raw_keys, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+        tail = cache.get_compression_tail(self.layer_idx)
+        groups, tail = prepare_compression_groups(states, counts, group_size=self.compress_ratio, tail=tail)
+        keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+        pooled = self.k_layernorm(keys.float().mean(dim=2).to(raw_keys.dtype))
+        pooled, _ = self.veomni_rope(
+            pooled.unsqueeze(1),
+            pooled.unsqueeze(1),
+            cos_groups[:, :, 0],
+            sin_groups[:, :, 0],
+        )
+        pooled = pooled.squeeze(1)
+        pooled_keys = cache.update_compressed_states(
+            pooled, self.layer_idx, counts, seq_len, group_size=self.compress_ratio, tail=tail, groups=groups
+        )
+
         output_width = self.token_budget + self.compress_ratio - 1
         query_positions = past_len + torch.arange(seq_len, device=device, dtype=torch.long)
 
         num_blocks = kv_len // self.compress_ratio
         if num_blocks > 0:
+            pooled_complete = pooled_keys[:, :num_blocks, :]
             block_starts = torch.arange(num_blocks, device=device, dtype=torch.long) * self.compress_ratio
-            pooled_keys = (
-                raw_keys[:, : num_blocks * self.compress_ratio]
-                .view(batch_size, num_blocks, self.compress_ratio, self.index_head_dim)
-                .float()
-                .mean(dim=2)
-                .to(raw_keys.dtype)
-            )
-            pooled_keys = self.k_layernorm(pooled_keys)
-            block_cos = full_cos[:, block_starts, :]
-            block_sin = full_sin[:, block_starts, :]
-            pooled_keys, _ = self.veomni_rope(
-                pooled_keys.unsqueeze(1),
-                pooled_keys.unsqueeze(1),
-                block_cos,
-                block_sin,
-            )
-            pooled_keys = pooled_keys.squeeze(1)
-
             top_count = min(self.block_topk, num_blocks)
             block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=device)
             elements_per_query = max(1, batch_size * num_blocks * self.index_n_heads)
@@ -1080,14 +1058,22 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 scores = torch.einsum(
                     "blhd,bnd->blnh",
                     q[:, query_start:query_end].float(),
-                    pooled_keys.float(),
+                    pooled_complete.float(),
                 )
                 scores = torch.relu(scores).sum(dim=-1) / (self.index_head_dim**0.5)
                 visible = (
                     (block_starts[None, None, :] + self.compress_ratio - 1)
                     <= query_positions[None, query_start:query_end, None]
                 ).expand(batch_size, -1, -1)
-                top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
+                # Stable sort makes exact ReLU 0.0 ties invariant to trailing masked
+                # blocks (e.g. AR seq_len=1 vs MTP 2-token verify seq_len=2), matching
+                # transformers' select_topk_indices(..., deterministic=True).
+                masked_scores = scores.masked_fill(~visible, -1.0)
+                top_blocks = masked_scores.sort(dim=-1, descending=True, stable=True).indices[..., :top_count]
+                if visible.device.type == "npu":
+                    top_valid = visible.to(torch.int8).gather(-1, top_blocks).bool()
+                else:
+                    top_valid = visible.gather(-1, top_blocks)
                 selected_starts = block_starts[top_blocks].to(torch.int32)
                 selected_chunks.append(
                     (selected_starts[..., None] + block_offsets).masked_fill(~top_valid[..., None], -1).flatten(-2)
@@ -2475,12 +2461,6 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             position_ids = position_ids.expand(3, -1, -1)
         else:
             text_position_ids = None
-
-        if cache is not None:
-            if hasattr(cache, "position_ids"):
-                previous_positions = cache.position_ids
-                position_ids = torch.cat([previous_positions, position_ids], dim=-1)
-            cache.position_ids = position_ids
 
         # --- Patch.3: Preserve the VeOmni sequence-parallel decoder layout. ---
         if not isinstance(causal_mask_mapping := attention_mask, dict):

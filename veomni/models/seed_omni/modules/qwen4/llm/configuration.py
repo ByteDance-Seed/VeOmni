@@ -18,26 +18,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+from transformers import Qwen4MoeTextConfig
 
 from ...module_configuration_base import OmniModuleConfig
-
-
-def normalize_qwen4_text_config_dict(text_config: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize an upstream ``qwen4_moe_text`` / ``qwen4_exp_text`` dict into ``Qwen4ExpTextConfig`` kwargs."""
-    cfg = dict(text_config)
-    cfg["model_type"] = "qwen4_exp_text"
-    # Fields specific to upstream Qwen4-35B-A3B MTP metadata or older configs not declared on Qwen4ExpTextConfig.
-    for extra in ("mtp", "mtp_num_hidden_layers", "mtp_use_dedicated_embeddings"):
-        cfg.pop(extra, None)
-    return cfg
 
 
 class Qwen4LLMConfig(OmniModuleConfig):
     """Top-level SeedOmni config for the Qwen4 language backbone (without embed_tokens/lm_head/PLE tables)."""
 
     model_type = "qwen4_llm"
-    sub_configs = {"text_config": Qwen4ExpTextConfig}
+    sub_configs = {"text_config": Qwen4MoeTextConfig}
 
     def __init__(
         self,
@@ -47,12 +37,12 @@ class Qwen4LLMConfig(OmniModuleConfig):
         return_pre_mixer_hidden_states: bool = False,
         **kwargs: Any,
     ):
-        if isinstance(text_config, Qwen4ExpTextConfig):
+        if isinstance(text_config, Qwen4MoeTextConfig):
             self.text_config = text_config
         elif text_config:
-            self.text_config = Qwen4ExpTextConfig(**normalize_qwen4_text_config_dict(text_config))
+            self.text_config = Qwen4MoeTextConfig(**text_config)
         else:
-            self.text_config = Qwen4ExpTextConfig(eos_token_id=248044)
+            self.text_config = Qwen4MoeTextConfig(eos_token_id=248044)
 
         self.spatial_merge_size = int(spatial_merge_size)
         self.freeze = bool(freeze)

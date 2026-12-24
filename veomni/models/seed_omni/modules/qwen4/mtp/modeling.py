@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Dict, List, Optional, Sequence
 
 import torch
@@ -24,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._tensor import Shard
 from transformers.cache_utils import DynamicCache
+from transformers.modeling_layers import MtpLayerHC
 
 from veomni.distributed.parallel_plan import ParallelPlan
 from veomni.distributed.parallel_state import get_parallel_state
@@ -102,7 +104,7 @@ class InferenceMixin:
     config: Qwen4MTPConfig
 
     def reset_local_inference_state(self) -> None:
-        self._past_key_values: Optional[DynamicCache] = None
+        self._cache: Optional[DynamicCache] = None
 
     def reset_global_inference_state(self) -> None:
         self.reset_local_inference_state()
@@ -121,14 +123,14 @@ class InferenceMixin:
         if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
 
-        if self._past_key_values is None:
-            self._past_key_values = DynamicCache(config=self.config.text_config)
+        if self._cache is None:
+            self._cache = DynamicCache(config=self.config.text_config)
 
         out = self.forward(
             pre_mixer_hidden_states=mtp_pre_mixer_hidden,
             next_token_embeds=mtp_input_embeds,
             position_ids=mtp_position_ids,
-            past_key_values=self._past_key_values,
+            cache=self._cache,
             use_cache=True,
         )
         return {
@@ -219,14 +221,18 @@ class TrainingMixin(TrainingModuleMixin):
 
 
 class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
-    """Qwen4 standalone 1-layer QSA + 256-expert MoE + mHC Multi-Token Prediction module."""
+    """Qwen4 standalone 1-layer QSA + 256-expert MoE + mHC Multi-Token Prediction module.
+
+    Uses upstream ``transformers.modeling_layers.MtpLayerHC`` so runtime FQNs match
+    ``MtpModel`` (``layers.{k}.{enorm, hnorm, e_proj, h_proj, mtp_block, hyper_connection_mixer}``).
+    """
 
     config_class = Qwen4MTPConfig
     base_model_prefix = "qwen4_mtp"
     main_input_name = "pre_mixer_hidden_states"
     supports_sp_sharded_handoff = True
     supports_gradient_checkpointing = True
-    _no_split_modules = ["Qwen4ExpTextDecoderLayer"]
+    _no_split_modules = ["MtpLayerHC", "Qwen4ExpTextDecoderLayer"]
     _supports_sdpa = True
     _supports_flash_attn = True
 
@@ -236,22 +242,23 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
         tc = config.text_config
         self.hidden_size = tc.hidden_size
         self.hc_count = tc.hc_count
-        hc_hidden_size = self.hc_count * self.hidden_size
 
-        self.pre_fc_norm_embedding = Qwen4ExpTextRMSNorm(self.hidden_size, eps=tc.rms_norm_eps, config=tc)
-        self.pre_fc_norm_hidden = Qwen4ExpTextRMSNorm(
-            hc_hidden_size, group_size=self.hidden_size, eps=tc.rms_norm_eps, config=tc
-        )
-        self.fc_embedding = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
-        self.fc_hidden = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
-
+        norm_cls = functools.partial(Qwen4ExpTextRMSNorm, config=tc)
         self.layers = nn.ModuleList(
-            [Qwen4ExpTextDecoderLayer(tc, layer_idx=layer_idx) for layer_idx in range(tc.num_hidden_layers)]
+            [
+                MtpLayerHC(
+                    tc,
+                    Qwen4ExpTextDecoderLayer,
+                    norm_cls,
+                    Qwen4ExpTextGatedResidual,
+                    layer_idx=layer_idx,
+                )
+                for layer_idx in range(tc.num_hidden_layers)
+            ]
         )
-        self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(tc, use_combine=False)
         self.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=tc)
 
-        self._past_key_values: Optional[DynamicCache] = None
+        self._cache: Optional[DynamicCache] = None
         self.post_init()
 
     @torch.no_grad()
@@ -268,8 +275,8 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
 
     def get_parallel_plan(self) -> ParallelPlan:
         ep_plan = {
-            "layers.*.mlp.experts.gate_up_proj": Shard(0),
-            "layers.*.mlp.experts.down_proj": Shard(0),
+            "layers.*.mtp_block.mlp.experts.gate_up_proj": Shard(0),
+            "layers.*.mtp_block.mlp.experts.down_proj": Shard(0),
         }
         return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
 
@@ -297,37 +304,23 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
         cu_seq_lens_q: Optional[torch.Tensor] = None,
         max_length_q: Optional[int] = None,
         packed_seq_lens: Optional[List[int]] = None,
-        past_key_values: Optional[DynamicCache] = None,
+        cache: Optional[DynamicCache] = None,
         use_cache: bool = False,
     ) -> Dict[str, Any]:
         if self.config.detach_backbone:
             pre_mixer_hidden_states = pre_mixer_hidden_states.detach()
             next_token_embeds = next_token_embeds.detach()
 
-        device = self.fc_hidden.weight.device
-        dtype = self.fc_hidden.weight.dtype
+        device = self.layers[0].h_proj.weight.device
+        dtype = self.layers[0].h_proj.weight.dtype
         pre_mixer = pre_mixer_hidden_states.to(device=device, dtype=dtype)
         next_embeds = next_token_embeds.to(device=device, dtype=dtype)
         position_ids = position_ids.to(device=device)
 
-        # Normalize embedding (H) and 4-stream pre-mixer hidden state (hc_count * H).
-        norm_emb = self.pre_fc_norm_embedding(next_embeds)
-        norm_h = self.pre_fc_norm_hidden(pre_mixer)
-
-        # Per-stream hidden projection + broadcast embedding projection -> 4-stream fused hidden.
-        h_streams = norm_h.unflatten(-1, (self.hc_count, self.hidden_size))
-        fused_streams = self.fc_hidden(h_streams) + self.fc_embedding(norm_emb).unsqueeze(-2)
-        hidden_states = fused_streams.flatten(-2)
-
-        if past_key_values is not None:
-            if hasattr(past_key_values, "position_ids"):
-                position_ids = torch.cat([past_key_values.position_ids, position_ids], dim=-1)
-            past_key_values.position_ids = position_ids
-
-        position_embeddings = self.rotary_emb(norm_emb, position_ids)
+        position_embeddings = self.rotary_emb(next_embeds, position_ids)
 
         qsa_metadata = None
-        if not use_cache and past_key_values is None:
+        if not use_cache and cache is None:
             ps = get_parallel_state()
             sp_enabled, _, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(ps)
             qsa_metadata = prepare_qsa_metadata(
@@ -341,12 +334,15 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
                 packed_seq_lens,
             )
 
+        mtp_hidden_states = pre_mixer
         for layer in self.layers:
-            hidden_states = layer(
-                hidden_states,
+            mtp_hidden_states = layer(
+                inputs_embeds=next_embeds,
+                previous_hidden_state=mtp_hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=None,
-                cache=past_key_values,
+                position_ids=position_ids,
+                cache=cache,
                 use_cache=use_cache,
                 cu_seq_lens_q=cu_seq_lens_q,
                 cu_seq_lens_k=cu_seq_lens_q,
@@ -356,7 +352,6 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
                 qsa_metadata=qsa_metadata,
             )
 
-        mtp_hidden_states = self.hyper_connection_mixer(hidden_states)
         return {"mtp_hidden_states": mtp_hidden_states}
 
 

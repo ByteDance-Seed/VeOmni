@@ -18,25 +18,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+from transformers import Qwen4MoeVisionConfig
 
 from ...module_configuration_base import OmniModuleConfig
-
-
-def _normalize_vision_config_dict(vision_config: Dict[str, Any]) -> Dict[str, Any]:
-    cfg = dict(vision_config)
-    # Upstream Qwen4-35B-A3B uses "qwen4_moe_vision"; normalize to Qwen4ExpVisionConfig.
-    cfg["model_type"] = "qwen4_exp_vision"
-    # Strip fields not declared on Qwen4ExpVisionConfig (e.g. empty deepstack_visual_indexes).
-    cfg.pop("deepstack_visual_indexes", None)
-    return cfg
 
 
 class Qwen4VisionEncoderConfig(OmniModuleConfig):
     """Top-level SeedOmni config for the Qwen4 vision tower (ViT + patch merger)."""
 
     model_type = "qwen4_vision"
-    sub_configs = {"vision_config": Qwen4ExpVisionConfig}
+    sub_configs = {"vision_config": Qwen4MoeVisionConfig}
 
     def __init__(
         self,
@@ -45,12 +36,12 @@ class Qwen4VisionEncoderConfig(OmniModuleConfig):
         freeze: bool = False,
         **kwargs: Any,
     ):
-        if isinstance(vision_config, Qwen4ExpVisionConfig):
+        if isinstance(vision_config, Qwen4MoeVisionConfig):
             self.vision_config = vision_config
         elif vision_config:
-            self.vision_config = Qwen4ExpVisionConfig(**_normalize_vision_config_dict(vision_config))
+            self.vision_config = Qwen4MoeVisionConfig(**vision_config)
         else:
-            self.vision_config = Qwen4ExpVisionConfig()
+            self.vision_config = Qwen4MoeVisionConfig()
 
         if out_hidden_size is not None:
             self.vision_config.out_hidden_size = out_hidden_size

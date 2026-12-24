@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 import os
-from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -50,30 +49,6 @@ from .vision.configuration import Qwen4VisionEncoderConfig
 from .vision.processing import Qwen4VisionImageProcessor, Qwen4VisionVideoProcessor
 
 
-class _RawQwen4HFConfig(SimpleNamespace):
-    """Lightweight config view loaded directly from ``config.json`` (works for ``qwen4_moe`` & ``qwen4_exp``)."""
-
-    def to_dict(self) -> Dict[str, Any]:
-        return dict(self._raw)
-
-
-def _load_qwen4_hf_config(source_path: str) -> Any:
-    """Read ``config.json`` directly so ``qwen4_moe`` loads cleanly on transformers 5.24+."""
-    cfg_path = os.path.join(source_path, "config.json")
-    with open(cfg_path, encoding="utf-8") as f:
-        raw = json.load(f)
-    return _RawQwen4HFConfig(_raw=raw, **raw)
-
-
-def _get_dict(obj: Any, key: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    val = getattr(obj, key, default)
-    if hasattr(val, "to_dict"):
-        return val.to_dict()
-    return val
-
-
 def _read_ple_layer_ids(source_path: str | None) -> List[int]:
     """Read 1-indexed ``ple_layer_ids`` from ``source_path/config.json`` (default ``[2]``)."""
     if not source_path:
@@ -88,60 +63,61 @@ def _read_ple_layer_ids(source_path: str | None) -> List[int]:
 
 
 def _vision_config(hf_config: Any) -> Qwen4VisionEncoderConfig:
-    vc = _get_dict(hf_config, "vision_config", {})
-    return Qwen4VisionEncoderConfig(vision_config=dict(vc))
+    return Qwen4VisionEncoderConfig(vision_config=hf_config.vision_config.to_dict())
 
 
 def _text_encoder_config(hf_config: Any) -> Qwen4TextEncoderConfig:
-    tc = _get_dict(hf_config, "text_config", {})
-    outer_tie = _get_dict(hf_config, "tie_word_embeddings", None)
-    tie = bool(outer_tie) if outer_tie is not None else bool(tc.get("tie_word_embeddings", False))
+    tc = hf_config.text_config
+    outer_tie = getattr(hf_config, "tie_word_embeddings", None)
+    tie = bool(outer_tie) if outer_tie is not None else bool(tc.tie_word_embeddings)
     return Qwen4TextEncoderConfig(
-        vocab_size=int(tc.get("vocab_size", 248320)),
-        hidden_size=int(tc.get("hidden_size", 2048)),
+        vocab_size=int(tc.vocab_size),
+        hidden_size=int(tc.hidden_size),
         tie_word_embeddings=tie,
         lm_head_bias=False,
     )
 
 
 def _ple_config(hf_config: Any) -> Qwen4PLEConfig:
-    tc = _get_dict(hf_config, "text_config", {})
+    tc = hf_config.text_config
     return Qwen4PLEConfig(
-        vocab_size=int(tc.get("vocab_size", 248320)),
-        hidden_size=int(tc.get("hidden_size", 2048)),
-        ple_embed_dim=int(tc.get("ple_embed_dim", tc.get("hidden_size", 2048))),
-        ple_layer_ids=[int(i) for i in tc.get("ple_layer_ids", [2])],
-        ngram_size=int(tc.get("ngram_size", 3)),
-        heads_per_ngram=int(tc.get("heads_per_ngram", 8)),
-        ngram_vocab_size_base=int(tc.get("ngram_vocab_size_base", 10000000)),
-        make_ngram_vocab_size_divisible_by=int(tc.get("make_ngram_vocab_size_divisible_by", 512)),
-        split_ngram_parts=int(tc.get("split_ngram_parts", 128)),
-        seed=int(tc.get("seed", 42)),
-        eos_token_id=tc.get("eos_token_id", 248044),
-        image_token_id=int(_get_dict(hf_config, "image_token_id", 248056)),
-        video_token_id=int(_get_dict(hf_config, "video_token_id", 248057)),
+        vocab_size=int(tc.vocab_size),
+        hidden_size=int(tc.hidden_size),
+        ple_embed_dim=int(tc.ple_embed_dim),
+        ple_layer_ids=[int(i) for i in tc.ple_layer_ids],
+        ngram_size=int(tc.ngram_size),
+        heads_per_ngram=int(tc.heads_per_ngram),
+        ngram_vocab_size_base=int(tc.ngram_vocab_size_base),
+        make_ngram_vocab_size_divisible_by=int(tc.make_ngram_vocab_size_divisible_by),
+        split_ngram_parts=int(tc.split_ngram_parts),
+        seed=int(tc.seed),
+        eos_token_id=tc.eos_token_id,
+        image_token_id=int(hf_config.image_token_id),
+        video_token_id=int(hf_config.video_token_id),
     )
 
 
 def _llm_config(hf_config: Any) -> Qwen4LLMConfig:
-    tc = _get_dict(hf_config, "text_config", {})
-    vc = _get_dict(hf_config, "vision_config", {})
+    tc = hf_config.text_config
     return Qwen4LLMConfig(
-        text_config=dict(tc),
-        spatial_merge_size=int(vc.get("spatial_merge_size", 2)),
-        return_pre_mixer_hidden_states=bool(tc.get("mtp") or tc.get("mtp_num_hidden_layers")),
+        text_config=tc.to_dict(),
+        spatial_merge_size=int(hf_config.vision_config.spatial_merge_size),
+        return_pre_mixer_hidden_states=bool(getattr(tc, "num_mtp_layers", 0)),
     )
 
 
 def _mtp_config(hf_config: Any) -> Qwen4MTPConfig:
-    tc = _get_dict(hf_config, "text_config", {})
-    mtp_cfg = tc.get("mtp") or {
-        "num_hidden_layers": int(tc.get("mtp_num_hidden_layers", 1)),
-        "layer_types": ["full_attention"],
-    }
+    tc = hf_config.text_config
+    tc_dict = tc.to_dict()
+    num_layers = int(getattr(tc, "num_mtp_layers", None) or 1)
+    layer_types = list(getattr(tc, "mtp_layer_types", None) or ["indexed_attention"] * num_layers)
+    mtp_cfg: Dict[str, Any] = {"num_hidden_layers": num_layers, "layer_types": layer_types}
+    raw_mtp = tc_dict.get("mtp")
+    if isinstance(raw_mtp, dict) and raw_mtp.get("rope_theta") is not None:
+        mtp_cfg["rope_theta"] = raw_mtp["rope_theta"]
     return Qwen4MTPConfig(
-        text_config=dict(tc),
-        mtp_config=dict(mtp_cfg),
+        text_config=tc_dict,
+        mtp_config=mtp_cfg,
     )
 
 
@@ -149,7 +125,7 @@ def _tokenizer_assets(model_path: str) -> dict[str, Any]:
     if any(
         os.path.isfile(os.path.join(model_path, fname))
         for fname in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")
-    ) or os.path.isdir(os.path.join(model_path, "tokenizer-compat")):
+    ):
         return {"tokenizer": build_qwen4_tokenizer(model_path)}
     return {}
 
@@ -295,11 +271,18 @@ def build_qwen4_hf_layout(source_path: str | None = None) -> OmniHFLayout:
             export_state=_export_ple_state,
         ),
         "qwen4_llm": OmniHFModuleLayout(
-            key_prefixes=(("model.language_model.", "model."),),
+            key_prefixes=(("model.language_model.", "language_model."),),
             build_config=_llm_config,
         ),
         "qwen4_mtp": OmniHFModuleLayout(
-            key_prefixes=(("mtp.", ""),),
+            key_prefixes=(
+                ("mtp.pre_fc_norm_embedding.", "layers.0.enorm."),
+                ("mtp.pre_fc_norm_hidden.", "layers.0.hnorm."),
+                ("mtp.fc_embedding.", "layers.0.e_proj."),
+                ("mtp.fc_hidden.", "layers.0.h_proj."),
+                ("mtp.hyper_connection_mixer.", "layers.0.hyper_connection_mixer."),
+                ("mtp.layers.0.", "layers.0.mtp_block."),
+            ),
             build_config=_mtp_config,
         ),
     }
@@ -314,7 +297,6 @@ def build_qwen4_hf_layout(source_path: str | None = None) -> OmniHFLayout:
         },
         infer_type="vision_understanding",
         tied_source_keys={"lm_head.weight": "model.language_model.embed_tokens.weight"},
-        load_hf_config=_load_qwen4_hf_config,
     )
 
 

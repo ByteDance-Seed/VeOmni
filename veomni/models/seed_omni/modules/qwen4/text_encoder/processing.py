@@ -16,35 +16,18 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from transformers import AutoTokenizer
 
-from veomni.utils import logging
-
-from .....auto import build_tokenizer
 from ...text_encoder.chat_template import TextEncoderChatTemplate
 from ...text_encoder.processing import TextEncoderPreprocessor
 from .chat_template import Qwen4ChatTemplate
 
 
-logger = logging.get_logger(__name__)
-
-
 def build_qwen4_tokenizer(module_path: str) -> Any:
-    """Load the Qwen4 tokenizer, falling back to ``tokenizer-compat/`` if remote code lacks optional deps."""
-    try:
-        return build_tokenizer(module_path)
-    except ImportError as err:
-        compat_dir = os.path.join(module_path, "tokenizer-compat")
-        if os.path.isdir(compat_dir):
-            logger.warning_rank0(
-                f"qwen4_text_encoder: remote tokenizer load at '{module_path}' failed ({err}); "
-                f"falling back to '{compat_dir}'."
-            )
-            return AutoTokenizer.from_pretrained(compat_dir, trust_remote_code=False)
-        raise
+    """Load the native ``transformers`` Qwen4 tokenizer without remote code."""
+    return AutoTokenizer.from_pretrained(module_path, trust_remote_code=False)
 
 
 class Qwen4TextEncoderPreprocessor(TextEncoderPreprocessor):

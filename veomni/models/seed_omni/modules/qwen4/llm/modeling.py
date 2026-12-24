@@ -106,12 +106,12 @@ def _clone_state_container(container: Any) -> Any:
     return container
 
 
-def _snapshot_cache(cache: DynamicCache) -> Dict[str, Any]:
-    """Snapshot all QSA lengths, GDN/PLE states, and accumulated ``position_ids`` before verify."""
+def _snapshot_cache(cache: DynamicCache) -> List[Dict[str, Any]]:
+    """Snapshot ``LinearAttentionLayer`` and ``DynamicCompressedLayer`` states before verify."""
     layers_snap: List[Dict[str, Any]] = []
     for layer in cache.layers:
         if hasattr(layer, "recurrent_states"):
-            cum_len = getattr(layer, "cumulative_length_linear", None)
+            cum_len = layer.cumulative_length_linear
             layers_snap.append(
                 {
                     "kind": "linear",
@@ -121,47 +121,35 @@ def _snapshot_cache(cache: DynamicCache) -> Dict[str, Any]:
                 }
             )
         else:
-            seq_len = int(layer.keys.shape[2]) if getattr(layer, "is_initialized", False) else 0
-            layers_snap.append({"kind": "qsa", "seq_len": seq_len})
-    pos_ids = getattr(cache, "position_ids", None)
-    return {
-        "layers": layers_snap,
-        "position_ids": pos_ids.clone() if isinstance(pos_ids, torch.Tensor) else None,
-    }
+            seq_len = int(layer.keys.shape[2]) if layer.is_initialized else 0
+            layers_snap.append(
+                {
+                    "kind": "compressed",
+                    "seq_len": seq_len,
+                    "compressed_states": _clone_state_container(layer.compressed_states),
+                    "compression_tails": _clone_state_container(layer.compression_tails),
+                }
+            )
+    return layers_snap
 
 
-def _restore_cache(cache: DynamicCache, snapshot: Dict[str, Any]) -> None:
+def _restore_cache(cache: DynamicCache, snapshot: List[Dict[str, Any]]) -> None:
     """Restore ``cache`` to an earlier ``_snapshot_cache`` point."""
-    fallback_indexer = getattr(cache, "_qwen4_indexer_raw_keys", None)
-    for layer_idx, (layer, entry) in enumerate(zip(cache.layers, snapshot["layers"], strict=True)):
+    for layer, entry in zip(cache.layers, snapshot, strict=True):
         if entry["kind"] == "linear":
             layer.conv_states = _clone_state_container(entry["conv_states"])
             layer.recurrent_states = _clone_state_container(entry["recurrent_states"])
-            cum_len = entry.get("cumulative_length_linear")
-            if isinstance(cum_len, torch.Tensor) and isinstance(
-                getattr(layer, "cumulative_length_linear", None), torch.Tensor
-            ):
+            cum_len = entry["cumulative_length_linear"]
+            if isinstance(cum_len, torch.Tensor) and isinstance(layer.cumulative_length_linear, torch.Tensor):
                 layer.cumulative_length_linear.copy_(cum_len)
         else:
             seq_len = int(entry["seq_len"])
-            if getattr(layer, "is_initialized", False) and layer.keys.shape[2] > seq_len:
+            if layer.is_initialized and layer.keys.shape[2] > seq_len:
                 layer.keys = layer.keys[:, :, :seq_len, :].contiguous()
                 layer.values = layer.values[:, :, :seq_len, :].contiguous()
-            compressed_states = getattr(layer, "compressed_states", None)
-            if isinstance(compressed_states, dict) and "indexer_raw_keys" in compressed_states:
-                raw_keys = compressed_states["indexer_raw_keys"]
-                if raw_keys.shape[1] > seq_len:
-                    compressed_states["indexer_raw_keys"] = raw_keys[:, :seq_len, :].contiguous()
-            if isinstance(fallback_indexer, dict) and layer_idx in fallback_indexer:
-                raw_keys = fallback_indexer[layer_idx]
-                if raw_keys.shape[1] > seq_len:
-                    fallback_indexer[layer_idx] = raw_keys[:, :seq_len, :].contiguous()
-            if getattr(layer, "is_indexer_initialized", False) and layer.indexer_keys.shape[1] > seq_len:
-                layer.indexer_keys = layer.indexer_keys[:, :seq_len, :].contiguous()
-            if getattr(layer, "indexer_position_ids", None) is not None:
-                layer.indexer_position_ids = layer.indexer_position_ids[..., :seq_len].contiguous()
-    if snapshot["position_ids"] is not None:
-        cache.position_ids = snapshot["position_ids"].clone()
+            layer.compressed_states = _clone_state_container(entry["compressed_states"])
+            layer.compression_tails = _clone_state_container(entry["compression_tails"])
+            layer.compression_history.clear()
 
 
 def _attach_dummy_visual_grad_anchor(
@@ -187,7 +175,7 @@ class InferenceMixin:
     config: Qwen4LLMConfig
 
     def reset_local_inference_state(self) -> None:
-        self._past_key_values: Optional[DynamicCache] = None
+        self._cache: Optional[DynamicCache] = None
         self._next_position_id: int = 0
         self._pre_verify_snapshot: Optional[List[Dict[str, Any]]] = None
         self._pre_verify_pos_id: int = 0
@@ -208,7 +196,7 @@ class InferenceMixin:
         out = self.forward(
             inputs_embeds=inputs_embeds.to(device=self.device, dtype=self.dtype),
             position_ids=position_ids.to(device=self.device),
-            past_key_values=self._past_key_values,
+            cache=self._cache,
             use_cache=True,
             ple_embeddings_by_layer=ple_by_layer,
             return_pre_mixer_hidden_states=return_pre_mixer,
@@ -232,9 +220,9 @@ class InferenceMixin:
 
         want_pre_mixer = bool(self.config.return_pre_mixer_hidden_states) or phase == "mtp_verify"
 
-        if self._past_key_values is None:
+        if self._cache is None:
             # Prefill pass over all non-dummy conversation segments.
-            self._past_key_values = DynamicCache(config=self.config.text_config)
+            self._cache = DynamicCache(config=self.config.text_config)
             embeds = torch.cat(
                 [
                     item_value_2d(it).to(device=self.device, dtype=self.dtype)
@@ -273,7 +261,7 @@ class InferenceMixin:
             position_ids = pos_range.view(1, 1, seq_len).expand(3, 1, seq_len)
 
             # Snapshot cache BEFORE 2-token verify so rejection rollback is 100% bit-exact.
-            self._pre_verify_snapshot = _snapshot_cache(self._past_key_values)
+            self._pre_verify_snapshot = _snapshot_cache(self._cache)
             self._pre_verify_pos_id = self._next_position_id
             self._verify_token0_embed = embeds[:, :1, :].detach()
             self._verify_token0_ple = (
@@ -333,11 +321,11 @@ class InferenceMixin:
         if n == 0:
             self._pre_verify_snapshot = None
             return {"conversation_list": conversation_list}
-        if n != 1 or self._pre_verify_snapshot is None or self._past_key_values is None:
+        if n != 1 or self._pre_verify_snapshot is None or self._cache is None:
             raise RuntimeError(f"qwen4_llm.rollback supports 1-token speculative rollback after verify, got n={n}.")
 
         # Restore pre-verify state (L) and replay only accepted token 0 (t_cur) -> exact state L+1!
-        _restore_cache(self._past_key_values, self._pre_verify_snapshot)
+        _restore_cache(self._cache, self._pre_verify_snapshot)
         pos0 = torch.full((3, 1, 1), self._pre_verify_pos_id, dtype=torch.long, device=self.device)
         self._run_cached_step(self._verify_token0_embed, pos0, self._verify_token0_ple, return_pre_mixer=False)
         self._next_position_id = self._pre_verify_pos_id + 1
@@ -504,14 +492,14 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
     def __init__(self, config: Qwen4LLMConfig):
         super().__init__(config)
         self.config: Qwen4LLMConfig = config
-        self.model = Qwen4ExpTextModel(config.text_config)
+        self.language_model = Qwen4ExpTextModel(config.text_config)
         # Word embeddings live in qwen4_text_encoder; PLE lookup tables live in qwen4_ple.
-        self.model.embed_tokens = nn.Identity()
-        for layer in self.model.layers:
+        self.language_model.embed_tokens = nn.Identity()
+        for layer in self.language_model.layers:
             if getattr(layer, "ple", None) is not None:
                 layer.ple.ple_embedding = nn.Identity()
 
-        self._past_key_values: Optional[DynamicCache] = None
+        self._cache: Optional[DynamicCache] = None
         self._next_position_id: int = 0
         self._pre_verify_snapshot: Optional[List[Dict[str, Any]]] = None
         self._pre_verify_pos_id: int = 0
@@ -521,8 +509,8 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
 
     def get_parallel_plan(self) -> ParallelPlan:
         ep_plan = {
-            "model.layers.*.mlp.experts.gate_up_proj": Shard(0),
-            "model.layers.*.mlp.experts.down_proj": Shard(0),
+            "language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+            "language_model.layers.*.mlp.experts.down_proj": Shard(0),
         }
         return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
 
@@ -552,7 +540,7 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
         max_length_k: Optional[int] = None,
         packed_seq_lens: Optional[List[int]] = None,
         ple_embeddings_by_layer: Optional[Dict[int, torch.Tensor]] = None,
-        past_key_values: Optional[DynamicCache] = None,
+        cache: Optional[DynamicCache] = None,
         use_cache: bool = False,
         return_pre_mixer_hidden_states: Optional[bool] = None,
     ) -> Dict[str, Any]:
@@ -570,11 +558,11 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
                 for k, v in ple_embeddings_by_layer.items()
             }
 
-        out = self.model(
+        out = self.language_model(
             input_ids=None,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
-            cache=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
             cu_seq_lens_q=cu_seq_lens_q,

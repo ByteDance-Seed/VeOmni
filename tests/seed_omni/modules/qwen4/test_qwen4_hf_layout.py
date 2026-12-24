@@ -102,7 +102,13 @@ def _write_synthetic_qwen4_hf_checkpoint(root: Path) -> Dict[str, torch.Tensor]:
         "vision_config": vis_cfg.to_dict(),
     }
     hf_cfg["text_config"]["model_type"] = "qwen4_moe_text"
-    hf_cfg["text_config"]["mtp"] = {"num_hidden_layers": 1, "layer_types": ["full_attention"], "rope_theta": 10000000}
+    hf_cfg["text_config"]["num_mtp_layers"] = 1
+    hf_cfg["text_config"]["mtp_layer_types"] = ["indexed_attention"]
+    hf_cfg["text_config"]["mtp"] = {
+        "num_hidden_layers": 1,
+        "layer_types": ["indexed_attention"],
+        "rope_theta": 10000000,
+    }
     (root / "config.json").write_text(json.dumps(hf_cfg, indent=2), encoding="utf-8")
     _save_synthetic_assets(root)
 
@@ -126,12 +132,25 @@ def _write_synthetic_qwen4_hf_checkpoint(root: Path) -> Dict[str, torch.Tensor]:
             t = t.to(torch.bfloat16)
         hf_tensors[src_key] = t
     for k, v in modules[QWEN4_LLM].state_dict().items():
-        assert k.startswith("model.")
-        hf_tensors[f"model.language_model.{k[len('model.') :]}"] = (
+        assert k.startswith("language_model.")
+        hf_tensors[f"model.{k}"] = (
             v.detach().to(torch.bfloat16).clone() if v.is_floating_point() else v.detach().clone()
         )
+    mtp_reverse_prefixes = (
+        ("layers.0.enorm.", "mtp.pre_fc_norm_embedding."),
+        ("layers.0.hnorm.", "mtp.pre_fc_norm_hidden."),
+        ("layers.0.e_proj.", "mtp.fc_embedding."),
+        ("layers.0.h_proj.", "mtp.fc_hidden."),
+        ("layers.0.hyper_connection_mixer.", "mtp.hyper_connection_mixer."),
+        ("layers.0.mtp_block.", "mtp.layers.0."),
+    )
     for k, v in modules[QWEN4_MTP].state_dict().items():
-        hf_tensors[f"mtp.{k}"] = v.detach().to(torch.bfloat16).clone() if v.is_floating_point() else v.detach().clone()
+        src_key = next(
+            (dst_p + k[len(src_p) :] for src_p, dst_p in mtp_reverse_prefixes if k.startswith(src_p)),
+            None,
+        )
+        assert src_key is not None, f"Unexpected Qwen4MTP FQN: {k}"
+        hf_tensors[src_key] = v.detach().to(torch.bfloat16).clone() if v.is_floating_point() else v.detach().clone()
 
     save_file(hf_tensors, str(root / "model.safetensors"))
     return hf_tensors
@@ -206,7 +225,7 @@ def test_hf_load_export_and_offline_convert_roundtrip(tmp_path):
     assert ple.ple_embeddings["1"].ngram_embedding.shard_0.weight.shape[0] > orig_tensors[mutated_ple_key].shape[0]
     with torch.no_grad():
         ple.ple_embeddings["1"].ngram_embedding.shard_0.weight.add_(0.25)
-        mtp.fc_hidden.weight.add_(0.5)
+        mtp.layers[0].h_proj.weight.add_(0.5)
 
     export_dir = tmp_path / "exported_hf"
     save_hf_source_checkpoint(
@@ -245,3 +264,48 @@ def test_hf_load_export_and_offline_convert_roundtrip(tmp_path):
         assert set(sd_split.keys()) == set(sd_rt.keys())
         for k in sd_rt:
             assert torch.equal(sd_split[k], sd_rt[k]), f"{mod_name}.{k} mismatch after convert_checkpoint"
+
+
+def test_qwen4_seed_omni_fqns_match_transformers_modeling():
+    """Verify Qwen4 SeedOmni module FQNs match transformers 5.27 Qwen4MoeForConditionalGeneration + MtpLayerHC."""
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+
+    modules = build_tiny_qwen4_suite()
+    text_cfg = modules[QWEN4_LLM].config.text_config
+    vis_cfg = modules[QWEN4_VISION].config.vision_config
+    with torch.device("meta"):
+        ref = Qwen4MoeForConditionalGeneration(
+            Qwen4MoeConfig(text_config=text_cfg.to_dict(), vision_config=vis_cfg.to_dict())
+        )
+
+    # Compare every non-PLE-shard FQN against upstream Qwen4MoeForConditionalGeneration verbatim.
+    ref_keys = {k for k in ref.state_dict() if not k.endswith(".ngram_embedding.weight")}
+    omni_keys: set[str] = set()
+    for k in modules[QWEN4_VISION].state_dict():
+        assert k.startswith("visual.")
+        omni_keys.add(f"model.{k}")
+    for k in modules[QWEN4_TEXT_ENCODER].state_dict():
+        omni_keys.add(f"model.language_model.{k}" if k.startswith("embed_tokens.") else k)
+    for k in modules[QWEN4_LLM].state_dict():
+        assert k.startswith("language_model.")
+        omni_keys.add(f"model.{k}")
+    for k in modules[QWEN4_PLE].state_dict():
+        if ".ngram_embedding.shard_" in k:
+            continue
+        parts = k.split(".", 2)
+        omni_keys.add(f"model.language_model.layers.{parts[1]}.ple.ple_embedding.{parts[2]}")
+
+    assert omni_keys == ref_keys
+
+    # Verify Qwen4MTP uses transformers MtpLayerHC canonical FQNs.
+    mtp_keys = set(modules[QWEN4_MTP].state_dict().keys())
+    for expected in (
+        "layers.0.enorm.weight",
+        "layers.0.hnorm.weight",
+        "layers.0.e_proj.weight",
+        "layers.0.h_proj.weight",
+        "layers.0.hyper_connection_mixer.hc_norm.weight",
+        "layers.0.mtp_block.mlp.experts.gate_up_proj",
+        "layers.0.mtp_block.self_attn.indexer.index_qk_proj.weight",
+    ):
+        assert expected in mtp_keys
