@@ -41,7 +41,7 @@ def test_deepseek_v4_indexer_matches_hf_model_and_optimizer_keys():
         "scorer.weights_proj.weight",
     }
     assert set(indexer.state_dict()) == expected
-    reference = DeepseekV4Indexer(config)
+    reference = DeepseekV4Indexer(config, layer_idx=0)
     indexer.load_state_dict(reference.state_dict(), strict=True)
     optimizer = torch.optim.AdamW(indexer.parameters())
     state = get_optimizer_state_dict(indexer, optimizer)

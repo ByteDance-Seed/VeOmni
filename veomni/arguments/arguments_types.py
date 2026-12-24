@@ -63,6 +63,7 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── tensorboard.*        → TensorBoardConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -356,6 +357,29 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class TensorBoardConfig:
+    """train.tensorboard.* — TensorBoard local logging."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable TensorBoard logging."},
+    )
+    dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Directory to save TensorBoard event files. Defaults to "
+                "`<train.checkpoint.output_dir>/tensorboard` when omitted."
+            )
+        },
+    )
+
+    def __post_init__(self):
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.tensorboard.enable must be a boolean (true or false), got {self.enable!r}.")
 
 
 @dataclass
@@ -1515,6 +1539,7 @@ class TrainingArguments:
     )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     moe_ep_load_balance: MoEEPBalanceConfig = field(default_factory=MoEEPBalanceConfig)
@@ -1653,7 +1678,7 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset(),
     "linear_implementation": frozenset(),
@@ -1668,7 +1693,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
@@ -1852,7 +1877,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (Ascend, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },
@@ -1963,15 +1989,18 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
+            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(

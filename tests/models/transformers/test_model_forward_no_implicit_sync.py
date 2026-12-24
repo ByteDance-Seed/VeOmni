@@ -120,7 +120,7 @@ from tests.models.transformers._forward_cases import (
     release_device_memory as _release,
 )
 from tests.tools.training_utils import make_eager_ops_config
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device, synchronize
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device, synchronize
 
 
 # Per-case ``moe_implementation``. Defaults to ``"eager"``. Set to
@@ -706,6 +706,55 @@ def test_no_implicit_sync_in_generated_forward(case):
         raise AssertionError(f"[{case.case_id}]\n" + "\n\n".join(problems))
 
 
+@pytest.mark.parametrize("lengths", [(4, 4), (4, 4, 8)])
+def test_gemma4_packed_masks_have_no_implicit_sync(lengths, monkeypatch):
+    """Check the collator path independently of the eager expert loop."""
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        pytest.skip("Requires CUDA or NPU sync debug mode.")
+    from tests.models.tiny_configs import tiny_gemma4_text_config
+    from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
+    from veomni.models.transformers.gemma4.modeling_gemma4 import create_gemma4_masks
+
+    config = tiny_gemma4_text_config()
+    config.sliding_window = 2
+    device = get_device_type()
+    api = get_torch_device()
+    batch = {"position_ids": torch.cat([torch.arange(n) for n in lengths]).view(-1, 8)}
+    add_flash_attention_kwargs_from_position_ids(batch)
+    kwargs = dict(
+        config=config,
+        inputs_embeds=torch.zeros(*batch["position_ids"].shape, config.hidden_size, device=device),
+        attention_mask=None,
+        past_key_values=None,
+        position_ids=batch["position_ids"].to(device),
+        cu_seq_lens_q=batch["cu_seq_lens_q"].to(device),
+        attention_impl="veomni_eager",
+    )
+    reference = create_gemma4_masks(**kwargs)
+    kwargs["packed_sequence_slices"] = batch["packed_sequence_slices"]
+    create_gemma4_masks(**kwargs)
+    synchronize()
+    if IS_NPU_AVAILABLE:
+        # NPU sync debug mode misses the CPU fallback for this operator.
+        def unexpected_assert(*args, **kwargs):
+            pytest.fail("Ascend packed masks must validate collator boundaries on the host")
+
+        monkeypatch.setattr(torch, "_assert_async", unexpected_assert)
+
+    previous = api.get_sync_debug_mode()
+    try:
+        api.set_sync_debug_mode("error")
+        masks = create_gemma4_masks(**kwargs)
+    finally:
+        api.set_sync_debug_mode(previous)
+    for name, mask in masks.items():
+        torch.testing.assert_close(mask, reference[name], atol=0, rtol=0)
+        assert torch.isneginf(mask[0, 0, 4:, :4]).all()
+        assert mask[0, 0, 5, 4] == 0
+    assert masks["full_attention"][0, 0, 7, 4] == 0
+    assert masks["sliding_attention"][0, 0, 7, 4] < 0
+
+
 def test_minimax_m3_vl_vision_rope_grid_list_has_no_implicit_sync():
     """Host grid metadata must not cause a GPU readback or blocking coordinate upload."""
     if not IS_CUDA_AVAILABLE:
@@ -821,11 +870,25 @@ _ALLOWED_SYNCS[_PACKED_DSV4_FAST_PATH_ID] = {
         "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
         "merged_experts_act_fn_forward",
     ): (
-        "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate hit "
+        "HF-eager-only: the reference loop copies route counts to the host to iterate hit "
         "experts. This packed case forces eager_ops_config; production fused MoE "
         "bypasses the loop."
     ),
 }
+
+# Gemma 4 has no fused GELU expert row, so its `moe_implementation` resolves to a
+# row that delegates to the same reference expert loop. The sync site is that
+# loop, keyed exactly like the DeepSeek-V4 packed entry above.
+_ALLOWED_SYNCS["gemma4-text-eager"] = {
+    (
+        "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
+        "merged_experts_act_fn_forward",
+    ): (
+        "HF-prod-pending-fix: the unsharded loop copies counts to the host once to iterate "
+        "experts. The Ascend GELU fallback also executes this loop (PR #1601, discussion_r4911741272)."
+    ),
+}
+
 _PACKED_DSV4_FORBIDDEN_QUALS = {
     "DeepseekV4Model.forward",
     "resolve_packed_sequence_slices",
@@ -1112,3 +1175,44 @@ def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source,
         loss.backward()
 
     _assert_no_minimax_h3_step_syncs(model, step, "image", "sdpa")
+
+
+def test_gemma4_vlm_precomputed_forward_no_sync():
+    """Exercise both visual modalities with device-side Triton GELU experts."""
+    if not IS_CUDA_AVAILABLE:
+        pytest.skip("CUDA required.")
+    from tests.models.tiny_configs import tiny_gemma4_config
+    from tests.models.transformers.test_gemma4_vlm import _feature, _sample
+    from veomni.data import MainCollator
+    from veomni.models import build_foundation_model
+    from veomni.utils.import_utils import is_fused_moe_available
+
+    if not is_fused_moe_available():
+        pytest.skip("fused_triton MoE requires Triton + CUDA SM70+.")
+    model = build_foundation_model(
+        config_path=tiny_gemma4_config(),
+        weights_path=None,
+        torch_dtype="bfloat16",
+        init_device=get_device_type(),
+        ops_implementation=make_eager_ops_config(moe_implementation="fused_triton"),
+    ).eval()
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    packed = collate([_feature(_sample("both"))])
+    packed.pop("labels")
+    packed = _to_device_recursive(packed, get_device_type())
+    with torch.no_grad():
+        warm = model(**packed, use_cache=False)
+        synchronize()
+        api = get_torch_device()
+        old = api.get_sync_debug_mode()
+        try:
+            api.set_sync_debug_mode("error")
+            out = model(**packed, use_cache=False)
+        finally:
+            api.set_sync_debug_mode(old)
+        torch.testing.assert_close(out.logits, warm.logits, rtol=0, atol=0)
+        packed.pop("multimodal_metadata")
+        direct = model(**packed, use_cache=False)
+        torch.testing.assert_close(out.logits, direct.logits, rtol=0, atol=0)

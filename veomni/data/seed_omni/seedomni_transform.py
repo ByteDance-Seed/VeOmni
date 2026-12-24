@@ -164,8 +164,10 @@ def _build_conversation_list(
                     )
                 meta.update(media_meta)
                 consumed[type_] += 1
-            elif type_ == "text":
-                assert value is not None, "text value must not be None"
+            elif type_ in ("text", "action"):
+                # Action is computed by the preprocessor. It is not a file the
+                # fetchers decode.
+                assert value is not None, f"{type_} value must not be None"
             else:
                 raise ValueError(f"modality type {type_!r} is not yet handled")
             out.append(ConversationItem(type=type_, value=value, role=role, meta=meta))

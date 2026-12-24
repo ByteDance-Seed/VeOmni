@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +18,22 @@ from veomni.distributed.parallel_state import _init_parallel_state, clear_parall
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.graphs.base import NodeDef
 from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3.action.configuration import (
+    ACTION_FPS_KEY,
+    DOMAIN_ID_KEY,
+    FORWARD_DYNAMICS_ACTION_MODE,
+    INVERSE_DYNAMICS_ACTION_MODE,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+    Cosmos3ActionConfig,
+)
+from veomni.models.seed_omni.modules.cosmos3.action.modeling import Cosmos3Action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.generation_state import (
+    _forward_dynamics_action,
+    _output_fps,
+    _positive_rate,
+)
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     Cosmos3FlowConnector,
     combine_cfg,
@@ -28,7 +44,7 @@ from veomni.models.seed_omni.modules.cosmos3.mot.modeling import Cosmos3Mot
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.chat_template import Cosmos3ChatTemplate
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.configuration import Cosmos3TextEncoderConfig
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.modeling import Cosmos3TextEncoder
-from veomni.models.seed_omni.modules.cosmos3.vae.configuration import Cosmos3VaeConfig
+from veomni.models.seed_omni.modules.cosmos3.vae.configuration import FPS_KEY, LATENT_KEY, Cosmos3VaeConfig
 from veomni.models.seed_omni.modules.cosmos3.vae.modeling import Cosmos3Vae
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.executor import execute_generation_node
@@ -38,7 +54,7 @@ from .test_cosmos3 import _accelerator_device, _modules
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
-_GRAPH = "configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml"
+_GRAPH = "configs/seed_omni/Cosmos3/cosmos3_nano/t2v/infer/graph_t2v.yaml"
 _TINY_MOT = {
     "hidden_size": 64,
     "num_hidden_layers": 2,
@@ -317,6 +333,574 @@ def _run_t2v_graph(mot_dtype, connector_dtype, mot_device="cpu"):
 )
 def test_t2v_graph_emits_one_uint8_clip(mot_dtype, connector_dtype):
     _run_t2v_graph(mot_dtype, connector_dtype)
+
+
+def test_wam_graph_emits_the_clip_and_the_action():
+    torch.manual_seed(0)
+    text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
+    text._tokenizer = _Tokenizer()
+    text._chat_template = Cosmos3ChatTemplate(text._tokenizer, generation_marker_ids=[1, 2], max_sequence_length=32)
+    mot = Cosmos3Mot(
+        Cosmos3MotConfig(
+            **_TINY_MOT,
+            ops_implementation={
+                "attn_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+    ).eval()
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1, loss_scale=0.0)
+    ).eval()
+    vae = Cosmos3Vae(
+        Cosmos3VaeConfig(
+            vae_config={
+                "base_dim": 4,
+                "decoder_base_dim": 4,
+                "z_dim": 2,
+                "dim_mult": [1, 2],
+                "num_res_blocks": 1,
+                "temperal_downsample": [False],
+                "latents_mean": [0.0, 0.0],
+                "latents_std": [1.0, 1.0],
+            }
+        )
+    ).eval()
+
+    def _decode(z, return_dict=True):
+        del return_dict
+        return SimpleNamespace(sample=torch.zeros(z.shape[0], 3, z.shape[2], 4, 4))
+
+    vae.vae.decode = _decode
+    clean = torch.arange(2 * 2 * 4 * 4, dtype=torch.float32).reshape(2, 2, 4, 4)
+    modules = {
+        "cosmos3_text_encoder": text,
+        "cosmos3_mot": mot,
+        "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
+        "cosmos3_vae": vae,
+    }
+    graph = yaml.safe_load(
+        open("configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_wam.yaml", encoding="utf-8")
+    )
+    model = OmniModel(
+        OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={},
+            generation_graphs={"wam": graph},
+            infer_type="wam",
+        ),
+        modules,
+    ).eval()
+    model.reset()
+    generated = model.generate(
+        {
+            "conversation_list": [
+                ConversationItem(type="text", value=torch.tensor([3, 4, 1, 2]), role="user"),
+                ConversationItem(
+                    type="video",
+                    value=clean,
+                    role="user",
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
+                ),
+            ]
+        },
+        generation_kwargs={
+            "num_inference_steps": 2,
+            "guidance_scale": 2.0,
+            "seed": 0,
+            "negative_prompt": "no",
+            "domain_id": 5,
+            "raw_action_dim": 4,
+            "action_steps": 4,
+            "action_fps": 12.5,
+            "fps": 20,
+        },
+    )
+    assert model.generation_graph.is_done()
+    videos = [item for item in generated if item["type"] == "video"]
+    actions = [item for item in generated if item["type"] == "action"]
+    assert len(videos) == 1 and len(actions) == 1
+    assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
+    assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 20
+    assert tuple(actions[0]["value"].shape) == (4, 4)
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 12.5}
+
+
+@torch.no_grad()
+def test_policy_cfg_matches_separate_prompt_forwards() -> None:
+    """The action endpoint sees one sample. Only MoT packs and splits CFG branches."""
+    mot = _modules()["cosmos3_mot"]
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64, action_dim=8, num_embodiment_domains=3)).eval()
+    prompts = (torch.randn(5, 64), torch.randn(2, 64))
+    video = torch.randn(8, 64)
+    tokens = torch.randn(4, 8)
+    time = torch.randn(1, 64)
+    mask = torch.tensor([[1.0], [0.0], [0.0], [0.0]])
+    embedded = head.embed([tokens], [2], [time], [mask])
+    action = tokens @ head.action_proj_in.fc.weight[2].view(8, 64) + head.action_proj_in.bias.weight[2]
+    action = action + head.action_modality_embed + time * (1 - mask)
+    torch.testing.assert_close(embedded["action_hidden"][0], action)
+    branches = mot.forward_policy(
+        policy_prompt=prompts[0],
+        negative_hidden=prompts[1],
+        video_hidden=video,
+        latent_grid=(2, 2, 2),
+        video_fps=15.0,
+        action_fps=30.0,
+        action_start_frame_offset=1,
+        **embedded,
+    )
+    velocities = head.read_velocity(domain_ids=[2], **branches)["action_velocities"]
+    for index, prompt in enumerate(prompts):
+        rows = mot(
+            prompt,
+            torch.cat([video, action]),
+            und_lengths=[len(prompt)],
+            latent_grids=[(2, 2, 2)],
+            fps=[15.0],
+            action_lengths=[4],
+            action_fps=[30.0],
+            action_start_frame_offset=1,
+        )["hidden_gen"]
+        expected = rows[8:] @ head.action_proj_out.fc.weight[2].view(64, 8) + head.action_proj_out.bias.weight[2]
+        torch.testing.assert_close(branches["video_branches"][index], rows[:8], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(velocities[index], expected, atol=1e-5, rtol=1e-5)
+
+
+_StepModules = tuple[Cosmos3FlowConnector, Cosmos3Mot, Cosmos3Action]
+
+
+@pytest.fixture
+def step_modules() -> _StepModules:
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
+    ).eval()
+    mot = Cosmos3Mot(
+        Cosmos3MotConfig(
+            **_TINY_MOT,
+            ops_implementation={
+                "attn_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+    ).eval()
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
+    return connector, mot, head
+
+
+def test_wam_step_pins_the_observation_and_clears_the_pad(step_modules: _StepModules) -> None:
+    connector, mot, head = step_modules
+    clean = torch.randn(2, 2, 4, 4)
+    action = torch.randn(4, connector.config.action_dim)
+    action[0] = torch.arange(connector.config.action_dim, dtype=torch.float32)
+    action[:, 4:] = 0
+    prompt = torch.zeros(2, 64)
+    conversation = [
+        ConversationItem(type="text", value=prompt, role="user"),
+        ConversationItem(type="video", value=clean.clone(), role="user", meta={LATENT_KEY: True, FPS_KEY: 20.0}),
+        ConversationItem(
+            type="action",
+            value=action.clone(),
+            role="user",
+            meta={
+                DOMAIN_ID_KEY: 5,
+                RAW_ACTION_DIM_KEY: 4,
+                ACTION_FPS_KEY: 20.0,
+                "action_mode": WAM_ACTION_MODE,
+            },
+        ),
+    ]
+    query = connector.prepare_wam_query(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={"num_inference_steps": 2, "num_history_actions": 1, "seed": 0},
+    )
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_wam(**query)
+    state = connector._wam_state
+    assert state is not None
+    torch.testing.assert_close(state.latents[:, :1], clean[:, :1].to(connector.device))
+    torch.testing.assert_close(state.action[:1], action[:1].to(connector.device))
+    assert torch.count_nonzero(state.action[:, 4:]) == 0
+
+
+def test_forward_dynamics_graph_emits_only_the_clip():
+    torch.manual_seed(0)
+    text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
+    text._tokenizer = _Tokenizer()
+    text._chat_template = Cosmos3ChatTemplate(text._tokenizer, generation_marker_ids=[1, 2], max_sequence_length=32)
+    mot = Cosmos3Mot(
+        Cosmos3MotConfig(
+            **_TINY_MOT,
+            ops_implementation={
+                "attn_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+    ).eval()
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1, loss_scale=0.0)
+    ).eval()
+    vae = Cosmos3Vae(
+        Cosmos3VaeConfig(
+            vae_config={
+                "base_dim": 4,
+                "decoder_base_dim": 4,
+                "z_dim": 2,
+                "dim_mult": [1, 2],
+                "num_res_blocks": 1,
+                "temperal_downsample": [False],
+                "latents_mean": [0.0, 0.0],
+                "latents_std": [1.0, 1.0],
+            }
+        )
+    ).eval()
+
+    def _decode(z, return_dict=True):
+        del return_dict
+        return SimpleNamespace(sample=torch.zeros(z.shape[0], 3, z.shape[2], 4, 4))
+
+    vae.vae.decode = _decode
+    clean = torch.arange(2 * 2 * 4 * 4, dtype=torch.float32).reshape(2, 2, 4, 4)
+    action = torch.zeros(4, connector.config.action_dim)
+    action[:, :4] = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    modules = {
+        "cosmos3_text_encoder": text,
+        "cosmos3_mot": mot,
+        "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
+        "cosmos3_vae": vae,
+    }
+    graph = yaml.safe_load(
+        open("configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_forward_dynamics.yaml", encoding="utf-8")
+    )
+    model = OmniModel(
+        OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={},
+            generation_graphs={"forward_dynamics": graph},
+            infer_type="forward_dynamics",
+        ),
+        modules,
+    ).eval()
+    model.reset()
+    generated = model.generate(
+        {
+            "conversation_list": [
+                ConversationItem(type="text", value=torch.tensor([3, 4, 1, 2]), role="user"),
+                ConversationItem(
+                    type="video",
+                    value=clean,
+                    role="user",
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
+                ),
+                ConversationItem(
+                    type="action",
+                    value=action,
+                    role="user",
+                    meta={
+                        DOMAIN_ID_KEY: 2,
+                        RAW_ACTION_DIM_KEY: 4,
+                        ACTION_FPS_KEY: 12.5,
+                        "action_mode": FORWARD_DYNAMICS_ACTION_MODE,
+                    },
+                ),
+            ]
+        },
+        generation_kwargs={
+            "num_inference_steps": 2,
+            "guidance_scale": 1.0,
+            "seed": 0,
+            "negative_prompt": "no",
+        },
+    )
+    assert model.generation_graph.is_done()
+    videos = [item for item in generated if item["type"] == "video"]
+    actions = [item for item in generated if item["type"] == "action"]
+    assert len(videos) == 1 and actions == []
+    assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
+    assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 30
+
+
+@pytest.mark.parametrize(("rows", "history", "offset"), [(1, 0, 1), (16, 0, 1), (17, 0, 0), (18, 1, -1)])
+def test_forward_dynamics_step_pins_the_observation_and_the_action(
+    step_modules: _StepModules, rows: int, history: int, offset: int
+) -> None:
+    connector, mot, head = step_modules
+    clean = torch.randn(2, 5, 4, 4)  # 17 source frames
+    action = torch.randn(rows, connector.config.action_dim)
+    action[:, 4:] = 9
+    prompt = torch.zeros(2, 64)
+    conversation = [
+        ConversationItem(type="text", value=prompt, role="user"),
+        ConversationItem(type="video", value=clean.clone(), role="user", meta={LATENT_KEY: True, FPS_KEY: 30.0}),
+        ConversationItem(
+            type="action",
+            value=action.clone(),
+            role="user",
+            meta={
+                DOMAIN_ID_KEY: 2,
+                RAW_ACTION_DIM_KEY: 4,
+                ACTION_FPS_KEY: 30.0,
+                "action_mode": FORWARD_DYNAMICS_ACTION_MODE,
+            },
+        ),
+    ]
+    query = connector.prepare_forward_dynamics_query(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={"num_inference_steps": 2, "seed": 0, "num_history_actions": history},
+    )
+    assert query["action_start_frame_offset"] == offset
+    assert torch.all(query["action_mask"][0] == 1)
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_forward_dynamics(**query)
+    state = connector._forward_dynamics_state
+    assert state is not None
+    torch.testing.assert_close(state.latents[:, :1], clean[:, :1].to(connector.device))
+    expected = action.to(connector.device).clone()
+    expected[:, 4:] = 0
+    torch.testing.assert_close(state.action, expected)
+
+
+def test_inverse_dynamics_graph_emits_only_the_action():
+    torch.manual_seed(0)
+    text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
+    text._tokenizer = _Tokenizer()
+    text._chat_template = Cosmos3ChatTemplate(text._tokenizer, generation_marker_ids=[1, 2], max_sequence_length=32)
+    mot = Cosmos3Mot(
+        Cosmos3MotConfig(
+            **_TINY_MOT,
+            ops_implementation={
+                "attn_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+    ).eval()
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
+    ).eval()
+    vae = Cosmos3Vae(
+        Cosmos3VaeConfig(
+            vae_config={
+                "base_dim": 4,
+                "decoder_base_dim": 4,
+                "z_dim": 2,
+                "dim_mult": [1, 2],
+                "num_res_blocks": 1,
+                "temperal_downsample": [False],
+                "latents_mean": [0.0, 0.0],
+                "latents_std": [1.0, 1.0],
+            }
+        )
+    ).eval()
+    clean = torch.arange(2 * 2 * 4 * 4, dtype=torch.float32).reshape(2, 2, 4, 4)
+    modules = {
+        "cosmos3_text_encoder": text,
+        "cosmos3_mot": mot,
+        "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
+        "cosmos3_vae": vae,
+    }
+    graph = yaml.safe_load(
+        open("configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_inverse_dynamics.yaml", encoding="utf-8")
+    )
+    model = OmniModel(
+        OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={},
+            generation_graphs={"inverse_dynamics": graph},
+            infer_type="inverse_dynamics",
+        ),
+        modules,
+    ).eval()
+    model.reset()
+    generated = model.generate(
+        {
+            "conversation_list": [
+                ConversationItem(type="text", value=torch.tensor([3, 4, 1, 2]), role="user"),
+                ConversationItem(
+                    type="video",
+                    value=clean,
+                    role="user",
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
+                ),
+            ]
+        },
+        generation_kwargs={
+            "num_inference_steps": 2,
+            "guidance_scale": 1.0,
+            "seed": 0,
+            "negative_prompt": "no",
+            "fps": 29.97,
+            "domain_id": 7,
+            "raw_action_dim": 4,
+            "action_steps": 4,
+        },
+    )
+    assert model.generation_graph.is_done()
+    videos = [item for item in generated if item["type"] == "video"]
+    actions = [item for item in generated if item["type"] == "action"]
+    assert videos == [] and len(actions) == 1
+    assert actions[0]["value"].shape == (4, 4)
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 7, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 30000 / 1001}
+
+
+@pytest.mark.parametrize("name", ["fps", "action_fps"])
+@pytest.mark.parametrize("value", [True, 0, -1, float("nan"), float("inf"), "15"])
+def test_action_rates_reject_invalid_values(name: str, value: object) -> None:
+    with pytest.raises(ValueError, match="positive and finite"):
+        _positive_rate(value, name)
+
+
+def test_only_explicit_video_output_rates_require_whole_numbers() -> None:
+    assert _output_fps({"fps": 15.000000000000002}, 29.97) == 15
+    assert _output_fps({"fps": 14.999999999999998}, 29.97) == 15
+    with pytest.raises(ValueError, match="positive whole"):
+        _output_fps({"fps": 15.5}, 29.97)
+
+
+@pytest.mark.parametrize("mode", ["wam", "inverse_dynamics"])
+@pytest.mark.parametrize(
+    ("rows", "history", "supplied", "clean", "offset"),
+    [
+        (1, 0, True, 0, 1),
+        (2, 1, True, 1, 0),
+        (16, 0, True, 0, 1),
+        (17, 1, True, 1, 0),
+        (17, 0, True, 1, 0),
+        (18, 1, True, 2, -1),
+        (17, 0, False, 0, 1),
+    ],
+)
+def test_policy_query_aligns_action_prefix(
+    mode: str, rows: int, history: int, supplied: bool, clean: int, offset: int
+) -> None:
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
+    ).eval()
+    prompt = torch.zeros(2, 64)
+    video = torch.randn(2, 5, 4, 4)  # 17 source frames
+    conversation = [
+        ConversationItem(type="text", value=prompt, role="user"),
+        ConversationItem(type="video", value=video, role="user", meta={LATENT_KEY: True, FPS_KEY: 30000 / 1001}),
+    ]
+    if supplied:
+        action = torch.ones(rows, connector.config.action_dim)
+        conversation.append(ConversationItem(type="action", value=action, role="user"))
+    prepare = getattr(connector, f"prepare_{mode}_query")
+    query = prepare(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={
+            "action_steps": rows,
+            "num_history_actions": history,
+            "fps": 15,
+            "action_fps": 12.5,
+            "domain_id": 2,
+            "raw_action_dim": 4,
+            "num_inference_steps": 2,
+        },
+    )
+    assert query["video_fps"] == 30000 / 1001
+    assert query["action_fps"] == 12.5
+    assert query["action_start_frame_offset"] == offset
+    assert torch.equal(query["action_mask"][0][:, 0].bool(), torch.arange(rows) < clean)
+    assert torch.all(query["noisy_actions"][0][:clean, :4] == 1)
+
+
+def test_inverse_dynamics_step_pins_the_clip_and_the_action_history(step_modules: _StepModules) -> None:
+    connector, mot, head = step_modules
+    clean = torch.randn(2, 2, 4, 4)
+    action = torch.randn(4, connector.config.action_dim)
+    action[:, 4:] = 9
+    prompt = torch.zeros(2, 64)
+    conversation = [
+        ConversationItem(type="text", value=prompt, role="user"),
+        ConversationItem(type="video", value=clean.clone(), role="user", meta={LATENT_KEY: True, FPS_KEY: 5.0}),
+        ConversationItem(
+            type="action",
+            value=action.clone(),
+            role="user",
+            meta={
+                DOMAIN_ID_KEY: 7,
+                RAW_ACTION_DIM_KEY: 4,
+                ACTION_FPS_KEY: 5.0,
+                "action_mode": INVERSE_DYNAMICS_ACTION_MODE,
+            },
+        ),
+    ]
+    query = connector.prepare_inverse_dynamics_query(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={"num_inference_steps": 2, "seed": 0, "num_history_actions": 1},
+    )
+    before = connector._inverse_dynamics_state.action.clone()
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_inverse_dynamics(**query)
+    state = connector._inverse_dynamics_state
+    assert state is not None
+    torch.testing.assert_close(state.latents, clean.to(connector.device))
+    expected = action.to(connector.device).clone()
+    expected[:, 4:] = 0
+    torch.testing.assert_close(state.action[:1], expected[:1])
+    assert torch.count_nonzero(state.action[:, 4:]) == 0
+    assert torch.count_nonzero(state.action[1:, :4] - before[1:, :4]) > 0
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e50"])
+def test_forward_dynamics_checks_only_effective_columns_in_fp32(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "action.json"
+    path.write_text(f"[[{value}]]", encoding="utf-8")
+    kwargs = {"action_path": str(path), "domain_id": 2, "raw_action_dim": 1}
+    with pytest.raises(ValueError, match="finite"):
+        _forward_dynamics_action(None, kwargs, 2, 15)
+    item = ConversationItem(type="action", value=torch.tensor([[float(value), 0]], dtype=torch.float64), role="user")
+    with pytest.raises(ValueError, match="finite"):
+        _forward_dynamics_action(item, kwargs, 2, 15)
+    item.value = item.value.flip(1)
+    clean, *_ = _forward_dynamics_action(item, kwargs, 2, 15)
+    assert torch.equal(clean, torch.zeros(1, 2))
+
+
+def test_forward_dynamics_reads_the_action_file(tmp_path):
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
+    ).eval()
+    path = tmp_path / "action.json"
+    path.write_text("[[1, 2, 3], [4, 5, 6]]", encoding="utf-8")
+    clean = torch.zeros(2, 2, 4, 4)
+    prompt = torch.zeros(2, 64)
+    connector.prepare_forward_dynamics_query(
+        conversation_list=[
+            ConversationItem(type="text", value=prompt, role="user"),
+            ConversationItem(type="video", value=clean, role="user", meta={LATENT_KEY: True, FPS_KEY: 30.0}),
+        ],
+        negative_hidden=prompt,
+        generation_kwargs={
+            "num_inference_steps": 1,
+            "seed": 0,
+            "action_path": str(path),
+            "domain_id": 2,
+            "raw_action_dim": 3,
+            "action_fps": 30,
+        },
+    )
+    state = connector._forward_dynamics_state
+    assert state is not None and state.raw_dim == 3 and state.domain_id == 2
+    torch.testing.assert_close(state.action[:, :3], torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+    assert torch.count_nonzero(state.action[:, 3:]) == 0
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))

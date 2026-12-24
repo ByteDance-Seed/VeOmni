@@ -1,0 +1,18 @@
+# All modules inherit eager inference and disabled recompute from base.yaml.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+cosmos3_vae:
+  model_path: cosmos3_vae
+  processor_config:
+    sample_fps: 15
+    min_frames: 5
+    # WAM and inverse dynamics. Override this cap to 61 for forward dynamics.
+    max_frames: 17
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+cosmos3_action:
+  model_path: cosmos3_action

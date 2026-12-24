@@ -133,7 +133,9 @@ class DeepseekV41VisionAttention(nn.Module):
         self.is_causal = False
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
-        rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
+        rope_impl = config.ops_implementation.get("rotary_pos_emb_vision_implementation")
+        if rope_impl is None:
+            rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",

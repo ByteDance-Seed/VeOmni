@@ -80,6 +80,7 @@ from .callbacks import (
     GlobalStateCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
+    TensorBoardTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
@@ -523,6 +524,7 @@ class BaseTrainer(Stateful, ABC):
         self.environ_meter_callback = EnvironMeterCallback(trainer)
         self.tqdm_callback = TqdmCallback(trainer)
         self.wandb_callback = WandbTraceCallback(trainer)
+        self.tensorboard_callback = TensorBoardTraceCallback(trainer)
         self.profile_callback = ProfileTraceCallback(trainer)
         self.checkpoint_callback = CheckpointCallback(trainer)
         self.global_state_callback = GlobalStateCallback(trainer)
@@ -552,6 +554,7 @@ class BaseTrainer(Stateful, ABC):
             self.global_state_callback,
             self.moe_monitor_callback,
             self.wandb_callback,
+            self.tensorboard_callback,
             self.evaluate_callback,
         ]
         self.state = TrainerState()
@@ -764,9 +767,10 @@ class BaseTrainer(Stateful, ABC):
         self,
         data_iterator: Any,
     ) -> Dict[str, float]:
-        self.state.global_step += 1
-
+        # Fetch first: an iterator that runs dry before ``train_steps`` raises
+        # here, and must not leave a step counted that never ran.
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.state.global_step += 1
 
         self._reset_async_activation_offload_if_enabled(self.model)
         self.on_step_begin(micro_batches=micro_batches)

@@ -193,7 +193,8 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   `deepseek_v41_ngram` slices `hash_ids` to its local `1 / cp_size` window
   before sharded table lookup and dequantization, and `deepseek_v41_text_encoder`
   operates on `sp_group == cp_group` local slices (`skip_sp_gather_between_modules: true`).
-  On Ascend NPU, set `dsa_indexer_implementation: eager`,
+  On Ascend NPU, set `dsa_indexer_implementation: eager` (or `cann` with
+  `cann_ops_transformer` for eligible BF16 dense selections on 910C),
   `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
   `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
   GPU-only op selections in the shipped recipes with NPU-supported values:

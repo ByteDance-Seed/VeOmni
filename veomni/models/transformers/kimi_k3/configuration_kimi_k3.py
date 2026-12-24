@@ -19,7 +19,7 @@ from veomni.models.configuration_base import VeOmniPretrainedConfig
 
 class KimiLinearConfig(VeOmniPretrainedConfig):
     model_type = "kimi_linear"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["cache"]
 
     def __init__(
         self,
