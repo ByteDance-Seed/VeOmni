@@ -11,7 +11,7 @@ Review PRs like a VeOmni maintainer: first decide whether the change belongs in 
 
 - **No argument**: ask whether to review a PR (`<PR# or URL>`) or the local branch (`branch`).
 - **PR mode (`/veomni-pr-review <PR# or URL>`)**: inspect metadata, diff, and discussion via `gh pr view <N> --json title,body,author,baseRefName,headRefName,files,additions,deletions,commits`, `gh pr diff <N>`, and `gh api` (`issues/<N>/comments`, `pulls/<N>/reviews`, `pulls/<N>/comments`). Print locally; never post to GitHub unless explicitly asked.
-- **Local branch mode (`/veomni-pr-review branch`)**: inspect `git diff --stat <base>...HEAD`, `git diff <base>...HEAD`, and `git log <base>..HEAD` (default `<base>` is `origin/main`). Also invoked as the read-only subagent gate by `/veomni-pr`.
+- **Local branch mode (`/veomni-pr-review branch`)**: inspect `git diff --stat <base>...HEAD`, `git diff <base>...HEAD`, and `git log <base>..HEAD` (default `<base>` is `origin/main`). Also invoked as the read-only subagent gate by `/veomni-pr-submit`.
 - **Re-review mode**: review every commit since the previous full review; list prior P0/P1 findings concisely as resolved or still open, and add only newly introduced problems.
 
 ## Review Philosophy
@@ -27,7 +27,7 @@ Review PRs like a VeOmni maintainer: first decide whether the change belongs in 
 
 1. **Context & contracts**: group changed files (logic, mechanical, tests, configs, docs) and load only the relevant SSOT docs:
    - Always: `AGENTS.md`, `references/review-checklist.md`
-   - When `tests/`, `.github/workflows/`, `scripts/ci/`, `configs/`, or `docs/` change: `tests/AGENTS.md` and `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`
+   - When `tests/`, `.github/workflows/`, `scripts/ci/`, `configs/`, or `docs/` change: `tests/AGENTS.md` and `references/doc-ci-anti-bloat.md`
    - By touched domain: `veomni/models/CONTRACT.md`, `veomni/ops/CONTRACT.md`, `veomni/distributed/CONTRACT.md`, `veomni/data/CONTRACT.md`, or `.agents/knowledge/veomni-seed-omni.md`
 2. **Necessity & design gate**: evaluate problem reality, ownership, existing counterparts, and smallest alternative before line-level review. If the PR solves the wrong layer or duplicates an existing mechanism, lead with that verdict and skip polishing code that will be rewritten.
 3. **Deep line review**: check every logic hunk against `references/review-checklist.md`, verify unaddressed maintainer comments on open PRs, and separate blocking P0/P1 issues from open questions.

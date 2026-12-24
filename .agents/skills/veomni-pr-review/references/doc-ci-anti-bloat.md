@@ -1,6 +1,6 @@
 # Docs, Unit-Test Substance, CI Scheduling & Anti-Bloat Audit Rules
 
-Reference rubric for `/veomni-pr` pre-PR reviews and automated PR reviewers. For test authoring rules, reusable helper inventory, and anti-bloat scope guidelines, treat `tests/AGENTS.md` as the primary single source of truth; audit **what the diff actually tests, schedules, configures, and documents** rather than judging by raw line-count ratios alone.
+Reference rubric for `/veomni-pr-review` (including `/veomni-pr-submit` pre-PR gates) and automated PR reviewers. For test authoring rules, reusable helper inventory, and anti-bloat scope guidelines, treat `tests/AGENTS.md` as the primary single source of truth; audit **what the diff actually tests, schedules, configures, and documents** rather than judging by raw line-count ratios alone.
 
 ## 1. Test Necessity, Unit-Test Substance & Hardware Guards
 

@@ -1,6 +1,6 @@
 ---
-name: veomni-pr
-description: "Author-side PR workflow: run static checks, invoke the /veomni-pr-review fresh-subagent gate, draft .pr-drafts/, and run gh pr create/edit. Use when opening or updating a pull request (for read-only review of a PR or branch, use /veomni-pr-review)."
+name: veomni-pr-submit
+description: "Author-side PR submission workflow: run static checks, invoke the /veomni-pr-review fresh-subagent gate, draft .pr-drafts/, and run gh pr create/edit. Use when opening or updating a pull request (for read-only review of a PR or branch, use /veomni-pr-review)."
 ---
 
 # Pull Request Workflow
@@ -24,7 +24,7 @@ Run once per PR (and before substantive updates to an open PR — not per commit
 - **Required** when `<base>...HEAD` touches `veomni/`, `tasks/`, `tests/`, `.github/workflows/`, `scripts/ci/`, `Makefile`, `pyproject.toml`, `uv.lock`, `docker/`, `configs/`, or multi-file / `>50`-line `docs/` changes.
 - **Skip subagent (self-check only)** for single-file typo/comment edits in `docs/`, Markdown-only `.agents/` tweaks, or clean exact reverts; state why in the summary.
 
-Launch a **fresh read-only subagent** to run `/veomni-pr-review` in `branch` mode against `<base>...HEAD` (reading `.agents/skills/veomni-pr-review/SKILL.md`, `.agents/skills/veomni-pr-review/references/review-checklist.md`, `tests/AGENTS.md`, `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`, and touched `CONTRACT.md` files) — never pass your own reasoning.
+Launch a **fresh read-only subagent** to run `/veomni-pr-review` in `branch` mode against `<base>...HEAD` (reading `.agents/skills/veomni-pr-review/SKILL.md`, `.agents/skills/veomni-pr-review/references/review-checklist.md`, `.agents/skills/veomni-pr-review/references/doc-ci-anti-bloat.md`, `tests/AGENTS.md`, and touched `CONTRACT.md` files) — never pass your own reasoning.
 
 | Verdict | Action |
 |---|---|

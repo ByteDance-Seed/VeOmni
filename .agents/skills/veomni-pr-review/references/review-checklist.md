@@ -29,7 +29,7 @@ Check against `veomni/models/CONTRACT.md` and `veomni/ops/CONTRACT.md`:
 
 ## 4. Tests & CI Cost
 
-Check against `tests/AGENTS.md` and `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`:
+Check against `tests/AGENTS.md` and `.agents/skills/veomni-pr-review/references/doc-ci-anti-bloat.md`:
 
 - [ ] **Test necessity (do NOT request tests by default):** Challenge unnecessary new test files or micro-tests added for simple config wiring, logging, wrappers, or refactors already covered by CI.
 - [ ] **Proportionality & reuse:** Prefer one concise `@pytest.mark.parametrize` case in an existing file over creating a new file or cloning multi-hundred-line fixtures; reuse `tests/toy_config/`, `tests/models/tiny_configs.py`, `tests/models/conftest.py`, `tests/ops/{utils,tol}.py`, and `tests/tools/`.
