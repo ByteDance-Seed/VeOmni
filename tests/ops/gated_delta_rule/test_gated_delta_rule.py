@@ -345,6 +345,7 @@ def test_causal_conv1d_fla_matches_eager(device):
     assert torch.allclose(b_e.grad, b_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
     from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.triton import _host_varlen_metadata
 

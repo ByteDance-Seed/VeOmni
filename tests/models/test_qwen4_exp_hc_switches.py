@@ -1,5 +1,6 @@
 """CPU checks for Qwen4-Exp hyper-connection implementation selection."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ import yaml
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.arguments.parser import parse_args
 from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp as modeling
 from veomni.ops import VeomniOp
 
@@ -16,12 +18,14 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 @pytest.mark.parametrize("implementation", ["eager", "ascendc"])
-def test_qhc_implementation_round_trip(implementation):
+def test_qhc_implementation_round_trip(implementation, tmp_path, monkeypatch):
     assert OpsImplementationConfig().qhc_implementation == "eager"
-    original = OpsImplementationConfig(qhc_implementation=implementation)
-    serialized = yaml.safe_load(yaml.safe_dump(original.to_dict()))
-    assert serialized["qhc_implementation"] == implementation
-    assert OpsImplementationConfig(**serialized).qhc_implementation == implementation
+    path = tmp_path / "ops.yaml"
+    path.write_text(yaml.safe_dump({"qhc_implementation": implementation}))
+    monkeypatch.setattr(sys, "argv", ["train", str(path)])
+    parsed = parse_args(OpsImplementationConfig)
+    assert parsed.qhc_implementation == implementation
+    assert parsed.to_dict()["qhc_implementation"] == implementation
 
 
 @pytest.mark.parametrize("value", ["triton", "triton_tuned", False, None, {"name": "ascendc"}])

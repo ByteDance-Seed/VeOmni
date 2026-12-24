@@ -347,38 +347,6 @@ def _launch_forward(
     return y, (rstd if save_rstd else None)
 
 
-def qwen4_rmsnorm_gated_forward(
-    hidden_states: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float = 1e-6,
-    activation: str = "silu",
-    *,
-    block_rows: int = 32,
-    program_limit: int = 40,
-    contiguous_partition: bool = True,
-) -> torch.Tensor:
-    """Run the fused forward without building an autograd graph."""
-    if not _fast_forward_available(hidden_states, gate, weight):
-        raise ValueError("Qwen4 fused forward does not support these inputs")
-    if activation not in {"silu", "sigmoid"}:
-        raise ValueError("activation must be 'silu' or 'sigmoid'")
-    if block_rows <= 0 or program_limit <= 0:
-        raise ValueError("block_rows and program_limit must be positive")
-    y, _ = _launch_forward(
-        hidden_states,
-        gate,
-        weight,
-        eps,
-        activation,
-        block_rows,
-        program_limit,
-        contiguous_partition,
-        save_rstd=False,
-    )
-    return y
-
-
 class _Qwen4RMSNormGatedFunction(torch.autograd.Function):
     """Fused norm/gate autograd with FP32 partial weight gradients."""
 
@@ -542,4 +510,4 @@ def wrapper(x, gate, weight, bias=None, *, eps=1e-6, activation="silu"):
         return (x * weight * gate).to(x.dtype)
     if torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad or weight.requires_grad):
         return _Qwen4RMSNormGatedFunction.apply(x, gate, weight, eps, activation, 32, 40, 32, True)
-    return qwen4_rmsnorm_gated_forward(x, gate, weight, eps, activation)
+    return _launch_forward(x, gate, weight, eps, activation, 32, 40, True, save_rstd=False)[0]

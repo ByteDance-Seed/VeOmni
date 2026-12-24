@@ -12,6 +12,7 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
 from veomni.utils.seqlen_pos_transform_utils import packed_sequence_slices_from_cu_seqlens
@@ -40,6 +41,7 @@ def _forward_varlen(model, input_ids: torch.Tensor, packed_seq_lens: tuple[int, 
     ).last_hidden_state
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_packed_seq_lens_use_host_slices_without_reading_device_values():
     from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import _qwen4_exp_packed_seq_lens
 

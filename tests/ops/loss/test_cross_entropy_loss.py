@@ -1046,12 +1046,12 @@ def test_npu_cce_sparse_labels_and_partial_vocab_tile(all_ignored):
     """Exercise ignored labels, a target in the partial tile and a nonlocal denominator."""
     torch.manual_seed(371)
     hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=True)
-    # Three complete tiles force slot reuse for the tail in both forward and backward.
+    # The fourth full tile reuses the first buffer before the final partial tile.
     tile = 8192
-    vocab = 3 * tile + 256
+    vocab = 4 * tile + 256
     weight = (torch.randn(vocab, 128, dtype=torch.bfloat16, device="npu") * 0.04).requires_grad_()
     labels = torch.randint(vocab, (73,), device="npu")
-    labels[:8:2] = torch.tensor([tile - 1, tile, 2 * tile, vocab - 1], device="npu")
+    labels[:10:2] = torch.tensor([tile - 1, tile, 2 * tile, 3 * tile, vocab - 1], device="npu")
     labels[1::2] = -100
     if all_ignored:
         labels.fill_(-100)

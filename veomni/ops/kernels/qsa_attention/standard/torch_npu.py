@@ -77,13 +77,17 @@ def _resolve_triton_mask(use_triton_mask: bool | None) -> bool:
         use_triton_mask = os.environ.get("VEOMNI_QSA_TRITON_MASK", "0") == "1"
     if not use_triton_mask:
         return False
+    _require_triton_ascend()
+    return True
+
+
+def _require_triton_ascend() -> None:
     try:
         from triton._C import libtriton
     except ImportError as exc:
         raise RuntimeError("The QSA Triton mask requires triton-ascend") from exc
     if not hasattr(libtriton, "ascend"):
         raise RuntimeError("The QSA Triton mask requires the Triton Ascend backend")
-    return True
 
 
 def _blocked_mask_triton(indices: Tensor, lower: int, upper: int) -> Tensor:

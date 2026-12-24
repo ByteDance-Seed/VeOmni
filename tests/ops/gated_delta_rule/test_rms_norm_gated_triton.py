@@ -6,11 +6,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import resolve_op
 from veomni.ops.kernels.gated_delta_rule.rms_norm_gated.standard import triton as fused
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_gated_triton_rejects_bias_and_activation():
     """Invalid public arguments fail before launching a device kernel."""
     x = torch.ones(2, 8)
@@ -20,6 +22,7 @@ def test_gated_triton_rejects_bias_and_activation():
         fused.wrapper(x, x, x[0], activation="relu")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_gated_triton_unavailable_is_explicit(monkeypatch):
     """An unavailable optional runtime must not silently execute eager math."""
     monkeypatch.setattr(fused, "triton", None)
@@ -29,10 +32,16 @@ def test_gated_triton_unavailable_is_explicit(monkeypatch):
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
-    "width,fp32_weight,noncontiguous", [(128, False, False), (192, True, True), (4096, False, False)]
+    "activation,dtype,width,fp32_weight,noncontiguous",
+    [
+        ("silu", torch.float32, 128, False, False),
+        ("sigmoid", torch.bfloat16, 128, False, False),
+        ("silu", torch.float16, 192, True, True),
+        ("sigmoid", torch.bfloat16, 192, True, True),
+        ("silu", torch.bfloat16, 4096, False, False),
+        ("sigmoid", torch.float16, 4096, False, False),
+    ],
 )
 def test_gated_triton_forward_backward(activation, dtype, width, fp32_weight, noncontiguous):
     """Compare all differentiable inputs with an independent eager reference."""

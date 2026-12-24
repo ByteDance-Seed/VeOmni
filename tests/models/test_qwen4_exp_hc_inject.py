@@ -1,5 +1,6 @@
 """CPU checks for Qwen4-Exp residual injection and its configuration."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from torch import nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.arguments.parser import parse_args
 from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp as modeling
 from veomni.ops import VeomniOp
 
@@ -28,12 +30,14 @@ class ScaleSublayer(nn.Module):
 
 
 @pytest.mark.parametrize("implementation", ["eager", "triton"])
-def test_hc_inject_round_trip(implementation):
+def test_hc_inject_round_trip(implementation, tmp_path, monkeypatch):
     assert OpsImplementationConfig().hc_inject_implementation == "eager"
-    config = OpsImplementationConfig(hc_inject_implementation=implementation)
-    serialized = yaml.safe_load(yaml.safe_dump(config.to_dict()))
-    assert serialized["hc_inject_implementation"] == implementation
-    assert OpsImplementationConfig(**serialized).hc_inject_implementation == implementation
+    path = tmp_path / "ops.yaml"
+    path.write_text(yaml.safe_dump({"hc_inject_implementation": implementation}))
+    monkeypatch.setattr(sys, "argv", ["train", str(path)])
+    parsed = parse_args(OpsImplementationConfig)
+    assert parsed.hc_inject_implementation == implementation
+    assert parsed.to_dict()["hc_inject_implementation"] == implementation
 
 
 @pytest.mark.parametrize("value", ["triton_tuned", True, None, {"name": "triton"}])

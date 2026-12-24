@@ -15,9 +15,6 @@
 
 """Configuration and numerical checks for Ascend QSA mask preparation."""
 
-import sys
-from types import SimpleNamespace
-
 import pytest
 import torch
 import yaml
@@ -46,7 +43,7 @@ def _config(value):
 )
 def test_triton_mask_precedence_and_roundtrip(monkeypatch, value, env, expected):
     """Explicit booleans survive serialization and override the environment per handle."""
-    monkeypatch.setitem(sys.modules, "triton._C", SimpleNamespace(libtriton=SimpleNamespace(ascend=True)))
+    monkeypatch.setattr(qsa, "_require_triton_ascend", lambda: None)
     if env is None:
         monkeypatch.delenv(_FLAG, raising=False)
     else:
@@ -88,7 +85,11 @@ def test_triton_mask_rejects_misplaced_options(selection):
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_triton_mask_requires_ascend_only_when_enabled(monkeypatch):
     """Keep the default path usable without Triton-Ascend."""
-    monkeypatch.setitem(sys.modules, "triton._C", SimpleNamespace(libtriton=SimpleNamespace()))
+
+    def missing_backend():
+        raise RuntimeError("Triton Ascend unavailable")
+
+    monkeypatch.setattr(qsa, "_require_triton_ascend", missing_backend)
     monkeypatch.setenv(_FLAG, "1")
     assert not qsa._resolve_triton_mask(False)
     with pytest.raises(RuntimeError, match="Triton Ascend"):
