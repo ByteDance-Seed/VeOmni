@@ -352,6 +352,74 @@ class TestEndToEndTrainGraph:
         out["loss"].backward()
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[LLM].parameters())
 
+    def test_five_module_graph_trains_with_multimodal_tool_turn(self, monkeypatch):
+        """5-module DAG encodes both role='user' and role='tool' images and runs backward cleanly."""
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True)
+        model = build_toy_omni(modules)
+        model.train()
+
+        user_ids = torch.tensor([7, 8, 9], dtype=torch.long)
+        call_ids = torch.tensor([11, 12, 13], dtype=torch.long)
+        tool_text_ids = torch.tensor([15, 16], dtype=torch.long)
+        ans_ids = torch.tensor([18, 19, 20, 21], dtype=torch.long)
+
+        user_img = ConversationItem(
+            type="image",
+            value=torch.randn(1, 3, 4, 4),
+            role="user",
+            meta={"_omni_vit_grid": [1, 1], "_omni_token_types": image_token_types(1, 1), "_omni_token_len": 4},
+        )
+        tool_img = ConversationItem(
+            type="image",
+            value=torch.randn(1, 3, 4, 4),
+            role="tool",
+            meta={
+                "tool_call_id": "call_0",
+                "_omni_vit_grid": [1, 1],
+                "_omni_token_types": image_token_types(1, 1),
+                "_omni_token_len": 4,
+            },
+        )
+        sample = [
+            user_img,
+            ConversationItem(
+                type="text",
+                value=user_ids,
+                role="user",
+                meta={"input_ids": user_ids.clone(), "labels": torch.full_like(user_ids, -100)},
+            ),
+            ConversationItem(
+                type="text",
+                value=call_ids,
+                role="assistant",
+                meta={"input_ids": call_ids.clone(), "labels": call_ids.clone()},
+            ),
+            ConversationItem(
+                type="text",
+                value=tool_text_ids,
+                role="user",
+                meta={"input_ids": tool_text_ids.clone(), "labels": torch.full_like(tool_text_ids, -100)},
+            ),
+            tool_img,
+            ConversationItem(
+                type="text",
+                value=ans_ids,
+                role="assistant",
+                meta={"input_ids": ans_ids.clone(), "labels": ans_ids.clone()},
+            ),
+        ]
+
+        out = model({"conversation_list": [sample]})
+        loss = out["loss"]
+        assert torch.isfinite(loss) and loss.requires_grad
+        assert {f"{TEXT}.decode.ce_loss", f"{TEXT}.decode.mtp_loss", f"{LLM}.forward.indexer_kl_loss"} <= set(
+            out["losses"]
+        )
+        loss.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[VISION].parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[LLM].parameters())
+
     def test_five_module_graph_token_mean_count_and_grad_accum_step(self, monkeypatch):
         """DeepSeek-V4.1 multi-loss (ce + mtp + indexer_kl) runs OmniTrainer token_mean across 2 unequal micro-batches."""
         from contextlib import nullcontext

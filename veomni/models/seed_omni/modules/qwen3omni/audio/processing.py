@@ -121,7 +121,11 @@ class Qwen3OmniAudioPreprocessor(ModulePreprocessorBase):
     ) -> None:
         del kwargs
         for sample in conversation_list:
-            items = [it for it in iter_desired_items([sample], types=["audio"], roles=["user"]) if not it.is_dummy]
+            items = [
+                it
+                for it in iter_desired_items([sample], types=["audio"], exclude_roles=["assistant"])
+                if not it.is_dummy
+            ]
             if items:
                 out = self._processor(
                     [self._checked_clip(item) for item in items],
