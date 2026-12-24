@@ -924,7 +924,7 @@ class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMo
             input_ids=None,
             attention_mask=None,
             position_ids=positions,
-            past_key_values=None,
+            cache=None,
             inputs_embeds=sequence,
             use_cache=False,
         ).last_hidden_state
@@ -985,7 +985,7 @@ class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMo
             input_ids=None,
             attention_mask=None,
             position_ids=None,
-            past_key_values=None,
+            cache=None,
             inputs_embeds=torch.cat(rows, dim=1),
             use_cache=False,
         ).last_hidden_state

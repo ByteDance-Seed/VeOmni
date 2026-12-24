@@ -7,7 +7,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
 - **Transformers models**: ship **one** self-contained `veomni/models/transformers/<m>/modeling_<m>.py` with upstream tracking headers:
   ```python
   # Upstream-Module: transformers.models.<m>.modeling_<m>
-  # Base-Transformers-Version: 5.24.1
+  # Base-Transformers-Version: 5.27.0
   ```
   Never split into separate `_gpu` and `_npu` files. Inherit `VeOmniPreTrainedModel` (`veomni/models/modeling_base.py`), bind instance-local `VeomniOp` handles from `self.config.ops_config`, and gate rare NPU-only branches explicitly with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`).
 - **Lazy `__init__.py`**: register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` in `<m>/__init__.py` using loader functions so `import veomni.models` does not eagerly import `modeling_<m>.py`, and add `<m>` to the explicit import list in `veomni/models/{transformers,diffusers}/__init__.py`.
