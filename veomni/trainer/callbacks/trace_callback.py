@@ -17,8 +17,9 @@ import hashlib
 import numbers
 import os
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+import torch
 from tqdm import trange
 
 from ...utils import helper
@@ -31,9 +32,67 @@ logger = get_logger(__name__)
 
 
 if TYPE_CHECKING:
-    import torch
+    from torch.distributed import ProcessGroup
 
     from ..base import BaseTrainer, VeOmniArguments
+
+
+def _reduce_training_metrics(metrics: Dict[str, Any], group: Optional["ProcessGroup"]) -> Dict[str, Any]:
+    """Coalesce scalar numeric training metrics into a single ``all_reduce`` call."""
+    if not metrics:
+        return {}
+
+    coalesced_keys: List[str] = []
+    coalesced_values: List[Union[int, float, torch.Tensor]] = []
+    reduced: Dict[str, Any] = {}
+
+    for key, value in metrics.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            coalesced_keys.append(key)
+            coalesced_values.append(value)
+        elif (
+            isinstance(value, torch.Tensor)
+            and value.numel() == 1
+            and not value.is_complex()
+            and value.dtype != torch.bool
+        ):
+            coalesced_keys.append(key)
+            coalesced_values.append(value)
+        elif isinstance(value, torch.Tensor) or (
+            isinstance(value, list)
+            and value
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
+        ):
+            reduced[key] = all_reduce(value, group=group)
+        else:
+            reduced[key] = value
+
+    if coalesced_values:
+        tensor_values = [v for v in coalesced_values if isinstance(v, torch.Tensor)]
+        if tensor_values:
+            target_device = next((v.device for v in tensor_values if v.device.type != "cpu"), tensor_values[0].device)
+            payload: Union[int, float, List[Union[int, float]], torch.Tensor] = torch.tensor(
+                [0.0 if isinstance(v, torch.Tensor) else float(v) for v in coalesced_values],
+                dtype=torch.float32,
+                device=target_device,
+            )
+            for idx, v in enumerate(coalesced_values):
+                if isinstance(v, torch.Tensor):
+                    payload[idx] = v.detach().to(device=target_device, dtype=torch.float32).reshape(())
+        elif len(coalesced_values) == 1:
+            payload = coalesced_values[0]
+        else:
+            payload = coalesced_values
+
+        reduced_values = all_reduce(payload, group=group)
+        if isinstance(reduced_values, torch.Tensor):
+            reduced_values = reduced_values.tolist()
+        if not isinstance(reduced_values, list):
+            reduced_values = [reduced_values]
+        for key, value in zip(coalesced_keys, reduced_values):
+            reduced[key] = value
+
+    return {key: reduced[key] for key in metrics}
 
 
 class MoERouterMonitorCallback(Callback):
@@ -374,7 +433,8 @@ class EnvironMeterCallback(Callback):
 
         # gather training_step_info from all ranks
         step_train_metrics = {
-            f"training/{k}": all_reduce(v, group=self.parallel_state.fsdp_group) for k, v in step_train_metrics.items()
+            f"training/{k}": v
+            for k, v in _reduce_training_metrics(step_train_metrics, group=self.parallel_state.fsdp_group).items()
         }
 
         if self.trainer.model.lr_scheduler is not None:

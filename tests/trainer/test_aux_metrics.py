@@ -405,6 +405,42 @@ def test_environ_meter_tolerates_a_step_without_aux_metrics(monkeypatch, aux_met
     assert callback.trainer.step_train_metrics["training/grad_norm"] == pytest.approx(0.5)
 
 
+def test_reduce_training_metrics_coalesces_scalars_and_tensors_via_real_all_reduce(monkeypatch):
+    """Scalar floats and 0-d tensors share one ``all_reduce``; single-key and non-reducible values stay safe."""
+    import veomni.utils.dist_utils as dist_utils
+
+    calls: list[tuple[int, object]] = []
+
+    def fake_dist_all_reduce(tensor, op=None, group=None):
+        calls.append((tensor.numel(), group))
+        tensor.mul_(4.0)
+
+    monkeypatch.setattr(dist_utils.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist_utils.dist, "all_reduce", fake_dist_all_reduce)
+    monkeypatch.setattr(dist_utils.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist_utils, "get_device_type", lambda: "cpu")
+
+    reduce_metrics = trace_callback_module._reduce_training_metrics
+    assert reduce_metrics({}, group="fsdp") == {}
+    assert reduce_metrics({"total_loss": 2.0}, group="fsdp") == {"total_loss": pytest.approx(4.0)}
+
+    calls.clear()
+    grad_norm = torch.tensor(3.0)
+    custom = object()
+    reduced = reduce_metrics(
+        {"total_loss": 2.0, "flag": True, "grad_norm": grad_norm, "custom": custom},
+        group="fsdp",
+    )
+
+    assert list(reduced.keys()) == ["total_loss", "flag", "grad_norm", "custom"]
+    assert reduced["total_loss"] == pytest.approx(4.0)
+    assert reduced["grad_norm"] == pytest.approx(6.0)
+    assert reduced["flag"] is True
+    assert reduced["custom"] is custom
+    assert grad_norm.item() == pytest.approx(3.0)
+    assert calls == [(2, "fsdp")]
+
+
 def test_trim_wandb_config_keys_flattens_and_caps_key_length():
     """Flattened keys stay <= ``max_len``, short paths are kept verbatim, and collisions never overwrite."""
     import hashlib
