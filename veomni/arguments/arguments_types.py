@@ -2072,7 +2072,7 @@ class OpsImplementationConfig:
             "help": "KV-cache and indexer-activation storage rounding. 'none' leaves stored tensors "
             "unchanged and is the default, because this family has no host default and its reference "
             "row ('eager') does round -- unlike every other field, 'eager' here is not 'off'. "
-            "'triton' (GPU) and 'eager' both round stored KV and indexer operands to their inference "
+            "'triton' (GPU and Ascend NPU) and 'eager' both round stored KV and indexer operands to their inference "
             "storage dtype on every forward, which is what quantization-aware training needs to see "
             "deployment's rounding. A model selects the variant that owns its geometry; this field "
             "only chooses the implementation."

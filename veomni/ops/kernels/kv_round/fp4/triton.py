@@ -20,13 +20,8 @@ import torch
 from torch import Tensor
 
 from ....registry import SavedState
-from ..standard.triton import _is_triton_supported_device, _row_stride_if_1d_rows
+from ..standard.triton import _is_triton_supported_device, _pow2_block, _row_stride_if_1d_rows
 from . import eager as _eager
-
-
-def _pow2_block(block_size: int) -> bool:
-    """Whether ``block_size`` is a power of two, i.e. usable as a kernel extent."""
-    return block_size > 0 and not (block_size & (block_size - 1))
 
 
 def triton_fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3") -> Tensor:

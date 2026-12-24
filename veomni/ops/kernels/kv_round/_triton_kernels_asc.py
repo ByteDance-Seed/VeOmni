@@ -29,14 +29,24 @@ from ....utils.device import get_torch_device
 
 def _ensure_ascend_triton_driver() -> None:
     """Select the Ascend NPU Triton driver when ``transfer_to_npu`` shims the GPU namespace."""
-    if _triton_driver is None or _triton_driver._active is not None:
+    if _triton_driver is None:
         return
     try:
         from triton.backends import backends
 
         ascend_backend = backends.get("ascend")
-        if ascend_backend is not None and ascend_backend.driver.is_active():
-            _triton_driver.set_active(ascend_backend.driver())
+        if ascend_backend is None or not ascend_backend.driver.is_active():
+            return
+        # Triton >= 3.3 lazily creates ``_active``; Triton 3.2 eagerly sets ``active``.
+        if hasattr(_triton_driver, "_active"):
+            current = _triton_driver._active
+        else:
+            current = getattr(_triton_driver, "active", None)
+        if current is not None and (
+            isinstance(current, ascend_backend.driver) or "npu" in type(current).__name__.lower()
+        ):
+            return
+        _triton_driver.set_active(ascend_backend.driver())
     except Exception:
         pass
 
@@ -216,8 +226,8 @@ def _ascend_fp4_roundtrip_kernel(
                 ),
             ),
         )
-        negative = v.to(tl.int32, bitcast=True) < 0
-        rounded = tl.where(negative, -nearest, nearest)
+        sign = v.to(tl.int32, bitcast=True) & (-2147483648)
+        rounded = (nearest.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
         tl.store(Y + y_offs, (rounded * scale).to(Y.dtype.element_ty), mask=mask)
 
 

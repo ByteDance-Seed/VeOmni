@@ -40,10 +40,26 @@ def _load_pil_image(item: Any) -> Image.Image:
     if isinstance(item, Image.Image):
         return item
     if isinstance(item, str):
+        if item.startswith("data:"):
+            import base64
+            import io
+
+            header, _, payload = item.partition(",")
+            if ";base64" not in header or not payload:
+                raise ValueError(f"Unsupported data URI for DeepseekV41Processor image: {header!r}")
+            return Image.open(io.BytesIO(base64.b64decode(payload)))
+        if item.startswith("file://"):
+            return Image.open(item[len("file://") :])
+        if item.startswith(("http://", "https://")):
+            from transformers.image_utils import load_image
+
+            return load_image(item)
         return Image.open(item)
     if isinstance(item, dict):
         if "image" in item and item["image"] is not None:
             return _load_pil_image(item["image"])
+        if "image_url" in item and item["image_url"] is not None:
+            return _load_pil_image(item["image_url"])
         if "url" in item and item["url"] is not None:
             return _load_pil_image(item["url"])
         if "path" in item and item["path"] is not None:
@@ -75,6 +91,11 @@ def _openai_messages_to_conversation_items(
         content = msg.get("content")
         meta: dict[str, Any] = {}
 
+        if msg.get("thinking_mode") is not None:
+            meta["thinking_mode"] = msg["thinking_mode"]
+        if msg.get("reasoning_effort") is not None:
+            meta["reasoning_effort"] = msg["reasoning_effort"]
+
         if role == "tool":
             # Tool results are user-side text with ``tool_result`` meta.
             text = content if isinstance(content, str) else ""
@@ -101,24 +122,38 @@ def _openai_messages_to_conversation_items(
                 meta["tool_calls"] = msg["tool_calls"]
 
         if isinstance(content, list):
-            first_text_meta = dict(meta)
+            first_item_meta = dict(meta)
             for part in content:
-                if isinstance(part, dict) and part.get("type") == "image":
+                if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
                     images.append(_load_pil_image(part))
-                    items.append(ConversationItem(type="image", value=None, role=role if role != "system" else "user"))
+                    items.append(
+                        ConversationItem(
+                            type="image",
+                            value=None,
+                            role=role if role != "system" else "user",
+                            meta=first_item_meta,
+                        )
+                    )
+                    first_item_meta = {}
                 elif isinstance(part, dict) and part.get("type") == "text":
                     items.append(
                         ConversationItem(
                             type="text",
                             value=str(part.get("text", "")),
                             role=role,
-                            meta=first_text_meta,
+                            meta=first_item_meta,
                         )
                     )
-                    first_text_meta = {}
+                    first_item_meta = {}
                 elif isinstance(part, str):
-                    items.append(ConversationItem(type="text", value=part, role=role, meta=first_text_meta))
-                    first_text_meta = {}
+                    items.append(ConversationItem(type="text", value=part, role=role, meta=first_item_meta))
+                    first_item_meta = {}
+                elif isinstance(part, dict):
+                    raise ValueError(
+                        f"Unsupported OpenAI content part type for DeepseekV41Processor: {part.get('type')!r}"
+                    )
+                else:
+                    raise TypeError(f"Unsupported content part for DeepseekV41Processor: {type(part)!r}")
         else:
             items.append(ConversationItem(type="text", value=str(content or ""), role=role, meta=meta))
 
@@ -309,19 +344,34 @@ class DeepseekV41Processor(ProcessorMixin):
         return_tensors: str | None = None,
         return_dict: bool = False,
         tools: list[dict[str, Any]] | None = None,
+        thinking_mode: str | None = None,
+        reasoning_effort: str | int | None = None,
         **kwargs: Any,
     ) -> Any:
         del chat_template, kwargs  # Released checkpoint has no Jinja template to override.
         is_batched = bool(conversation) and isinstance(conversation[0], (list, tuple))
         conversations = list(conversation) if is_batched else [conversation]
 
+        gen_kwargs: dict[str, Any] = {}
+        if thinking_mode is not None:
+            gen_kwargs["thinking_mode"] = thinking_mode
+        if reasoning_effort is not None:
+            gen_kwargs["reasoning_effort"] = reasoning_effort
+
         rendered_texts: list[str] = []
         all_images: list[Image.Image] = []
         for conv in conversations:
             items, conv_images = _openai_messages_to_conversation_items(list(conv), tools=tools)
-            templated = self._veomni_chat_template.apply_chat_template(items)
+            templated = self._veomni_chat_template.apply_chat_template(
+                items,
+                thinking_mode=thinking_mode,
+                reasoning_effort=reasoning_effort,
+            )
             if add_generation_prompt:
-                templated = self._veomni_chat_template.apply_generation_prompt(templated)
+                templated = self._veomni_chat_template.apply_generation_prompt(
+                    templated,
+                    generation_kwargs=gen_kwargs or None,
+                )
             rendered_texts.append(_conversation_items_to_text(templated, self.image_token))
             all_images.extend(conv_images)
 

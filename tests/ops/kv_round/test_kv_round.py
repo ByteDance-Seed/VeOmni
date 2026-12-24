@@ -863,6 +863,18 @@ def test_triton_strided_inplace_out_and_signbit(device: str):
     assert ret.data_ptr() == out.data_ptr()
     assert torch.equal(out, ref_fp8)
 
+    # Non-contiguous transposed ``out`` cannot be addressed by a single row stride.
+    out_t = torch.empty(view.shape[1], view.shape[0], device=device, dtype=view.dtype).t()
+    ret_t = triton_fp8(view, block_size=64, out=out_t)
+    assert ret_t.data_ptr() == out_t.data_ptr()
+    assert torch.equal(out_t, ref_fp8)
+
+    # Empty last dimension must not divide by zero, and non-power-of-two block_size falls back to eager.
+    empty_last = torch.empty(2, 0, device=device, dtype=torch.bfloat16)
+    assert triton_fp8(empty_last, block_size=32).shape == empty_last.shape
+    non_pow2 = torch.randn(2, 48, device=device, dtype=torch.bfloat16)
+    assert torch.equal(triton_fp8(non_pow2, block_size=24), eager_fp8(non_pow2, block_size=24))
+
     inp = base.clone()
     triton_fp8(inp[:, :128], block_size=64, inplace=True)
     assert torch.equal(inp[:, :128], ref_fp8)
@@ -876,3 +888,58 @@ def test_triton_strided_inplace_out_and_signbit(device: str):
         got_z = triton_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
         ref_z = eager_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
         assert torch.equal(got_z.view(torch.int32), ref_z.view(torch.int32))
+
+
+def test_kv_round_npu_requirement_checks_ascend_triton_backend(monkeypatch: pytest.MonkeyPatch):
+    """Generic community Triton without ``libtriton.ascend`` must not satisfy the NPU kv_round rows."""
+    import veomni.ops.kernels.kv_round as kv_round_mod
+    from veomni.ops.platform import NpuKernelRequirement
+
+    monkeypatch.setattr(NpuKernelRequirement, "matches", lambda self: True)
+    monkeypatch.setattr(kv_round_mod, "_is_triton_ascend_available", lambda: False)
+    assert not kv_round_mod._NPU_TRITON.matches()
+    with pytest.raises(RuntimeError, match="Triton-Ascend"):
+        kv_round_mod._NPU_TRITON.check()
+
+    monkeypatch.setattr(kv_round_mod, "_is_triton_ascend_available", lambda: True)
+    assert kv_round_mod._NPU_TRITON.matches()
+    kv_round_mod._NPU_TRITON.check()
+
+
+def test_ensure_ascend_triton_driver_handles_triton_32_driver_config(monkeypatch: pytest.MonkeyPatch):
+    """``_ensure_ascend_triton_driver`` must support Triton 3.2's ``active`` attribute (no ``_active``)."""
+    import sys
+    from types import SimpleNamespace
+
+    pytest.importorskip("triton")
+    import veomni.ops.kernels.kv_round._triton_kernels_asc as asc_mod
+
+    class _FakeAscendDriver:
+        @staticmethod
+        def is_active() -> bool:
+            return True
+
+    class _DriverConfig32:
+        def __init__(self, active):
+            self.active = active
+            self.set_calls = 0
+
+        def set_active(self, drv):
+            self.active = drv
+            self.set_calls += 1
+
+    fake_backends = SimpleNamespace(backends={"ascend": SimpleNamespace(driver=_FakeAscendDriver)})
+    monkeypatch.setitem(sys.modules, "triton.backends", fake_backends)
+
+    # Already using the Ascend driver: must not replace it.
+    already_ascend = _DriverConfig32(_FakeAscendDriver())
+    monkeypatch.setattr(asc_mod, "_triton_driver", already_ascend)
+    asc_mod._ensure_ascend_triton_driver()
+    assert already_ascend.set_calls == 0
+
+    # Shimmed onto a non-NPU driver: must switch to Ascend without crashing on missing ``_active``.
+    wrong_driver = _DriverConfig32(SimpleNamespace())
+    monkeypatch.setattr(asc_mod, "_triton_driver", wrong_driver)
+    asc_mod._ensure_ascend_triton_driver()
+    assert wrong_driver.set_calls == 1
+    assert isinstance(wrong_driver.active, _FakeAscendDriver)

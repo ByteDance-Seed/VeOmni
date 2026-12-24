@@ -75,6 +75,31 @@ _GPU_FP8 = GpuKernelRequirement(platforms=(NVIDIA_SM89_PLUS, ROCM_GPU))
 #: there is a ROCm kernel. The eager row stays available everywhere.
 _GPU_FP4_TRITON = GpuKernelRequirement(platforms=(NVIDIA_SM89_PLUS,))
 
+
+def _is_triton_ascend_available() -> bool:
+    """Return whether the installed Triton runtime includes the Ascend backend."""
+    try:
+        from triton._C import libtriton
+    except ImportError:
+        return False
+    return hasattr(libtriton, "ascend")
+
+
+class _TritonAscendRequirement(NpuKernelRequirement):
+    """An importable Triton package alone does not guarantee the Ascend backend."""
+
+    def matches(self) -> bool:
+        """Require both an NPU and the Ascend Triton backend."""
+        return super().matches() and _is_triton_ascend_available()
+
+    def check(self) -> None:
+        """Reject explicit Triton requests when a generic build shadows Triton-Ascend."""
+        if not self.matches():
+            raise RuntimeError("The Ascend NPU kv_round Triton backend requires Triton-Ascend.")
+
+
+_NPU_TRITON = _TritonAscendRequirement()
+
 register_op(
     "kv_round",
     "standard",
@@ -114,7 +139,7 @@ register_op(
     description=(
         "Ascend NPU Triton-Ascend blockwise FP8 (E4M3 + UE8M0 scale) storage round-trip with straight-through backward"
     ),
-    requirement=NpuKernelRequirement(),
+    requirement=_NPU_TRITON,
     requires=("triton",),
     default=True,
 )
@@ -165,7 +190,7 @@ register_op(
         "Ascend NPU Triton-Ascend DeepSeek-V4 storage rounding: the same two geometries as the "
         "eager row on the Triton-Ascend round trip, straight-through backward"
     ),
-    requirement=NpuKernelRequirement(),
+    requirement=_NPU_TRITON,
     requires=("triton",),
     default=True,
 )
@@ -214,7 +239,7 @@ register_op(
         "Ascend NPU Triton-Ascend blockwise FP4 (E2M1 + E4M3 or UE8M0 scale) storage round-trip "
         "with straight-through backward"
     ),
-    requirement=NpuKernelRequirement(),
+    requirement=_NPU_TRITON,
     requires=("triton",),
     default=True,
 )

@@ -104,12 +104,11 @@ def _triton_fp4_roundtrip_kernel(
             ),
         ),
     )
-    # Preserve the input's sign bit, including ``-0.0``. ``v < 0`` alone makes a
-    # small negative value store ``+0``, and the release keeps ``-0`` as its own
-    # E2M1 codepoint. Reading the bit directly is the same test the eager row's
-    # ``torch.signbit`` makes, and it needs no libdevice symbol.
-    negative = v.to(tl.int32, bitcast=True) < 0
-    rounded = tl.where(negative, -nearest, nearest)
+    # Preserve the input's sign bit, including ``-0.0``. Apply the sign bit
+    # bitwise rather than with unary ``-nearest`` because Triton lowers unary
+    # negation to ``0.0 - nearest``, which turns ``-0.0`` into ``+0.0``.
+    sign = v.to(tl.int32, bitcast=True) & (-2147483648)
+    rounded = (nearest.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
     tl.store(Y + row * Y_STRIDE_ROW + col_offs, (rounded * scale).to(Y.dtype.element_ty))
 
 

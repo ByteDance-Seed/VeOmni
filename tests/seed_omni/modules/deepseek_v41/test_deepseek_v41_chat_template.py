@@ -852,3 +852,67 @@ def test_parity_with_official_encoding_injection_and_grounding_token_ids(thinkin
     tokenized = tpl.tokenize_conversation(seed_sample)
     seed_ids = [int(i) for part in tokenized if part.type == "text" for i in part.value.tolist()]
     assert seed_ids == official_ids
+
+
+def test_deepseek_v41_processor_image_url_and_thinking_options(tmp_path):
+    """DeepseekV41Processor handles OpenAI ``image_url`` parts, rejects unknown types, and preserves thinking options."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import DeepseekV41VisionImageProcessor
+    from veomni.models.transformers.deepseek_v41.processing_deepseek_v41 import (
+        DEFAULT_IMAGE_TOKEN,
+        DeepseekV41Processor,
+    )
+
+    processor = DeepseekV41Processor(
+        image_processor=DeepseekV41VisionImageProcessor(),
+        tokenizer=_TinyTokenizer(),
+        image_token=DEFAULT_IMAGE_TOKEN,
+    )
+
+    # Create a tiny PNG as both a local file and a base64 data URI.
+    img = Image.new("RGB", (28, 28), color=(12, 34, 56))
+    img_path = tmp_path / "sample.png"
+    img.save(img_path)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # OpenAI ``image_url`` parts must load images and keep placeholders.
+    conv_url = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": data_uri}},
+                {"type": "image_url", "image_url": {"url": f"file://{img_path}"}},
+                {"type": "text", "text": "describe"},
+            ],
+        }
+    ]
+    rendered = processor.apply_chat_template(conv_url, add_generation_prompt=True)
+    assert rendered.count(DEFAULT_IMAGE_TOKEN) == 2
+
+    # Unknown content part types must fail loudly rather than silently producing a text-only batch.
+    with pytest.raises(ValueError, match="Unsupported OpenAI content part type"):
+        processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}]
+        )
+
+    # ``thinking_mode`` and ``reasoning_effort`` must be honored when passed, with defaults preserved when omitted.
+    simple = [{"role": "user", "content": "hi"}]
+    default_prompt = processor.apply_chat_template(simple, add_generation_prompt=True)
+    assert default_prompt.endswith("<｜Assistant｜><think>")
+    assert "Reasoning Effort:" in default_prompt
+
+    chat_prompt = processor.apply_chat_template(simple, add_generation_prompt=True, thinking_mode="chat")
+    assert chat_prompt.endswith("<｜Assistant｜></think>")
+    assert "Reasoning Effort:" not in chat_prompt
+
+    effort_prompt = processor.apply_chat_template(
+        simple, add_generation_prompt=True, thinking_mode="thinking", reasoning_effort=42
+    )
+    assert "Reasoning Effort: 42" in effort_prompt
+    assert effort_prompt.endswith("<｜Assistant｜><think>")

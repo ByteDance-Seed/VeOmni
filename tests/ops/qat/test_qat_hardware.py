@@ -187,11 +187,23 @@ def test_fp8_requirement_checks_the_selected_backend_package(monkeypatch, backen
 
 def test_quantizer_backend_selects_tilelang_on_sm90_and_ascend_npu(monkeypatch):
     """``quantizer_backend`` resolves TileLang on SM90+ NVIDIA CUDA and Ascend NPU, Triton on gfx942/950."""
+    real_torch_device = torch.device
+
+    def _fake_device(device):
+        if isinstance(device, SimpleNamespace):
+            return device
+        if isinstance(device, str) and (device == "npu" or device.startswith("npu:")):
+            return SimpleNamespace(type="npu")
+        return real_torch_device(device)
+
+    monkeypatch.setattr(torch, "device", _fake_device)
+
     # Ascend NPU host (no CUDA)
     monkeypatch.setattr(_hardware, "normalize_cuda_device", lambda device=None: None)
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
     assert _hardware.quantizer_backend() == "tilelang"
     assert _hardware.quantizer_backend(0) == "tilelang"
+    assert _hardware.quantizer_backend("npu:0") == "tilelang"
     assert _hardware.quantizer_backend(torch.device("npu:0")) == "tilelang"
     assert _hardware.quantizer_backend(torch.device("cpu")) is None
     _hardware.require_tilelang_sm90()
@@ -207,7 +219,7 @@ def test_quantizer_backend_selects_tilelang_on_sm90_and_ascend_npu(monkeypatch):
         _hardware.require_tilelang_sm90()
 
     # SM90+ NVIDIA CUDA host
-    monkeypatch.setattr(_hardware, "normalize_cuda_device", lambda device=None: torch.device("cuda:0"))
+    monkeypatch.setattr(_hardware, "normalize_cuda_device", lambda device=None: real_torch_device("cuda:0"))
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(_hardware, "get_gpu_compute_capability", lambda _device=None: 90)
     assert _hardware.quantizer_backend() == "tilelang"

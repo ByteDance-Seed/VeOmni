@@ -742,8 +742,9 @@ class _ExplicitTopkSparseFlashMlaFn(torch.autograd.Function):
         ctx.save_for_backward(q, out, softmax_lse, ori_kv, ori_sparse_indices, ori_topk_length, sinks)
         ctx.softmax_scale = softmax_scale
         ctx.ori_topk = ori_topk
-        # Base-2 LSE detached (matches ``dense_sparse_attn`` contract for indexer KL loss).
+        # Base-2 LSE non-differentiable (matches ``dense_sparse_attn`` contract for indexer KL loss).
         lse_base2 = (softmax_lse.squeeze(1) / _LN2).detach()
+        ctx.mark_non_differentiable(lse_base2)
         return out, lse_base2
 
     @staticmethod
