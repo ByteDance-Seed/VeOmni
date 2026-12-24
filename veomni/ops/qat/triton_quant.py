@@ -46,9 +46,9 @@ def _is_nan(x):
 
 
 @triton.jit
-def _clamped_ratio(x, amax, ROUND_SCALE: tl.constexpr):
+def _clamped_ratio(x, amax, ROUND_SCALE: tl.constexpr, SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0):
     """Return ``(clamp(x / scale, ±448), scale)`` for the block maximum ``amax``."""
-    scale = tl.where(_is_nan(amax), amax, tl.maximum(amax, 1e-4) * (1.0 / 448.0))
+    scale = tl.where(_is_nan(amax), amax, tl.maximum(amax, 1e-4) * SCALE_DIV_INV)
     if ROUND_SCALE:
         bits = scale.to(tl.int32, bitcast=True)
         exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
@@ -129,6 +129,7 @@ def _weight_quant_kernel(
     DEQUANT: tl.constexpr,
     E8M0_SCALE: tl.constexpr,
     FNUZ_CAST: tl.constexpr,
+    SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0,
 ):
     tile_row = tl.program_id(0).to(tl.int64)
     tile_col = tl.program_id(1).to(tl.int64)
@@ -138,7 +139,7 @@ def _weight_quant_kernel(
     x = tl.load(X_PTR + offsets).to(tl.float32)
     magnitude_bits = x.to(tl.int32, bitcast=True) & 0x7FFFFFFF
     amax = tl.max(tl.max(magnitude_bits, axis=1), axis=0).to(tl.float32, bitcast=True)
-    v, scale = _clamped_ratio(x, amax, ROUND_SCALE)
+    v, scale = _clamped_ratio(x, amax, ROUND_SCALE, SCALE_DIV_INV)
     if DEQUANT:
         tl.store(Y_PTR + offsets, (_e4m3fn_value(v, FNUZ_CAST) * scale).to(Y_PTR.dtype.element_ty))
     else:
@@ -155,12 +156,14 @@ def _storage(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.uint8) if t.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu) else t
 
 
-def _validate_operand(x: torch.Tensor, what: str) -> bool:
+def _validate_operand(x: torch.Tensor, what: str, *, allow_fp32: bool = False) -> bool:
     arch = get_rocm_gcn_arch(x.device)
     if not x.is_cuda or arch not in TRITON_FP8_ARCHS:
         raise ValueError(f"Triton FP8 {what} quantization requires a tensor on AMD gfx942/gfx950")
-    if x.dtype != torch.bfloat16:
-        raise TypeError(f"{what} quantization expects bfloat16, got {x.dtype}")
+    allowed = (torch.bfloat16, torch.float32) if allow_fp32 else (torch.bfloat16,)
+    if x.dtype not in allowed:
+        expected = "bfloat16 or float32" if allow_fp32 else "bfloat16"
+        raise TypeError(f"{what} quantization expects {expected}, got {x.dtype}")
     return arch == "gfx942"
 
 
@@ -218,6 +221,7 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 quantization of a 2D weight.
 
@@ -225,7 +229,7 @@ def fp8_weight_quant(
     ``dequant`` the BF16 round trip alone, otherwise the E4M3FN weight and one
     ``scale_dtype`` scale per tile. ``x`` is only read.
     """
-    fnuz_cast = _validate_operand(x, "weight")
+    fnuz_cast = _validate_operand(x, "weight", allow_fp32=True)
     _validate_block_size(block_size)
     if x.dim() != 2:
         raise ValueError(f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}")
@@ -233,8 +237,9 @@ def fp8_weight_quant(
     M, N = x.shape
     if M % block_size or N % block_size:
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
+    div = 448.0 if scale_divisor is None else float(scale_divisor)
     z = x.contiguous()
-    y = torch.empty_like(z) if dequant else torch.empty_like(z, dtype=torch.float8_e4m3fn)
+    y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z if dequant else z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)
     if M and N:
         with get_torch_device().device(z.device):
@@ -248,6 +253,7 @@ def fp8_weight_quant(
                 DEQUANT=dequant,
                 E8M0_SCALE=scale_dtype == torch.float8_e8m0fnu,
                 FNUZ_CAST=fnuz_cast,
+                SCALE_DIV_INV=1.0 / div,
                 num_warps=8,
             )
     if dequant:
