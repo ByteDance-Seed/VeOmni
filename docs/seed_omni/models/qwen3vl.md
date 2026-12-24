@@ -49,9 +49,8 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 | `train/graph_train.yaml` | Training DAG — flat edge list (`{qwen3vl_vision, qwen3vl_text_encoder.encode} → qwen3vl_llm → qwen3vl_text_encoder.decode → end`). |
 | `data.yaml` | Weighted multisource data list (ShareGPT4V images + LLaVA-Video). Shared by both tasks. |
 | `infer/graph_infer.yaml` | Image/video-understanding (I2T / VQA) generation graph (`model.model_config.infer_type: vision_understanding`). Shared by both tasks. |
-| `packed/base.yaml` | Launcher for the packed training graph (optional, see [§3.2](#32-packed-graph-optional)). |
-| `packed/modules_train.yaml` | Same module overrides plus `processor_config: {packed_preprocess: true}` on the text encoder. |
-| `packed/graph_train.yaml` | Packed DAG (`pack_encode → pack_encode → pack_forward → pack_decode`). |
+| `packed/base.yaml` | Launcher for the packed training graph (`train.hook_prefix: packed`, reuses `train/modules_train.yaml`; see [§3.2](#32-packed-graph-optional)). |
+| `packed/graph_train.yaml` | Packed DAG (`qwen3vl_text_encoder.encode → qwen3vl_vision → qwen3vl_llm → qwen3vl_text_encoder.decode → end`). |
 
 The directory name carries no size: one `qwen3vl/` recipe serves every Qwen3-VL
 checkpoint, and `model.model_path` alone picks which one.
@@ -219,12 +218,12 @@ pad either; `pack_llm_conversations_for_forward` already concatenates every
 sample's embed segments into one varlen sequence. The difference is *where the
 per-item work happens*:
 
-- **Packed.** The CPU preprocessor does template / tokenize / patchify in the
-  dataloader worker and emits one `packed_input_ids` / `packed_position_ids` /
-  `packed_cu_seqlens` set. `batch_to_device` moves those top-level tensors in one
-  transfer; `pre_forward` then only builds the varlen args. Padding is absent by
-  construction, so no attention mask travels with the batch — the varlen
-  boundaries are the mask.
+- **Packed.** With `train.hook_prefix: packed`, the CPU preprocessor does
+  template / tokenize / patchify in the dataloader worker and emits one
+  `input_ids` / `position_ids` / `cu_seqlens` set. `batch_to_device` moves those
+  top-level tensors in one transfer; `@packed_pre_forward` then only builds the
+  varlen args. Padding is absent by construction, so no attention mask travels
+  with the batch — the varlen boundaries are the mask.
 - **Conversation.** The carrier's tensors are built per item in the worker, and
   `batch_to_device` deliberately leaves them there — "tensors a module keeps
   inside its conversation items stay where the preprocessor built them; placing
@@ -257,9 +256,9 @@ Both training graphs report to the same metric meter, so per-module token counts
 and FLOPs are available on the packed path as well as the per-sample one. Each
 module reads its own boundaries there: vision recovers merged tokens per real
 visual from `image_grid_thw[visual_is_real]`, while the text encoder and the
-backbone take the row lengths from `packed_cu_seqlens` — so the counts align with
+backbone take the row lengths from `cu_seqlens` — so the counts align with
 `ds_idx` and multi-source token counts are attributed per source. The sample
-count also comes from `packed_cu_seqlens`, which `OmniEnvironMeter.add` counts
+count also comes from `cu_seqlens`, which `OmniEnvironMeter.add` counts
 rather than assuming one sample per row, and `get_length_fn` knows the packed keys
 so `dyn_bsz` can size packed samples too.
 

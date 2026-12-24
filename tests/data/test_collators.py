@@ -2,6 +2,7 @@ import types
 
 import pytest
 import torch
+from torch.utils.data import IterableDataset
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.chat_template import add_mtp_labels
@@ -10,6 +11,40 @@ from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def _skip_empty_transform(sample, source_name=None):
+    value = sample["value"]
+    if value % 3 == 0:
+        return None
+    if value % 3 == 1:
+        return []
+    return [{"value": value, "source_name": source_name}]
+
+
+def _unit_length(sample):
+    return 1
+
+
+class _StatefulValueIterable(IterableDataset):
+    def __init__(self):
+        self.cursor = 0
+        self.load_calls = 0
+
+    def __iter__(self):
+        for index in range(self.cursor, 6):
+            self.cursor = index + 1
+            yield {"value": index}
+
+    def __len__(self):
+        return 6
+
+    def state_dict(self):
+        return {"cursor": self.cursor}
+
+    def load_state_dict(self, state_dict):
+        self.load_calls += 1
+        self.cursor = state_dict["cursor"]
 
 
 def _assert_host_packed_metadata(out, slices):
@@ -50,6 +85,182 @@ def test_make_micro_batch_collator_splits_partial_final_batch():
 
     undersized_batch = [({"input_ids": torch.tensor([0])},)]
     assert [len(micro_batch) for micro_batch in collator(undersized_batch)] == [1]
+
+
+def test_dataset_transform_skips_none_and_empty_results():
+    from veomni.data.dataset import (
+        EnergonDataset,
+        InterleavedIterableDataset,
+        InterleavedMappingDataset,
+        IterativeDataset,
+        MappingDataset,
+    )
+
+    data = [{"value": index} for index in range(6)]
+    mapping = MappingDataset(data, transform=_skip_empty_transform)
+    assert len(mapping) == 6
+    assert [mapping[index] for index in range(6)] == [
+        [{"value": 2, "source_name": None}],
+        [{"value": 2, "source_name": None}],
+        [{"value": 2, "source_name": None}],
+        [{"value": 5, "source_name": None}],
+        [{"value": 5, "source_name": None}],
+        [{"value": 5, "source_name": None}],
+    ]
+    with pytest.raises(ValueError, match="All transformed samples are empty"):
+        MappingDataset([{"value": 0}, {"value": 1}], transform=_skip_empty_transform)[0]
+
+    assert list(IterativeDataset(data, transform=_skip_empty_transform)) == [
+        [{"value": 2, "source_name": None}],
+        [{"value": 5, "source_name": None}],
+    ]
+    assert list(EnergonDataset(data, transform=_skip_empty_transform)) == [
+        [{"value": 2, "source_name": None}],
+        [{"value": 5, "source_name": None}],
+    ]
+    assert list(IterativeDataset([{"value": 0}, {"value": 1}], transform=_skip_empty_transform)) == []
+
+    interleaved_data = [
+        {"value": 0, "ds_idx": 0, "source_name": "a"},
+        {"value": 1, "ds_idx": 1, "source_name": "b"},
+        {"value": 2, "ds_idx": 0, "source_name": "a"},
+        {"value": 5, "ds_idx": 1, "source_name": "b"},
+    ]
+    expected = [
+        [{"value": 2, "source_name": "a", "ds_idx": 0}],
+        [{"value": 5, "source_name": "b", "ds_idx": 1}],
+    ]
+    assert list(InterleavedIterableDataset(interleaved_data, transform=_skip_empty_transform)) == expected
+    interleaved_mapping = InterleavedMappingDataset(interleaved_data, transform=_skip_empty_transform)
+    assert [interleaved_mapping[index] for index in range(4)] == [
+        expected[0],
+        expected[0],
+        expected[0],
+        expected[1],
+    ]
+    with pytest.raises(ValueError, match="All transformed samples are empty"):
+        InterleavedMappingDataset(interleaved_data[:2], transform=_skip_empty_transform)[0]
+    assert (
+        list(
+            InterleavedIterableDataset(
+                [{"value": 0, "ds_idx": 0, "source_name": "a"}], transform=_skip_empty_transform
+            )
+        )
+        == []
+    )
+
+    def single_sample_transform(sample, source_name=None):
+        if sample["value"] == 0:
+            return None
+        return {"value": sample["value"], "source_name": source_name}
+
+    single_mapping = InterleavedMappingDataset(interleaved_data[:3], transform=single_sample_transform)
+    assert single_mapping[0] == {"value": 1, "source_name": "b", "ds_idx": 1}
+    assert list(InterleavedIterableDataset(interleaved_data[:3], transform=single_sample_transform)) == [
+        {"value": 1, "source_name": "b", "ds_idx": 1},
+        {"value": 2, "source_name": "a", "ds_idx": 0},
+    ]
+
+
+def test_dataset_transform_skip_fixed_and_dynamic_batching():
+    from torch.utils.data import DataLoader
+
+    from veomni.data.data_collator import MakeMicroBatchCollator, NoopDataCollator
+    from veomni.data.dataset import (
+        DynamicBatchingSizeDataset,
+        IterativeDataset,
+        MappingDataset,
+        _MapStyleSamplerWrapper,
+    )
+
+    data = [{"value": index} for index in range(6)]
+    mapping = MappingDataset(data, transform=_skip_empty_transform)
+    fixed_collator = MakeMicroBatchCollator(num_micro_batch=2, internal_data_collator=NoopDataCollator())
+    fixed_batches = list(DataLoader(mapping, batch_size=4, shuffle=False, collate_fn=fixed_collator))
+    assert all(micro_batch for batch in fixed_batches for micro_batch in batch)
+    assert [sample["value"] for batch in fixed_batches for micro_batch in batch for sample in micro_batch] == [
+        2,
+        2,
+        2,
+        5,
+        5,
+        5,
+    ]
+
+    dynamic_iterable = DynamicBatchingSizeDataset(
+        IterativeDataset(data, transform=_skip_empty_transform),
+        micro_batch_seq_length=2,
+        ready_for_micro_batch_threshold=1,
+        dynamic_batching_collate_fn=NoopDataCollator(),
+        get_length_fn=_unit_length,
+        save_by_idx=False,
+    )
+    dynamic_iterable_batches = list(dynamic_iterable)
+    assert [sample["value"] for batch in dynamic_iterable_batches for sample in batch] == [2, 5]
+
+    wrapped_mapping = _MapStyleSamplerWrapper(mapping, num_replicas=1, rank=0, shuffle=False, seed=0)
+    dynamic_mapping = DynamicBatchingSizeDataset(
+        wrapped_mapping,
+        micro_batch_seq_length=2,
+        ready_for_micro_batch_threshold=1,
+        dynamic_batching_collate_fn=NoopDataCollator(),
+        get_length_fn=_unit_length,
+        save_by_idx=False,
+    )
+    dynamic_mapping_batches = list(dynamic_mapping)
+    assert [sample["value"] for batch in dynamic_mapping_batches for sample in batch] == [2, 2, 2, 5, 5, 5]
+
+
+def test_dataset_transform_skip_preserves_stateful_resume():
+    from torchdata.stateful_dataloader import Stateful, StatefulDataLoader
+
+    from veomni.data.dataset import IterativeDataset
+
+    dataset = IterativeDataset(_StatefulValueIterable(), transform=_skip_empty_transform)
+    assert isinstance(dataset, Stateful)
+    loader = StatefulDataLoader(dataset, batch_size=None, num_workers=0)
+    iterator = iter(loader)
+    assert next(iterator) == [{"value": 2, "source_name": None}]
+    state = loader.state_dict()
+    assert state["dataset_state"] == {"dataset": {"cursor": 3}}
+
+    resumed_inner = _StatefulValueIterable()
+    resumed_loader = StatefulDataLoader(
+        IterativeDataset(resumed_inner, transform=_skip_empty_transform), batch_size=None, num_workers=0
+    )
+    resumed_loader.load_state_dict(state)
+    resumed_iterator = iter(resumed_loader)
+    assert next(resumed_iterator) == [{"value": 5, "source_name": None}]
+    assert resumed_inner.load_calls == 1
+
+
+def test_dataset_transform_skip_pickle_round_trip():
+    import pickle
+
+    from veomni.data.dataset import InterleavedMappingDataset, IterativeDataset, MappingDataset
+
+    mapping = MappingDataset([{"value": index} for index in range(6)], transform=_skip_empty_transform)
+    restored_mapping = pickle.loads(pickle.dumps(mapping))
+    assert [restored_mapping[index] for index in range(6)] == [mapping[index] for index in range(6)]
+
+    iterative = IterativeDataset([{"value": index} for index in range(6)], transform=_skip_empty_transform)
+    restored_iterative = pickle.loads(pickle.dumps(iterative))
+    assert list(restored_iterative) == list(iterative)
+
+    interleaved_data = [{"value": index, "ds_idx": index % 2, "source_name": f"s{index % 2}"} for index in range(6)]
+    interleaved = InterleavedMappingDataset(interleaved_data, transform=_skip_empty_transform)
+    restored_interleaved = pickle.loads(pickle.dumps(interleaved))
+    assert [restored_interleaved[index] for index in range(6)] == [interleaved[index] for index in range(6)]
+
+
+def test_dataset_transform_skip_multiprocess_mapping_loader():
+    from torch.utils.data import DataLoader
+
+    from veomni.data.dataset import MappingDataset
+
+    dataset = MappingDataset([{"value": index} for index in range(6)], transform=_skip_empty_transform)
+    rows = list(DataLoader(dataset, batch_size=None, num_workers=2, shuffle=False))
+    assert [row[0]["value"] for row in rows] == [2, 2, 2, 5, 5, 5]
 
 
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
@@ -168,6 +379,7 @@ def test_data_collator_pad_to_length_sp_disabled(monkeypatch, features_two_sampl
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))
@@ -208,6 +420,7 @@ def test_seqcls_collator_pad_to_length_sp_enabled(monkeypatch, features_two_samp
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))
@@ -232,6 +445,7 @@ def test_seqcls_collator_pad_to_length_sp_enabled(monkeypatch, features_two_samp
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))

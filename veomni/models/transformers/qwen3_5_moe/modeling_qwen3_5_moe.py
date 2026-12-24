@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import itertools
 from collections.abc import Callable
@@ -74,6 +74,7 @@ from veomni.ops import VeomniOp
 from veomni.utils import logging
 from veomni.utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin, MoeCausalLMOutputWithLogProbs
+from veomni.utils.moe_monitor import record_router_indices, register_external_record_router
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
 
@@ -702,10 +703,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         # Modification: plumb varlen sequence metadata to FLA / AscendC GDN kernels.
@@ -723,17 +725,17 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
 
-        use_precomputed_states = (
-            cache_params is not None
-            and cache_params.has_previous_state
-            and seq_len == 1
-            and cache_position is not None
-        )
+        if cache is not None and cache.is_recording_past(self.layer_idx):
+            raise NotImplementedError(
+                "Qwen3.5 MoE GatedDeltaNet does not support cache past-recording / assisted decoding rollback yet."
+            )
+
+        # Keep single-token cached continuations on the update_conv_state + causal_conv1d +
+        # chunk_gated_delta_rule path until fused causal_conv1d_update decode is wired.
+        use_precomputed_states = False
 
         # getting projected states from cache if it exists
-        if cache_params is not None:
-            conv_state = cache_params.conv_states[self.layer_idx]
-            recurrent_state = cache_params.recurrent_states[self.layer_idx]
+        recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0) if cache is not None else None
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
 
@@ -791,10 +793,15 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             # Modification: keep this disabled until FLA causal_conv1d_update decode path is validated.
             raise NotImplementedError("use_precomputed_states=True is not supported yet for causal_conv1d_update now.")
         else:
-            if cache_params is not None:
-                mixed_qkv_t = mixed_qkv.transpose(1, 2)
-                conv_state = F.pad(mixed_qkv_t, (self.conv_kernel_size - mixed_qkv_t.shape[-1], 0))
-                cache_params.conv_states[self.layer_idx] = conv_state
+            conv_input_len = mixed_qkv.shape[1]
+            if cache is not None:
+                if cu_seq_lens_q is not None and cu_seq_lens_q.numel() - 1 > batch_size:
+                    raise ValueError(
+                        "Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache."
+                    )
+                mixed_qkv = cache.update_conv_state(
+                    mixed_qkv.transpose(1, 2), self.layer_idx, conv_kernel_size=self.conv_kernel_size
+                ).transpose(1, 2)
             # Modification: shard conv1d weights per Ulysses rank to match head-sharded channels.
             if ulysses_enabled:
                 conv_weight = self._get_local_conv1d_weight(
@@ -820,11 +827,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                     mixed_qkv,
                     conv_weight,
                     self.conv1d.bias,
-                    cu_seq_lens_q,
+                    None if cache is not None else cu_seq_lens_q,
                     activation=self.activation,
                     seq_idx=None,
                     backend="triton",
                 )
+            if cache is not None:
+                mixed_qkv = mixed_qkv[:, -conv_input_len:]
 
         query, key, value = torch.split(
             mixed_qkv,
@@ -889,9 +898,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                     value,
                     g,
                     beta,
-                    None,
+                    recurrent_state,
                     cu_seq_lens_q,
-                    output_final_state=cache_params is not None,
+                    output_final_state=cache is not None,
                     use_qk_l2norm_in_kernel=True,
                     cu_seqlens_list=cu_seqlens_list,
                     chunk_indices=chunk_indices,
@@ -905,13 +914,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
 
         # Update cache
-        if cache_params is not None:
-            cache_params.recurrent_states[self.layer_idx] = last_recurrent_state
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         # Modification: gather attention output back to sequence-sharded layout before gated norm.
         if ulysses_enabled:
@@ -984,12 +993,13 @@ class Qwen3_5MoeAttention(nn.Module):
         self.veomni_rope = VeomniOp("rope", "partial", self.config.ops_config.rotary_pos_emb_implementation)
         self.veomni_attn = VeomniOp("attention", "standard", self.config.ops_config.attn_implementation)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -1007,8 +1017,8 @@ class Qwen3_5MoeAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 
         attn_output, attn_weights = self.veomni_attn(
             self,
@@ -1059,6 +1069,9 @@ class Qwen3_5MoeMLP(nn.Module):
 class Qwen3_5MoeExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
 
+    _veomni_supports_ep_replicas = True
+    _veomni_ep_load_balancer = None
+
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -1078,6 +1091,8 @@ class Qwen3_5MoeExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         unused = self.gate_up_proj.new_empty(0)
+        balance = self._veomni_ep_load_balancer
+        kwargs = {"load_balancer": balance} if balance is not None else {}
         return self.veomni_moe(
             hidden_states,
             top_k_weights,
@@ -1088,6 +1103,7 @@ class Qwen3_5MoeExperts(nn.Module):
             self.gate_up_proj,
             num_experts=self.num_experts,
             activation=self.activation,
+            **kwargs,
         )
 
 
@@ -1108,6 +1124,9 @@ class Qwen3_5MoeTopKRouter(nn.Module):
         router_top_value = router_top_value.to(router_logits.dtype)
         router_scores = router_top_value
         return router_logits, router_scores, router_indices
+
+
+register_external_record_router(Qwen3_5MoeTopKRouter)
 
 
 # ======================================================================
@@ -1149,6 +1168,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             routing_weights = routing_scores.gather(1, selected_experts)
             routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
             routing_weights = routing_weights.to(target_dtype)
+        record_router_indices(self.gate, selected_experts)
         expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
 
         shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
@@ -1186,6 +1206,32 @@ class Qwen3_5MoeRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
+def _validate_linear_attention_cache_inputs(
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cu_seq_lens_q: torch.Tensor | None,
+) -> None:
+    if cu_seq_lens_q is not None and cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
+        raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
+    if position_ids is not None and position_ids.shape[-1] > 1:
+        restarts = position_ids[..., 1:] == 0
+        if position_ids.ndim == 3:
+            # 3-row (T, H, W) multimodal positions: only a reset of all three coordinates to 0
+            # marks a document boundary; spatial/temporal zeros within an image/video patch grid do not.
+            restarts = restarts.all(dim=0)
+        if (
+            isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and attention_mask.shape == position_ids.shape[-2:]
+        ):
+            valid = attention_mask.to(device=position_ids.device) != 0
+            seen_valid_before = valid.cumsum(dim=-1)[..., :-1] > 0
+            restarts = restarts & valid[..., 1:] & seen_valid_before
+        if bool(restarts.any()):
+            raise ValueError("Packed multi-segment `position_ids` is not supported with linear-attention cache.")
+
+
 # ======================================================================
 # [MODIFIED CLASS] Qwen3_5MoeDecoderLayer
 # Methods patched: __init__, forward
@@ -1204,15 +1250,19 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
         self.mlp = Qwen3_5MoeSparseMoeBlock(config)
         self.input_layernorm = Qwen3_5MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.post_attention_layernorm = Qwen3_5MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.veomni_rms_norm_residual_add = VeomniOp(
+            "rms_norm", "residual_add_offset", config.ops_config.rms_norm_implementation
+        )
 
     # ── DecoderLayer forward ────────────────────────────────────────────────────────
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> torch.FloatTensor:
@@ -1223,11 +1273,23 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
 
         # Modification: read varlen metadata from kwargs and enforce it for linear-attention varlen kernels.
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q", None)
-        assert cu_seq_lens_q is not None, (
+        assert cu_seq_lens_q is not None or cache is not None, (
             "cu_seq_lens_q must be provided to support varlen Flash Linear Attention, varlen Conv1D,"
             "and to remove the full Flash Attention CPU-GPU sync."
         )
-        linear_attn_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        raw_linear_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        linear_cache_positions_validated = kwargs.pop("_linear_cache_positions_validated", False)
+        if cache is not None and self.block_type == "linear_attention":
+            if not linear_cache_positions_validated:
+                _validate_linear_attention_cache_inputs(
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cu_seq_lens_q=raw_linear_cu_seq_lens_q,
+                )
+            linear_attn_cu_seq_lens_q = None
+        else:
+            linear_attn_cu_seq_lens_q = raw_linear_cu_seq_lens_q
         linear_attn_cu_seqlens_list = kwargs.pop("cu_seqlens_list_q", None)
         linear_attn_chunk_indices = kwargs.pop("chunk_indices_q", None)
         linear_attn_chunk_indices_list = kwargs.pop("chunk_indices_list_q", None)
@@ -1237,7 +1299,7 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
             # Modification: pass linear-attention cu_seqlens + precomputed metadata through to Qwen3_5MoeGatedDeltaNet.forward.
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
-                cache_params=past_key_values,
+                cache=cache,
                 cache_position=cache_position,
                 attention_mask=attention_mask,
                 cu_seq_lens_q=linear_attn_cu_seq_lens_q,
@@ -1251,17 +1313,19 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
 
-        hidden_states = residual + hidden_states
-
         # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.veomni_rms_norm_residual_add(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            eps=self.post_attention_layernorm.eps,
+        )
         hidden_states = self.mlp(hidden_states)
         # For the MoE layers, we need to unpack
         router_logits = None
@@ -1298,7 +1362,14 @@ class Qwen3_5MoeMTP(nn.Module):
         self, hidden_states, inputs_embeds, position_embeddings, attention_mask=None, position_ids=None, **kwargs
     ):
         """Return recurrent hidden states and optional router logits for every MTP depth."""
-        assert kwargs.get("past_key_values") is None and not kwargs.get("use_cache", False)
+        cache = kwargs.pop("cache", None)
+        past_key_values = kwargs.pop("past_key_values", None)
+        use_cache = kwargs.pop("use_cache", False)
+        if cache is not None or past_key_values is not None or use_cache:
+            raise ValueError(
+                "Qwen3.5 MoE MTP only supports full-sequence objective computation; cached decoding runs in the "
+                "inference engine."
+            )
         output_router_logits = kwargs.pop("output_router_logits", False)
         depth_hidden_states = []
         depth_router_logits = [] if output_router_logits else None
@@ -1313,7 +1384,7 @@ class Qwen3_5MoeMTP(nn.Module):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=None,
+                cache=None,
                 use_cache=False,
                 return_router_logits=output_router_logits,
                 **kwargs,
@@ -1333,7 +1404,7 @@ class Qwen3_5MoePreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Qwen3_5MoeDecoderLayer", "Qwen3_5MoeVisionBlock"]
-    _skip_keys_device_placement = ["past_key_values"]
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _keys_to_ignore_on_load_unexpected = [r"^mtp.*"]
@@ -1963,12 +2034,13 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         return_mtp_context: bool = False,
@@ -1985,11 +2057,11 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
         elif position_ids.ndim == 2:
@@ -2001,7 +2073,7 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
         if shared_prefix_plan is not None:
             if get_parallel_state().sp_enabled:
                 raise NotImplementedError("Shared-prefix training does not support sequence parallelism yet.")
-            if return_mtp_context or use_cache or past_key_values is not None:
+            if return_mtp_context or use_cache or cache is not None:
                 raise NotImplementedError("Shared-prefix training supports neither MTP nor KV cache.")
             inputs_embeds = shared_prefix_plan.compact(inputs_embeds)
             position_ids = shared_prefix_plan.compact(position_ids, dim=-1)
@@ -2020,7 +2092,7 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "position_ids": text_position_ids,
             }
             # --- Patch.1 ---
@@ -2036,13 +2108,22 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
+        if cache is not None and "linear_attention" in self.config.layer_types:
+            _validate_linear_attention_cache_inputs(
+                hidden_states=hidden_states,
+                attention_mask=causal_mask_mapping.get("linear_attention"),
+                position_ids=text_position_ids if text_position_ids is not None else position_ids,
+                cu_seq_lens_q=kwargs.get("linear_attn_cu_seq_lens_q", kwargs.get("cu_seq_lens_q", None)),
+            )
+            kwargs["_linear_cache_positions_validated"] = True
+
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 position_ids=text_position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 **kwargs,
             )
@@ -2062,7 +2143,7 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
 
         return Qwen3_5MoeMTPContextOutput(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
             mtp_context=mtp_context,
         )
 
@@ -2232,7 +2313,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -2300,6 +2381,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
         special_video_mask = input_ids == self.config.video_token_id
         return special_image_mask, special_video_mask
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def compute_3d_position_ids(
         self,
         input_ids: torch.Tensor | None,
@@ -2307,10 +2389,10 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
         image_grid_thw: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: torch.Tensor | None = None,
+        cache: torch.Tensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
     ) -> torch.Tensor | None:
-        past_key_values_length = 0 if past_key_values is None else past_key_values.get_seq_length()
+        past_key_values_length = 0 if cache is None else cache.get_seq_length()
         has_multimodal = image_grid_thw is not None or video_grid_thw is not None
         if has_multimodal and mm_token_type_ids is None and input_ids is not None:
             raise ValueError(
@@ -2351,12 +2433,13 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
 
     @auto_docstring
     @can_return_tuple
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.FloatTensor | None = None,
@@ -2550,7 +2633,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
                 video_grid_thw=video_grid_thw,
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
                 mm_token_type_ids=mm_token_type_ids,
             )
         else:
@@ -2569,7 +2652,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
             input_ids=None,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             cache_position=cache_position,
             **kwargs,
@@ -2688,12 +2771,13 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -2736,7 +2820,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
@@ -2793,7 +2877,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
@@ -2873,12 +2957,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
@@ -2891,7 +2976,12 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
         mtp_labels: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Qwen3_5MoeCausalLMOutputWithLogProbs:
-        """Run MoE conditional generation and combine foundation, MTP, and router losses."""
+        r"""
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Indices depicting the position of the input sequence tokens in the sequence.
+        mtp_labels (`torch.LongTensor` of shape `(batch_size, mtp_num_hidden_layers, sequence_length)`, *optional*):
+            Target token ids for multi-token prediction heads when `self.mtp` is enabled.
+        """
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
         )
@@ -2909,7 +2999,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
             video_grid_thw=video_grid_thw,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             output_router_logits=output_router_logits,
             cache_position=cache_position,
@@ -2994,7 +3084,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=router_logits,
@@ -3010,11 +3100,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
 
         text_positions = super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
 
-        # Early exit in case we are continuing generation from past kv
+        # Early exit in case we are continuing generation from past kv. The stored `rope_deltas` come from an earlier
+        # call, so if the uncached tokens hold new images or videos their 3D positions have to be computed below.
         past_length = 0
-        if (cache := model_kwargs.get("past_key_values")) is not None:
+        if (cache := model_kwargs.get("cache")) is not None:
             past_length = cache.get_seq_length()
-        if past_length != 0 and self.model.rope_deltas is not None:
+        mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
+        has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
+        if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
             return position_ids
 

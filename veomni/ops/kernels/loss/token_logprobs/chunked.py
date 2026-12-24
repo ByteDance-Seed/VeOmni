@@ -357,7 +357,10 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             # may arrive as bf16 from verl's nested-tensor path).
             tlp_f32 = tlp_clamped.float()
             student_topk_lp_f32 = student_topk_lp.float()
-            kl_chunk = (tlp_f32.exp() * (tlp_f32 - student_topk_lp_f32)).sum(dim=-1)
+            log_ratio = tlp_f32 - student_topk_lp_f32
+            # Zero-probability teacher tokens contribute zero to KL. Avoid 0 * -inf.
+            log_ratio.masked_fill_(tlp_f32.isneginf(), 0.0)
+            kl_chunk = (tlp_f32.exp() * log_ratio).sum(dim=-1)
 
             # Mask all three top-k outputs at IGN positions.
             zero = torch.zeros_like(kl_chunk)

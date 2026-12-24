@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from . import (  # noqa: F401
     audio_choice,
+    cosmos3_droid,
     imagenet1k,
+    insight_doc,
     llava_video,
     seed_edit,
     sharegpt4v,
@@ -22,8 +24,10 @@ from .audio_choice import (
     esc50_choice_chat_preprocess,
     esc50_choice_preprocess,
 )
-from .cosmos3_sft_jsonl import cosmos3_sft_jsonl_preprocess
+from .cosmos3_bridge_data_v2 import cosmos3_bridge_data_v2_preprocess
+from .cosmos3_droid import cosmos3_droid_preprocess
 from .imagenet1k import imagenet1k_preprocess
+from .insight_doc import insight_doc_preprocess
 from .llava_video import llava_video_preprocess
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY, conv_preprocess
 from .seed_edit import seed_edit_p23_multi_turn_preprocess
@@ -39,12 +43,14 @@ from .voice_assistant import (
 __all__ = [
     "SEED_OMNI_PREPROCESSOR_REGISTRY",
     "conv_preprocess",
-    "cosmos3_sft_jsonl_preprocess",
+    "cosmos3_bridge_data_v2_preprocess",
+    "cosmos3_droid_preprocess",
     "cota_choice_chat_preprocess",
     "cota_choice_preprocess",
     "esc50_choice_chat_preprocess",
     "esc50_choice_preprocess",
     "imagenet1k_preprocess",
+    "insight_doc_preprocess",
     "llava_video_preprocess",
     "seed_edit_p23_multi_turn_preprocess",
     "sharegpt4v_cap_preprocess",

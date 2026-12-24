@@ -18,7 +18,7 @@
 # or ``flash_attn`` installed: eager fallbacks for the linear-attention kernels live
 # in ``veomni.ops.kernels.kda.kimi_k3.eager``.
 # Upstream-Module: moonshotai/Kimi-K3 (modeling_kimi_k3.py, modeling_kimi_linear.py)
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 import os
@@ -43,10 +43,10 @@ from transformers.generation import GenerationMixin
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple, logging
-from transformers.utils.generic import check_model_inputs
+from transformers.utils.deprecation import deprecate_kwarg
+from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder
 
 from veomni.distributed.parallel_state import get_parallel_state
@@ -57,6 +57,7 @@ from veomni.distributed.sequence_parallel.data import (
 )
 from veomni.distributed.sequence_parallel.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
 from veomni.models.loss_utils import ForCausalLMLoss
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.transformers.kimi_k3.configuration_kimi_k3 import KimiK3Config, KimiLinearConfig
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.kda.kimi_k3.eager import (
@@ -771,12 +772,13 @@ class KimiMLAAttention(nn.Module):
         # from inside forward.
         self.veomni_attn = VeomniOp("attention", "standard", self.config.ops_config.attn_implementation)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values=None,
+        cache=None,
         **kwargs,
     ):
         # Ulysses lives in the registered veomni adapter. Raw eager/sdpa are
@@ -808,8 +810,8 @@ class KimiMLAAttention(nn.Module):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         key_states = torch.cat((k_pass, k_rot), dim=-1)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 
         if self.config._attn_implementation == "flash_attention_2" and self.q_head_dim != self.v_head_dim:
             value_states = F.pad(value_states, [0, self.q_head_dim - self.v_head_dim])
@@ -922,11 +924,12 @@ class KimiDeltaAttention(nn.Module):
         # otherwise.
         self.veomni_chunk_kda = VeomniOp("chunk_kda", "kimi_k3", config.ops_config.chunk_kda_implementation)
 
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        cache_params=None,
+        cache=None,
         **kwargs,
     ):
         if attention_mask is not None:
@@ -942,11 +945,7 @@ class KimiDeltaAttention(nn.Module):
         # all-to-all -- see _kda_forward_sp_head_shard. K3_KDA_HEAD_SHARD=0
         # selects the legacy full-sequence gather path below instead (also used
         # for the cache / inference case).
-        if (
-            get_parallel_state().sp_enabled
-            and cache_params is None
-            and os.environ.get("K3_KDA_HEAD_SHARD", "1") == "1"
-        ):
+        if get_parallel_state().sp_enabled and cache is None and os.environ.get("K3_KDA_HEAD_SHARD", "1") == "1":
             return _kda_forward_sp_head_shard(self, hidden_states, attention_mask, **kwargs)
         # Modification (SP, legacy path): linear attention is sequential across
         # tokens, so gather the local shard into the full sequence before the
@@ -955,7 +954,7 @@ class KimiDeltaAttention(nn.Module):
         # attention_mask arrive full-sequence.
         if get_parallel_state().sp_enabled:
             hidden_states = gather_outputs(hidden_states, gather_dim=1, group=get_parallel_state().sp_group)
-        use_cache = cache_params is not None
+        use_cache = cache is not None
         batch_size, q_len, _ = hidden_states.shape
         mode = "fused_recurrent" if use_cache and q_len == 1 else self.mode
         if mode == "fused_recurrent":
@@ -995,10 +994,10 @@ class KimiDeltaAttention(nn.Module):
 
         conv_state_q, conv_state_k, conv_state_v = None, None, None
         recurrent_state = None
-        if cache_params is not None:
-            if cache_params.conv_states[self.layer_idx] is not None:
-                conv_state_q, conv_state_k, conv_state_v = cache_params.conv_states[self.layer_idx]
-            recurrent_state = cache_params.recurrent_states[self.layer_idx]
+        if cache is not None:
+            if cache.conv_states[self.layer_idx] is not None:
+                conv_state_q, conv_state_k, conv_state_v = cache.conv_states[self.layer_idx]
+            recurrent_state = cache.recurrent_states[self.layer_idx]
 
         q_proj_states = self.q_proj(hidden_states)
         k_proj_states = self.k_proj(hidden_states)
@@ -1071,9 +1070,9 @@ class KimiDeltaAttention(nn.Module):
                 transpose_state_layout=True,
                 cu_seqlens=cu_seqlens,
             )
-        if cache_params is not None:
-            cache_params.recurrent_states[self.layer_idx] = recurrent_state
-            cache_params.conv_states[self.layer_idx] = (conv_state_q, conv_state_k, conv_state_v)
+        if cache is not None:
+            cache.recurrent_states[self.layer_idx] = recurrent_state
+            cache.conv_states[self.layer_idx] = (conv_state_q, conv_state_k, conv_state_v)
 
         if self.use_full_rank_gate:
             g = self.g_proj(hidden_states)
@@ -1336,12 +1335,13 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
             self.self_attention_res_proj = nn.Linear(config.hidden_size, 1, bias=False)
             self.mlp_res_proj = nn.Linear(config.hidden_size, 1, bias=False)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def _run_attn(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         position_ids: torch.LongTensor | None,
-        past_key_values: tuple[torch.Tensor] | None,
+        cache: tuple[torch.Tensor] | None,
         output_attentions: bool | None,
         use_cache: bool | None,
         **kwargs,
@@ -1351,7 +1351,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 output_attentions=output_attentions,
                 use_cache=use_cache,
                 **kwargs,
@@ -1359,18 +1359,19 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
         return self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            cache_params=past_key_values,
+            cache=cache,
             output_attentions=output_attentions,
             use_cache=use_cache,
             **kwargs,
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: tuple[torch.Tensor] | None = None,
+        cache: tuple[torch.Tensor] | None = None,
         output_attentions: bool | None = False,
         use_cache: bool | None = False,
         block_residual: torch.Tensor | None = None,
@@ -1381,7 +1382,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 attention_mask,
                 position_ids,
-                past_key_values,
+                cache,
                 output_attentions,
                 use_cache,
                 block_residual,
@@ -1402,7 +1403,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 attention_mask,
                 position_ids,
-                past_key_values,
+                cache,
                 output_attentions,
                 use_cache,
                 use_reentrant=False,
@@ -1413,7 +1414,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 attention_mask,
                 position_ids,
-                past_key_values,
+                cache,
                 output_attentions,
                 use_cache,
                 **kwargs,
@@ -1431,12 +1432,13 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
 
         return hidden_states
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def _forward_attn_residual(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: tuple[torch.Tensor] | None = None,
+        cache: tuple[torch.Tensor] | None = None,
         output_attentions: bool | None = False,
         use_cache: bool | None = False,
         block_residual: torch.Tensor | None = None,
@@ -1469,7 +1471,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 attention_mask,
                 position_ids,
-                past_key_values,
+                cache,
                 output_attentions,
                 use_cache,
                 use_reentrant=False,
@@ -1480,7 +1482,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
                 hidden_states,
                 attention_mask,
                 position_ids,
-                past_key_values,
+                cache,
                 output_attentions,
                 use_cache,
                 **kwargs,
@@ -1561,7 +1563,7 @@ class KimiPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["KimiDecoderLayer"]
-    _skip_keys_device_placement = "past_key_values"
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn_2 = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(KimiBlockSparseMLP, index=1),
@@ -1698,14 +1700,15 @@ class KimiLinearModel(KimiPreTrainedModel):
             linear_attn_mask = None
         return linear_attn_mask
 
-    @check_model_inputs
+    @merge_with_config_defaults
     # @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -1720,11 +1723,11 @@ class KimiLinearModel(KimiPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if use_cache and past_key_values is None:
-            past_key_values = KimiDynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = KimiDynamicCache(config=self.config)
 
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             cache_position: torch.Tensor = torch.arange(
                 past_seen_tokens,
                 past_seen_tokens + inputs_embeds.shape[1],
@@ -1743,14 +1746,14 @@ class KimiLinearModel(KimiPreTrainedModel):
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             position_ids=position_ids,
         )
         linear_attn_mask = self._update_linear_attn_mask(attention_mask, cache_position)
 
         hidden_states = inputs_embeds
-        if past_key_values is not None:
-            assert isinstance(past_key_values, KimiDynamicCache)
+        if cache is not None:
+            assert isinstance(cache, KimiDynamicCache)
 
         block_residual = None
         if self.use_attn_residuals:
@@ -1765,7 +1768,7 @@ class KimiLinearModel(KimiPreTrainedModel):
                 hidden_states, block_residual = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
-                    past_key_values=past_key_values,
+                    cache=cache,
                     cache_position=cache_position,
                     block_residual=block_residual,
                     **kwargs,
@@ -1774,7 +1777,7 @@ class KimiLinearModel(KimiPreTrainedModel):
                 hidden_states = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
-                    past_key_values=past_key_values,
+                    cache=cache,
                     cache_position=cache_position,
                     **kwargs,
                 )
@@ -1786,7 +1789,7 @@ class KimiLinearModel(KimiPreTrainedModel):
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
     def _apply_output_attn_res(self, hidden_states, block_residual):
@@ -1826,12 +1829,13 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
     # KimiLinearForCausalLM.forward (fused CE)
     @can_return_tuple
     # @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids=None,
         attention_mask=None,
         position_ids=None,
-        past_key_values=None,
+        cache=None,
         inputs_embeds=None,
         labels=None,
         use_cache=None,
@@ -1909,7 +1913,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_attentions=output_attentions,
@@ -1945,7 +1949,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
         return CausalLMOutputWithLogProbs(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             fused_linear_aux=fused_linear_aux,
@@ -2874,7 +2878,7 @@ class KimiK3PreTrainedModel(PreTrainedModel):
         "PatchMergerMLP",
         "PatchMergerMLPV2",
     ]
-    _skip_keys_device_placement = "past_key_values"
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn_2 = True
     _supports_sdpa = False
 
@@ -3280,6 +3284,7 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         image_features = self.vision_tower(pixel_values, grid_thws)
         return image_features
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids=None,
@@ -3287,7 +3292,7 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         grid_thws=None,
         attention_mask=None,
         position_ids=None,
-        past_key_values=None,
+        cache=None,
         inputs_embeds=None,
         labels=None,
         use_cache=None,
@@ -3364,10 +3369,10 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
 
             # In case input_ids.shape[1] == 1 & pixel_values==None & past_key_values != None, we are in the case of
             # generation with cache
-            elif past_key_values is not None and pixel_values is not None and input_ids.shape[1] == 1:
+            elif cache is not None and pixel_values is not None and input_ids.shape[1] == 1:
                 # Retrieve the first layer to inspect the logits and mask out the hidden states
                 # that are set to 0
-                first_layer_past_key_value = past_key_values[0][0][:, :, :, 0]
+                first_layer_past_key_value = cache[0][0][:, :, :, 0]
 
                 # Sum all dimensions of head_dim (-2) to avoid random errors such as: https://github.com/huggingface/transformers/pull/28032#issuecomment-1863691941
                 batch_index, non_attended_tokens = torch.where(first_layer_past_key_value.float().sum(-2) == 0)
@@ -3479,7 +3484,7 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         outputs = self.language_model.model(
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             cache_position=cache_position,
@@ -3518,28 +3523,29 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         return CausalLMOutputWithLogProbs(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=None,
             attentions=None,
             fused_linear_aux=fused_linear_aux,
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def prepare_inputs_for_generation(
         self,
         input_ids,
-        past_key_values=None,
+        cache=None,
         inputs_embeds=None,
         pixel_values=None,
         grid_thws=None,
         attention_mask=None,
         **kwargs,
     ):
-        if past_key_values is not None:
-            if hasattr(past_key_values, "get_seq_length"):
-                cache_length = past_key_values.get_seq_length()
-                past_length = getattr(past_key_values, "seen_tokens", cache_length)
+        if cache is not None:
+            if hasattr(cache, "get_seq_length"):
+                cache_length = cache.get_seq_length()
+                past_length = getattr(cache, "seen_tokens", cache_length)
             else:
-                cache_length = past_length = past_key_values[0][0].shape[2]
+                cache_length = past_length = cache[0][0].shape[2]
 
             # Keep only the unprocessed tokens:
             # 1 - If the length of the attention_mask exceeds the length of input_ids, then we are in a setting where
@@ -3564,11 +3570,11 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
             # create position_ids on the fly for batch generation
             position_ids = attention_mask.long().cumsum(-1) - 1
             position_ids.masked_fill_(attention_mask == 0, 1)
-            if past_key_values:
+            if cache:
                 position_ids = position_ids[:, -input_ids.shape[1] :]
 
         # if `inputs_embeds` are passed, we only want to use them in the 1st generation step
-        if inputs_embeds is not None and past_key_values is None:
+        if inputs_embeds is not None and cache is None:
             model_inputs = {"inputs_embeds": inputs_embeds}
         else:
             model_inputs = {"input_ids": input_ids}
@@ -3576,7 +3582,7 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         model_inputs.update(
             {
                 "position_ids": position_ids,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "use_cache": kwargs.get("use_cache"),
                 "attention_mask": attention_mask,
                 "pixel_values": pixel_values,

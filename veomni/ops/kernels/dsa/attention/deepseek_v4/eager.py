@@ -29,8 +29,12 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from ...sparse_indices import CompressedCandidates, build_sparse_attention_indices
+
+
+SPARSE_QUERY_CHUNK = 128
 
 
 def _topk_to_additive_mask(topk_idxs: Tensor, kv_len: int, dtype: torch.dtype) -> Tensor:
@@ -92,6 +96,40 @@ def dense_sparse_attn(
     return out, ((shift + denominator.log()) / math.log(2.0)).float().detach()
 
 
+def _chunked_dense_sparse_attn(
+    q: Tensor,
+    kv: Tensor,
+    attn_sink: Tensor,
+    topk_idxs: Tensor,
+    sm_scale: float | None = None,
+    return_lse: bool = False,
+    *,
+    query_chunk_size: int = SPARSE_QUERY_CHUNK,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Run ``dense_sparse_attn`` in query chunks, checkpointing each chunk when grads are enabled."""
+    # Accumulate KV gradients across chunks in FP32 so long sequences with many
+    # query chunks attending to the same compressed key do not lose updates to
+    # repeated BF16 rounding; ``dense_sparse_attn`` already promotes KV to FP32.
+    kv_compute = kv.float() if torch.is_grad_enabled() and kv.dtype != torch.float32 else kv
+    outputs: list[Tensor] = []
+    lses: list[Tensor] = []
+    for q_chunk, idx_chunk in zip(q.split(query_chunk_size, dim=1), topk_idxs.split(query_chunk_size, dim=1)):
+        args = (q_chunk, kv_compute, attn_sink, idx_chunk, sm_scale, return_lse)
+        if torch.is_grad_enabled():
+            # Recompute per-chunk gathered KV on backward to bound peak HBM on NPU.
+            result = checkpoint(dense_sparse_attn, *args, use_reentrant=False, preserve_rng_state=False)
+        else:
+            result = dense_sparse_attn(*args)
+        if return_lse:
+            out_chunk, lse_chunk = result
+            outputs.append(out_chunk)
+            lses.append(lse_chunk)
+        else:
+            outputs.append(result)
+    out = torch.cat(outputs, dim=1)
+    return (out, torch.cat(lses, dim=1)) if return_lse else out
+
+
 def wrapper(
     q: Tensor,
     ori_kv: Tensor,
@@ -123,6 +161,8 @@ def wrapper(
     del compress_ratio, packed_sequence_slices
     kv = ori_kv if cmp_kv is None else torch.cat((ori_kv, cmp_kv), dim=1)
     if topk_idxs is not None and dropout == 0.0 and not return_attn_weights:
+        if q.device.type == "npu" and q.shape[1] > SPARSE_QUERY_CHUNK:
+            return _chunked_dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale, return_lse=return_lse)
         return dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale, return_lse=return_lse)
     if topk_idxs is None:
         topk_idxs = build_sparse_attention_indices(

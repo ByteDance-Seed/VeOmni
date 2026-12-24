@@ -133,7 +133,9 @@ class DeepseekV41VisionAttention(nn.Module):
         self.is_causal = False
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
-        rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
+        rope_impl = config.ops_implementation.get("rotary_pos_emb_vision_implementation")
+        if rope_impl is None:
+            rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",
@@ -383,7 +385,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not getattr(self.config, "enable_vision", True):
             self._visual_output_slots = []
             return {"pixel_values": None}
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
         real_items = [item for item in image_items if not item.is_dummy]
         # Mirror ``modality_groups``: run real images when any exist; fall back to
         # the dummy placeholder(s) only on an all-dummy micro-batch so SP scatter

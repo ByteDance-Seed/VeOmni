@@ -1,0 +1,64 @@
+# Cosmos3-Nano action inference. Defaults below are for WAM.
+# infer_type selects the graph, not its sampling parameters or embodiment.
+# See docs/seed_omni/models/cosmos3.md for the complete FD and ID commands.
+#
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/base.yaml \
+#     --infer.prompt '<task text>' --infer.videos /path/to/window.mp4
+
+model:
+  model_path: pretrained_models/Cosmos3-Nano
+  model_config:
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/modules_infer.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml
+    infer_graph:
+      wam: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_wam.yaml
+      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_forward_dynamics.yaml
+      inverse_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_inverse_dynamics.yaml
+    infer_type: wam
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+      mixed_precision:
+        enable: false
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+
+data:
+  # parse_omni_args always builds OmniDataArguments, whose train_path has no
+  # default. generate() reads infer.videos and infer.prompt and does not open it.
+  train_path: ""
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  max_steps: 1
+  seed: 0
+
+infer:
+  # The inferencer appends the selected graph name.
+  output_dir: outputs/cosmos3_nano_action
+  mm_configs:
+    fps: null
+  generation_kwargs:
+    num_inference_steps: 20
+    guidance_scale: 6.0
+    fps: 15
+    seed: 0
+    negative_prompt: ""
+    domain_id: 5
+    raw_action_dim: 10
+    action_steps: 16
+    action_fps: 15
+    num_history_actions: 0

@@ -36,7 +36,7 @@ from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.auto import build_foundation_model
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 
 
@@ -398,6 +398,256 @@ def test_glm_moe_dsa_cache_reorder_matches_hf():
     torch.testing.assert_close(ours_decode.logits, hf_swapped_decode.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
+def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf():
+    torch.manual_seed(0)
+    config = _tiny_config()
+    hf = _build_hf(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    hf_cache = StaticCache(config=config, max_cache_len=8)
+    ours_cache = StaticCache(config=config, max_cache_len=8)
+    steps = [
+        torch.tensor([[1, 2]]),
+        torch.tensor([[3]]),
+        torch.tensor([[4, 5]]),
+    ]
+    with torch.no_grad():
+        for ids in steps:
+            hf_out = hf(input_ids=ids, past_key_values=hf_cache, use_cache=True).logits
+            ours_out = ours(input_ids=ids, past_key_values=ours_cache, use_cache=True).logits
+            torch.testing.assert_close(ours_out, hf_out, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+@pytest.mark.skipif(
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
+    reason="Accelerator StaticCache sync regression requires CUDA or NPU",
+)
+@torch.no_grad()
+def test_glm_moe_dsa_static_cache_and_packed_forward_have_no_host_sync():
+    """GlmMoeDsaModel.forward and GlmMoeDsaIndexer StaticCache writes must trigger zero host syncs."""
+    device = get_device_type()
+    torch.manual_seed(0)
+    config = _tiny_config()
+    # Avoid eager MoE `.nonzero()` syncs so strict sync mode guards GlmMoeDsaModel + Indexer end-to-end.
+    config.mlp_layer_types = ["dense"] * config.num_hidden_layers
+    ours = _build_ours(config).to(device).eval()
+    cache = StaticCache(config=config, max_cache_len=8)
+
+    prefill_ids = torch.tensor([[1, 2, 3, 4]], device=device)
+    prefill_mask = torch.tensor([[0, 1, 1, 1]], device=device)
+    cu_packed = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    decode_ids = torch.tensor([[5]], device=device)
+    decode_mask = torch.tensor([[0, 1, 1, 1, 1]], device=device)
+    cu_decode = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    # One-time prefill initializes StaticCache storage (HF lazy_initialization copies cumulative_length to device).
+    ours.model(
+        input_ids=prefill_ids,
+        attention_mask=prefill_mask,
+        past_key_values=cache,
+        use_cache=True,
+        cu_seq_lens_q=cu_packed,
+    )
+
+    torch_device = get_torch_device()
+    has_sync_debug = hasattr(torch_device, "get_sync_debug_mode")
+
+    def _run_no_sync(fn):
+        if not has_sync_debug:
+            return fn()
+        prev_mode = torch_device.get_sync_debug_mode()
+        torch_device.set_sync_debug_mode("error")
+        try:
+            return fn()
+        finally:
+            torch_device.set_sync_debug_mode(prev_mode)
+
+    # Decode with initialized StaticCache + 2D mask + cu_seq_lens_q (omitting attention_mask_is_all_ones)
+    # guards bool(attention_mask.all()), _is_cache_empty(), and GlmMoeDsaIndexer write_offset.
+    decode_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=decode_ids,
+            attention_mask=decode_mask,
+            past_key_values=cache,
+            use_cache=True,
+            cu_seq_lens_q=cu_decode,
+        )
+    )
+    assert decode_out.last_hidden_state.shape == (1, 1, config.hidden_size)
+
+    # No-cache packed 2D mask forward (omitting attention_mask_is_all_ones) guards searchsorted doc_ids.
+    packed_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=prefill_ids,
+            attention_mask=prefill_mask,
+            use_cache=False,
+            cu_seq_lens_q=cu_packed,
+        )
+    )
+    assert packed_out.last_hidden_state.shape == (1, 4, config.hidden_size)
+
+    compressed = cache.layers[0].compressed_states["indexer"]
+    assert compressed.device.type == device
+    assert compressed.shape == (1, 8, config.index_head_dim)
+    assert compressed[:, :5].abs().sum() > 0
+    assert (compressed[:, 5:] == 0).all()
+
+    # Padded batch_size=2 forward with multi-doc cu_seq_lens_q and no cache must build doc_ids with zero host sync.
+    batch2_ids = torch.randint(3, config.vocab_size, (2, 4), device=device)
+    batch2_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], device=device)
+    batch2_pos = torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3]], device=device)
+    batch2_cu = torch.tensor([0, 2, 3, 5], dtype=torch.int32, device=device)
+    batch2_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=batch2_ids,
+            attention_mask=batch2_mask,
+            position_ids=batch2_pos,
+            use_cache=False,
+            cu_seq_lens_q=batch2_cu,
+        )
+    )
+    assert batch2_out.last_hidden_state.shape == (2, 4, config.hidden_size)
+
+    # Reusing StaticCache after reset() must also run packed prefill with zero host sync.
+    cache.reset()
+    reset_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=prefill_ids,
+            attention_mask=prefill_mask,
+            cache=cache,
+            use_cache=True,
+            cu_seq_lens_q=cu_packed,
+        )
+    )
+    assert reset_out.last_hidden_state.shape == (1, 4, config.hidden_size)
+
+
+def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
+    """Single-doc, multi-doc, all-ones, mask=None, and static-cache packed cu_seq_lens must isolate docs."""
+    torch.manual_seed(0)
+    config = _tiny_config()
+    config.mlp_layer_types = ["dense"] * config.num_hidden_layers
+    ours = _build_ours(config).eval()
+
+    ids_a = torch.tensor([[5, 6, 7]])
+    ids_a_alt = torch.tensor([[11, 12, 13]])
+    mask_a = torch.tensor([[0, 1, 1]])
+    pos_a = torch.tensor([[0, 1, 2]])
+    ids_b = torch.tensor([[8, 9, 10]])
+    mask_b = torch.tensor([[0, 1, 1]])
+    pos_b = torch.tensor([[0, 1, 2]])
+
+    packed_ids = torch.cat([ids_a, ids_b], dim=1)
+    packed_ids_alt = torch.cat([ids_a_alt, ids_b], dim=1)
+    packed_mask = torch.cat([mask_a, mask_b], dim=1)
+    packed_pos = torch.cat([pos_a, pos_b], dim=1)
+    all_ones_mask = torch.ones_like(packed_ids)
+    cu_single = torch.tensor([0, 3], dtype=torch.int32)
+    cu_packed = torch.tensor([0, 3, 6], dtype=torch.int32)
+
+    with torch.no_grad():
+        separate_a = ours(input_ids=ids_a, attention_mask=mask_a, position_ids=pos_a, use_cache=False).logits
+        separate_b = ours(input_ids=ids_b, attention_mask=mask_b, position_ids=pos_b, use_cache=False).logits
+        single_with_cu = ours(
+            input_ids=ids_a,
+            attention_mask=mask_a,
+            position_ids=pos_a,
+            cu_seq_lens_q=cu_single,
+            cu_seq_lens_k=cu_single,
+            max_length_q=3,
+            max_length_k=3,
+            use_cache=False,
+        ).logits
+        packed_out = ours(
+            input_ids=packed_ids,
+            attention_mask=packed_mask,
+            position_ids=packed_pos,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            max_length_q=3,
+            max_length_k=3,
+            use_cache=False,
+        ).logits
+        static_cache = StaticCache(config=config, max_cache_len=8)
+        packed_static_out = ours(
+            input_ids=packed_ids,
+            attention_mask=packed_mask,
+            position_ids=packed_pos,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            max_length_q=3,
+            max_length_k=3,
+            past_key_values=static_cache,
+            use_cache=True,
+        ).logits
+        # Omitting position_ids with attention_mask=None or all-ones 2D mask must still isolate packed docs.
+        for extra_kwargs in (
+            {"attention_mask": None},
+            {"attention_mask": all_ones_mask},
+            {"attention_mask": all_ones_mask, "attention_mask_is_all_ones": True},
+        ):
+            out_orig = ours(
+                input_ids=packed_ids,
+                cu_seq_lens_q=cu_packed,
+                cu_seq_lens_k=cu_packed,
+                use_cache=False,
+                **extra_kwargs,
+            ).logits
+            out_alt = ours(
+                input_ids=packed_ids_alt,
+                cu_seq_lens_q=cu_packed,
+                cu_seq_lens_k=cu_packed,
+                use_cache=False,
+                **extra_kwargs,
+            ).logits
+            torch.testing.assert_close(out_orig[:, 3:], out_alt[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        # Asymmetric packed docs with explicit reset position_ids + attention_mask=None + cu_seq_lens_q:
+        # physical doc_ids must not be remapped through position_ids (e.g. q=4, kv=2 both live in doc 1).
+        asym_a = torch.tensor([[5, 6]])
+        asym_b = torch.tensor([[8, 9, 10, 11]])
+        asym_packed_ids = torch.cat([asym_a, asym_b], dim=1)
+        asym_packed_pos = torch.tensor([[0, 1, 0, 1, 2, 3]])
+        asym_cu = torch.tensor([0, 2, 6], dtype=torch.int32)
+        asym_sep_a = ours(input_ids=asym_a, position_ids=torch.tensor([[0, 1]]), use_cache=False).logits
+        asym_sep_b = ours(input_ids=asym_b, position_ids=torch.tensor([[0, 1, 2, 3]]), use_cache=False).logits
+        asym_packed_out = ours(
+            input_ids=asym_packed_ids,
+            attention_mask=None,
+            position_ids=asym_packed_pos,
+            cu_seq_lens_q=asym_cu,
+            cu_seq_lens_k=asym_cu,
+            use_cache=False,
+        ).logits
+        torch.testing.assert_close(asym_packed_out[:, :2], asym_sep_a, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        torch.testing.assert_close(asym_packed_out[:, 2:], asym_sep_b, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        # Reusing a StaticCache after reset() with omitted position_ids must still isolate packed docs.
+        static_cache.reset()
+        reset_orig = ours(
+            input_ids=packed_ids,
+            attention_mask=packed_mask,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            past_key_values=static_cache,
+            use_cache=True,
+        ).logits
+        static_cache.reset()
+        reset_alt = ours(
+            input_ids=packed_ids_alt,
+            attention_mask=packed_mask,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            past_key_values=static_cache,
+            use_cache=True,
+        ).logits
+        torch.testing.assert_close(reset_orig[:, 4:6], reset_alt[:, 4:6], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(single_with_cu, separate_a, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(packed_out[:, 1:3], separate_a[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(packed_out[:, 4:6], separate_b[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(packed_static_out[:, 1:3], separate_a[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(packed_static_out[:, 4:6], separate_b[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
 class _FusedAttentionSpy:
     impl = "flashmla_cudnn"
 
@@ -650,3 +900,54 @@ def test_glm_moe_dsa_moe_block_reports_router_indices_to_the_monitor(build_toy):
 
     assert counts.shape == (len(sparse_layers), config.n_routed_experts)
     assert counts[0].sum().item() == num_tokens * config.num_experts_per_tok
+
+
+def test_glm_moe_dsa_generate_static_cache_matches_hf():
+    """``generate(..., cache_implementation='static')`` matches HF 5.27.0 bitwise."""
+    torch.manual_seed(0)
+    config = _tiny_config()
+    hf = _build_hf(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    input_ids = torch.randint(3, config.vocab_size, (1, 5))
+    with torch.no_grad():
+        hf_ids = hf.generate(input_ids, max_new_tokens=3, do_sample=False, cache_implementation="static")
+        ours_ids = ours.generate(input_ids, max_new_tokens=3, do_sample=False, cache_implementation="static")
+    assert torch.equal(hf_ids, ours_ids)
+
+
+def test_glm_moe_dsa_packed_empty_cache_batch_isolation():
+    """Batch>1 packed inputs with an empty cache and attention_mask=None keep documents isolated."""
+    from transformers import DynamicCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+
+    # Mutate document 1 while holding document 2 fixed so causal attention would leak if isolation failed.
+    ids_a = torch.tensor([[1, 2, 3, 10, 11], [4, 5, 6, 20, 21]])
+    ids_b = torch.tensor([[30, 31, 32, 10, 11], [40, 41, 42, 20, 21]])
+    pos = torch.tensor([[0, 1, 2, 0, 1], [0, 1, 2, 0, 1]])
+    cu_seq_lens_q = torch.tensor([0, 3, 5, 8, 10], dtype=torch.int32)
+    with torch.no_grad():
+        logits_doc2 = model(input_ids=ids_a[:, 3:], position_ids=pos[:, 3:], use_cache=False).logits
+        for attention_mask in (None, torch.ones_like(ids_a)):
+            logits_a = model(
+                input_ids=ids_a,
+                attention_mask=attention_mask,
+                position_ids=pos,
+                cu_seq_lens_q=cu_seq_lens_q,
+                cache=DynamicCache(config=config),
+                use_cache=True,
+            ).logits
+            logits_b = model(
+                input_ids=ids_b,
+                attention_mask=attention_mask,
+                position_ids=pos,
+                cu_seq_lens_q=cu_seq_lens_q,
+                cache=DynamicCache(config=config),
+                use_cache=True,
+            ).logits
+            torch.testing.assert_close(logits_a[:, 3:], logits_b[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+            torch.testing.assert_close(logits_a[:, 3:], logits_doc2, atol=EAGER_ATOL, rtol=EAGER_RTOL)

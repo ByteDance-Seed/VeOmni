@@ -24,7 +24,7 @@ import torch
 
 from ...checkpoint import layout
 from ...distributed.clip_grad_norm import veomni_omni_model_clip_grad_norm
-from ...distributed.parallel_state import use_parallel_state
+from ...distributed.parallel_state import init_parallel_state_from_config, use_parallel_state
 from ...utils.logging import get_logger
 from .mixins import MetricMeterMixin, MetricMeterResult
 from .modeling_omni import OmniModel
@@ -230,12 +230,16 @@ class OmniModelRuntime:
         omni_model_runtime_args: OmniModelRuntimeArguments | None = None,
         train_args: OmniTrainingArguments | None = None,
         hf_source: HFSource | None = None,
+        parallel_state_prefix: str = "",
     ) -> None:
         self.model = model
         self.module_runtimes = dict(module_runtimes or {})
         self.omni_model_runtime_args = omni_model_runtime_args
         self.train_args = train_args
         self.hf_source = hf_source
+        if ":" in parallel_state_prefix:
+            raise ValueError(f"parallel_state_prefix must not contain ':', got {parallel_state_prefix!r}.")
+        self._parallel_state_prefix = parallel_state_prefix
         self.optimizer: MultiOptimizer | None = None
         self.lr_scheduler: MultiLRScheduler | None = None
         self._step_profiler: GraphProfiler | None = None
@@ -332,8 +336,14 @@ class OmniModelRuntime:
             + (f"; leaving cache reader(s) on meta: {list(cache_readers)}" if cache_readers else "")
             + "."
         )
-        # ``OmniTrainer._setup`` registered ``base`` from the same top-level accelerator.
-        with use_parallel_state("base"):
+        # ``OmniTrainer._setup`` registered ``base`` from the top-level accelerator;
+        # isolated multi-runtime prefixes register their own ``{prefix}:base`` here.
+        if self._parallel_state_prefix:
+            base_ps_name = f"{self._parallel_state_prefix}:base"
+            init_parallel_state_from_config(acc, base_ps_name)
+        else:
+            base_ps_name = "base"
+        with use_parallel_state(base_ps_name):
             self.model = build_parallelize_model(
                 self.model,
                 init_device=acc.init_device,
@@ -437,11 +447,35 @@ class OmniModelRuntime:
         runtime = self.module_runtimes.get(module_name)
         return runtime._scoped() if runtime is not None else nullcontext()
 
+    def validate_hook_prefix(self, hook_prefix: str = "carrier") -> None:
+        """Fail fast if any active training-graph endpoint does not support ``hook_prefix``."""
+        from .mixins.training_module_mixin import module_supports_hook_prefix
+
+        if hook_prefix == "carrier":
+            return
+        training_graph = self.model.training_graph
+        if training_graph is None:
+            return
+        unsupported: list[str] = []
+        for node in training_graph.active_nodes():
+            runtime = self.module_runtimes.get(node.module)
+            module = runtime.omni_module if runtime is not None else self.model.get_module(node.module)
+            if not module_supports_hook_prefix(type(module), hook_prefix, node.method):
+                unsupported.append(node.name)
+        if unsupported:
+            raise ValueError(
+                f"Training mode hook_prefix={hook_prefix!r} requires every active graph endpoint to "
+                f"register `@pre_forward(..., prefix={hook_prefix!r})` / `@post_forward(..., prefix={hook_prefix!r})` "
+                f"hooks (or list {hook_prefix!r} in `supported_hook_prefixes`), but these endpoints do not: "
+                f"{unsupported}."
+            )
+
     def forward(
         self,
         batch: dict[str, Any],
         *,
         profiler: GraphProfiler | None = None,
+        hook_prefix: str = "carrier",
     ) -> dict[str, Any]:
         """Run the training DAG through the composed model's FSDP ``forward``.
 
@@ -455,9 +489,15 @@ class OmniModelRuntime:
         The model walks the graph; :class:`TrainNodeRunner` — passed in as
         ``node_runner``, fresh per step because it labels node transitions — is
         what makes each node VeOmni-aware (unwrap, ParallelState scope, profile).
+        ``hook_prefix`` selects ``{hook_prefix}_pre_forward`` / ``{hook_prefix}_post_forward``
+        (``"carrier"`` by default; ``"packed"`` for flat mask-based packed batches).
         """
         profiler = profiler if profiler is not None else self._step_profiler
-        runner = TrainNodeRunner(profiler=profiler, scope_fn=self.module_context)
+        runner = TrainNodeRunner(
+            profiler=profiler,
+            scope_fn=self.module_context,
+            hook_prefix=hook_prefix,
+        )
 
         def run_node(module: Any, node: Any, batch: dict[str, Any]) -> None:
             runner(self.get_module(node.module), node, batch)
@@ -667,6 +707,7 @@ def build_omni_model_runtime(
     *,
     train_args: OmniTrainingArguments | None = None,
     for_inference: bool = False,
+    parallel_state_prefix: str = "",
 ) -> OmniModelRuntime:
     """Compose a VeOmni-managed model from a resolved :class:`OmniModelRuntimeArguments`.
 
@@ -677,6 +718,9 @@ def build_omni_model_runtime(
             Forwarded unchanged to every :class:`OmniModuleRuntime`, which reads
             ``training_task`` and the shared checkpoint ``save_path``/``output_dir``/``load_path``.
         for_inference: Build for generation, which skips the optimizer and the training-only checks.
+        parallel_state_prefix: Optional registry prefix isolating this runtime's
+            :class:`ParallelState` entries when multiple runtimes coexist in one process
+            (e.g. RL actor + reference policy).
     """
     omni_config = omni_model_runtime_args.to_hf_config()
     omni_config.load_checkpoint_sidecars(omni_model_runtime_args.resolved_model_path)
@@ -692,6 +736,7 @@ def build_omni_model_runtime(
             for_inference=for_inference,
             global_accelerator=omni_model_runtime_args.accelerator,
             hf_source=omni_config._hf_source,
+            parallel_state_prefix=parallel_state_prefix,
         )
         module_runtimes[name] = module_runtime
         logger.info_rank0(f"OmniModelRuntime: built OmniModuleRuntime '{name}' from {module_runtime.weights_path}")
@@ -709,6 +754,7 @@ def build_omni_model_runtime(
         omni_model_runtime_args=omni_model_runtime_args,
         train_args=train_args,
         hf_source=omni_config._hf_source,
+        parallel_state_prefix=parallel_state_prefix,
     )
     runtime._parallelize_composed_model(for_inference=for_inference)
     if not for_inference:

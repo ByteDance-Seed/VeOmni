@@ -35,8 +35,9 @@ def _mask_kept(mask: torch.Tensor, query: int, key: int) -> bool:
 
 
 def test_create_causal_mask_builds_packed_mask_for_multi_segment():
+    # Eager materializes the dense packed mask; padding-free SDPA skips it below.
     config = PreTrainedConfig()
-    config._attn_implementation = "sdpa"
+    config._attn_implementation = "eager"
     hidden = torch.randn(1, 8, 4)
     attention_mask = torch.ones(1, 8, dtype=torch.long)
     packed_mask = create_causal_mask(
@@ -85,6 +86,127 @@ def test_create_causal_mask_keeps_2d_padding_inside_packed_sample():
     assert not _mask_kept(packed_mask, 2, 1)
     assert not _mask_kept(packed_mask, 4, 0)
     assert _mask_kept(packed_mask, 2, 0)
+
+
+@pytest.mark.parametrize("impl", ["sdpa", "veomni_sdpa"])
+@pytest.mark.parametrize("mask_kind", ["none", "all_ones"])
+def test_create_causal_mask_padding_free_packed_sdpa_skips_dense_mask(impl, mask_kind):
+    """Padding-free packed SDPA leaves isolation to the split kernel instead of a dense mask."""
+    config = PreTrainedConfig()
+    config._attn_implementation = impl
+    hidden = torch.randn(1, 8, 4)
+    attention_mask = None
+    extra_kwargs = {}
+    if mask_kind == "all_ones":
+        attention_mask = torch.ones(1, 8, dtype=torch.long)
+        extra_kwargs["attention_mask_is_all_ones"] = True
+
+    mask = create_causal_mask(
+        config=config,
+        inputs_embeds=hidden,
+        attention_mask=attention_mask,
+        past_key_values=None,
+        cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
+        **extra_kwargs,
+    )
+    assert mask is None
+
+
+def test_create_causal_mask_keeps_dense_mask_when_packed_sdpa_needs_it():
+    """Padding, mask overlays, and non-causal packing still require a materialized mask."""
+    config = PreTrainedConfig()
+    config._attn_implementation = "sdpa"
+    hidden = torch.randn(1, 8, 4)
+    cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+
+    padded = torch.ones(1, 8, dtype=torch.long)
+    padded[0, 1] = 0
+    assert isinstance(
+        create_causal_mask(
+            config=config,
+            inputs_embeds=hidden,
+            attention_mask=padded,
+            past_key_values=None,
+            cu_seq_lens_q=cu_seqlens,
+        ),
+        torch.Tensor,
+    )
+
+    overlay = lambda *args: torch.tensor(True, dtype=torch.bool)  # noqa: E731
+    for kwargs in ({"or_mask_function": overlay}, {"and_mask_function": overlay}):
+        assert isinstance(
+            create_causal_mask(
+                config=config,
+                inputs_embeds=hidden,
+                attention_mask=torch.ones(1, 8, dtype=torch.long),
+                past_key_values=None,
+                cu_seq_lens_q=cu_seqlens,
+                **kwargs,
+            ),
+            torch.Tensor,
+        )
+
+    non_causal = PreTrainedConfig()
+    non_causal._attn_implementation = "sdpa"
+    non_causal.is_causal = False
+    assert isinstance(
+        create_causal_mask(
+            config=non_causal,
+            inputs_embeds=hidden,
+            attention_mask=torch.ones(1, 8, dtype=torch.long),
+            past_key_values=None,
+            cu_seq_lens_q=cu_seqlens,
+        ),
+        torch.Tensor,
+    )
+
+    assert isinstance(
+        create_causal_mask(
+            config=config,
+            inputs_embeds=hidden,
+            attention_mask=torch.ones(1, 8, dtype=torch.long),
+            past_key_values=None,
+            cu_seq_lens_q=cu_seqlens,
+            allow_is_causal_skip=False,
+        ),
+        torch.Tensor,
+    )
+
+
+def test_is_padding_free_2d_mask_prefers_collator_hint():
+    from veomni.models.utils.mask_utils import _is_padding_free_2d_mask
+
+    all_ones = torch.ones(1, 8, dtype=torch.long)
+    padded = all_ones.clone()
+    padded[0, 0] = 0
+    assert _is_padding_free_2d_mask(None, {})
+    assert _is_padding_free_2d_mask(all_ones, {})
+    assert _is_padding_free_2d_mask(all_ones, {"attention_mask_is_all_ones": True})
+    assert not _is_padding_free_2d_mask(padded, {})
+    assert not _is_padding_free_2d_mask(padded, {"attention_mask_is_all_ones": False})
+    assert not _is_padding_free_2d_mask(all_ones.view(1, 1, 1, 8), {"attention_mask_is_all_ones": True})
+    # Non-CPU masks without the collator hint stay on the dense path instead
+    # of issuing a device-wide reduction.
+    assert not _is_padding_free_2d_mask(torch.ones(1, 8, device="meta"), {})
+    # The hint answers for a non-CPU mask without reading its data.
+    assert _is_padding_free_2d_mask(torch.ones(1, 8, device="meta"), {"attention_mask_is_all_ones": True})
+
+
+def test_create_causal_mask_padding_free_packed_sdpa_keeps_fail_fast_for_mismatched_segments():
+    """Mismatched query/key segment counts still raise here instead of deferring to the adapter."""
+    config = PreTrainedConfig()
+    config._attn_implementation = "sdpa"
+    hidden = torch.randn(1, 8, 4)
+
+    with pytest.raises(ValueError):
+        create_causal_mask(
+            config=config,
+            inputs_embeds=hidden,
+            attention_mask=None,
+            past_key_values=None,
+            cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
+            cu_seq_lens_k=torch.tensor([0, 2, 5, 8], dtype=torch.int32),
+        )
 
 
 @pytest.mark.parametrize("impl", ["sdpa", "eager"])
@@ -302,12 +424,14 @@ def test_create_causal_mask_with_ulysses_uses_post_ulysses_lengths_without_doubl
     assert isinstance(mask_2d, torch.Tensor) and mask_2d.shape == (1, 1, 8, 8)
     torch.testing.assert_close(mask_2d, mask_4d)
 
-    # Case 3: skip_ulysses=True keeps local 4x4 dimensions
+    # Case 3: skip_ulysses=True keeps local 4x4 dimensions when local padding
+    # requires a materialized mask.
     local_cu = torch.tensor([0, 2, 4], dtype=torch.int32)
+    local_padding = torch.tensor([[1, 1, 1, 0]], dtype=torch.long)
     mask_skip = create_causal_mask(
         config=config,
         inputs_embeds=local_hidden,
-        attention_mask=None,
+        attention_mask=local_padding,
         past_key_values=None,
         cu_seq_lens_q=local_cu,
         skip_ulysses=True,
@@ -315,11 +439,25 @@ def test_create_causal_mask_with_ulysses_uses_post_ulysses_lengths_without_doubl
     assert isinstance(mask_skip, torch.Tensor) and mask_skip.shape == (1, 1, 4, 4)
     assert not _mask_kept(mask_skip, 2, 0)
 
+    # Case 4: padding-free local inputs take the SDPA split fast path.
+    assert (
+        create_causal_mask(
+            config=config,
+            inputs_embeds=local_hidden,
+            attention_mask=None,
+            past_key_values=None,
+            cu_seq_lens_q=local_cu,
+            skip_ulysses=True,
+        )
+        is None
+    )
+
 
 @pytest.mark.parametrize("impl", ["eager", "sdpa", "veomni_sdpa", "veomni_flex_attention", "veomni_magi_attention"])
-def test_mask_utils_create_causal_mask_isolates_packed_samples_with_2d_all_ones_mask(impl):
+def test_mask_utils_create_causal_mask_routes_packed_2d_all_ones_mask(impl):
     """mask_utils.create_causal_mask routes packed cu_seq_lens_q through veomni.ops.mask even when
-    attention_mask is a 2D all-ones tensor."""
+    attention_mask is a 2D all-ones tensor. Padding-free SDPA skips the dense mask and relies on
+    the split attention kernel instead."""
     from torch.nn.attention.flex_attention import BlockMask
 
     from veomni.ops.mask import MagiAttentionMask
@@ -341,7 +479,9 @@ def test_mask_utils_create_causal_mask_isolates_packed_samples_with_2d_all_ones_
         cu_seq_lens_k=cu_seqlens,
     )
 
-    if impl == "veomni_flex_attention":
+    if impl in ("sdpa", "veomni_sdpa"):
+        assert mask is None
+    elif impl == "veomni_flex_attention":
         assert isinstance(mask, BlockMask)
         assert mask.shape == (1, 1, 8, 8)
         zero = torch.tensor(0)

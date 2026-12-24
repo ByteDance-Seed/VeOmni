@@ -16,12 +16,17 @@ import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from operator import index
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from ..ops.registry import OpsSelection
 from ..utils import logging
 from ..utils.env import get_env
+
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 logger = logging.get_logger(__name__)
@@ -58,6 +63,7 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── tensorboard.*        → TensorBoardConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -140,7 +146,13 @@ class OptimizerConfig:
     )
     max_grad_norm: float = field(
         default=1.0,
-        metadata={"help": "Clip value for gradient norm."},
+        metadata={
+            "help": (
+                "Clip value for gradient norm. Values <= 0 (or None) disable gradient clipping, "
+                "skip the grad-norm reduction pass (including non-finite grad-norm checks), and "
+                "report 0.0 as grad_norm; use inf to disable scaling while still computing grad_norm."
+            )
+        },
     )
     grad_clip_scope: Literal["per_module", "global"] = field(
         default="per_module",
@@ -351,6 +363,29 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class TensorBoardConfig:
+    """train.tensorboard.* — TensorBoard local logging."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable TensorBoard logging."},
+    )
+    dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Directory to save TensorBoard event files. Defaults to "
+                "`<train.checkpoint.output_dir>/tensorboard` when omitted."
+            )
+        },
+    )
+
+    def __post_init__(self):
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.tensorboard.enable must be a boolean (true or false), got {self.enable!r}.")
 
 
 @dataclass
@@ -1170,6 +1205,101 @@ class AcceleratorConfig:
 
 
 @dataclass
+class MoEEPBalanceConfig:
+    """train.moe_ep_load_balance.* — Temporary expert-replica load balancing."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Enable temporary expert replicas to balance MoE expert-parallel token load."},
+    )
+    max_replicas_per_rank: int = field(
+        default=1,
+        metadata={"help": "Maximum temporary expert replicas allocated on each EP rank when enabled."},
+    )
+    optimize_memory: bool = field(
+        default=False,
+        metadata={"help": "Use separate local/replica expert weights and reusable replica buffers (experimental)."},
+    )
+
+    def validate(self, model: "ModelArguments", *, load_path: Optional[str]) -> None:
+        """Apply the same EP restrictions to job configs and standalone model builds."""
+        for flag in ("enabled", "optimize_memory"):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"train.moe_ep_load_balance.{flag} must be a boolean.")
+        if not self.enabled:
+            if self.optimize_memory:
+                raise ValueError("train.moe_ep_load_balance.optimize_memory requires load balancing enabled.")
+            return
+
+        from torch import version
+
+        from ..utils.import_utils import is_torch_mlu_available
+
+        if version.hip is not None:
+            raise ValueError("train.moe_ep_load_balance.enabled is unsupported on ROCm.")
+        if is_torch_mlu_available():
+            raise ValueError("train.moe_ep_load_balance.enabled is unsupported on Cambricon MLU.")
+        replicas = self.max_replicas_per_rank
+        error = "train.moe_ep_load_balance.max_replicas_per_rank must be a positive integer when load balancing is enabled."
+        try:
+            max_replicas = index(replicas)
+        except TypeError as exc:
+            raise ValueError(error) from exc
+        if isinstance(replicas, bool) or max_replicas <= 0:
+            raise ValueError(error)
+        self.max_replicas_per_rank = max_replicas
+
+        accelerator = model.accelerator
+        names, sizes, placement_innermost = accelerator.resolved_extra_parallel
+        ep_index = names.index("ep")
+        if sizes[ep_index] <= 1:
+            raise ValueError("train.moe_ep_load_balance.enabled requires ep_size > 1 in the resolved EP topology.")
+        if accelerator.fsdp_config.fsdp_mode != "fsdp2":
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.fsdp_mode='fsdp2'."
+            )
+        if accelerator.fsdp_config.extra_parallel_only:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires FSDP2 wrapping (fsdp_config.extra_parallel_only=False)."
+            )
+        if accelerator.dp_replicate_size != 1:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires resolved "
+                "model.accelerator.dp_replicate_size == 1; HSDP is unsupported."
+            )
+        if placement_innermost[ep_index]:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires ep_outside=False in the resolved EP topology."
+            )
+        if accelerator.fsdp_config.offload:
+            raise ValueError("train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.offload=False.")
+        if accelerator.offload_config.enable_activation:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.accelerator.offload_config.enable_activation=False."
+            )
+        if accelerator.offload_config.enable_async_activation:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires "
+                "model.accelerator.offload_config.enable_async_activation=False."
+            )
+        if load_path:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires train.checkpoint.load_path=None; "
+                "checkpoint resume is unsupported."
+            )
+        if model.lora_config:
+            raise ValueError("train.moe_ep_load_balance.enabled requires full (non-LoRA) training.")
+        moe_impl = model.ops_implementation.moe_implementation
+        if isinstance(moe_impl, OpsSelection):
+            moe_impl = moe_impl.name
+        if moe_impl not in (None, "fused_npu", "fused_triton"):
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires model.ops_implementation.moe_implementation "
+                "to be 'fused_npu' or 'fused_triton'."
+            )
+
+
+@dataclass
 class CheckpointConfig:
     """train.checkpoint.* — Checkpoint saving and loading."""
 
@@ -1415,8 +1545,10 @@ class TrainingArguments:
     )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
+    moe_ep_load_balance: MoEEPBalanceConfig = field(default_factory=MoEEPBalanceConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
@@ -1444,6 +1576,22 @@ class TrainingArguments:
                 "Make sure that `train.checkpoint.output_dir` is shared by all nodes. "
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
+
+    @property
+    def _singleton_grad_scaling_groups(self) -> tuple[str, ...]:
+        """Opt in only the balanced expert axis to owned-output gradient scaling."""
+        return ("ep",) if self.moe_ep_load_balance.enabled else ()
+
+    def _prepare_model_setup(self, model: "ModelArguments") -> Optional[Callable[["nn.Module"], None]]:
+        """Validate optional job settings and prepare setup for the wrapped model."""
+        balance = self.moe_ep_load_balance
+        balance.validate(model, load_path=self.checkpoint.load_path)
+        if not balance.enabled:
+            return None
+
+        from ..distributed.moe.ep_load_balance.replicas import make_ep_balance_setup
+
+        return make_ep_balance_setup(balance.max_replicas_per_rank, optimize_memory=balance.optimize_memory)
 
     def _derive_batch_config(self, accelerator: AcceleratorConfig):
         """Derive batch/accumulation sizes from the model's accelerator topology.
@@ -1536,7 +1684,7 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset(),
     "linear_implementation": frozenset(),
@@ -1551,7 +1699,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
@@ -1735,7 +1883,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (Ascend, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },
@@ -1846,15 +1995,18 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
+            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
@@ -1875,6 +2027,14 @@ class OpsImplementationConfig:
             "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
         },
     )
+    compressor_implementation: Literal["eager", "cann"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 KV compressor implementation: 'eager' or 'cann'. 'cann' is the Ascend "
+            "CANN TND compressor from cann_ops_transformer (requires NPU BF16; training needs CANN "
+            "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
+        },
+    )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
@@ -1882,8 +2042,10 @@ class OpsImplementationConfig:
             "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path "
-            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
-            "uses PyTorch."
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
+            "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
+            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre transform); "
+            "'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
@@ -2102,6 +2264,11 @@ class OpsImplementationConfig:
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
+        if self.compressor_implementation not in ("eager", "cann"):
+            raise ValueError(
+                f"compressor_implementation={self.compressor_implementation!r} is invalid; "
+                "expected one of ['eager', 'cann']."
+            )
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):
@@ -2496,6 +2663,7 @@ class VeOmniArguments:
 
     def __post_init__(self):
         self.train._derive_batch_config(self.model.accelerator)
+        self.train.moe_ep_load_balance.validate(self.model, load_path=self.train.checkpoint.load_path)
 
         if self.train.pad_to_length:
             if not self.train.dyn_bsz:
