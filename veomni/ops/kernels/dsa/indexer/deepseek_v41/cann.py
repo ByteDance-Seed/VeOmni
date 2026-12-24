@@ -14,17 +14,23 @@
 
 """DeepSeek-V4.1 sparse-attention indexer Ascend CANN adapter (``cann_ops_transformer``).
 
-Accelerates dense non-candidate-source ``DeepseekV41Indexer`` layers on Ascend NPU
-using ``cann_ops_transformer.ops.lightning_indexer`` (strict BF16 Q/K + FP32 head
-weights, ``mask_mode=3``). Supports single-document, packed multi-document, CP
-sharded query layouts using host-precomputed ``_cann_causal_runs`` metadata
-from ``CompressionPlan``, and Zigzag layouts via CPU range tensors
-without issuing synchronous device-to-host copies in forward.
+Accelerates ``DeepseekV41Indexer`` layers on Ascend NPU using
+``cann_ops_transformer.ops.lightning_indexer`` (strict BF16 Q/K + FP32 head weights,
+``mask_mode=3``): dense layers run the plain kernel, the candidate-source layer runs it in
+candidate mode (stage 1 of the official two-stage DSA indexer: rank ``candidate_block_size``
+blocks of compressed keys by their best score, keep ``candidate_topk_blocks`` and always the
+latest visible block) and every consumer layer runs ``sparse_lightning_indexer`` over exactly
+those blocks (stage 2). Each kernel call covers one document like the reference
+implementation, so candidate block ids are document-local while the published
+``shared.candidates`` stays the packed-grid bool block mask the eager consumers read.
+Supports single-document, packed multi-document, CP sharded query layouts using
+host-precomputed ``_cann_causal_runs`` metadata from ``CompressionPlan``, and Zigzag layouts via
+CPU range tensors without issuing synchronous device-to-host copies in forward.
 
-Falls back cleanly to ``eager.wrapper`` for candidate-source / candidate-consumer
-layers, differentiable student scoring (``return_scores=True``), non-NPU / non-BF16
-inputs, device ranges without host-precomputed run metadata, or runs shorter than
-``topk``.
+Falls back cleanly to ``eager.wrapper`` per document for candidate-source / candidate-consumer
+layers when the paired kernels are absent (before CANN 9.3.0-beta.2), differentiable student
+scoring (``return_scores=True``), non-NPU / non-BF16 inputs, device ranges without
+host-precomputed run metadata, or runs shorter than ``topk``.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from . import eager as _eager
@@ -41,6 +48,8 @@ _SEGMENT_CAUSAL_MASK_MODE = 3
 _SUPPORTED_TOPK = (512, 1024, 2048)
 _MIN_CANN_QUERY_LEN = 16
 _MAX_CANN_RATIO = 128
+_MAX_CANDIDATE_BLOCKS = 2048
+_CANDIDATE_WIDTH_GRANULARITY = 64
 
 
 def _is_npu_tensor(x: Tensor) -> bool:
@@ -51,6 +60,21 @@ def _ops():
     from cann_ops_transformer import ops
 
     return ops
+
+
+def sparse_indexer_supported() -> bool:
+    """Whether ``cann_ops_transformer`` ships the paired two-stage Lightning Indexer kernels."""
+    return callable(getattr(_ops(), "sparse_lightning_indexer", None))
+
+
+def _candidate_geometry_supported(block_size: int, topk_blocks: int) -> bool:
+    """Kernel limits shared by the candidate-source and the sparse-consumer calls."""
+    return (
+        2 <= block_size <= 64
+        and block_size & (block_size - 1) == 0
+        and 0 < topk_blocks <= _MAX_CANDIDATE_BLOCKS
+        and topk_blocks % _CANDIDATE_WIDTH_GRANULARITY == 0
+    )
 
 
 @lru_cache(maxsize=128)
@@ -98,6 +122,29 @@ def _contiguous_4d(x: Tensor) -> Tensor:
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     out.copy_(x)
     return out
+
+
+def _scatter_candidate_blocks(
+    target: Tensor,
+    k0: int,
+    block_ids: Tensor,
+    block_size: int,
+    num_blocks: int,
+) -> None:
+    """Mark on ``target`` ``[rows, num_blocks + 1]`` the packed blocks covered by ``block_ids``.
+
+    The kernels number candidate blocks from the first compressed key of each document while
+    the eager helper and every consumer layer address blocks of the packed compressed row, so a
+    document whose compressed offset ``k0`` is not block-aligned spreads each candidate over the
+    one or two packed blocks it touches. The trailing column absorbs invalid slots.
+    """
+    starts = k0 + block_ids.clamp_min(0).long() * block_size
+    first = starts // block_size
+    last = (starts + block_size - 1) // block_size
+    valid = (block_ids >= 0) & (first < num_blocks)
+    target.scatter_(-1, first.masked_fill(~valid, num_blocks), valid)
+    spread = valid & (last != first)
+    target.scatter_(-1, last.masked_fill(~spread, num_blocks), spread)
 
 
 def parse_cann_causal_runs(
@@ -199,14 +246,20 @@ def wrapper(
     is_candidate_source: bool = False,
     candidates: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    """Run DeepSeek-V4.1 dense sparse-attention indexer via Ascend CANN ``lightning_indexer``.
+    """Run DeepSeek-V4.1 sparse-attention indexer via Ascend CANN ``lightning_indexer``.
 
     CANN requires head_dim=128, 1..64 heads, compression ratio 1..128 and
     effective topk in (512, 1024, 2048). Selected indices need not be sorted.
+
+    Candidate-source and candidate-consumer layers need the paired two-stage kernels
+    (``sparse_indexer_supported()``) and publish candidates as the packed-grid bool block
+    mask the eager consumers read, carrying the kernel's document-local block ids as
+    ``_cann_block_ids`` for consumer layers that run the sparse kernel.
     """
     batch, seq_len, num_heads, head_dim = query.shape
     compressed_len = index_k.shape[1]
     topk = min(topk, compressed_len)
+    two_stage = is_candidate_source or candidates is not None
 
     if not (
         _is_npu_tensor(query)
@@ -218,8 +271,13 @@ def wrapper(
         and 1 <= num_heads <= 64
         and topk in _SUPPORTED_TOPK
         and not return_scores
-        and not is_candidate_source
-        and candidates is None
+        and (
+            not two_stage
+            or (
+                sparse_indexer_supported()
+                and _candidate_geometry_supported(candidate_block_size, candidate_topk_blocks)
+            )
+        )
     ):
         return _eager.wrapper(
             query,
@@ -247,17 +305,25 @@ def wrapper(
             return_scores=False,
             candidate_block_size=candidate_block_size,
             candidate_topk_blocks=candidate_topk_blocks,
-            is_candidate_source=False,
-            candidates=None,
+            is_candidate_source=is_candidate_source,
+            candidates=candidates,
         )
 
     output = torch.full((1, seq_len, topk), -1, dtype=torch.int32, device=query.device)
     dev_idx = query.device.index
     ops = _ops()
+    num_blocks = -(-compressed_len // candidate_block_size) if is_candidate_source else 0
+    native: list[tuple[int, int, Tensor]] = []
+    native_ids = getattr(candidates, "_cann_block_ids", None)
+    native_spans = getattr(candidates, "_cann_native_spans", ())
+    emitted = None
+    if is_candidate_source:
+        emitted = torch.zeros((1, seq_len, num_blocks + 1), dtype=torch.bool, device=query.device)
 
     for q0, q1, k0, vis_end, ratio, residual, use_cann in runs:
-        if not use_cann:
-            sub_idx, _, _ = _eager.wrapper(
+        # Consumer rows may only trust the document-local ids the source kernel produced for them.
+        if not use_cann or (candidates is not None and not any(a <= q0 and q1 <= b for a, b in native_spans)):
+            sub_idx, _, sub_emitted = _eager.wrapper(
                 query[:, q0:q1],
                 index_k,
                 weights[:, q0:q1],
@@ -267,10 +333,12 @@ def wrapper(
                 return_scores=False,
                 candidate_block_size=candidate_block_size,
                 candidate_topk_blocks=candidate_topk_blocks,
-                is_candidate_source=False,
-                candidates=None,
+                is_candidate_source=is_candidate_source,
+                candidates=None if candidates is None else candidates[:, q0:q1],
             )
             output[:, q0:q1, :] = sub_idx
+            if emitted is not None and sub_emitted is not None:
+                emitted[0, q0:q1, :num_blocks] = sub_emitted[0]
             continue
 
         q_len = q1 - q0
@@ -280,22 +348,74 @@ def wrapper(
             k_in = _contiguous_4d(index_k[:, k0:vis_end].detach().unsqueeze(2))
             w_in = weights[:, q0:q1].detach().float().contiguous()
             meta, cmp_res = _causal_metadata(num_heads, head_dim, topk, q_len, k_len, ratio, residual, dev_idx)
-            sel, _ = ops.lightning_indexer(
-                q_in,
-                k_in,
-                w_in,
-                topk,
-                cmp_residual_k=cmp_res,
-                metadata=meta,
-                layout_q="BSND",
-                layout_k="BSND",
-                mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
-                cmp_ratio=ratio,
-                return_value=0,
-            )
+            if is_candidate_source:
+                sel, _, cand_ids, _ = ops.lightning_indexer(
+                    q_in,
+                    k_in,
+                    w_in,
+                    topk,
+                    cmp_residual_k=cmp_res,
+                    metadata=meta,
+                    layout_q="BSND",
+                    layout_k="BSND",
+                    mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
+                    cmp_ratio=ratio,
+                    return_value=0,
+                    candidate_topk_blocks=candidate_topk_blocks,
+                    candidate_block_size=candidate_block_size,
+                )
+                cand_ids = cand_ids.reshape(q_len, -1)
+                native.append((q0, q1, cand_ids))
+                _scatter_candidate_blocks(emitted[0, q0:q1], k0, cand_ids, candidate_block_size, num_blocks)
+            elif native_ids is not None:
+                # The sparse kernel takes unordered -1 padded slots but needs a width that is a multiple of 64.
+                ids = native_ids[q0:q1]
+                width = max(
+                    _CANDIDATE_WIDTH_GRANULARITY,
+                    -(-ids.shape[-1] // _CANDIDATE_WIDTH_GRANULARITY) * _CANDIDATE_WIDTH_GRANULARITY,
+                )
+                if width != ids.shape[-1]:
+                    ids = F.pad(ids, (0, width - ids.shape[-1]), value=-1)
+                sel, _ = ops.sparse_lightning_indexer(
+                    q_in,
+                    k_in,
+                    w_in,
+                    topk,
+                    ids.view(1, q_len, 1, width),
+                    cmp_residual_k=cmp_res,
+                    layout_q="BSND",
+                    layout_k="BSND",
+                    mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
+                    cmp_ratio=ratio,
+                    candidate_block_size=candidate_block_size,
+                )
+            else:
+                sel, _ = ops.lightning_indexer(
+                    q_in,
+                    k_in,
+                    w_in,
+                    topk,
+                    cmp_residual_k=cmp_res,
+                    metadata=meta,
+                    layout_q="BSND",
+                    layout_k="BSND",
+                    mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
+                    cmp_ratio=ratio,
+                    return_value=0,
+                )
             sel = sel.squeeze(2).to(torch.int32)
             if k0 > 0:
                 sel = torch.where(sel >= 0, sel + k0, -1)
         output[:, q0:q1, :] = sel
 
-    return output, None, None
+    if emitted is None:
+        return output, None, None
+    candidates_mask = emitted[:, :, :num_blocks]
+    if native:
+        width = max(ids.shape[-1] for _, _, ids in native)
+        block_ids = torch.full((seq_len, width), -1, dtype=torch.int32, device=query.device)
+        for q0, q1, ids in native:
+            block_ids[q0:q1, : ids.shape[-1]] = ids
+        candidates_mask._cann_block_ids = block_ids
+        candidates_mask._cann_native_spans = tuple((q0, q1) for q0, q1, _ in native)
+    return output, None, candidates_mask

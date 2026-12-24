@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib.util
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -351,3 +352,290 @@ def test_cann_wrapper_cpu_zigzag_ranges_on_npu(length, topk, hits):
     assert kernel.call_count == hits
     expected = (re[:, None] - torch.arange(topk, 0, -1)).clamp_min(-1)
     assert torch.equal(idx[0].cpu().sort(-1).values, expected)
+
+
+class _FakeTwoStageOps:
+    """Stub ``cann_ops_transformer.ops`` recording the paired two-stage Lightning Indexer calls."""
+
+    def __init__(self, candidate_ids: list[torch.Tensor]):
+        self.candidate_ids = list(candidate_ids)
+        self.dense_calls = 0
+        self.source_calls: list[tuple[int, int, dict]] = []
+        self.sparse_calls: list[tuple[int, int, int, dict]] = []
+
+    def lightning_indexer(self, q, k, w, topk, **kwargs):
+        sel = (
+            torch.arange(topk, dtype=torch.int32)
+            .clamp_max(k.shape[1] - 1)
+            .view(1, 1, 1, topk)
+            .expand(1, q.shape[1], 1, topk)
+            .contiguous()
+        )
+        if "candidate_topk_blocks" not in kwargs:
+            self.dense_calls += 1
+            return sel, None
+        self.source_calls.append((q.shape[1], k.shape[1], kwargs))
+        return sel, None, self.candidate_ids.pop(0).view(1, q.shape[1], 1, -1), None
+
+    def sparse_lightning_indexer(self, q, k, w, topk, candidate_block_indices, **kwargs):
+        self.sparse_calls.append((q.shape[1], k.shape[1], candidate_block_indices.shape[-1], kwargs))
+        return (
+            torch.arange(topk, dtype=torch.int32)
+            .clamp_max(k.shape[1] - 1)
+            .view(1, 1, 1, topk)
+            .expand(1, q.shape[1], 1, topk)
+            .contiguous(),
+            None,
+        )
+
+
+def _two_stage_inputs(doc_lengths: list[int], ratio: int, topk: int = 512) -> tuple[torch.Tensor, ...]:
+    torch.manual_seed(0)
+    rs, re = _make_causal_ranges(doc_lengths, ratio)
+    seq_len, width = rs.numel(), sum(n // ratio for n in doc_lengths)
+    q = torch.randn(1, seq_len, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(1, width, 128, dtype=torch.bfloat16)
+    w = torch.rand(1, seq_len, 4, dtype=torch.float32)
+    return q, k, w, rs, re, topk
+
+
+def _patched_two_stage_ops(fake: _FakeTwoStageOps) -> ExitStack:
+    stack = ExitStack()
+    stack.enter_context(patch.object(dsv41_cann, "_ops", return_value=fake))
+    stack.enter_context(patch.object(dsv41_cann, "_is_npu_tensor", return_value=True))
+    stack.enter_context(patch.object(dsv41_cann, "_causal_metadata", return_value=(torch.empty(0), None)))
+    return stack
+
+
+def test_cann_two_stage_falls_back_to_eager_without_sparse_kernel():
+    """Before CANN 9.3.0-beta.2 only the dense kernel exists, so both stages stay eager."""
+    q, k, w, rs, re, topk = _two_stage_inputs([2048, 2000], 4)
+    stage = dict(candidate_block_size=8, candidate_topk_blocks=64)
+    eager_src = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+    eager_cons = dsv41_eager.wrapper(q, k, w, rs, re, topk, candidates=eager_src[2], **stage)
+    fake = _FakeTwoStageOps([])
+    with _patched_two_stage_ops(fake), patch.object(dsv41_cann, "sparse_indexer_supported", return_value=False):
+        src = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+        cons = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=eager_src[2], **stage)
+    assert fake.dense_calls == 0 and fake.source_calls == [] and fake.sparse_calls == []
+    assert torch.equal(src[0], eager_src[0]) and torch.equal(src[2], eager_src[2])
+    assert torch.equal(cons[0], eager_cons[0])
+
+
+def test_cann_two_stage_dispatches_paired_kernels_and_publishes_packed_mask():
+    """Stage 1 runs the dense kernel in candidate mode per document; consumers run the sparse kernel."""
+    q, k, w, rs, re, topk = _two_stage_inputs([2052, 2048], 4)
+    stage = dict(candidate_block_size=8, candidate_topk_blocks=64)
+    ids = [torch.full((2052, 64), -1, dtype=torch.int32), torch.full((2048, 64), -1, dtype=torch.int32)]
+    ids[0][:, [0, 2, 63]] = torch.tensor([0, 2, 63], dtype=torch.int32)
+    ids[1][:, [0, 1, 2]] = torch.tensor([0, 1, 62], dtype=torch.int32)
+    fake = _FakeTwoStageOps(ids)
+    with _patched_two_stage_ops(fake):
+        src, student, mask = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+        cons, _, emitted = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)
+
+    assert [(n, c) for n, c, _ in fake.source_calls] == [(2052, 513), (2048, 512)]
+    for _, _, kwargs in fake.source_calls:
+        assert kwargs["candidate_topk_blocks"] == 64 and kwargs["candidate_block_size"] == 8
+        assert kwargs["return_value"] == 0 and kwargs["cmp_ratio"] == 4 and kwargs["mask_mode"] == 3
+    assert student is None
+    # Sparse results are document-local and get the packed key offset back.
+    assert fake.dense_calls == 0
+    assert [(n, c, width) for n, c, width, _ in fake.sparse_calls] == [(2052, 513, 64), (2048, 512, 64)]
+    for _, _, _, kwargs in fake.sparse_calls:
+        assert kwargs["candidate_block_size"] == 8 and kwargs["cmp_ratio"] == 4 and kwargs["mask_mode"] == 3
+    assert cons[0, 0, 0] == 0 and cons[0, 2052, 0] == 513 and cons[0, 2052, -1] == 1024
+    assert emitted is None
+
+    # The published mask is the packed-grid bool mask eager consumers read: document 0 is block aligned
+    # while document 1 starts at compressed key 513, so each of its blocks spreads over two packed blocks.
+    num_blocks = -(-1025 // 8)
+    assert mask.shape == (1, 4100, num_blocks) and mask.dtype == torch.bool
+    expected = torch.zeros(4100, num_blocks, dtype=torch.bool)
+    expected[:2052, [0, 2, 63]] = True
+    expected[2052:, [64, 65, 66, 126, 127]] = True
+    assert torch.equal(mask[0], expected)
+    assert torch.equal(mask._cann_block_ids[:2052], ids[0]) and torch.equal(mask._cann_block_ids[2052:], ids[1])
+    assert mask._cann_native_spans == ((0, 2052), (2052, 4100))
+    # Eager consumers accept the same mask through the shared-state contract.
+    eager_cons = dsv41_eager.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)
+    assert eager_cons[0].shape == (1, 4100, 512)
+
+
+def test_cann_two_stage_keeps_short_documents_on_eager():
+    """Documents shorter than topk stay eager in both stages and keep their packed-grid mask rows."""
+    q, k, w, rs, re, topk = _two_stage_inputs([600, 4096], 4)
+    stage = dict(candidate_block_size=8, candidate_topk_blocks=64)
+    eager_src = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+    ids = [torch.full((4096, 64), -1, dtype=torch.int32)]
+    ids[0][:, 0] = 3
+    fake = _FakeTwoStageOps(ids)
+    with _patched_two_stage_ops(fake):
+        src = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+        cons = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=src[2], **stage)
+    assert [(n, c) for n, c, _ in fake.source_calls] == [(4096, 1024)]
+    assert src[2]._cann_native_spans == ((600, 4696),)
+    assert torch.equal(src[0][:, :600], eager_src[0][:, :600]) and torch.equal(src[2][0, :600], eager_src[2][0, :600])
+    # Document 1 starts at compressed key 150, so its block 3 covers packed blocks 21 and 22.
+    assert src[2][0, 600:].sum() == 4096 * 2 and src[2][0, 600:, [21, 22]].all()
+    assert [(n, c, width) for n, c, width, _ in fake.sparse_calls] == [(4096, 1024, 64)]
+    eager_cons = dsv41_eager.wrapper(q, k, w, rs, re, topk, candidates=src[2], **stage)
+    assert torch.equal(cons[0][:, :600], eager_cons[0][:, :600])
+
+
+def test_cann_consumer_with_eager_mask_stays_eager():
+    """A mask published by an eager or TileLang source carries no document-local ids, so consumers stay eager."""
+    q, k, w, rs, re, topk = _two_stage_inputs([2048], 4)
+    stage = dict(candidate_block_size=8, candidate_topk_blocks=64)
+    mask = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)[2]
+    fake = _FakeTwoStageOps([])
+    with _patched_two_stage_ops(fake):
+        cons = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)
+    assert fake.dense_calls == 0 and fake.source_calls == [] and fake.sparse_calls == []
+    assert torch.equal(cons[0], dsv41_eager.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)[0])
+
+
+@pytest.mark.parametrize("block_size,topk_blocks", [(6, 64), (8, 100), (8, 2112)])
+def test_cann_two_stage_rejects_unsupported_candidate_geometry(block_size, topk_blocks):
+    q, k, w, rs, re, topk = _two_stage_inputs([2048], 4)
+    fake = _FakeTwoStageOps([])
+    with _patched_two_stage_ops(fake):
+        dsv41_cann.wrapper(
+            q,
+            k,
+            w,
+            rs,
+            re,
+            topk,
+            is_candidate_source=True,
+            candidate_block_size=block_size,
+            candidate_topk_blocks=topk_blocks,
+        )
+    assert fake.dense_calls == 0 and fake.source_calls == [] and fake.sparse_calls == []
+
+
+def _sorted_cpu(idx: torch.Tensor) -> torch.Tensor:
+    return idx[0].cpu().sort(dim=-1).values
+
+
+def _block_ranking(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    rs: torch.Tensor,
+    re: torch.Tensor,
+    block_size: int,
+    topk_blocks: int,
+):
+    """Return the eager per-row candidate block ranks (0 = best) and the number of visible blocks per row."""
+    seq_len, width = rs.numel(), k.shape[1]
+    device = q.device
+    blk = torch.empty((seq_len, width // block_size), dtype=torch.float32, device=device)
+    visible_blocks = torch.empty((seq_len, width // block_size), dtype=torch.bool, device=device)
+    cols = torch.arange(width, device=device)
+    for begin in range(0, seq_len, 1024):
+        end = min(begin + 1024, seq_len)
+        with torch.no_grad():
+            per_head = torch.einsum("bshd,btd->bsht", q[:, begin:end], k).float().relu()
+            scores = (per_head * w[:, begin:end].float().unsqueeze(-1)).sum(dim=2)[0]
+        visible = (cols >= rs[begin:end, None]) & (cols < re[begin:end, None])
+        scores = scores.masked_fill(~visible, -torch.inf).view(end - begin, -1, block_size)
+        blk[begin:end] = scores.amax(-1)
+        visible_blocks[begin:end] = torch.isfinite(scores).any(-1)
+    return blk.argsort(dim=-1, descending=True).argsort(dim=-1).cpu(), visible_blocks.sum(-1).cpu()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="requires Ascend NPU with cann_ops_transformer",
+)
+def test_cann_two_stage_parity_on_npu():
+    """Both stages reproduce the eager two-stage indexer when every document is block aligned."""
+    if not dsv41_cann.sparse_indexer_supported():
+        pytest.skip("requires the paired two-stage Lightning Indexer kernels (CANN 9.3.0-beta.2)")
+    device = torch.device(get_device_type())
+    topk, ratio, block_size, topk_blocks = 512, 4, 8, 64
+    plan = _model_plan([4096, 4096], ratio, device)
+    rs, re = plan.range_starts, plan.range_ends
+    S, C = rs.numel(), plan.compressed_len
+    torch.manual_seed(7)
+    q = torch.randn(1, S, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, C, 128, device=device, dtype=torch.bfloat16)
+    w = torch.randn(1, S, 8, device=device, dtype=torch.float32) * 0.1
+    stage = dict(candidate_block_size=block_size, candidate_topk_blocks=topk_blocks)
+
+    eager_src, _, eager_mask = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+    eager_cons = dsv41_eager.wrapper(q, k, w, rs, re, topk, candidates=eager_mask, **stage)
+
+    ops = dsv41_cann._ops()
+    dsv41_cann._causal_metadata.cache_clear()
+    with (
+        patch.object(ops, "lightning_indexer", wraps=ops.lightning_indexer) as dense,
+        patch.object(ops, "sparse_lightning_indexer", wraps=ops.sparse_lightning_indexer) as sparse,
+        patch.object(dsv41_eager, "wrapper", wraps=dsv41_eager.wrapper) as eager,
+    ):
+        src, _, mask = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+        cons, _, _ = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)
+    assert dense.call_count == 2 and sparse.call_count == 2 and eager.call_count == 0
+
+    # Stage 1 keeps the dense top-k of the source layer exactly.
+    assert torch.equal(_sorted_cpu(src[0]), _sorted_cpu(eager_src[0]))
+    # The candidate mask follows the same block ranking. Rows with fewer visible blocks than the budget
+    # keep every visible block on both paths; elsewhere only blocks whose FP32 scores tie within a few
+    # ranks of the ``candidate_topk_blocks`` cut may swap under the kernel's own scoring precision.
+    rank, num_visible = _block_ranking(q, k, w, rs, re, block_size, topk_blocks)
+    kernel_mask, eager_mask_rows = mask[0].cpu(), eager_mask[0].cpu()
+    partial = (num_visible > 0) & (num_visible < topk_blocks)
+    assert torch.equal(kernel_mask[partial], eager_mask_rows[partial])
+    full = num_visible >= topk_blocks
+    kernel_only = torch.where(kernel_mask & ~eager_mask_rows, rank, -1)[full]
+    eager_only = torch.where(eager_mask_rows & ~kernel_mask, rank, 10**6)[full]
+    assert (kernel_only[kernel_only >= 0] < topk_blocks + 8).all()
+    assert (eager_only[eager_only < 10**6] >= topk_blocks - 8).all()
+    same = (kernel_mask == eager_mask_rows).all(-1)
+    assert same.float().mean() > 0.9
+    # Stage 2 ranks exactly the same candidate keys as the eager consumer wherever the masks agree.
+    assert torch.equal(_sorted_cpu(cons[:, same, :]), _sorted_cpu(eager_cons[0][:, same, :]))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="requires Ascend NPU with cann_ops_transformer",
+)
+def test_cann_two_stage_misaligned_documents_on_npu():
+    """Document-local candidate blocks stay leak-free for documents whose compressed offset is not block aligned."""
+    if not dsv41_cann.sparse_indexer_supported():
+        pytest.skip("requires the paired two-stage Lightning Indexer kernels (CANN 9.3.0-beta.2)")
+    device = torch.device(get_device_type())
+    topk, ratio, block_size, topk_blocks = 512, 4, 8, 64
+    lengths = [4096, 4100]
+    plan = _model_plan(lengths, ratio, device)
+    rs, re = plan.range_starts, plan.range_ends
+    S, C = rs.numel(), plan.compressed_len
+    torch.manual_seed(11)
+    q = torch.randn(1, S, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, C, 128, device=device, dtype=torch.bfloat16)
+    w = torch.randn(1, S, 8, device=device, dtype=torch.float32) * 0.1
+    stage = dict(candidate_block_size=block_size, candidate_topk_blocks=topk_blocks)
+
+    eager_src = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)[0]
+    ops = dsv41_cann._ops()
+    dsv41_cann._causal_metadata.cache_clear()
+    with (
+        patch.object(ops, "sparse_lightning_indexer", wraps=ops.sparse_lightning_indexer) as sparse,
+        patch.object(dsv41_eager, "wrapper", wraps=dsv41_eager.wrapper) as eager,
+    ):
+        src, _, mask = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, **stage)
+        cons, _, _ = dsv41_cann.wrapper(q, k, w, rs, re, topk, candidates=mask, **stage)
+    assert sparse.call_count == 2 and eager.call_count == 0
+
+    num_blocks = -(-C // block_size)
+    assert mask.shape == (1, S, num_blocks)
+    assert torch.equal(_sorted_cpu(src[0]), _sorted_cpu(eager_src[0]))
+    expanded = mask[0].repeat_interleave(block_size, dim=-1)[:, :C]
+    valid = cons[0] >= 0
+    assert expanded.gather(-1, cons[0].clamp_min(0).long())[valid].all()
+    assert (((cons[0] >= rs[:, None]) & (cons[0] < re[:, None])) | ~valid).all()
+    assert src[0].max() < C and ((src[0] >= rs[:, None]) & (src[0] < re[:, None]))[src[0] >= 0].all()

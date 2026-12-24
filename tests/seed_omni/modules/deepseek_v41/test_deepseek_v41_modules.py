@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 from pathlib import Path
 
@@ -1405,3 +1406,100 @@ class TestReviewRegressions:
             dequant_fp4_blockwise(q4_npu, s4_npu).cpu(),
             dequant_fp4_blockwise(q4_ref, s4_ref),
         )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="requires Ascend NPU with cann_ops_transformer",
+)
+def test_cann_two_stage_indexer_modules_on_npu():
+    """The indexer modules drive both CANN stages through ``shared.candidates`` for a packed batch."""
+    from unittest.mock import patch
+
+    from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
+        DeepseekV41Indexer,
+        SharedAttentionState,
+        build_compression_plans,
+    )
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import cann as dsv41_cann
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as dsv41_eager
+    from veomni.utils.device import get_device_type
+
+    if not dsv41_cann.sparse_indexer_supported():
+        pytest.skip("requires the paired two-stage Lightning Indexer kernels (CANN 9.3.0-beta.2)")
+    ratio, topk, block_size, topk_blocks = 4, 512, 8, 64
+    base_ops = tiny_llm_config().ops_implementation
+    overrides = dict(
+        num_hidden_layers=3,
+        compress_ratios=[ratio] * 3,
+        kv_source_layer_ids=[0],
+        index_source_layer_ids=[0, 1, 2],
+        candidate_source_layer_id=0,
+        engram_layer_ids=[0],
+        dspark_target_layer_ids=[0, 1, 2],
+        index_n_heads=8,
+        index_head_dim=128,
+        index_topk=topk,
+        candidate_block_size=block_size,
+        candidate_topk_blocks=topk_blocks,
+    )
+    device = torch.device(get_device_type())
+    lengths = [2048, 2048]
+    slices = ((0, 2048), (2048, 4096))
+    pos = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0).to(device)
+    pos._sequence_slices = slices
+    pos._unit_stride_slices = True
+    cfg = tiny_llm_config(**overrides)
+    plan = build_compression_plans(cfg, pos, slices)[ratio]
+    seq_len, compressed_len = pos.numel(), plan.compressed_len
+    torch.manual_seed(3)
+    hidden = torch.randn(1, seq_len, cfg.hidden_size, device=device, dtype=torch.bfloat16)
+    q_res = torch.randn(1, seq_len, cfg.q_lora_rank, device=device, dtype=torch.bfloat16)
+    index_k = torch.randn(1, compressed_len, cfg.index_head_dim, device=device, dtype=torch.bfloat16)
+    cos = torch.ones(1, seq_len, cfg.qk_rope_head_dim, device=device)
+    sin = torch.zeros(1, seq_len, cfg.qk_rope_head_dim, device=device)
+
+    def build(impl):
+        config = tiny_llm_config(
+            **overrides, ops_implementation={**base_ops, "dsa_indexer_implementation": {"name": impl}}
+        )
+        modules = [DeepseekV41Indexer(config, layer_idx=i) for i in range(3)]
+        for module in modules:
+            module.to(device=device, dtype=torch.bfloat16).eval()
+        return modules
+
+    def run(modules):
+        shared = SharedAttentionState()
+        outputs = []
+        with torch.no_grad():
+            for module in modules:
+                topk_idxs, _ = module(hidden, q_res, index_k, plan, shared, cos, sin)
+                outputs.append(topk_idxs)
+        return outputs, shared
+
+    cann_modules = build("cann")
+    ops = dsv41_cann._ops()
+    dsv41_cann._causal_metadata.cache_clear()
+    with (
+        patch.object(ops, "lightning_indexer", wraps=ops.lightning_indexer) as dense,
+        patch.object(ops, "sparse_lightning_indexer", wraps=ops.sparse_lightning_indexer) as sparse,
+        patch.object(dsv41_eager, "wrapper", wraps=dsv41_eager.wrapper) as eager,
+    ):
+        cann_out, shared = run(cann_modules)
+    assert dense.call_count == 2 and sparse.call_count == 4 and eager.call_count == 0
+    assert shared.candidates.shape == (1, seq_len, -(-compressed_len // block_size))
+    assert shared.candidates._cann_native_spans == ((0, 2048), (2048, 4096))
+
+    eager_modules = build("eager")
+    for cann_module, eager_module in zip(cann_modules, eager_modules):
+        eager_module.load_state_dict(cann_module.state_dict())
+    eager_out, _ = run(eager_modules)
+    # The candidate-source layer keeps its dense top-k; consumers only pick keys inside their candidates.
+    for cann_idx, eager_idx in zip(cann_out, eager_out):
+        assert cann_idx.shape == eager_idx.shape
+    assert torch.equal(cann_out[0][0].cpu().sort(-1).values, eager_out[0][0].cpu().sort(-1).values)
+    expanded = shared.candidates[0].repeat_interleave(block_size, dim=-1)[:, :compressed_len]
+    for topk_idxs in cann_out[1:]:
+        valid = topk_idxs[0] >= 0
+        assert expanded.gather(-1, topk_idxs[0].clamp_min(0).long())[valid].all()
