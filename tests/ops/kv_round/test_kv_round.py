@@ -943,3 +943,27 @@ def test_ensure_ascend_triton_driver_handles_triton_32_driver_config(monkeypatch
     asc_mod._ensure_ascend_triton_driver()
     assert wrong_driver.set_calls == 1
     assert isinstance(wrong_driver.active, _FakeAscendDriver)
+
+
+def test_ascend_select_groups_per_tile_respects_ub_budget():
+    """Ascend 910B/910C (192 KiB UB) uses conservative tiles while larger-UB chips keep wide tiles."""
+    pytest.importorskip("triton")
+    from veomni.ops.kernels.kv_round._triton_kernels_asc import (
+        _ASCEND_910B_UB_BYTES,
+        _select_groups_per_tile,
+    )
+
+    ub_910b = _ASCEND_910B_UB_BYTES
+    ub_950 = 216 * 1024
+
+    # 192 KiB UB (Ascend 910B/910C): stay well inside UB with multibuffer=True.
+    assert _select_groups_per_tile(32, True, is_fp4=False, ubuf_size_bytes=ub_910b) * 32 == 2048
+    assert _select_groups_per_tile(64, False, is_fp4=False, ubuf_size_bytes=ub_910b) * 64 == 1024
+    assert _select_groups_per_tile(16, True, is_fp4=True, ubuf_size_bytes=ub_910b) * 16 == 1024
+    assert _select_groups_per_tile(16, False, is_fp4=True, ubuf_size_bytes=ub_910b) * 16 == 512
+
+    # Larger UB (e.g. Ascend 950 216 KiB+): preserve peak-bandwidth tile targets.
+    assert _select_groups_per_tile(32, True, is_fp4=False, ubuf_size_bytes=ub_950) * 32 == 4096
+    assert _select_groups_per_tile(64, False, is_fp4=False, ubuf_size_bytes=ub_950) * 64 == 2048
+    assert _select_groups_per_tile(16, True, is_fp4=True, ubuf_size_bytes=ub_950) * 16 == 8192
+    assert _select_groups_per_tile(32, True, is_fp4=True, ubuf_size_bytes=ub_950) * 32 == 4096

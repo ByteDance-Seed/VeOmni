@@ -77,21 +77,54 @@ def _get_num_vector_cores(device: torch.device) -> int:
     return _vector_core_count(dev_idx)
 
 
-def _select_groups_per_tile(block_size: int, is_contiguous: bool) -> int:
+_ASCEND_910B_UB_BYTES = 192 * 1024  # 196,608 bytes (1,572,864 bits)
+
+
+@functools.lru_cache(maxsize=16)
+def _ubuf_size_bytes(dev_idx: int) -> int:
+    """Return Unified Buffer size in bytes for ``dev_idx``, defaulting to 192 KiB (910B/910C)."""
+    try:
+        props = get_torch_device().get_device_properties(dev_idx)
+        ubuf_size = getattr(props, "ubuf_size", 0)
+        if ubuf_size and int(ubuf_size) > 0:
+            return int(ubuf_size)
+    except Exception:
+        pass
+    return _ASCEND_910B_UB_BYTES
+
+
+def _get_ubuf_size_bytes(device: torch.device) -> int:
+    """Return the Unified Buffer size in bytes for ``device``."""
+    dev_idx = device.index if device.index is not None else get_torch_device().current_device()
+    return _ubuf_size_bytes(dev_idx)
+
+
+def _select_groups_per_tile(
+    block_size: int,
+    is_contiguous: bool,
+    *,
+    is_fp4: bool = False,
+    ubuf_size_bytes: int = _ASCEND_910B_UB_BYTES,
+) -> int:
     """Choose a power-of-two number of groups per UB tile.
 
-    Contiguous ``block_size <= 16`` (FP4 compressed KV) reaches peak bandwidth at
-    8192 elements per tile (512 groups); larger contiguous blocks stay at 4096
-    elements. Strided 2D tiles carry separate int64 address arrays for ``X`` and
-    ``Y`` and therefore cap at 2048 elements to stay within UB with
-    ``multibuffer=True``.
+    Ascend 910B/910C chips expose a 192 KiB Unified Buffer (1,572,864 bits),
+    where 4096-element FP8 tiles and 4096/8192-element FP4 tiles overflow UB
+    when ``multibuffer=True``. Cap 192 KiB devices to conservative tiles
+    (2048/1024 elements for contiguous/strided FP8; 1024/512 for FP4) while
+    preserving larger peak-bandwidth tiles on larger-UB chips (e.g. Ascend 950).
     """
-    if not is_contiguous:
-        target_elems = 2048
-    elif block_size <= 16:
-        target_elems = 8192
+    if ubuf_size_bytes > _ASCEND_910B_UB_BYTES:
+        if not is_contiguous:
+            target_elems = 2048
+        elif block_size <= 16:
+            target_elems = 8192
+        else:
+            target_elems = 4096
+    elif is_fp4:
+        target_elems = 1024 if is_contiguous else 512
     else:
-        target_elems = 4096
+        target_elems = 2048 if is_contiguous else 1024
     groups = 1
     while groups * 2 * block_size <= target_elems and groups < 512:
         groups *= 2
@@ -245,9 +278,10 @@ def launch_fp8_roundtrip(
     if total_groups <= 0:
         return
     num_cores = _get_num_vector_cores(x.device)
+    ubuf_size_bytes = _get_ubuf_size_bytes(x.device)
     row_width = n_blocks * block_size
     is_contiguous = (x_stride == row_width) and (y_stride == row_width)
-    groups_per_tile = _select_groups_per_tile(block_size, is_contiguous)
+    groups_per_tile = _select_groups_per_tile(block_size, is_contiguous, is_fp4=False, ubuf_size_bytes=ubuf_size_bytes)
     total_tiles = (total_groups + groups_per_tile - 1) // groups_per_tile
     num_programs = min(total_tiles, num_cores)
     with get_torch_device().device(x.device):
@@ -280,9 +314,10 @@ def launch_fp4_roundtrip(
     if total_groups <= 0:
         return
     num_cores = _get_num_vector_cores(x.device)
+    ubuf_size_bytes = _get_ubuf_size_bytes(x.device)
     row_width = n_blocks * block_size
     is_contiguous = (x_stride == row_width) and (y_stride == row_width)
-    groups_per_tile = _select_groups_per_tile(block_size, is_contiguous)
+    groups_per_tile = _select_groups_per_tile(block_size, is_contiguous, is_fp4=True, ubuf_size_bytes=ubuf_size_bytes)
     total_tiles = (total_groups + groups_per_tile - 1) // groups_per_tile
     num_programs = min(total_tiles, num_cores)
     with get_torch_device().device(x.device):
