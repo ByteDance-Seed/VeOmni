@@ -50,8 +50,11 @@ This setting is independent of the DSA indexer and attention implementations.
 Set `dsa_indexer_implementation` and `dsa_attention_implementation` to
 `flashmla_mlu` under `model.ops_implementation` for BF16 prefill with the
 MLU build of FlashMLA. Use batch size 1, 64 local attention heads and
-32 or 64 local indexer heads. Keep `dsa_indexer_loss` disabled. The default
-GPU and NPU CI jobs do not exercise these MLU kernels.
+32 or 64 local indexer heads. With Ulysses, the indexer selects global
+compressed keys for each query shard, including packed samples. The attention
+backend still requires 64 heads per rank after the Ulysses exchange.
+Keep `dsa_indexer_loss` disabled. The default GPU and NPU CI jobs do not
+exercise these MLU kernels.
 
 Set `model.ops_implementation.mhc_implementation: ligerkernel_mlu`
 to use the Cambricon Liger Kernel backend for DeepSeek-V4 `pre`,

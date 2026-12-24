@@ -1357,18 +1357,37 @@ def test_dsa_attention_flashmla_mlu_matches_eager():
 
 
 @_requires_flashmla_mlu
-def test_dsa_indexer_flashmla_mlu_matches_eager():
-    """Compare top-k pairs independent of the order returned by FlashMLA."""
+@pytest.mark.parametrize("shards,split", [(1, None), (1, 512), (2, None), (2, 511)])
+def test_dsa_indexer_flashmla_mlu_matches_eager(shards, split):
+    """Compare full and Ulysses-sharded selections with global eager top-k pairs."""
     torch.manual_seed(5)
     seq_len, heads, dim, compress, topk = 768, 64, 128, 4, 96
     q = torch.randn(seq_len, 1, heads, dim, device="mlu", dtype=torch.bfloat16)
-    k = torch.randn(seq_len // compress, 1, dim, device="mlu", dtype=torch.bfloat16)
+    slices = ((0, split), (split, seq_len)) if split else None
+    positions = torch.arange(seq_len, device=q.device, dtype=torch.int32)
+    starts = torch.zeros_like(positions)
+    ends = (positions + 1) // compress
+    key_count = seq_len // compress
+    if split:
+        starts[split:] = split // compress
+        ends[split:] = split // compress + (positions[split:] - split + 1) // compress
+        key_count = split // compress + (seq_len - split) // compress
+    k = torch.randn(key_count, 1, dim, device="mlu", dtype=torch.bfloat16)
     weights = (torch.randn(seq_len, 1, heads, device="mlu") * 0.01).bfloat16().float() * (heads * dim) ** -0.5
     inputs = make_grad_leaves(q, k, weights)
     eager = resolve_op("dsa_indexer", "deepseek_v4", "eager").wrapper
     fused = resolve_op("dsa_indexer", "deepseek_v4", "flashmla_mlu").wrapper
-    expected_scores, expected_indices = eager(*inputs, compress, topk)
-    actual_scores, actual_indices = fused(*inputs, compress, topk)
+    ranges = dict(cu_seqlen_ks=starts, cu_seqlen_ke=ends) if split else {}
+    expected_scores, expected_indices = eager(*inputs, compress, topk, **ranges)
+    outputs = []
+    for start in range(0, seq_len, seq_len // shards):
+        rows = slice(start, start + seq_len // shards)
+        if shards > 1:
+            ranges = dict(cu_seqlen_ks=starts[rows], cu_seqlen_ke=ends[rows])
+        outputs.append(
+            fused(inputs[0][rows], inputs[1], inputs[2][rows], compress, topk, packed_sequence_slices=slices, **ranges)
+        )
+    actual_scores, actual_indices = (torch.cat(parts, dim=1) for parts in zip(*outputs))
     assert not actual_scores.requires_grad
     expected_ids, expected_order = expected_indices.sort()
     actual_ids, actual_order = actual_indices.sort()
