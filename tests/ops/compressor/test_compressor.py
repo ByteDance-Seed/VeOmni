@@ -26,6 +26,12 @@ from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
+# The CI Ascend image (CANN 9.1.0, cann_ops_transformer 1.0.0) has no compressor kernel, so these
+# kernel parity tests only run where the kernel exists (CANN 9.3.0-beta.2 or newer).
+_CANN_COMPRESSOR = (
+    IS_NPU_AVAILABLE and find_spec("cann_ops_transformer") is not None and cann.compressor_supported()
+)
+
 
 def _packed_batch(lengths, ratio, hidden, dim, seed=0):
     g = torch.Generator().manual_seed(seed)
@@ -168,12 +174,10 @@ def _cann_tracks_grad(x, wkv, wgate, window_indices, slices) -> bool:
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or find_spec("cann_ops_transformer") is None,
-    reason="requires an Ascend NPU with cann_ops_transformer",
+    not _CANN_COMPRESSOR,
+    reason="requires an Ascend NPU with a cann_ops_transformer compressor build",
 )
 def test_cann_matches_eager_forward_on_npu():
-    if not cann.compressor_supported():
-        pytest.skip("the installed cann_ops_transformer has no compressor")
     # Kernel-legal shapes: H in [1024, 10240] (512-aligned), D in {128, 512}, cmp_ratio in [2, 128].
     # These are the model's (H=5120, D=512, coff=1, ratio 2).
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
@@ -191,12 +195,10 @@ def test_cann_matches_eager_forward_on_npu():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or find_spec("cann_ops_transformer") is None,
-    reason="requires an Ascend NPU with cann_ops_transformer",
+    not _CANN_COMPRESSOR,
+    reason="requires an Ascend NPU with a cann_ops_transformer compressor build",
 )
 def test_cann_matches_eager_backward_on_npu():
-    if not cann.compressor_supported():
-        pytest.skip("the installed cann_ops_transformer has no compressor")
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
     x, wkv, wgate, window_indices = _packed_batch(lengths, ratio, hidden, dim)
     slices = ((0, 12), (12, 19), (19, 24))
