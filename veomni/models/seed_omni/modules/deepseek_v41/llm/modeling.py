@@ -2157,6 +2157,9 @@ class TrainingMixin(TrainingModuleMixin):
             ]
         self.metric_meter_set_seqlens("forward", sample_seqlens)
         pos._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+        # Collator position ids restart at 0 per sample and advance by one, so CompressionPlan may
+        # precompute the per-document causal runs the CANN indexer kernels consume.
+        pos._unit_stride_slices = True
 
         ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
 

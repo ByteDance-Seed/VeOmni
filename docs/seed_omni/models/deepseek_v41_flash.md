@@ -210,7 +210,9 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   before sharded table lookup and dequantization, and `deepseek_v41_text_encoder`
   operates on `sp_group == cp_group` local slices (`skip_sp_gather_between_modules: true`).
   On Ascend NPU, set `dsa_indexer_implementation: eager` (or `cann` with
-  `cann_ops_transformer` for eligible BF16 dense selections on 910C),
+  `cann_ops_transformer` for eligible BF16 selections on 910C; the two-stage
+  candidate-source / candidate-consumer layers additionally need the paired
+  kernels shipped with CANN 9.3.0-beta.2 and fall back to `eager` otherwise),
   `dsa_attention_implementation: eager`, `kv_round_implementation: triton` (or
   `eager`, or `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
   GPU-only op selections in the shipped recipes with NPU-supported values:
