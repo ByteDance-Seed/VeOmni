@@ -79,3 +79,36 @@ def wrapper(
 
     hidden_q = fp8_fake_quant_act(hidden, block_size=block_size) if hidden.numel() > 0 else hidden
     return F.linear(hidden_q, fp8_fake_quant_weight(down_w, block_size=block_size), _eager.optional_bias(down_b))
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``gated_mlp/standard/qat``."""
+    dtype = op.kwargs.get("dtype", "fp8")
+    if dtype != "fp8":
+        return None
+
+    from .....distributed.fsdp2.low_precision_all_gather import build_qat_fp32_hook
+    from ....registry import AllGatherSpec
+
+    def collect_targets():
+        targets = []
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            child_path = f"{path}.{name}" if path else name
+            layer = getattr(owner, name, None)
+            if layer is None:
+                raise ValueError(f"QAT all-gather could not find child projection module at '{child_path}'.")
+            if not isinstance(layer, nn.Linear):
+                raise ValueError(
+                    f"QAT all-gather requires an nn.Linear projection at '{child_path}.weight', "
+                    f"got {type(layer).__name__}."
+                )
+            targets.append((f"{child_path}.weight", layer.weight))
+        return tuple(targets)
+
+    return AllGatherSpec(
+        dtype="qat_fp32",
+        collect_targets=collect_targets,
+        build_hook=build_qat_fp32_hook,
+        key=("qat_linear", "qat_fp32"),
+        reject_unselected_aliases=False,
+    )

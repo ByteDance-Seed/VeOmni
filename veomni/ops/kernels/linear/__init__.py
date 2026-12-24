@@ -77,6 +77,7 @@ register_op(
     description="Blockwise FP8 fake-quantized dense linear projection",
     wrapper=standard_qat.wrapper,
     requirement=_QAT_GPU,
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -114,6 +115,7 @@ register_op(
     description="Blockwise FP8 fake-quantized grouped linear projection",
     wrapper=grouped_qat.module_wrapper,
     requirement=_QAT_GPU,
+    all_gather=grouped_qat.all_gather_spec,
 )
 
 register_op(

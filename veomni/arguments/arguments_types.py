@@ -741,7 +741,7 @@ def validate_low_precision_reduce_scatter_comm(
     return True
 
 
-SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8")
+SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8", "mxfp4", "qat_fp32")
 
 
 def normalize_low_precision_all_gather(value) -> tuple[str, ...]:

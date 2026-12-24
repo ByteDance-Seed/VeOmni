@@ -190,9 +190,11 @@ def fp8_weight_quant_kernel(
     M,
     N,
     block_size=128,
+    in_dtype=BF16,
     scale_dtype=FP32,
     round_scale=False,
     dequant=False,
+    scale_divisor=448.0,
 ):
     """Block-wise ``block_size x block_size`` FP8 quantization, one tile per CTA.
 
@@ -202,19 +204,19 @@ def fp8_weight_quant_kernel(
     assert M % block_size == 0 and N % block_size == 0
     fp8_min = -448.0
     fp8_max = 448.0
-    fp8_max_inv = 1 / fp8_max
+    fp8_scale_div_inv = 1.0 / scale_divisor
     # Internal computation stays in FP32; this is the storage format of Y.
     out_dtype = BF16 if dequant else FP8
 
     @T.prim_func
     def fp8_weight_quant_kernel_(
-        X: T.Tensor[(M, N), BF16],
+        X: T.Tensor[(M, N), in_dtype],
         Y: T.Tensor[(M, N), out_dtype],
         S: T.Tensor[(M // block_size, N // block_size), scale_dtype],
     ):
         """TileLang primitive for square-tile FP8 weight quantization."""
         with T.Kernel(N // block_size, M // block_size, threads=128) as (bx, by):
-            x_shared = T.alloc_shared((block_size, block_size), BF16)
+            x_shared = T.alloc_shared((block_size, block_size), in_dtype)
             y_shared = T.alloc_shared((block_size, block_size), out_dtype)
             amax_row_local = T.alloc_fragment((block_size,), FP32)
             scale_local = T.alloc_fragment((1,), FP32)
@@ -227,24 +229,27 @@ def fp8_weight_quant_kernel(
             T.reduce_absmax(amax_row_local, scale_local, dim=0)
             scale_local[0] = T.max(scale_local[0], 1e-4)
             if round_scale:
-                scale_local[0] = fast_round_scale(scale_local[0], fp8_max_inv)
+                scale_local[0] = fast_round_scale(scale_local[0], fp8_scale_div_inv)
             else:
-                scale_local[0] = scale_local[0] * fp8_max_inv
+                scale_local[0] = scale_local[0] * fp8_scale_div_inv
             T.copy(scale_local, scale_shared)
 
             if dequant:
                 # The dequantizing product is taken in FP32 against the same
                 # scale the division used, so the result is the one an FP8
-                # inference GEMM would see, rounded to BF16 exactly once.
+                # inference GEMM would see, stored losslessly in BF16.
                 for i, j in T.Parallel(block_size, block_size):
                     y_shared[i, j] = T.Cast(
                         out_dtype,
-                        T.Cast(FP32, T.Cast(FP8, T.clamp(x_shared[i, j] / scale_shared[0], fp8_min, fp8_max)))
+                        T.Cast(
+                            FP32,
+                            T.Cast(FP8, T.clamp(T.Cast(FP32, x_shared[i, j]) / scale_shared[0], fp8_min, fp8_max)),
+                        )
                         * scale_shared[0],
                     )
             else:
                 for i, j in T.Parallel(block_size, block_size):
-                    y_shared[i, j] = T.clamp(x_shared[i, j] / scale_shared[0], fp8_min, fp8_max)
+                    y_shared[i, j] = T.clamp(T.Cast(FP32, x_shared[i, j]) / scale_shared[0], fp8_min, fp8_max)
 
             T.copy(y_shared, Y[by * block_size, bx * block_size])
             if T.get_thread_binding(0) == 0:
@@ -259,27 +264,33 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 quantization of a 2D weight on CUDA."""
     if x.dim() != 2:
         raise ValueError(f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}")
-    if x.dtype != torch.bfloat16:
-        raise TypeError(f"fp8_weight_quant expects a bfloat16 weight, got {x.dtype}")
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"fp8_weight_quant expects a bfloat16 or float32 weight, got {x.dtype}")
     validate_fp8_scale_pairing(scale_fmt, scale_dtype)
     M, N = x.shape
     if M % block_size or N % block_size:
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
+    in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
+    scale_tl_dtype = FE8M0 if scale_dtype == torch.float8_e8m0fnu else FP32
+    div = 448.0 if scale_divisor is None else float(scale_divisor)
     z = x.contiguous()
-    y = torch.empty_like(z) if dequant else torch.empty_like(z, dtype=torch.float8_e4m3fn)
+    y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)
     with get_torch_device().device(z.device):
         kernel = fp8_weight_quant_kernel(
             M,
             N,
             block_size,
-            scale_dtype=scale_dtype,
+            in_dtype=in_tl_dtype,
+            scale_dtype=scale_tl_dtype,
             round_scale=scale_fmt is not None,
             dequant=dequant,
+            scale_divisor=div,
         )
         kernel(z, y, s)
     if dequant:
@@ -288,15 +299,22 @@ def fp8_weight_quant(
 
 
 @tilelang.jit(pass_configs=pass_configs)
-def fp4_quant_kernel(N, block_size=32, in_dtype=BF16, scale_dtype=FE8M0, dequant=False):
+def fp4_quant_kernel(
+    N,
+    block_size=32,
+    in_dtype=BF16,
+    scale_dtype=FE8M0,
+    dequant=False,
+    scale_divisor=6.0,
+):
     """Block-wise FP4 quantization. Power-of-2 scale via bit ops. dequant=True does fused quant+dequant."""
     M = T.symbolic("M")
     fp4_max = 6.0
-    fp4_max_inv = 1.0 / fp4_max
+    fp4_scale_div_inv = 1.0 / scale_divisor
     blk_m = 32
     group_size = block_size
     compute_dtype = FP32
-    out_dtype = in_dtype if dequant else FP4
+    out_dtype = BF16 if dequant else FP4
 
     @T.prim_func
     def fp4_quant_kernel_(
@@ -323,17 +341,23 @@ def fp4_quant_kernel(N, block_size=32, in_dtype=BF16, scale_dtype=FE8M0, dequant
                 T.reduce_absmax(x_local, amax_local, dim=1)
                 for i in T.Parallel(blk_m):
                     amax_local[i] = T.max(amax_local[i], 6 * (2**-126))
-                    s_local[i] = fast_round_scale(amax_local[i], fp4_max_inv)
+                    s_local[i] = fast_round_scale(amax_local[i], fp4_scale_div_inv)
                 if dequant:
                     for i, j in T.Parallel(blk_m, group_size):
                         y_local[i, j] = T.Cast(
                             out_dtype,
-                            T.Cast(compute_dtype, T.Cast(FP4, T.clamp(x_local[i, j] / s_local[i], -fp4_max, fp4_max)))
+                            T.Cast(
+                                compute_dtype,
+                                T.Cast(
+                                    FP4,
+                                    T.clamp(T.Cast(compute_dtype, x_local[i, j]) / s_local[i], -fp4_max, fp4_max),
+                                ),
+                            )
                             * s_local[i],
                         )
                 else:
                     for i, j in T.Parallel(blk_m, group_size):
-                        y_local[i, j] = T.clamp(x_local[i, j] / s_local[i], -fp4_max, fp4_max)
+                        y_local[i, j] = T.clamp(T.Cast(compute_dtype, x_local[i, j]) / s_local[i], -fp4_max, fp4_max)
                 for i in T.Parallel(blk_m):
                     if pid_m * blk_m + i < M:
                         S[pid_m * blk_m + i, pid_n] = T.Cast(scale_dtype, s_local[i])
@@ -347,15 +371,24 @@ def fp4_act_quant(
     x: torch.Tensor,
     block_size: int = 32,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise FP4 quantization on CUDA. dequant=True does fused quant+dequant back to BF16."""
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"fp4_act_quant expects a bfloat16 or float32 tensor, got {x.dtype}")
     N = x.size(-1)
     assert N % block_size == 0
+    in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
+    div = 6.0 if scale_divisor is None else float(scale_divisor)
     z = x.contiguous()
-    y = torch.empty_like(z) if dequant else z.new_empty(*z.shape[:-1], N // 2, dtype=torch.float4_e2m1fn_x2)
+    y = (
+        z.new_empty(z.shape, dtype=torch.bfloat16)
+        if dequant
+        else z.new_empty(*z.shape[:-1], N // 2, dtype=torch.float4_e2m1fn_x2)
+    )
     s = z.new_empty(*z.size()[:-1], N // block_size, dtype=torch.float8_e8m0fnu)
     with get_torch_device().device(z.device):
-        kernel = fp4_quant_kernel(N, block_size, dequant=dequant)
+        kernel = fp4_quant_kernel(N, block_size, in_dtype=in_tl_dtype, dequant=dequant, scale_divisor=div)
         kernel(z.view(-1, N), y.view(-1, y.size(-1)), s.view(-1, N // block_size))
     if dequant:
         return y

@@ -90,6 +90,7 @@ register_op(
     description="Blockwise FP8 fake-quantized gated MLP with optional activation clamping",
     wrapper=standard_qat.wrapper,
     requirement=_QAT_GPU,
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
