@@ -431,7 +431,7 @@ class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMo
         for index, (role, start, end) in enumerate(turns):
             if role == "system":
                 continue
-            if role == "user":
+            if role in ("user", "tool"):
                 embeds.append(self._project_user_span(start, end, multimodal_mask, thinker_hidden, thinker_embed))
                 input_ids.append(prompt_input_ids[start:end].to(device))
             elif role == "assistant":
@@ -924,7 +924,7 @@ class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMo
             input_ids=None,
             attention_mask=None,
             position_ids=positions,
-            past_key_values=None,
+            cache=None,
             inputs_embeds=sequence,
             use_cache=False,
         ).last_hidden_state
@@ -985,7 +985,7 @@ class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMo
             input_ids=None,
             attention_mask=None,
             position_ids=None,
-            past_key_values=None,
+            cache=None,
             inputs_embeds=torch.cat(rows, dim=1),
             use_cache=False,
         ).last_hidden_state

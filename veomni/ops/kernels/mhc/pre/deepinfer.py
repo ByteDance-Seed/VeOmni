@@ -41,11 +41,16 @@ def wrapper(
     hc_eps: float,
     *,
     collapse: bool = True,
-) -> tuple[Tensor, Tensor, Tensor]:
+    pre_mix: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
     """Run inference-only mHC pre transform with fused Triton Sinkhorn normalization."""
     op_label = "mhc/pre/deepinfer"
     if torch.is_grad_enabled() and (
-        hidden_streams.requires_grad or fn.requires_grad or scale.requires_grad or base.requires_grad
+        hidden_streams.requires_grad
+        or fn.requires_grad
+        or scale.requires_grad
+        or base.requires_grad
+        or (pre_mix is not None and pre_mix.requires_grad)
     ):
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
 
@@ -66,6 +71,7 @@ def wrapper(
             sinkhorn_iters,
             hc_eps,
             collapse=collapse,
+            pre_mix=pre_mix,
         )
 
     b, s, hc, d = hidden_streams.shape
@@ -82,6 +88,7 @@ def wrapper(
             sinkhorn_iters,
             hc_eps,
             collapse=collapse,
+            pre_mix=pre_mix,
         )
 
     import triton
@@ -123,6 +130,8 @@ def wrapper(
             num_warps=1,
         )
     if not collapse:
-        return pre, post, comb
+        if pre_mix is None:
+            return pre, post, comb
+        return pre, post, comb, _collapse_deepinfer.wrapper(hidden_streams, pre_mix)
     collapsed = _collapse_deepinfer.wrapper(hidden_streams, pre)
     return post, comb, collapsed

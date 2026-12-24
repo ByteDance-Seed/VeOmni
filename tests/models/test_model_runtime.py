@@ -192,6 +192,23 @@ def test_clip_grad_norm_falls_back_to_the_models_own_max_grad_norm(single_rank_g
     assert float(clipped) <= 1.0 + 1e-3, "gradients must actually be scaled down"
 
 
+@pytest.mark.parametrize("max_grad_norm", [0.0, -1.0, None])
+def test_clip_grad_norm_disabled_for_non_positive_or_none_max_grad_norm(single_rank_group, max_grad_norm):
+    runtime = make_runtime()
+    runtime.args.optimizer.max_grad_norm = max_grad_norm
+
+    expected_grads = []
+    for param in runtime.model.parameters():
+        param.grad = torch.ones_like(param)
+        expected_grads.append(param.grad.detach().clone())
+
+    norm = runtime.clip_grad_norm()
+
+    assert norm == 0.0
+    for param, expected in zip(runtime.model.parameters(), expected_grads):
+        torch.testing.assert_close(param.grad, expected)
+
+
 def test_a_lora_free_config_leaves_the_model_untouched(single_rank_group):
     runtime = make_runtime()
 

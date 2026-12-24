@@ -337,6 +337,18 @@ def _local_experts(tensor: torch.Tensor, slab_index: int) -> tuple[torch.Tensor 
     return local, chunk_idx * chunk
 
 
+def _to_quant_input_dtype(tensor: torch.Tensor) -> torch.Tensor:
+    """Narrow FP32 FSDP2 master weights to BF16 before blockwise FP8/FP4 export.
+
+    FSDP2 mixed precision keeps master weights in FP32 while forward/backward
+    and QAT (``fp4_fake_quant_weight`` / ``fp8_fake_quant_weight``) execute in
+    BF16. Quantizing FP32 master weights directly exposes sub-BF16 optimizer
+    steps (e.g. ``+-2e-6``) to the exact ``ceil(log2(amax / 6.0))`` UE8M0
+    boundary, doubling the block scale on ~42% of FP4 expert blocks in one step.
+    """
+    return tensor.to(torch.bfloat16) if tensor.dtype == torch.float32 else tensor
+
+
 def _split_experts(
     prefix: str, fused: str, experts: torch.Tensor, start: int, block: int | None
 ) -> dict[str, torch.Tensor]:
@@ -349,7 +361,7 @@ def _split_experts(
             if block is None:
                 out[f"{prefix}.{start + local}.{proj}.weight"] = weight.contiguous().cpu()
             else:
-                packed, scale = quant_fp4_blockwise(weight, block)
+                packed, scale = quant_fp4_blockwise(_to_quant_input_dtype(weight), block)
                 out[f"{prefix}.{start + local}.{proj}.weight"] = packed.cpu()
                 out[f"{prefix}.{start + local}.{proj}.scale"] = scale.cpu()
     return out
@@ -426,7 +438,7 @@ def export_llm_state(
         if full_scale is not None:
             weight, weight_scale = full, full_scale
         else:
-            weight, weight_scale = quant_fp8_blockwise(full, fp8_blocks[key])
+            weight, weight_scale = quant_fp8_blockwise(_to_quant_input_dtype(full), fp8_blocks[key])
         out[key] = weight.cpu()
         out[module_scale_name(key)] = weight_scale.cpu()
     return out
@@ -500,7 +512,7 @@ def export_llm_weights(
                     if tensor.dtype == torch.int8 or fp4_block is None:
                         yield out_key, _cast_to_source_dtype(out_key, tensor, source_dtypes).contiguous().clone()
                     else:
-                        packed, w_scale = quant_fp4_blockwise(tensor.contiguous(), fp4_block)
+                        packed, w_scale = quant_fp4_blockwise(_to_quant_input_dtype(tensor.contiguous()), fp4_block)
                         yield out_key, packed
                         yield released_scale_name(out_key), w_scale
                     continue
@@ -511,7 +523,7 @@ def export_llm_weights(
             yield key, _cast_to_source_dtype(key, tensor, source_dtypes)
             continue
 
-        weight, weight_scale = quant_fp8_blockwise(tensor, fp8_blocks[key])
+        weight, weight_scale = quant_fp8_blockwise(_to_quant_input_dtype(tensor), fp8_blocks[key])
         yield key, weight
         yield module_scale_name(key), weight_scale
 

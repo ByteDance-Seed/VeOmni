@@ -432,6 +432,7 @@ class TextEncoderMixin(TrainingMixin):
             tokenizer,
             thinking_mode=self.config.thinking_mode,
             reasoning_effort=self.config.reasoning_effort,
+            drop_thinking=self.config.drop_thinking,
         )
 
 

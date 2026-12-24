@@ -102,7 +102,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             self.post_attention_layernorm.fuse_fp8_quant = True
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
-        self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", config.ops_config.mhc_implementation)
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
         if stage_id == 0:
@@ -232,16 +232,14 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One DSpark block on a draft block, after the window has been seeded from ``main_x``."""
         residual = hidden_streams
-        attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+        attn_pre, attn_post, attn_comb, collapsed = self.attn_hc(hidden_streams, pre_mix)
         attn_out = self._draft_attention(
             self.input_layernorm(collapsed), position_ids, rotary_emb, cache, main_x, seed_main=seed_main
         )
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
         residual = hidden_streams
-        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+        ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(hidden_streams, attn_pre)
         mlp_out, _ = self.mlp(self.post_attention_layernorm(collapsed), image_mask=None)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
         return hidden_streams, ffn_pre
@@ -326,16 +324,14 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         image_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_streams
-        attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+        attn_pre, attn_post, attn_comb, collapsed = self.attn_hc(hidden_streams, pre_mix)
         attn_out = self._packed_draft_attention(
             self.input_layernorm(collapsed), position_ids, rotary_emb, main_x, shard
         )
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
         residual = hidden_streams
-        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+        ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(hidden_streams, attn_pre)
         mlp_out, _ = self.mlp(self.post_attention_layernorm(collapsed), image_mask=image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
         return hidden_streams, ffn_pre
