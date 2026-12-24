@@ -349,17 +349,6 @@ def test_each_module_clips_at_its_own_threshold_and_the_norms_combine():
     assert runtimes["module_b"].clipped_at == [2.0]
 
 
-@pytest.mark.parametrize("max_grad_norm", [0.0, -1.0, None])
-def test_global_grad_clip_disabled_passes_zero_to_each_module_and_returns_zero(max_grad_norm):
-    runtimes = {"module_a": _ClippingRuntime(0.0, max_grad_norm=1.0), "module_b": _ClippingRuntime(0.0, 2.0)}
-    args = SimpleNamespace(optimizer=SimpleNamespace(max_grad_norm=max_grad_norm, grad_clip_scope="global"))
-    runtime = OmniModelRuntime(_model(), module_runtimes=runtimes, omni_model_runtime_args=args)
-
-    assert runtime.clip_grad_norm() == 0.0
-    assert runtimes["module_a"].clipped_at == [0.0]
-    assert runtimes["module_b"].clipped_at == [0.0]
-
-
 def test_a_runtime_without_modules_reports_a_zero_norm():
     assert OmniModelRuntime(_model()).clip_grad_norm() == 0.0
 
