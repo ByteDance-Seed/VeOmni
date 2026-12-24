@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -36,6 +38,12 @@ from ..helper import (
     trim_token_axis,
 )
 from . import eager as _eager
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_unweighted_rms_norm() -> VeomniOp:
+    """Resolve and cache the NPU unweighted RMSNorm op once per process."""
+    return VeomniOp("rms_norm", "unweighted", "torch_npu")
 
 
 def _npu_wrapper(
@@ -70,9 +78,7 @@ def _npu_wrapper(
         )
 
     with torch.amp.autocast(device_type=hidden_streams.device.type, enabled=False):
-        flat = VeomniOp("rms_norm", "unweighted", "torch_npu")(
-            hidden_streams.flatten(start_dim=2).float(), eps=norm_eps
-        )
+        flat = _npu_unweighted_rms_norm()(hidden_streams.flatten(start_dim=2).float(), eps=norm_eps)
         mixes = F.linear(flat, fn.float())
         pre, post, comb = tile_kernels_split_mixes(mixes, scale, base, hc_mult, POST_MULTIPLIER, hc_eps)
         comb = tile_kernels_sinkhorn(comb, sinkhorn_iters, hc_eps)

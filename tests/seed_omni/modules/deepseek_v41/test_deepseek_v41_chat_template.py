@@ -916,3 +916,53 @@ def test_deepseek_v41_processor_image_url_and_thinking_options(tmp_path):
     )
     assert "Reasoning Effort: 42" in effort_prompt
     assert effort_prompt.endswith("<｜Assistant｜><think>")
+
+    # HF-style ``enable_thinking`` maps cleanly to ``"chat"`` / ``"thinking"``.
+    assert processor.apply_chat_template(simple, add_generation_prompt=True, enable_thinking=False) == chat_prompt
+    assert processor.apply_chat_template(simple, add_generation_prompt=True, enable_thinking=True) == default_prompt
+    with pytest.raises(ValueError, match="Conflicting"):
+        processor.apply_chat_template(simple, thinking_mode="chat", enable_thinking=True)
+
+    # Processor ``__init__`` defaults propagate to the underlying chat template.
+    chat_processor = DeepseekV41Processor(
+        image_processor=DeepseekV41VisionImageProcessor(),
+        tokenizer=_TinyTokenizer(),
+        image_token=DEFAULT_IMAGE_TOKEN,
+        thinking_mode="chat",
+        drop_thinking=True,
+    )
+    assert chat_processor.apply_chat_template(simple, add_generation_prompt=True) == chat_prompt
+
+    # ``role="tool"`` messages must preserve ``<tool_result>`` tags, ``tool_call_id`` grouping, and images.
+    tool_conv = [
+        {"role": "user", "content": "open shot_01"},
+        {
+            "role": "assistant",
+            "reasoning_content": "Loading image.",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "load_img", "arguments": '{"path": "a.png"}'}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "text", "text": "loaded image"},
+                {"type": "image_url", "image_url": {"url": f"file://{img_path}"}},
+            ],
+        },
+    ]
+    tool_prompt = processor.apply_chat_template(tool_conv, add_generation_prompt=True)
+    assert "<tool_result>" in tool_prompt and "</tool_result>" in tool_prompt
+    assert "loaded image" in tool_prompt
+    assert tool_prompt.count(DEFAULT_IMAGE_TOKEN) == 1
+    # Verify tool-only turn does not cause ``drop_thinking=True`` to drop reasoning before it.
+    tool_drop_processor = DeepseekV41Processor(
+        image_processor=DeepseekV41VisionImageProcessor(),
+        tokenizer=_TinyTokenizer(),
+        image_token=DEFAULT_IMAGE_TOKEN,
+        drop_thinking=True,
+    )
+    tool_drop_prompt = tool_drop_processor.apply_chat_template(tool_conv, add_generation_prompt=True)
+    assert "Loading image." in tool_drop_prompt

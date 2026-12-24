@@ -280,6 +280,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
                 .unsqueeze(0)
                 .expand(batch_size, -1)
             )
+            position_ids._sequence_slices = ((0, seq_len),)
+            position_ids._unit_stride_slices = True
         elif position_ids.ndim == 1:
             position_ids = position_ids.unsqueeze(0)
         elif position_ids.ndim == 3:
@@ -352,8 +354,24 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel, DeepseekV41Backbone):
         full_position_ids = position_ids
         if inputs_pre_sharded:
             full_position_ids = gather_outputs(position_ids, gather_dim=-1, group=ps.cp_group)
-            if packed_slices is not None:
-                full_position_ids._sequence_slices = tuple((int(s), int(e)) for s, e in packed_slices)
+
+        if packed_slices is not None:
+            slices = tuple((int(s), int(e)) for s, e in packed_slices)
+            if slices and slices[-1][1] == full_position_ids.shape[1]:
+                full_position_ids._sequence_slices = slices
+                full_position_ids._unit_stride_slices = True
+        elif not getattr(full_position_ids, "_unit_stride_slices", False) and full_position_ids.shape[1] > 0:
+            pos0 = full_position_ids[0]
+            same_rows = full_position_ids.shape[0] == 1 or bool((full_position_ids == full_position_ids[:1]).all())
+            is_unit_stride = same_rows and bool(
+                (pos0[0] == 0) & ((pos0[1:] == 0) | (pos0[1:] == pos0[:-1] + 1)).all()
+            )
+            if is_unit_stride:
+                starts = (pos0 == 0).nonzero(as_tuple=True)[0].tolist()
+                full_position_ids._sequence_slices = tuple(zip(starts, starts[1:] + [int(pos0.shape[0])]))
+                full_position_ids._unit_stride_slices = True
+
+        if inputs_pre_sharded:
             tail_pad = int(kwargs.get("tail_padding_length_host", 0))
             valid_len = max(full_position_ids.shape[1] - tail_pad, 0)
             shard = SequenceShard(

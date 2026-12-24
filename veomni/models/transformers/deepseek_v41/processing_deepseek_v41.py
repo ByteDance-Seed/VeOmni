@@ -96,17 +96,8 @@ def _openai_messages_to_conversation_items(
         if msg.get("reasoning_effort") is not None:
             meta["reasoning_effort"] = msg["reasoning_effort"]
 
-        if role == "tool":
-            # Tool results are user-side text with ``tool_result`` meta.
-            text = content if isinstance(content, str) else ""
-            if isinstance(content, list):
-                text = "".join(
-                    str(part.get("text", ""))
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                )
-            items.append(ConversationItem(type="text", value=text, role="user", meta={"tool_result": text}))
-            continue
+        if role == "tool" and msg.get("tool_call_id") is not None:
+            meta["tool_call_id"] = msg["tool_call_id"]
 
         if role == "system" and not system_meta_seeded:
             if tools is not None:
@@ -123,7 +114,12 @@ def _openai_messages_to_conversation_items(
 
         if isinstance(content, list):
             first_item_meta = dict(meta)
+            # Carry ``tool_call_id`` on every item in a multi-part tool message so
+            # ``DeepseekV41ChatTemplate._split_user_turn_blocks`` keeps them in one
+            # ``<tool_result>`` block and separates adjacent tool calls with different ids.
+            part_base_meta = {"tool_call_id": meta["tool_call_id"]} if role == "tool" and "tool_call_id" in meta else {}
             for part in content:
+                item_meta = {**part_base_meta, **first_item_meta}
                 if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
                     images.append(_load_pil_image(part))
                     items.append(
@@ -131,7 +127,7 @@ def _openai_messages_to_conversation_items(
                             type="image",
                             value=None,
                             role=role if role != "system" else "user",
-                            meta=first_item_meta,
+                            meta=item_meta,
                         )
                     )
                     first_item_meta = {}
@@ -141,12 +137,12 @@ def _openai_messages_to_conversation_items(
                             type="text",
                             value=str(part.get("text", "")),
                             role=role,
-                            meta=first_item_meta,
+                            meta=item_meta,
                         )
                     )
                     first_item_meta = {}
                 elif isinstance(part, str):
-                    items.append(ConversationItem(type="text", value=part, role=role, meta=first_item_meta))
+                    items.append(ConversationItem(type="text", value=part, role=role, meta=item_meta))
                     first_item_meta = {}
                 elif isinstance(part, dict):
                     raise ValueError(
@@ -198,6 +194,9 @@ class DeepseekV41Processor(ProcessorMixin):
         tokenizer: Any,
         image_token: str | None = None,
         image_token_id: int = DEFAULT_IMAGE_TOKEN_ID,
+        thinking_mode: str = "thinking",
+        reasoning_effort: str | int | None = None,
+        drop_thinking: bool = False,
     ) -> None:
         self.image_processor = image_processor
         self.tokenizer = tokenizer
@@ -210,7 +209,9 @@ class DeepseekV41Processor(ProcessorMixin):
         # Deterministic RL/inference templating: preserve history reasoning by default.
         self._veomni_chat_template = DeepseekV41ChatTemplate(
             tokenizer,
-            drop_thinking=False,
+            thinking_mode=thinking_mode,
+            reasoning_effort=reasoning_effort,
+            drop_thinking=drop_thinking,
         )
 
     @classmethod
@@ -346,9 +347,17 @@ class DeepseekV41Processor(ProcessorMixin):
         tools: list[dict[str, Any]] | None = None,
         thinking_mode: str | None = None,
         reasoning_effort: str | int | None = None,
+        enable_thinking: bool | None = None,
         **kwargs: Any,
     ) -> Any:
         del chat_template, kwargs  # Released checkpoint has no Jinja template to override.
+        if enable_thinking is not None:
+            mapped_mode = "thinking" if enable_thinking else "chat"
+            if thinking_mode is not None and thinking_mode != mapped_mode:
+                raise ValueError(
+                    f"Conflicting thinking_mode={thinking_mode!r} and enable_thinking={enable_thinking!r}."
+                )
+            thinking_mode = mapped_mode
         is_batched = bool(conversation) and isinstance(conversation[0], (list, tuple))
         conversations = list(conversation) if is_batched else [conversation]
 
