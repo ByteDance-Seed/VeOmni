@@ -1341,12 +1341,14 @@ def test_dsa_attention_flashmla_mlu_matches_eager():
     sink = torch.randn(64, device="mlu")
     indices = torch.randint(kv.shape[1], (1, 32, 64), device="mlu", dtype=torch.int32)
     indices[..., -1] = -1
+    indices[:, 0] = -1
 
     inputs = make_grad_leaves(q, kv, sink)
     eager = resolve_op("dsa_attention", "deepseek_v4", "eager").wrapper
     fused = resolve_op("dsa_attention", "deepseek_v4", "flashmla_mlu").wrapper
-    expected = _dsv4_attention_over(eager, *inputs, indices)
-    actual = _dsv4_attention_over(fused, *inputs, indices)
+    expected, expected_lse = _dsv4_attention_over(eager, *inputs, indices, return_lse=True)
+    actual, actual_lse = _dsv4_attention_over(fused, *inputs, indices, return_lse=True)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
     grad = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, inputs, grad)

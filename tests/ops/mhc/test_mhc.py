@@ -42,7 +42,8 @@ from veomni.ops.kernels.mhc.head import triton as head_triton
 from veomni.ops.kernels.mhc.post import triton as post_triton
 from veomni.ops.kernels.mhc.pre import cann as pre_cann
 from veomni.ops.kernels.mhc.pre import triton as pre_triton
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.import_utils import is_liger_kernel_mlu_available
 
 
 # Installed Transformers classes used as the mHC eager reference.
@@ -271,6 +272,34 @@ def test_mhc_tilelang_head_matches_eager():
             min_cosine=MHC_FUSED_GRAD_COSINE,
             norm_rtol=0.25,
         )
+
+
+@pytest.mark.skipif(not IS_MLU_AVAILABLE or not is_liger_kernel_mlu_available(), reason="requires Liger Kernel on MLU")
+@pytest.mark.parametrize("variant", ["pre", "post", "head"])
+def test_mhc_liger_mlu_matches_eager(variant):
+    """Check stream mixing, parameter layout and gradients against eager."""
+    torch.manual_seed(42)
+    x = torch.randn(1, 32, 4, 64, device="mlu", dtype=torch.bfloat16)
+
+    def param(*shape):
+        return torch.randn(*shape, device=x.device) * 0.1
+
+    if variant == "pre":
+        inputs, args = (x, param(24, 256), param(3), param(24)), (1e-6, 4, 20, 1e-6)
+    elif variant == "post":
+        inputs, args = (torch.randn_like(x[:, :, 0]), x, param(1, 32, 4), param(1, 32, 4, 4)), ()
+    else:
+        inputs, args = (x, param(4, 256), param(1), param(4)), (1e-6, 4, 1e-6)
+
+    leaves = make_grad_leaves(*inputs)
+    expected = resolve_op("mhc", variant, "eager").wrapper(*leaves, *args)
+    actual = resolve_op("mhc", variant, "ligerkernel_mlu").wrapper(*leaves, *args)
+    torch.testing.assert_close(actual, expected, rtol=MHC_FUSED_RTOL, atol=MHC_FUSED_ATOL)
+    grad = tuple(torch.randn_like(t) for t in expected) if variant == "pre" else torch.randn_like(expected)
+    for got, ref in zip(
+        torch.autograd.grad(actual, leaves, grad), torch.autograd.grad(expected, leaves, grad), strict=True
+    ):
+        assert_gradient_direction_and_scale(got, ref, min_cosine=MHC_FUSED_GRAD_COSINE, norm_rtol=0.25)
 
 
 def _mhc_pre_inputs(batch: int, seq_len: int, hc_mult: int, hidden: int, seed: int):

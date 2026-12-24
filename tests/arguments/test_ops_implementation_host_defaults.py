@@ -113,6 +113,18 @@ def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = Fa
         monkeypatch.setattr(gpu_mod, "get_gpu_compute_capability", lambda: 90)
 
 
+@pytest.mark.parametrize(
+    "op,variant,impl",
+    [("mhc", "pre", "ligerkernel_mlu"), ("dsa_indexer", "deepseek_v4", "flashmla_mlu")],
+)
+def test_mlu_resolution_rejects_non_mlu_builds(monkeypatch, op, variant, impl):
+    _set_host(monkeypatch, "mlu")
+    monkeypatch.setattr(import_utils, "is_flash_mla_mlu_available", lambda: False)
+    assert impl not in registry_mod.OP_REGISTRY.list_available(op, variant)
+    with pytest.raises(RuntimeError, match="requires the MLU build"):
+        registry_mod.resolve_op(op, variant, impl)
+
+
 def test_host_fields_default_to_none():
     defaults = {name: f.default for name, f in OpsImplementationConfig.__dataclass_fields__.items()}
     assert {name: defaults[name] for name in _HOST_FIELDS} == dict.fromkeys(_HOST_FIELDS)

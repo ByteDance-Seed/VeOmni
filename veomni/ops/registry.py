@@ -34,7 +34,7 @@ import torch
 from torch import Tensor
 
 from ..utils.device import get_device_type
-from ..utils.import_utils import is_flash_mla_mlu_available, is_package_available
+from ..utils.import_utils import is_package_available
 from .platform import ANY_DEVICE, KernelRequirement
 
 
@@ -241,7 +241,7 @@ class OpRegistry:
                 if not import_utils.is_liger_kernel_mlu_available():
                     return False
             elif device == "mlu" and package == "flash_mla":
-                if not is_flash_mla_mlu_available():
+                if not import_utils.is_flash_mla_mlu_available():
                     return False
             elif not is_package_available(package):
                 return False
@@ -309,14 +309,14 @@ class OpRegistry:
                 raise RuntimeError(
                     f"Op {op!r} variant={variant!r} impl={impl!r} requirement is not satisfied: {exc}"
                 ) from exc
-        if device == "mlu" and "flash_mla" in entry.requires and not is_flash_mla_mlu_available():
-            raise RuntimeError(f"Op {op!r} impl={impl!r} requires the MLU build of flash_mla (+mlu).")
         missing_packages = tuple(package for package in entry.requires if not is_package_available(package))
         if missing_packages:
             packages = ", ".join(repr(package) for package in missing_packages)
             raise RuntimeError(
                 f"Op {op!r} variant={variant!r} impl={impl!r} requires unavailable package(s): {packages}"
             )
+        if device == "mlu" and entry.requires and not self._requires_satisfied(entry):
+            raise RuntimeError(f"Op {op!r} impl={impl!r} requires the MLU build of {', '.join(entry.requires)}.")
         return entry
 
     def list_registered(self, op: str, variant: str) -> list[str]:
