@@ -134,7 +134,9 @@ class JanusSiglipPreprocessor(ModulePreprocessorBase):
         del kwargs  # generation_kwargs unused: prep is kwarg-independent
         for sample in conversation_list:
             sample_image_items = [
-                it for it in iter_desired_items([sample], types=["image"], roles=["user"]) if not it.is_dummy
+                it
+                for it in iter_desired_items([sample], types=["image"], exclude_roles=["assistant"])
+                if not it.is_dummy
             ]
             if sample_image_items:
                 # Real user images present → normalize them; no dummy needed.

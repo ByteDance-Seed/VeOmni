@@ -79,7 +79,7 @@ def test_default_construction_resolves_device_dependent_pinning(cpu_mesh):
 
 
 def test_fused_matches_elementwise_on_cpu(cpu_mesh):
-    # ``_use_fused`` is the production path (CUDA/NPU); pinning it on CPU exercises
+    # ``_use_fused`` is the production path (CUDA/NPU/XPU); pinning it on CPU exercises
     # the same ``torch._fused_adamw_`` call contract against the elementwise path.
     torch.manual_seed(11)
     shape = (6, 4)

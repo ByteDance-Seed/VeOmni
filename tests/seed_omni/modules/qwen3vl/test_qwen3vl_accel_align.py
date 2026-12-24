@@ -89,10 +89,10 @@ _CONVERSATION_EDGES = [
     {"from": "qwen3vl_text_encoder.decode", "to": "end"},
 ]
 _PACKED_EDGES = [
-    {"from": "qwen3vl_text_encoder.pack_encode", "to": "qwen3vl_vision.pack_encode"},
-    {"from": "qwen3vl_vision.pack_encode", "to": "qwen3vl_llm.pack_forward"},
-    {"from": "qwen3vl_llm.pack_forward", "to": "qwen3vl_text_encoder.pack_decode"},
-    {"from": "qwen3vl_text_encoder.pack_decode", "to": "end"},
+    {"from": "qwen3vl_text_encoder.encode", "to": "qwen3vl_vision"},
+    {"from": "qwen3vl_vision", "to": "qwen3vl_llm"},
+    {"from": "qwen3vl_llm", "to": "qwen3vl_text_encoder.decode"},
+    {"from": "qwen3vl_text_encoder.decode", "to": "end"},
 ]
 _MODULES = ("qwen3vl_vision", "qwen3vl_text_encoder", "qwen3vl_llm")
 
@@ -271,10 +271,8 @@ def _conversation_batch(samples: list[list[ConversationItem]]) -> dict:
 
 
 def _packed_batch(samples: list[list[ConversationItem]]) -> dict:
-    preprocessor = Qwen3VLTextEncoderPreprocessor(
-        Qwen3VLChatTemplate(_SmallTokenizer()), packed_preprocess=True, spatial_merge_size=2
-    )
-    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor})
+    preprocessor = Qwen3VLTextEncoderPreprocessor(Qwen3VLChatTemplate(_SmallTokenizer()), spatial_merge_size=2)
+    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor}, hook_prefix="packed")
     return SeedOmniCollator()([processor.preprocess(sample) for sample in samples])
 
 
@@ -347,7 +345,8 @@ def _graph_loss(
             else value
             for key, value in batch.items()
         }
-        out = model.forward(moved, node_runner=TrainNodeRunner())
+        hook_prefix = "packed" if ("input_ids" in moved and "conversation_list" not in moved) else "carrier"
+        out = model.forward(moved, node_runner=TrainNodeRunner(hook_prefix=hook_prefix))
         loss = out["loss"]
         grads: dict[tuple[str, str], torch.Tensor] = {}
         if backward:

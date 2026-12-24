@@ -538,11 +538,11 @@ class async_save_on_cpu(saved_tensors_hooks):
         prefetch=True,
     ) -> None:
         from ..ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
-        from .fsdp2.low_precision_weight import MXFP8GatheredWeight
+        from .fsdp2.low_precision_weight import MXFP8GatheredWeight, is_tensorwise_fp8_weight
 
         def _pack_to_cpu(tensor):
             # FSDP owns the gathered payload buffers across reshard and unshard.
-            if isinstance(tensor, (FP8ExpertWeight, MXFP8GatheredWeight)):
+            if isinstance(tensor, (FP8ExpertWeight, MXFP8GatheredWeight)) or is_tensorwise_fp8_weight(tensor):
                 return tensor
             matched_hidden = (
                 custom_check_fn is not None and isinstance(tensor, torch.Tensor) and custom_check_fn(tensor)

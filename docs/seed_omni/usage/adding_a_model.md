@@ -185,7 +185,7 @@ Two readings matter here:
 #### Where packing does not apply
 
 Packing needs **one shared token axis**. The packer emits a single
-`packed_features` tensor of shape `(1, T, D)`, and each module in the graph writes
+`inputs_embeds` tensor of shape `(1, T, D)`, and each module in the graph writes
 its own embeddings into it with `masked_scatter_embeds` over a boolean mask:
 
 ```python
@@ -219,7 +219,7 @@ It does **not** hold for an arbitrary assembly of modules:
   long as what it writes still covers exactly the rows it owns.) Two modules
   claiming the same rows is the same defect seen from the other side.
 - **A row written at the wrong width.** The constraint is on what a module
-  *writes into* `packed_features`, not on its internal width: a tower may run at
+  *writes into* `inputs_embeds`, not on its internal width: a tower may run at
   any hidden size as long as it projects before the scatter — Qwen3-VL's ViT is
   1024-wide and its merger emits 2048. A module that cannot produce the shared
   width, or that needs to hand its output to another module at a different width,
@@ -236,7 +236,7 @@ collapsed onto one row axis.
 
 So add a packed graph when profiling shows `pre_forward` bookkeeping is a
 measurable slice of the step **and** the modules are one family over one sequence.
-It is extra surface: a second train graph, `pack_*` hooks on every module in it,
+It is extra surface: a second train graph, `@packed_pre_forward` / `@packed_post_forward` hooks on every module in it,
 its own collation contract in `SeedOmniCollator`, and a parity test against the
 conversation path (`tests/seed_omni/modules/<family>/test_*_accel_align.py`
 compares loss, per-parameter gradients and the AdamW step). None of that is on the

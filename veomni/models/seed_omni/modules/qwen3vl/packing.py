@@ -154,7 +154,7 @@ def pack_qwen3vl_conversations(
         cat_labels = torch.cat(sample_labels, dim=0)
         # ``shift_packed_labels`` shifts globally, so sample k's first label would
         # become the target of sample k-1's last position -- a token that
-        # ``packed_cu_seqlens`` already cut attention at. Mask it, exactly as
+        # ``cu_seqlens`` already cut attention at. Mask it, exactly as
         # ``PackingCollator`` does on the single-model path, instead of relying on
         # the chat template happening to emit a masked leading marker.
         # ``torch.cat`` copied, so the conversation carrier's labels stay intact.

@@ -28,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from torch import Tensor
 
 from ...registry import SavedState
@@ -39,6 +40,20 @@ class GroupedState:
 
     x_shape: tuple[int, ...]
     weight_shape: tuple[int, ...] | None
+    inner: Any
+
+
+@dataclass(frozen=True)
+class GroupedResidualAddState:
+    """Outer metadata when ``group_size`` reshaped residual-add RMSNorm inputs."""
+
+    x_shape: tuple[int, ...]
+    residual_shape: tuple[int, ...]
+    weight_shape: tuple[int, ...]
+    sum_shape: tuple[int, ...]
+    grouped_shape: tuple[int, ...]
+    x_dtype: torch.dtype
+    residual_dtype: torch.dtype
     inner: Any
 
 
@@ -122,5 +137,98 @@ def apply_group_size_unweighted(
             return raw_backward(grad_output, saved)
         (grad_x,) = raw_backward(grad_output.reshape(saved.tensors[0].shape), SavedState(saved.tensors, meta.inner))
         return (grad_x.reshape(meta.x_shape),)
+
+    return forward, backward
+
+
+def apply_group_size_residual_add(
+    raw_forward: Callable[..., tuple[tuple[Tensor, Tensor], SavedState]],
+    raw_backward: Callable[..., tuple[Tensor, Tensor, Tensor]],
+) -> tuple[
+    Callable[..., tuple[tuple[Tensor, Tensor], SavedState]],
+    Callable[..., tuple[Tensor, Tensor, Tensor]],
+]:
+    """Add optional ``group_size`` around a residual-add RMSNorm pair.
+
+    ``group_size is None`` calls the raw pair unchanged, including SavedState.
+    """
+
+    def forward(
+        x: Tensor,
+        residual: Tensor,
+        weight: Tensor,
+        *,
+        eps: float,
+        group_size: int | None = None,
+    ) -> tuple[tuple[Tensor, Tensor], SavedState]:
+        if group_size is None:
+            return raw_forward(x, residual, weight, eps=eps)
+        sum_dtype = torch.result_type(x, residual)
+        x_b, residual_b = torch.broadcast_tensors(x.to(sum_dtype), residual.to(sum_dtype))
+        sum_shape = tuple(x_b.shape)
+        x_g = group_last_dim(x_b, group_size)
+        r_g = group_last_dim(residual_b, group_size)
+        w_g = group_last_dim(weight, group_size)
+        (output, s), saved = raw_forward(x_g, r_g, w_g, eps=eps)
+        meta = GroupedResidualAddState(
+            x_shape=tuple(x.shape),
+            residual_shape=tuple(residual.shape),
+            weight_shape=tuple(weight.shape),
+            sum_shape=sum_shape,
+            grouped_shape=tuple(x_g.shape),
+            x_dtype=x.dtype,
+            residual_dtype=residual.dtype,
+            inner=saved.metadata,
+        )
+        return (output.reshape(sum_shape), s.reshape(sum_shape)), SavedState(saved.tensors, meta)
+
+    def backward(
+        grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedState
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        meta = saved.metadata
+        if not isinstance(meta, GroupedResidualAddState):
+            return raw_backward(grad_outputs, saved)
+        grad_output, grad_s_out = grad_outputs
+        g_out = None if grad_output is None else grad_output.reshape(meta.grouped_shape)
+        g_s = None if grad_s_out is None else grad_s_out.reshape(meta.grouped_shape)
+        grad_x, grad_residual, grad_weight = raw_backward((g_out, g_s), SavedState(saved.tensors, meta.inner))
+        return (
+            grad_x.reshape(meta.sum_shape).sum_to_size(meta.x_shape).to(meta.x_dtype),
+            grad_residual.reshape(meta.sum_shape).sum_to_size(meta.residual_shape).to(meta.residual_dtype),
+            grad_weight.reshape(meta.weight_shape),
+        )
+
+    return forward, backward
+
+
+def apply_group_size_fallback_residual_add(
+    raw_forward: Callable[..., tuple[tuple[Tensor, Tensor], SavedState]],
+    raw_backward: Callable[..., tuple[Tensor, Tensor, Tensor]],
+    fallback_forward: Callable[..., tuple[tuple[Tensor, Tensor], SavedState]],
+    fallback_backward: Callable[..., tuple[Tensor, Tensor, Tensor]],
+) -> tuple[
+    Callable[..., tuple[tuple[Tensor, Tensor], SavedState]],
+    Callable[..., tuple[Tensor, Tensor, Tensor]],
+]:
+    """Expose ``group_size`` on a fused residual-add pair by delegating to eager."""
+
+    def forward(
+        x: Tensor,
+        residual: Tensor,
+        weight: Tensor,
+        *,
+        eps: float,
+        group_size: int | None = None,
+    ) -> tuple[tuple[Tensor, Tensor], SavedState]:
+        if group_size is None:
+            return raw_forward(x, residual, weight, eps=eps)
+        return fallback_forward(x, residual, weight, eps=eps, group_size=group_size)
+
+    def backward(
+        grad_outputs: tuple[Tensor | None, Tensor | None], saved: SavedState
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        if isinstance(saved.metadata, GroupedResidualAddState):
+            return fallback_backward(grad_outputs, saved)
+        return raw_backward(grad_outputs, saved)
 
     return forward, backward

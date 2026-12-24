@@ -32,13 +32,13 @@ from veomni.utils.constants import IGNORE_INDEX
 # Keys a family's packed preprocessor writes onto the training batch, and that
 # the packed graph nodes read back. They are strings rather than a dataclass
 # because the graph YAML passes node outputs by name.
-PACKED_INPUT_IDS = "packed_input_ids"
-PACKED_LABELS = "packed_labels"
-PACKED_POSITION_IDS = "packed_position_ids"
-PACKED_FEATURES = "packed_features"
-PACKED_HIDDEN = "packed_hidden"
-PACKED_CU_SEQLENS = "packed_cu_seqlens"
-PACKED_MAX_LENGTH = "packed_max_length"
+PACKED_INPUT_IDS = "input_ids"
+PACKED_LABELS = "labels"
+PACKED_POSITION_IDS = "position_ids"
+PACKED_FEATURES = "inputs_embeds"
+PACKED_HIDDEN = "hidden_states"
+PACKED_CU_SEQLENS = "cu_seqlens"
+PACKED_MAX_LENGTH = "max_length"
 
 
 def as_1d_long(value: Any) -> torch.Tensor:

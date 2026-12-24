@@ -92,12 +92,18 @@ class MappingDataset(Dataset):
             self._cycle_indices = cycle_indices
         return cycle_indices[index]
 
+    def _transform_sample(self, sample):
+        return self._transform(sample) if self._transform is not None else sample
+
     def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
         mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            return self._transform(self._data[mapped_idx])
-        else:
+        if self._transform is None:
             return self._data[mapped_idx]
+        for offset in range(self.data_len):
+            features = self._transform_sample(self._data[(mapped_idx + offset) % self.data_len])
+            if features:
+                return features
+        raise ValueError("All transformed samples are empty; cannot assemble a sample.")
 
 
 class IterativeDataset(IterableDataset):
@@ -108,7 +114,10 @@ class IterativeDataset(IterableDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                yield self._transform(sample)
+                features = self._transform(sample)
+                if not features:
+                    continue
+                yield features
             else:
                 yield sample
 
@@ -291,6 +300,20 @@ class ShardedIterableDataset(IterableDataset):
             resumed_this_pass = False
 
 
+def _transform_interleaved_sample(transform, sample):
+    ds_idx = sample["ds_idx"]
+    source_name = sample.get("source_name", None)
+    transformed_sample = transform(sample, source_name=source_name)
+    if not transformed_sample:
+        return None
+    if isinstance(transformed_sample, List):
+        for idx in range(len(transformed_sample)):
+            transformed_sample[idx]["ds_idx"] = ds_idx
+    else:
+        transformed_sample["ds_idx"] = ds_idx
+    return transformed_sample
+
+
 class InterleavedIterableDataset(IterativeDataset):
     def __init__(self, data: "HFIterableDataset", transform: Optional[Callable] = None):
         self._data = data
@@ -299,36 +322,16 @@ class InterleavedIterableDataset(IterativeDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                ds_idx = sample["ds_idx"]
-                source_name = sample.get("source_name", None)
-                transformed_sample = self._transform(sample, source_name=source_name)
-                if isinstance(transformed_sample, List):
-                    for idx in range(len(transformed_sample)):
-                        transformed_sample[idx]["ds_idx"] = ds_idx
-                    yield transformed_sample
-                else:
-                    transformed_sample["ds_idx"] = ds_idx
+                transformed_sample = _transform_interleaved_sample(self._transform, sample)
+                if transformed_sample:
                     yield transformed_sample
             else:
                 yield sample
 
 
 class InterleavedMappingDataset(MappingDataset):
-    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            sample = self._data[mapped_idx]
-            ds_idx = sample["ds_idx"]
-            source_name = sample.get("source_name", None)
-            transformed_sample = self._transform(sample, source_name=source_name)
-            if isinstance(transformed_sample, List):
-                for idx in range(len(transformed_sample)):
-                    transformed_sample[idx]["ds_idx"] = ds_idx
-            else:
-                transformed_sample["ds_idx"] = ds_idx
-            return transformed_sample
-        else:
-            return self._data[mapped_idx]
+    def _transform_sample(self, sample):
+        return _transform_interleaved_sample(self._transform, sample)
 
 
 class EnergonDataset(IterativeDataset):
@@ -385,7 +388,9 @@ class EnergonDataset(IterativeDataset):
                     sample = sample_dict
 
                 if self._transform is not None:
-                    yield self._transform(sample)
+                    transformed_sample = self._transform(sample)
+                    if transformed_sample:
+                        yield transformed_sample
                 else:
                     yield sample
         finally:
@@ -541,10 +546,6 @@ def get_length_fn(sample: Any) -> int:
         return _sum_sequence_like(sample["attention_mask"])
     if "input_ids" in sample:
         return _numel_sequence_like(sample["input_ids"])
-    if "packed_input_ids" in sample:
-        # A packed sample has no carrier and no dense ids: its one sequence is
-        # already joined, so that tensor *is* the length.
-        return _numel_sequence_like(sample["packed_input_ids"])
     if "conversation_list" in sample:
         return _conversation_total_length(sample["conversation_list"])
     return 1
@@ -579,13 +580,6 @@ def get_length_by_labels_fn(sample: Any) -> int:
 
     if "labels" in sample:
         counted = _count_supervised_labels(sample["labels"])
-        if counted is not None:
-            return counted
-
-    if "packed_labels" in sample:
-        # The packed path names its labels `packed_labels`, so the generic
-        # `labels` branch above never sees them.
-        counted = _count_supervised_labels(sample["packed_labels"])
         if counted is not None:
             return counted
 

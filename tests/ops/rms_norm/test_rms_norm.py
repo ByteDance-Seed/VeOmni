@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4UnweightedRMSNorm
+from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
@@ -61,10 +62,17 @@ from veomni.ops.kernels.rms_norm.deepseek_v4 import eager as deepseek_v4_eager
 from veomni.ops.kernels.rms_norm.deepseek_v4 import torch_npu as deepseek_v4_npu
 from veomni.ops.kernels.rms_norm.offset import eager as offset_eager
 from veomni.ops.kernels.rms_norm.offset import torch_npu as offset_npu
+from veomni.ops.kernels.rms_norm.residual_add import eager as residual_add_eager
+from veomni.ops.kernels.rms_norm.residual_add import liger_kernel as residual_add_liger
+from veomni.ops.kernels.rms_norm.residual_add import torch_npu as residual_add_npu
+from veomni.ops.kernels.rms_norm.residual_add import triton as residual_add_triton
+from veomni.ops.kernels.rms_norm.residual_add_offset import eager as residual_add_offset_eager
+from veomni.ops.kernels.rms_norm.residual_add_offset import liger_kernel as residual_add_offset_liger
+from veomni.ops.kernels.rms_norm.residual_add_offset import torch_npu as residual_add_offset_npu
 from veomni.ops.kernels.rms_norm.standard import eager as standard_eager
 from veomni.ops.kernels.rms_norm.standard import liger_kernel as standard_liger
 from veomni.ops.kernels.rms_norm.standard import torch_npu as standard_npu
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 def _hf_rms_norm(variant: str, hidden: int, eps: float) -> nn.Module:
@@ -164,6 +172,64 @@ def test_unweighted_eager_matches_hf():
     out_h.backward(go)
     out_e.backward(go)
     assert torch.allclose(x_e.grad, x_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+def test_gemma4_eager_matches_hf_bitwise():
+    """The `gemma4` row is bitwise-equal to `Gemma4RMSNorm`, in fp32 and bf16.
+
+    `Gemma4RMSNorm` normalizes in fp32 and casts the final product once. The
+    shared `unweighted` row rounds `rstd` first, which costs about one bf16 ulp
+    per element, so Gemma 4 binds its weightless norms to this row instead.
+    """
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+
+    for dtype in (torch.float32, torch.bfloat16):
+        x = torch.randn(2, 16, hidden, dtype=dtype)
+        reference = Gemma4RMSNorm(hidden, eps=eps, with_scale=False).to(dtype=dtype)
+        with torch.no_grad():
+            expected = reference(x)
+        actual = resolve_op("rms_norm", "gemma4", "eager").wrapper(x, eps=eps)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if dtype is torch.bfloat16:
+            shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x, eps=eps)
+            assert not torch.equal(actual, shared), "the two weightless rows must not collapse"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gemma4_grouped_rms_norm(dtype):
+    torch.manual_seed(1)
+    x = torch.randn(2, 4, 64, requires_grad=True, device=get_device_type(), dtype=dtype)
+    op = resolve_op("rms_norm", "gemma4", "eager").wrapper
+    actual = op(x, eps=1e-6, group_size=16)
+    ref = Gemma4RMSNorm(16, eps=1e-6, with_scale=False).to(x.device)
+    expected = ref(x.reshape(2, 4, 4, 16)).reshape_as(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    dy = torch.randn_like(x)
+    torch.testing.assert_close(torch.autograd.grad(actual, x, dy)[0], torch.autograd.grad(expected, x, dy)[0])
+    with pytest.raises(ValueError, match="divisible"):
+        op(x, eps=1e-6, group_size=15)
+
+
+def test_gemma4_eager_gradient_matches_unweighted_row():
+    """The duplicated backward must stay the same analytic gradient as `unweighted`."""
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+    x = torch.randn(2, 16, hidden, dtype=torch.float32)
+
+    x_gemma4 = x.detach().requires_grad_(True)
+    out_gemma4 = resolve_op("rms_norm", "gemma4", "eager").wrapper(x_gemma4, eps=eps)
+    grad_output = torch.randn_like(out_gemma4)
+    out_gemma4.backward(grad_output)
+
+    x_shared = x.detach().requires_grad_(True)
+    out_shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x_shared, eps=eps)
+    out_shared.backward(grad_output)
+
+    torch.testing.assert_close(x_gemma4.grad, x_shared.grad, rtol=0, atol=0)
 
 
 def _fused_matches_eager(
@@ -652,3 +718,283 @@ def test_host_default_torch_npu_rms_norm_accepts_cpu_tensors(monkeypatch, fused,
     assert output.shape == empty.shape
     assert grads[0].shape == empty.shape
     assert grads[1].shape == weight.shape
+
+
+@pytest.mark.parametrize(
+    ("variant", "base_variant"),
+    (("residual_add", "standard"), ("residual_add_offset", "offset")),
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_residual_add_eager_matches_unfused(variant: str, base_variant: str, dtype: torch.dtype):
+    """Eager residual_add variants match unfused add + RMSNorm for both outputs and all three grads."""
+    torch.manual_seed(0)
+    eps = 1e-6
+    x = torch.randn(2, 16, 64, dtype=dtype)
+    residual = torch.randn(2, 16, 64, dtype=dtype)
+    weight = _fused_weight(base_variant, 64, "cpu", dtype)
+
+    x_ref, r_ref, w_ref = make_grad_leaves(x, residual, weight)
+    s_ref = r_ref + x_ref
+    y_ref = resolve_op("rms_norm", base_variant, "eager").wrapper(s_ref, w_ref, eps=eps)
+
+    x_op, r_op, w_op = make_grad_leaves(x, residual, weight)
+    y_op, s_op = resolve_op("rms_norm", variant, "eager").wrapper(x_op, r_op, w_op, eps=eps)
+
+    torch.testing.assert_close(y_op.float(), y_ref.float(), atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(s_op.float(), s_ref.float(), atol=0.0, rtol=0.0)
+
+    grad_y = torch.randn_like(y_op)
+    grad_s = torch.randn_like(s_op)
+    ref_grads = torch.autograd.grad((y_ref, s_ref), (x_ref, r_ref, w_ref), (grad_y, grad_s))
+    op_grads = torch.autograd.grad((y_op, s_op), (x_op, r_op, w_op), (grad_y, grad_s))
+    for actual, expected in zip(op_grads, ref_grads, strict=True):
+        torch.testing.assert_close(actual.float(), expected.float(), atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused add RMSNorm needs a GPU")
+@pytest.mark.parametrize("variant", ["residual_add", "residual_add_offset"])
+def test_residual_add_liger_matches_eager(variant: str):
+    """Liger fused add + RMSNorm matches eager on forward, full backward, and single-output backward."""
+    pytest.importorskip("liger_kernel")
+    eager = resolve_op("rms_norm", variant, "eager").wrapper
+    fused = resolve_op("rms_norm", variant, "liger_kernel").wrapper
+    torch.manual_seed(0)
+    base_variant = "offset" if variant == "residual_add_offset" else "standard"
+    x = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+    weight = _fused_weight(base_variant, 128, "cuda", torch.bfloat16)
+    eps = 1e-6
+
+    x_e, r_e, w_e = make_grad_leaves(x, residual, weight)
+    x_f, r_f, w_f = make_grad_leaves(x, residual, weight)
+    y_e, s_e = eager(x_e, r_e, w_e, eps=eps)
+    y_f, s_f = fused(x_f, r_f, w_f, eps=eps)
+    atol, rtol = (
+        (RMS_FUSED_QWEN35_ATOL, RMS_FUSED_QWEN35_RTOL)
+        if variant == "residual_add_offset"
+        else (RMS_FUSED_ATOL, RMS_FUSED_RTOL)
+    )
+    torch.testing.assert_close(y_f.float(), y_e.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(s_f, s_e, atol=0.0, rtol=0.0)
+
+    grad_y = torch.randn_like(y_e)
+    grad_s = torch.randn_like(s_e)
+    e_grads = torch.autograd.grad((y_e, s_e), (x_e, r_e, w_e), (grad_y, grad_s))
+    f_grads = torch.autograd.grad((y_f, s_f), (x_f, r_f, w_f), (grad_y, grad_s))
+    for actual, expected in zip(f_grads, e_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=RMS_FUSED_GRAD_ATOL, rtol=RMS_FUSED_GRAD_RTOL)
+
+    # Single-output backward (grad_s is None) must not fail when callers only differentiate normed output.
+    x_only, r_only, w_only = make_grad_leaves(x, residual, weight)
+    y_only, _ = fused(x_only, r_only, w_only, eps=eps)
+    y_only.backward(grad_y)
+    assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton fused add RMSNorm needs a GPU")
+def test_residual_add_triton_matches_eager():
+    """Triton fused add + RMSNorm matches eager on forward, full backward, and single-output backward."""
+    pytest.importorskip("triton")
+    eager = resolve_op("rms_norm", "residual_add", "eager").wrapper
+    fused = resolve_op("rms_norm", "residual_add", "triton").wrapper
+    torch.manual_seed(0)
+    x = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+    weight = _fused_weight("standard", 128, "cuda", torch.bfloat16)
+    eps = 1e-6
+
+    x_e, r_e, w_e = make_grad_leaves(x, residual, weight)
+    x_f, r_f, w_f = make_grad_leaves(x, residual, weight)
+    y_e, s_e = eager(x_e, r_e, w_e, eps=eps)
+    y_f, s_f = fused(x_f, r_f, w_f, eps=eps)
+    torch.testing.assert_close(y_f, y_e, atol=RMS_TRITON_ATOL, rtol=RMS_TRITON_RTOL)
+    torch.testing.assert_close(s_f, s_e, atol=0.0, rtol=0.0)
+
+    grad_y = torch.randn_like(y_e)
+    grad_s = torch.randn_like(s_e)
+    e_grads = torch.autograd.grad((y_e, s_e), (x_e, r_e, w_e), (grad_y, grad_s))
+    f_grads = torch.autograd.grad((y_f, s_f), (x_f, r_f, w_f), (grad_y, grad_s))
+    for actual, expected in zip(f_grads, e_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=RMS_TRITON_GRAD_ATOL, rtol=RMS_TRITON_GRAD_RTOL)
+
+    x_only, r_only, w_only = make_grad_leaves(x, residual, weight)
+    y_only, _ = fused(x_only, r_only, w_only, eps=eps)
+    y_only.backward(grad_y)
+    assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU residual_add RMSNorm needs NPU")
+@pytest.mark.parametrize("variant", ["residual_add", "residual_add_offset"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_residual_add_npu_matches_eager(variant: str, dtype: torch.dtype, monkeypatch):
+    """NPU fused npu_add_rms_norm variants match eager on forward, full backward, and single-output backward."""
+    import torch_npu
+
+    calls: list[str] = []
+    real_add_rms_norm = torch_npu.npu_add_rms_norm
+
+    def traced_add_rms_norm(*args, **kwargs):
+        calls.append("npu_add_rms_norm")
+        return real_add_rms_norm(*args, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_add_rms_norm", traced_add_rms_norm)
+
+    eager = resolve_op("rms_norm", variant, "eager").wrapper
+    fused = resolve_op("rms_norm", variant, "torch_npu").wrapper
+    torch.manual_seed(0)
+    base_variant = "offset" if variant == "residual_add_offset" else "standard"
+    x = torch.randn(2, 16, 128, device="npu", dtype=dtype)
+    residual = torch.randn(2, 16, 128, device="npu", dtype=dtype)
+    weight = _fused_weight(base_variant, 128, "npu", dtype)
+    eps = 1e-6
+
+    x_e, r_e, w_e = make_grad_leaves(x, residual, weight)
+    x_f, r_f, w_f = make_grad_leaves(x, residual, weight)
+    y_e, s_e = eager(x_e, r_e, w_e, eps=eps)
+    y_f, s_f = fused(x_f, r_f, w_f, eps=eps)
+    assert calls == ["npu_add_rms_norm"]
+    atol, rtol = (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if dtype == torch.float32 else (RMS_NPU_ATOL, RMS_NPU_RTOL)
+    grad_atol, grad_rtol = (atol, rtol) if dtype == torch.float32 else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    torch.testing.assert_close(y_f.float(), y_e.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(s_f, s_e, atol=0.0, rtol=0.0)
+
+    grad_y = torch.randn_like(y_e)
+    grad_s = torch.randn_like(s_e)
+    e_grads = torch.autograd.grad((y_e, s_e), (x_e, r_e, w_e), (grad_y, grad_s))
+    f_grads = torch.autograd.grad((y_f, s_f), (x_f, r_f, w_f), (grad_y, grad_s))
+    for actual, expected in zip(f_grads, e_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=grad_atol, rtol=grad_rtol)
+
+    x_only, r_only, w_only = make_grad_leaves(x, residual, weight)
+    y_only, _ = fused(x_only, r_only, w_only, eps=eps)
+    y_only.backward(grad_y)
+    assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
+
+
+@pytest.mark.parametrize(
+    ("fused", "eager"),
+    (
+        (residual_add_liger, residual_add_eager),
+        (residual_add_triton, residual_add_eager),
+        (residual_add_npu, residual_add_eager),
+        (residual_add_offset_liger, residual_add_offset_eager),
+        (residual_add_offset_npu, residual_add_offset_eager),
+    ),
+)
+def test_residual_add_fused_accepts_cpu_and_empty_tensors(monkeypatch, fused, eager):
+    """Fused residual_add rows keep CPU and empty activations on eager."""
+
+    def reject_fused(*args, **kwargs):
+        raise AssertionError("fused add RMSNorm ran on CPU or empty tensor")
+
+    try:
+        import liger_kernel.ops.fused_add_rms_norm as liger_add_rms
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_forward", reject_fused)
+        monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_backward", reject_fused)
+
+    try:
+        import torch_npu
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(torch_npu, "npu_add_rms_norm", reject_fused, raising=False)
+        monkeypatch.setattr(torch_npu, "npu_rms_norm", reject_fused)
+        monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", reject_fused)
+
+    x = torch.randn(2, 8)
+    residual = torch.randn(2, 8)
+    weight = torch.randn(8)
+    eps = 1e-6
+    grad_y = torch.randn_like(x)
+    grad_s = torch.randn_like(x)
+    ref_out, ref_saved = eager.forward(x, residual, weight, eps=eps)
+    ref_grads = eager.backward((grad_y, grad_s), ref_saved)
+    out, saved = fused.forward(x, residual, weight, eps=eps)
+    grads = fused.backward((grad_y, grad_s), saved)
+    torch.testing.assert_close(out[0], ref_out[0])
+    torch.testing.assert_close(out[1], ref_out[1])
+    for actual, expected in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+    empty = torch.empty(0, 8)
+    out, saved = fused.forward(empty, empty, weight, eps=eps)
+    grads = fused.backward((torch.empty_like(out[0]), torch.empty_like(out[1])), saved)
+    assert out[0].shape == empty.shape and out[1].shape == empty.shape
+    assert grads[0].shape == empty.shape and grads[1].shape == empty.shape and grads[2].shape == weight.shape
+
+
+@pytest.mark.parametrize(
+    ("variant", "base_variant"),
+    (("residual_add", "standard"), ("residual_add_offset", "offset")),
+)
+def test_residual_add_grouped_matches_unfused(variant: str, base_variant: str):
+    """residual_add variants support group_size (including via OpsSelection kwargs)."""
+    from veomni.ops import OpsSelection, VeomniOp
+
+    torch.manual_seed(3)
+    group_size = 16
+    eps = 1e-6
+    x = torch.randn(2, 8, 64, dtype=torch.float32)
+    residual = torch.randn(2, 8, 64, dtype=torch.float32)
+    weight = _fused_weight(base_variant, 64, "cpu", torch.float32)
+
+    x_ref, r_ref, w_ref = make_grad_leaves(x, residual, weight)
+    s_ref = r_ref + x_ref
+    y_ref = resolve_op("rms_norm", base_variant, "eager").wrapper(s_ref, w_ref, eps=eps, group_size=group_size)
+
+    op = VeomniOp("rms_norm", variant, OpsSelection(name="eager", kwargs={"group_size": group_size}))
+    x_op, r_op, w_op = make_grad_leaves(x, residual, weight)
+    y_op, s_op = op(x_op, r_op, w_op, eps=eps)
+
+    torch.testing.assert_close(y_op, y_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    assert torch.equal(s_op, s_ref)
+
+    grad_y = torch.randn_like(y_op)
+    grad_s = torch.randn_like(s_op)
+    ref_grads = torch.autograd.grad((y_ref, s_ref), (x_ref, r_ref, w_ref), (grad_y, grad_s))
+    op_grads = torch.autograd.grad((y_op, s_op), (x_op, r_op, w_op), (grad_y, grad_s))
+    for actual, expected in zip(op_grads, ref_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused add RMSNorm needs a GPU")
+@pytest.mark.parametrize("fused", (residual_add_liger, residual_add_offset_liger))
+def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):
+    """Liger >= 0.8 returns 7 values (with num_stages) and expects num_stages in backward."""
+    liger_add_rms = pytest.importorskip("liger_kernel.ops.fused_add_rms_norm")
+    real_fwd = liger_add_rms.fused_add_rms_norm_forward
+    real_bwd = liger_add_rms.fused_add_rms_norm_backward
+    native_seven = False
+    expected_num_stages: list[int] = []
+    seen_num_stages: list[int] = []
+
+    def fake_fwd_v08(*args):
+        nonlocal native_seven
+        out = real_fwd(*args)
+        if len(out) == 7:
+            native_seven = True
+            expected_num_stages.append(out[5])
+            return out
+        y, s, rstd, block_size, num_warps, casting_mode = out
+        expected_num_stages.append(3)
+        return y, s, rstd, block_size, num_warps, 3, casting_mode
+
+    def fake_bwd_v08(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, num_stages, in_place):
+        seen_num_stages.append(num_stages)
+        if native_seven:
+            return real_bwd(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, num_stages, in_place)
+        return real_bwd(dy, ds, s, w, rstd, offset, casting_mode, block_size, num_warps, in_place)
+
+    monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_forward", fake_fwd_v08)
+    monkeypatch.setattr(liger_add_rms, "fused_add_rms_norm_backward", fake_bwd_v08)
+
+    x = torch.randn(2, 8, 64, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(2, 8, 64, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(64, device="cuda", dtype=torch.bfloat16)
+    (y, s), saved = fused.forward(x, residual, weight, eps=1e-6)
+    grads = fused.backward((torch.randn_like(y), torch.randn_like(s)), saved)
+    assert seen_num_stages == expected_num_stages
+    assert grads[0].shape == x.shape and grads[1].shape == residual.shape and grads[2].shape == weight.shape

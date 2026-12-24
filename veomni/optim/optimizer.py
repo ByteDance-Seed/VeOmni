@@ -977,6 +977,7 @@ def build_extra_parallel_fsdp2_optimizer(
 
             # Extract group-specific settings
             group_lr = group_config.get("lr", lr)
+            group_weight_decay = group_config.get("weight_decay", weight_decay)
             group_params = group_config["params"]
 
             # Split this group's params into ExtraParallel and non-ExtraParallel
@@ -1000,7 +1001,7 @@ def build_extra_parallel_fsdp2_optimizer(
             for para in parallel_state.extra_parallel_names:
                 if group_extra_parallel_params[para]:
                     group_para_subgroups = _make_param_groups_for_subset(
-                        model, group_extra_parallel_params[para], weight_decay, no_decay_modules, no_decay_params
+                        model, group_extra_parallel_params[para], group_weight_decay, no_decay_modules, no_decay_params
                     )
                     for subgroup in group_para_subgroups:
                         subgroup["lr"] = group_lr
@@ -1012,7 +1013,7 @@ def build_extra_parallel_fsdp2_optimizer(
 
             if group_non_extra_parallel_params:
                 group_non_extra_parallel_subgroups = _make_param_groups_for_subset(
-                    model, group_non_extra_parallel_params, weight_decay, no_decay_modules, no_decay_params
+                    model, group_non_extra_parallel_params, group_weight_decay, no_decay_modules, no_decay_params
                 )
                 for subgroup in group_non_extra_parallel_subgroups:
                     subgroup["lr"] = group_lr

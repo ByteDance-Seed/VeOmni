@@ -8,7 +8,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.utils.device import get_device_type, is_nvidia_cuda_device
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type, is_nvidia_cuda_device
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -85,7 +85,7 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     """Both ``triton`` and ``eager`` are atomic-free and deterministic, so NVIDIA CUDA uses ``triton`` in both modes."""
     import veomni.ops as ops
     import veomni.utils.device as device
-    from veomni.distributed.moe.moe_utils import unpermute
+    from veomni.distributed.moe.moe_utils import compact_unpermute, unpermute
 
     selected = []
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", True)
@@ -98,11 +98,13 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     for deterministic in (False, True):
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda enabled=deterministic: enabled)
         unpermute(x, weights, x.shape, mapping, mask)
-        assert selected[-1] == "triton"
+        compact_unpermute(x, weights, x.shape, mapping)
+        assert selected[-2:] == ["triton", "triton"]
 
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", False)
     unpermute(x, weights, x.shape, mapping, mask)
-    assert selected[-1] == "eager"
+    compact_unpermute(x, weights, x.shape, mapping)
+    assert selected[-2:] == ["eager", "eager"]
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -131,3 +133,70 @@ def test_ep_unpermute_preserves_token_dtype_with_fp32_routing_weights():
         (weights.grad, reference_weights.grad),
     ):
         torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.parametrize(
+    "tokens,topk,strided",
+    [
+        pytest.param(2048, 8, False, id="native"),
+        pytest.param(
+            257,
+            8,
+            True,
+            id="strided-fallback",
+            marks=pytest.mark.skipif(not is_nvidia_cuda_device(get_device_type()), reason="CUDA fallback"),
+        ),
+        pytest.param(
+            8192,
+            1,
+            False,
+            id="ascend-grid-limit",
+            marks=pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend grid limit"),
+        ),
+    ],
+)
+def test_alias_combine_matches_standard_output_and_gradients(tokens, topk, strided):
+    from unittest.mock import patch
+
+    from veomni.distributed.moe.moe_utils import alias_permute, generate_weights_idx, unpermute
+    from veomni.ops.kernels.moe_experts.shared.weighted_combine import _WeightedCombine
+
+    device = get_device_type()
+    if not (IS_NPU_AVAILABLE or is_nvidia_cuda_device(device)):
+        pytest.skip("Requires NVIDIA CUDA or Ascend")
+    if IS_NPU_AVAILABLE:
+        from veomni.ops.kernels.moe_experts.standard.npu import _is_triton_ascend_available
+
+        if not _is_triton_ascend_available():
+            pytest.skip("Requires Triton-Ascend")
+    torch.manual_seed(851)
+    hidden = 2048
+    ids = (torch.arange(tokens)[:, None] + torch.arange(topk)) % 16
+    # Move expert zero to the last physical slot, changing the row order.
+    physical = ids.masked_fill(ids == 0, 16)
+    _, maps = alias_permute(torch.zeros(tokens, 1), physical, ids)
+    order, restore = (x.to(device) for x in maps)
+    rows = torch.randn(tokens * topk, hidden * (2 if strided else 1), dtype=torch.bfloat16, device=device)
+    if strided:
+        rows = rows[:, ::2]
+    # Cancellation makes a change to the router gradient reduction order observable.
+    rows[0].zero_()
+    rows[0, :3] = rows.new_tensor([2.0**15, 2.0**-12, -(2.0**15)])
+    rows.requires_grad_()
+    weights = torch.rand(tokens, topk, dtype=rows.dtype, device=device, requires_grad=True)
+    grad = torch.randn(tokens, hidden, dtype=rows.dtype, device=device)
+    grad[order[restore.argmin()] // topk] = 1
+    mask = torch.nn.functional.one_hot(ids, 16).sum(1).T.to(device)
+    dense = generate_weights_idx(weights, ids.to(device), 16)
+    expected = unpermute(rows.index_select(0, restore), dense, grad.shape, order // topk, mask)
+    with patch.object(_WeightedCombine, "apply", wraps=_WeightedCombine.apply) as native:
+        actual = VeomniOp("moe_unpermute", "alias")(rows, weights, order, restore)
+    assert native.called == (not strided)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (rows, weights), grad),
+        torch.autograd.grad(expected, (rows, weights), grad),
+        rtol=0,
+        atol=0,
+    )

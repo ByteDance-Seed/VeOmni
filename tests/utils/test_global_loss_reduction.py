@@ -99,6 +99,55 @@ def test_count_loss_token_handles_several_extra_label_keys():
     assert token_len["image_tokens"].item() == 2
 
 
+def test_count_loss_token_skips_padding_micro_batches():
+    micro_batch = {"labels": torch.tensor([[1, 2, IGNORE_INDEX]])}
+    padding_micro_batch = {**micro_batch, "padding_flag": True}
+
+    assert loss_utils.count_loss_token(padding_micro_batch)["foundation_tokens"].item() == 0
+
+    token_len = loss_utils.count_loss_token([micro_batch, padding_micro_batch, padding_micro_batch])
+    assert token_len["foundation_tokens"].item() == 2
+
+
+def test_count_loss_token_keeps_zero_counts_for_padding_extra_label_keys():
+    micro_batch = {
+        "labels": torch.tensor([[1, 2, IGNORE_INDEX]]),
+        "mtp_labels": torch.tensor([[3, IGNORE_INDEX, IGNORE_INDEX]]),
+    }
+    padding_micro_batch = {**micro_batch, "padding_flag": True}
+
+    padding_token_len = loss_utils.count_loss_token(padding_micro_batch)
+    assert padding_token_len["foundation_tokens"].item() == 0
+    assert padding_token_len["mtp_tokens"].item() == 0
+
+    token_len = loss_utils.count_loss_token([micro_batch, padding_micro_batch])
+    assert token_len["foundation_tokens"].item() == 2
+    assert token_len["mtp_tokens"].item() == 1
+
+
+def test_mean_global_loss_reads_zero_counts_of_a_padding_micro_batch(monkeypatch):
+    monkeypatch.setattr(
+        loss_utils,
+        "get_parallel_state",
+        lambda: SimpleNamespace(sp_enabled=False, fsdp_size=1),
+    )
+    padding_micro_batch = {
+        "labels": torch.tensor([[1, 2, IGNORE_INDEX]]),
+        "mtp_labels": torch.tensor([[3, IGNORE_INDEX, IGNORE_INDEX]]),
+        "padding_flag": True,
+    }
+
+    loss_dict = loss_utils.mean_global_loss(
+        {"foundation_loss": torch.tensor(2.0), "mtp_loss": torch.tensor(3.0)},
+        loss_utils.count_loss_token(padding_micro_batch),
+        {"foundation_tokens": torch.tensor(2), "mtp_tokens": torch.tensor(1)},
+        {"foundation_tokens": 2, "mtp_tokens": 1},
+    )
+
+    assert loss_dict["foundation_loss"].item() == 0.0
+    assert loss_dict["mtp_loss"].item() == 0.0
+
+
 def test_mean_global_loss_uses_independent_denominators_for_unequal_micro_batches(monkeypatch):
     monkeypatch.setattr(
         loss_utils,

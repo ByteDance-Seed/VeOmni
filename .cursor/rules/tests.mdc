@@ -1,0 +1,10 @@
+---
+description: Mandatory VeOmni test policy when deciding whether to add tests, planning test changes, or creating/editing files under tests/ (minimal by default, anti-bloat budget, LaunchSpec CPU/accelerator marking, reusable helpers, and bans on sys.modules stubs, importlib script tests, and local-checkpoint skips)
+alwaysApply: false
+---
+
+Before planning, creating, or editing any test under `tests/`, read `@tests/AGENTS.md` first and enforce all rules:
+- Default to **no new unit tests** for straightforward wiring, config plumbing, logging, or refactors already covered by CI.
+- Reuse existing helpers (`tests/toy_config/`, `tests/models/tiny_configs.py`, `tests/ops/{utils,tol}.py`, `tests/tools/`) rather than copying large peer test files.
+- Declare `pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))` as the module default on pure-CPU and mixed files (override only accelerator cases per-test).
+- Never add `sys.modules` fake-module stubs, `importlib` tests of `scripts/`, or `LOCAL_*`/`MODEL_PATH` `pytest.skip` tests.
