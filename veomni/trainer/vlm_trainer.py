@@ -309,9 +309,7 @@ class VLMTrainer:
     def _build_data_transform(self):
         args: VeOmniVLMArguments = self.base.args
         model_type = self.base.model.model_config.model_type
-        transform_kwargs = args.data.mm_configs or {}
-        if model_type == "qwen4_moe":
-            transform_kwargs = {"text_keys": args.data.text_keys, **transform_kwargs}
+        transform_kwargs = {"text_keys": args.data.text_keys, **(args.data.mm_configs or {})}
 
         self.base.data_transform = build_data_transform(
             model_type,
