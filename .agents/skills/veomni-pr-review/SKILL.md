@@ -11,7 +11,7 @@ Review PRs like a VeOmni maintainer: first decide whether the change belongs in 
 
 - **No argument**: ask whether to review a PR (`<PR# or URL>`) or the local branch (`branch`).
 - **PR mode (`/veomni-pr-review <PR# or URL>`)**: inspect metadata, diff, and discussion via `gh pr view <N> --json title,body,author,baseRefName,headRefName,files,additions,deletions,commits`, `gh pr diff <N>`, and `gh api` (`issues/<N>/comments`, `pulls/<N>/reviews`, `pulls/<N>/comments`). Print locally; never post to GitHub unless explicitly asked.
-- **Local branch mode (`/veomni-pr-review branch`)**: inspect `git diff --stat origin/main...HEAD`, `git diff origin/main...HEAD`, and `git log origin/main..HEAD`.
+- **Local branch mode (`/veomni-pr-review branch`)**: inspect `git diff --stat <base>...HEAD`, `git diff <base>...HEAD`, and `git log <base>..HEAD` (default `<base>` is `origin/main`). Also invoked as the read-only subagent gate by `/veomni-pr`.
 - **Re-review mode**: review every commit since the previous full review; list prior P0/P1 findings concisely as resolved or still open, and add only newly introduced problems.
 
 ## Review Philosophy

@@ -39,6 +39,6 @@ Check against `tests/AGENTS.md` and `.agents/skills/veomni-pr/references/doc-ci-
 
 ## 5. Docs, Configs & PR Hygiene
 
-- [ ] **Docs parity:** Public CLI/argument changes in `veomni/arguments/` update `docs/usage/arguments.md` (and relevant feature docs); new Sphinx docs register in `docs/index.md`.
+- [ ] **Docs parity:** Public CLI/argument changes in `veomni/arguments/` update `docs/usage/arguments.md` (and relevant feature docs); new Sphinx docs register in `docs/index.md`; relative doc links resolve and documented package/image versions match `pyproject.toml` and `docker/`.
 - [ ] **Config preset validity:** `configs/` presets use valid dataclass fields and obey `CONTRACT.md` defaults/constraints.
 - [ ] **Language & metadata:** All code comments and docstrings are in English; PR title matches `.github/workflows/check_pr_title.yml`.
