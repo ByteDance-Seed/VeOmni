@@ -58,10 +58,8 @@ def fp8_roundtrip(x: Tensor, block_size: int = 32, quant_features: int = -1) -> 
             round trip has to stop at that split rather than run over the head.
     """
     last = x.shape[-1]
-    if block_size <= 0 or last % block_size != 0:
-        raise ValueError(f"last dim {last} is not divisible by FP8 block size {block_size}")
-    if x.numel() == 0:
-        return x
+    if block_size <= 0:
+        raise ValueError(f"FP8 block size must be positive, got {block_size}")
     if quant_features != -1:
         if not 0 < quant_features <= last:
             raise ValueError(f"quant_features must fall in (0, {last}], got {quant_features}")
@@ -69,6 +67,10 @@ def fp8_roundtrip(x: Tensor, block_size: int = 32, quant_features: int = -1) -> 
             raise ValueError(f"quant_features {quant_features} is not divisible by block_size {block_size}")
         if quant_features == last:
             quant_features = -1
+    elif last % block_size != 0:
+        raise ValueError(f"last dim {last} is not divisible by FP8 block size {block_size}")
+    if x.numel() == 0:
+        return x
     if quant_features != -1:
         quantized = fp8_roundtrip(x[..., :quant_features], block_size)
         return torch.cat([quantized, x[..., quant_features:]], dim=-1)

@@ -154,6 +154,41 @@ def test_deepseek_v4_variant_rounds_the_nope_prefix_only():
     assert dsv4.WINDOW_KV_BLOCK_SIZE == 64
 
 
+def test_fp8_roundtrip_allows_unaligned_unquantized_tail_when_quant_features_is_aligned():
+    """When quant_features is divisible by block_size, trailing untouched channels need not align."""
+    from veomni.ops.kernels.kv_round.deepseek_v4 import eager as dsv4_eager
+    from veomni.ops.kernels.kv_round.deepseek_v4 import triton as dsv4_triton
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
+    torch.manual_seed(0)
+    # 128 NoPE channels (divisible by block_size=64) + 32 untouched RoPE channels -> last=160 (160 % 64 != 0).
+    kv = torch.randn(2, 3, 160, dtype=torch.bfloat16)
+    expected = torch.cat([fp8_roundtrip(kv[..., :128], block_size=64), kv[..., 128:]], dim=-1)
+
+    eager_out = fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_out = triton_fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_buf = torch.empty_like(kv)
+    returned_buf = triton_fp8_roundtrip(kv, block_size=64, quant_features=128, out=triton_buf)
+
+    torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
+    assert returned_buf is triton_buf
+    torch.testing.assert_close(triton_buf, expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_eager.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_triton.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+
+    # Full-tensor mode (quant_features=-1) and misaligned quant_features must still fail.
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        triton_fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by block_size"):
+        fp8_roundtrip(kv, block_size=64, quant_features=96)
+    with pytest.raises(ValueError, match="divisible by block_size"):
+        triton_fp8_roundtrip(kv, block_size=64, quant_features=96)
+
+
 def test_deepseek_v4_variant_rounds_whole_indexer_heads():
     """The indexer rounds the whole head over 128-wide groups, with no RoPE split."""
     from veomni.ops.kernels.kv_round.deepseek_v4 import eager as dsv4
