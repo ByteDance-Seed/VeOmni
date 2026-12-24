@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from importlib.util import find_spec
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -121,6 +122,39 @@ def test_cann_empty_plan(monkeypatch):
     assert out.shape == (1, 0, 16) and out.dtype == x.dtype
 
 
+def test_cann_reports_a_build_without_the_compressor(monkeypatch):
+    x, wkv, wgate, window_indices = _packed_batch((12,), 4, 32, 16)
+    monkeypatch.setattr(cann, "_ops", lambda: SimpleNamespace())
+    with pytest.raises(ValueError, match="no ops.compressor"):
+        cann.wrapper(x, wkv, wgate, window_indices, ((0, 12),))
+
+
+def test_cann_cached_tables_stay_savable_for_backward_after_inference():
+    """CANN saves ``cu_seqlens`` for backward, so a table first built under inference mode must not be an inference tensor."""
+    cann._cu_seqlens.cache_clear()
+    cann._ape.cache_clear()
+    device = torch.device("cpu")
+    with torch.inference_mode():
+        cu_seqlens = cann._cu_seqlens(((0, 12), (12, 19)), device)
+        ape = cann._ape(4, 16, device)
+    assert not cu_seqlens.is_inference() and not ape.is_inference()
+    # The same layout and device reuse the cached table in training.
+    assert cann._cu_seqlens(((0, 12), (12, 19)), device) is cu_seqlens
+
+    class _SavesTable(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, table):
+            ctx.save_for_backward(table)
+            return value * table[1].to(value.dtype)
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad, None
+
+    value = torch.randn(3, requires_grad=True)
+    _SavesTable.apply(value, cu_seqlens).sum().backward()
+
+
 def _cann_tracks_grad(x, wkv, wgate, window_indices, slices) -> bool:
     """Whether the installed kernel accepts a grad-enabled call; its backward ships with CANN 9.3.0-beta.2."""
     leaves = tuple(t.detach().requires_grad_(True) for t in (x, wkv, wgate))
@@ -138,6 +172,8 @@ def _cann_tracks_grad(x, wkv, wgate, window_indices, slices) -> bool:
     reason="requires an Ascend NPU with cann_ops_transformer",
 )
 def test_cann_matches_eager_forward_on_npu():
+    if not cann.compressor_supported():
+        pytest.skip("the installed cann_ops_transformer has no compressor")
     # Kernel-legal shapes: H in [1024, 10240] (512-aligned), D in {128, 512}, cmp_ratio in [2, 128].
     # These are the model's (H=5120, D=512, coff=1, ratio 2).
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
@@ -159,6 +195,8 @@ def test_cann_matches_eager_forward_on_npu():
     reason="requires an Ascend NPU with cann_ops_transformer",
 )
 def test_cann_matches_eager_backward_on_npu():
+    if not cann.compressor_supported():
+        pytest.skip("the installed cann_ops_transformer has no compressor")
     lengths, ratio, hidden, dim = (12, 7, 5), 2, 5120, 512
     x, wkv, wgate, window_indices = _packed_batch(lengths, ratio, hidden, dim)
     slices = ((0, 12), (12, 19), (19, 24))

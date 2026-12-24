@@ -58,9 +58,15 @@ def wrapper(
         and hidden_streams.shape[-2] == 4
         and sinkhorn_iters >= 1
     ):
-        return _eager.wrapper(
-            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False, pre_mix=pre_mix
+        if pre_mix is None:
+            return _eager.wrapper(
+                hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+            )
+        # The collapse adapter dispatches independently of grad mode, so evaluation keeps the TileKernels collapse.
+        pre, post, comb = _eager.wrapper(
+            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
         )
+        return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
 
     from tile_kernels.modeling.mhc.ops import (
         mhc_pre_apply_mix,

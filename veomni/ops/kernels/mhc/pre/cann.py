@@ -19,6 +19,7 @@ from __future__ import annotations
 import inspect
 from functools import lru_cache
 
+import torch
 from torch import Tensor
 
 from ..vendor.npu_mhc import _mhc_ops, npu_mhc_pre_sinkhorn, npu_mhc_pre_sinkhorn_premix
@@ -32,6 +33,10 @@ def premix_supported() -> bool:
         return "pre_mix" in inspect.signature(_mhc_ops().mhc_pre_sinkhorn).parameters
     except ValueError:
         return False
+
+
+# The vendor pre-mix kernel validates exactly this many Sinkhorn iterations.
+_PREMIX_SINKHORN_ITERS = 20
 
 
 def wrapper(
@@ -59,23 +64,32 @@ def wrapper(
     returns ``(pre, post, comb, collapsed)``. The gradient flowing into *pre_mix*
     goes through ``mhc_pre_sinkhorn_backward`` inside the kernel's autograd function.
     ``cann_ops_transformer`` builds without that kernel (CANN 9.2.1) keep the eager
-    pre transform; ``mhc_post`` still runs on CANN.
+    pre transform; ``mhc_post`` still runs on CANN. The same eager route serves a
+    Sinkhorn count the kernel does not validate and calls where nothing requires
+    grad (frozen blocks, ``torch.no_grad()``), where the kernel omits ``h_pre``
+    and would return three tensors.
     Without *pre_mix* the ``collapse=False`` form is the eager pre transform, and
     ``collapse=True`` (DeepSeek-V4) the collapsed CANN kernel with a three-tensor contract.
     """
-    if pre_mix is not None and not collapse:
-        if premix_supported():
-            return npu_mhc_pre_sinkhorn_premix(
-                hidden_streams,
-                fn.float().contiguous(),
-                scale.float().contiguous(),
-                base.float().contiguous(),
-                hc_mult,
-                sinkhorn_iters,
-                hc_eps,
-                norm_eps,
-                pre_mix,
-            )
+    if (
+        pre_mix is not None
+        and not collapse
+        and premix_supported()
+        and sinkhorn_iters == _PREMIX_SINKHORN_ITERS
+        and torch.is_grad_enabled()
+        and any(t.requires_grad for t in (hidden_streams, fn, scale, base, pre_mix))
+    ):
+        return npu_mhc_pre_sinkhorn_premix(
+            hidden_streams,
+            fn.float().contiguous(),
+            scale.float().contiguous(),
+            base.float().contiguous(),
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            norm_eps,
+            pre_mix,
+        )
     if not collapse:
         return _eager.wrapper(
             hidden_streams,

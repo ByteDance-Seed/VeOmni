@@ -50,11 +50,18 @@ def _ops():
     return ops
 
 
+def compressor_supported() -> bool:
+    """Whether the installed ``cann_ops_transformer`` exposes ``ops.compressor``."""
+    return callable(getattr(_ops(), "compressor", None))
+
+
 @lru_cache(maxsize=64)
 def _cu_seqlens(slices: tuple[tuple[int, int], ...], device: torch.device) -> Tensor:
     """Packed-sample boundaries as the int32 ``[num_samples + 1]`` table CANN reads."""
     ends = list(accumulate(end - start for start, end in slices))
-    return torch.tensor([0, *ends], dtype=torch.int32, device=device)
+    # Cached tables may first be built under inference mode; CANN later saves them for backward.
+    with torch.inference_mode(False):
+        return torch.tensor([0, *ends], dtype=torch.int32, device=device)
 
 
 _BLOCK_SIZE = 128
@@ -63,7 +70,8 @@ _BLOCK_SIZE = 128
 @lru_cache(maxsize=8)
 def _ape(ratio: int, head_dim: int, device: torch.device) -> Tensor:
     """Zero positional bias; the eager path applies none."""
-    return torch.zeros((ratio, head_dim), dtype=torch.float32, device=device)
+    with torch.inference_mode(False):
+        return torch.zeros((ratio, head_dim), dtype=torch.float32, device=device)
 
 
 def _state_cache(lengths: tuple[int, ...], head_dim: int, device: torch.device) -> tuple[Tensor, Tensor]:
@@ -107,6 +115,11 @@ def wrapper(
         return hidden_states.new_zeros((1, 0, wkv.shape[0]))
     if hidden_states.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"compressor deepseek_v41 cann needs bf16 or fp16 hidden states, got {hidden_states.dtype}")
+    if not compressor_supported():
+        raise ValueError(
+            "the installed cann_ops_transformer has no ops.compressor; use a build with the compressor "
+            "(CANN 9.3.0-beta.2 or newer for training) or compressor_implementation: eager"
+        )
     cu_seqlens = _cu_seqlens(slices, hidden_states.device)
     state_cache, block_table = _state_cache(
         tuple(end - start for start, end in slices), wkv.shape[0], hidden_states.device

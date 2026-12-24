@@ -586,14 +586,15 @@ def test_mhc_cann_pre_premix_passes_fp32_parameters_in_kernel_order(monkeypatch:
     eager_calls = []
     monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 3)
     mix = (2 + hc_mult) * hc_mult
-    x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16)
-    fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t()
-    scale = torch.randn(3, dtype=torch.bfloat16)
-    base = torch.randn(mix, dtype=torch.bfloat16)
+    x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16, requires_grad=True)
+    fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t().requires_grad_(True)
+    scale = torch.randn(3, dtype=torch.bfloat16, requires_grad=True)
+    base = torch.randn(mix, dtype=torch.bfloat16, requires_grad=True)
     # A transposed size-1 axis would still be contiguous, so transpose the hidden axis instead.
-    pre_mix = torch.rand(1, hc_mult, 3).transpose(1, 2)  # [1, 3, hc_mult]
+    pre_mix = torch.rand(1, hc_mult, 3).transpose(1, 2).requires_grad_(True)  # [1, 3, hc_mult]
     assert not pre_mix.is_contiguous()
 
+    # The fused kernel only runs when an input requires grad (training leaves here).
     out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
 
     assert len(out) == 4
@@ -617,6 +618,70 @@ def test_mhc_cann_pre_premix_passes_fp32_parameters_in_kernel_order(monkeypatch:
     # The DeepSeek-V4 collapsed form keeps the collapsed CANN kernel and its three-tensor contract.
     out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
     assert len(out) == 3 and len(collapse_calls) == 1
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mhc_cann_pre_premix_routes_calls_without_gradients_to_eager(monkeypatch: pytest.MonkeyPatch):
+    """The vendor omits ``h_pre`` when nothing requires grad; such calls keep the four-output eager pre-mix."""
+    hc_mult, hidden = 4, 8
+    kernel_calls = []
+
+    def fake_kernel(x, phi, alpha, bias, *scalars, pre_mix=None):
+        kernel_calls.append(scalars)
+        pre = torch.zeros(1, 3, hidden, dtype=torch.float32)
+        comb = torch.zeros(1, 3, hc_mult * hc_mult, dtype=torch.float32)
+        if not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, phi, alpha, bias, pre_mix))):
+            return pre.to(torch.bfloat16), pre, comb
+        return pre, pre, comb, pre
+
+    monkeypatch.setattr(npu_mhc, "_mhc_ops", lambda: SimpleNamespace(mhc_pre_sinkhorn=fake_kernel))
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: True)
+    eager_calls = []
+    monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 4)
+    mix = (2 + hc_mult) * hc_mult
+    x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16)
+    fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t()
+    scale = torch.randn(3, dtype=torch.bfloat16)
+    base = torch.randn(mix, dtype=torch.bfloat16)
+    pre_mix = torch.rand(1, 3, hc_mult)
+    leaves = [t.detach().requires_grad_(True) for t in (x, fn, scale, base, pre_mix)]
+
+    out = pre_cann.wrapper(*leaves[:4], 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=leaves[4])
+    assert len(out) == 4 and kernel_calls == [(hc_mult, 20, 2e-3, 1e-6)] and eager_calls == []
+
+    # Evaluation (``torch.no_grad()`` drops the gradient tracking of the FP32 parameter copies).
+    with torch.no_grad():
+        out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 4 and len(kernel_calls) == 1
+    assert eager_calls[-1] == {"collapse": False, "pre_mix": pre_mix}
+    # A frozen block with grad enabled but every input detached.
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 4 and len(kernel_calls) == 1 and len(eager_calls) == 2
+    # The kernel validates 20 Sinkhorn iterations only; other counts keep eager pre and the requested count.
+    out = pre_cann.wrapper(*leaves[:4], 1e-6, hc_mult, 4, 2e-3, collapse=False, pre_mix=leaves[4])
+    assert len(out) == 4 and len(kernel_calls) == 1 and len(eager_calls) == 3
+
+
+def test_mhc_pre_tilelang_no_grad_premix_keeps_the_collapse_adapter(monkeypatch: pytest.MonkeyPatch):
+    """Evaluation computes the coefficients with eager pre and collapses ``pre_mix`` through the ``mhc/collapse`` adapter."""
+    from veomni.ops.kernels.mhc.pre import tilelang as pre_tilelang
+
+    eager_calls, collapse_calls = [], []
+    monkeypatch.setattr(
+        pre_tilelang._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (0, 1, 2)
+    )
+    monkeypatch.setattr(pre_tilelang._collapse, "wrapper", lambda *args: collapse_calls.append(args) or 3)
+    hc_mult, hidden = 4, 8
+    x = torch.randn(1, 3, hc_mult, hidden)
+    fn, scale, base = torch.randn(1), torch.randn(3), torch.randn(1)
+    pre_mix = torch.rand(1, 3, hc_mult)
+
+    with torch.no_grad():
+        out = pre_tilelang.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+
+    assert out == (0, 1, 2, 3)
+    assert eager_calls == [{"collapse": False}]
+    assert collapse_calls == [(x, pre_mix)]
 
 
 @pytest.mark.skipif(not _CANN_AVAILABLE, reason="CANN mHC requires Ascend NPU and cann_ops_transformer")
