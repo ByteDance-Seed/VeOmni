@@ -146,7 +146,13 @@ class OptimizerConfig:
     )
     max_grad_norm: float = field(
         default=1.0,
-        metadata={"help": "Clip value for gradient norm."},
+        metadata={
+            "help": (
+                "Clip value for gradient norm. Values <= 0 (or None) disable gradient clipping, "
+                "skip the grad-norm reduction pass (including non-finite grad-norm checks), and "
+                "report 0.0 as grad_norm; use inf to disable scaling while still computing grad_norm."
+            )
+        },
     )
     grad_clip_scope: Literal["per_module", "global"] = field(
         default="per_module",
