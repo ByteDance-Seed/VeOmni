@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Register all five Qwen4 SeedOmni modules, HF layout, and offline converter."""
+"""Register all five Qwen4 SeedOmni modules and HF layout."""
 
 from .. import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY, OMNI_PROCESSOR_REGISTRY
-from . import convert_model, hf_layout  # noqa: F401  (side-effect registration)
+from . import hf_layout  # noqa: F401  (side-effect registration)
 
 
 @OMNI_CONFIG_REGISTRY.register("qwen4_vision")

@@ -999,6 +999,26 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
 
+    @staticmethod
+    def _update_cached_indexer_keys(cache: Cache, layer_idx: int, raw_keys: torch.Tensor) -> torch.Tensor:
+        if hasattr(cache, "update_indexer"):
+            return cache.update_indexer(raw_keys, layer_idx)
+        layer = cache.layers[layer_idx]
+        if hasattr(layer, "compressed_states"):
+            prev = layer.compressed_states.get("indexer_raw_keys")
+            updated = raw_keys.contiguous() if prev is None else torch.cat((prev, raw_keys), dim=1)
+            layer.compressed_states["indexer_raw_keys"] = updated
+            layer.device = updated.device
+            return updated
+        store = getattr(cache, "_qwen4_indexer_raw_keys", None)
+        if store is None:
+            store = {}
+            cache._qwen4_indexer_raw_keys = store
+        prev = store.get(layer_idx)
+        updated = raw_keys.contiguous() if prev is None else torch.cat((prev, raw_keys), dim=1)
+        store[layer_idx] = updated
+        return updated
+
     def _forward_cached(
         self,
         hidden_states: torch.Tensor,
@@ -1023,7 +1043,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         q = self.q_layernorm(q.reshape(batch_size, seq_len, self.index_n_heads, self.index_head_dim))
         q, _ = self.veomni_rope(q, q, current_cos, current_sin, unsqueeze_dim=2)
 
-        raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
+        raw_keys = self._update_cached_indexer_keys(cache, self.layer_idx, raw_keys)
         kv_len = raw_keys.shape[1]
         past_len = kv_len - seq_len
         output_width = self.token_budget + self.compress_ratio - 1

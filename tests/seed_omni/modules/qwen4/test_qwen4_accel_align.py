@@ -61,7 +61,7 @@ def test_qwen4_registries_and_shipped_yaml_recipes():
         assert name in OMNI_MODEL_REGISTRY.valid_keys()
     for hf_type in ("qwen4_moe", "qwen4_exp"):
         assert hf_type in OMNI_HF_LAYOUT_REGISTRY.valid_keys()
-        assert hf_type in OMNI_CONVERT_REGISTRY.valid_keys()
+        assert hf_type not in OMNI_CONVERT_REGISTRY.valid_keys()
 
     for fname in ("train/graph_train.yaml", "train/graph_train_no_mtp.yaml"):
         dag = TrainingGraph(yaml.safe_load((CONFIG_DIR / fname).read_text(encoding="utf-8")))

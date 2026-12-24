@@ -111,11 +111,13 @@ def _snapshot_cache(cache: DynamicCache) -> Dict[str, Any]:
     layers_snap: List[Dict[str, Any]] = []
     for layer in cache.layers:
         if hasattr(layer, "recurrent_states"):
+            cum_len = getattr(layer, "cumulative_length_linear", None)
             layers_snap.append(
                 {
                     "kind": "linear",
                     "conv_states": _clone_state_container(layer.conv_states),
                     "recurrent_states": _clone_state_container(layer.recurrent_states),
+                    "cumulative_length_linear": cum_len.clone() if isinstance(cum_len, torch.Tensor) else cum_len,
                 }
             )
         else:
@@ -130,15 +132,30 @@ def _snapshot_cache(cache: DynamicCache) -> Dict[str, Any]:
 
 def _restore_cache(cache: DynamicCache, snapshot: Dict[str, Any]) -> None:
     """Restore ``cache`` to an earlier ``_snapshot_cache`` point."""
-    for layer, entry in zip(cache.layers, snapshot["layers"], strict=True):
+    fallback_indexer = getattr(cache, "_qwen4_indexer_raw_keys", None)
+    for layer_idx, (layer, entry) in enumerate(zip(cache.layers, snapshot["layers"], strict=True)):
         if entry["kind"] == "linear":
             layer.conv_states = _clone_state_container(entry["conv_states"])
             layer.recurrent_states = _clone_state_container(entry["recurrent_states"])
+            cum_len = entry.get("cumulative_length_linear")
+            if isinstance(cum_len, torch.Tensor) and isinstance(
+                getattr(layer, "cumulative_length_linear", None), torch.Tensor
+            ):
+                layer.cumulative_length_linear.copy_(cum_len)
         else:
             seq_len = int(entry["seq_len"])
             if getattr(layer, "is_initialized", False) and layer.keys.shape[2] > seq_len:
                 layer.keys = layer.keys[:, :, :seq_len, :].contiguous()
                 layer.values = layer.values[:, :, :seq_len, :].contiguous()
+            compressed_states = getattr(layer, "compressed_states", None)
+            if isinstance(compressed_states, dict) and "indexer_raw_keys" in compressed_states:
+                raw_keys = compressed_states["indexer_raw_keys"]
+                if raw_keys.shape[1] > seq_len:
+                    compressed_states["indexer_raw_keys"] = raw_keys[:, :seq_len, :].contiguous()
+            if isinstance(fallback_indexer, dict) and layer_idx in fallback_indexer:
+                raw_keys = fallback_indexer[layer_idx]
+                if raw_keys.shape[1] > seq_len:
+                    fallback_indexer[layer_idx] = raw_keys[:, :seq_len, :].contiguous()
             if getattr(layer, "is_indexer_initialized", False) and layer.indexer_keys.shape[1] > seq_len:
                 layer.indexer_keys = layer.indexer_keys[:, :seq_len, :].contiguous()
             if getattr(layer, "indexer_position_ids", None) is not None:
@@ -557,7 +574,7 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
             input_ids=None,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=past_key_values,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
             cu_seq_lens_q=cu_seq_lens_q,

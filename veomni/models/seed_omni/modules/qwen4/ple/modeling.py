@@ -348,7 +348,7 @@ class Qwen4PLEModule(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin,
         for layer_key, table in self.ple_embeddings.items():
             ple_by_layer[int(layer_key)] = table(
                 input_ids,
-                past_key_values=None,
+                cache=None,
                 output_dtype=output_dtype or self.dtype,
                 cu_seq_lens_q=cu_seq_lens_q,
                 packed_seq_lens=packed_seq_lens,

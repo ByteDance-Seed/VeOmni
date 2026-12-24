@@ -826,9 +826,9 @@ def test_qwen4_exp_extensions_and_veomni_ops_decode(monkeypatch):
     with torch.no_grad():
         full_b2 = model(input_ids=input_ids_b2, use_cache=False).last_hidden_state
         cache_b2 = DynamicCache(config=cfg)
-        prefill_b2 = model(input_ids=input_ids_b2[:, :6], past_key_values=cache_b2, use_cache=True).last_hidden_state
-        dec1_b2 = model(input_ids=input_ids_b2[:, 6:7], past_key_values=cache_b2, use_cache=True).last_hidden_state
-        dec2_b2 = model(input_ids=input_ids_b2[:, 7:8], past_key_values=cache_b2, use_cache=True).last_hidden_state
+        prefill_b2 = model(input_ids=input_ids_b2[:, :6], cache=cache_b2, use_cache=True).last_hidden_state
+        dec1_b2 = model(input_ids=input_ids_b2[:, 6:7], cache=cache_b2, use_cache=True).last_hidden_state
+        dec2_b2 = model(input_ids=input_ids_b2[:, 7:8], cache=cache_b2, use_cache=True).last_hidden_state
         assert torch.allclose(torch.cat([prefill_b2, dec1_b2, dec2_b2], dim=1), full_b2, atol=1e-4, rtol=1e-4)
 
     # 3. Non-mutating validation guards on reused caches (packed QSA + multi-PLE source switching)
@@ -868,15 +868,15 @@ def test_qwen4_exp_extensions_and_veomni_ops_decode(monkeypatch):
 
     with torch.no_grad():
         reused_cache = DynamicCache(config=cfg)
-        model(input_ids=input_ids[:, :6], past_key_values=reused_cache, use_cache=True)
+        model(input_ids=input_ids[:, :6], cache=reused_cache, use_cache=True)
         before_packed = _snapshot(reused_cache)
         with pytest.raises(NotImplementedError, match="packed multi-segment"):
-            model(input_ids=input_ids[:, 6:8], past_key_values=reused_cache, use_cache=True, packed_seq_lens=[1, 1])
+            model(input_ids=input_ids[:, 6:8], cache=reused_cache, use_cache=True, packed_seq_lens=[1, 1])
         _assert_equal(before_packed, _snapshot(reused_cache))
         with pytest.raises(NotImplementedError, match="packed multi-segment"):
             model(
                 input_ids=input_ids[:, 6:8],
-                past_key_values=reused_cache,
+                cache=reused_cache,
                 use_cache=True,
                 cu_seq_lens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
             )
@@ -895,7 +895,7 @@ def test_qwen4_exp_extensions_and_veomni_ops_decode(monkeypatch):
         model_two_ple(
             inputs_embeds=embeds_all[:, :6],
             ple_embeddings_by_layer={idx: val[:, :6] for idx, val in ext_ple_all.items()},
-            past_key_values=ple_cache,
+            cache=ple_cache,
             use_cache=True,
         )
         before_switch = _snapshot(ple_cache)
@@ -904,7 +904,7 @@ def test_qwen4_exp_extensions_and_veomni_ops_decode(monkeypatch):
                 inputs_embeds=embeds_all[:, 6:7],
                 ple_input_ids=input_ids[:, 6:7],
                 ple_embeddings_by_layer={1: ext_ple_all[1][:, 6:7]},
-                past_key_values=ple_cache,
+                cache=ple_cache,
                 use_cache=True,
             )
         _assert_equal(before_switch, _snapshot(ple_cache))

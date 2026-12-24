@@ -346,7 +346,7 @@ class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
                 hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=None,
-                past_key_values=past_key_values,
+                cache=past_key_values,
                 use_cache=use_cache,
                 cu_seq_lens_q=cu_seq_lens_q,
                 cu_seq_lens_k=cu_seq_lens_q,
