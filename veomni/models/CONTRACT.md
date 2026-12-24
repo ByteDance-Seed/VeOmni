@@ -10,9 +10,9 @@ Hard invariants for model discovery, HF-derived modeling, config ownership, init
 
 ## Standalone HF Modeling (`veomni/models/transformers/<m>/modeling_<m>.py`)
 
-- Every HF-derived family ships **one** self-contained `modeling_<m>.py` with `# Upstream-Module: transformers.models.<m>.modeling_<m>` and `# Base-Transformers-Version: 5.24.1` headers.
+- Every HF-derived family ships **one** self-contained `modeling_<m>.py` with `# Upstream-Module: transformers.models.<m>.modeling_<m>` and `# Base-Transformers-Version: 5.27.0` headers.
 - Never split HF-derived models into `_gpu` / `_npu` files. Bind instance-local `VeomniOp` handles from `self.config.ops_config`; gate rare structural NPU differences explicitly with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`, which misclassifies ROCm/MLU/CPU).
-- Target `transformers==5.24.1` (paired with `huggingface-hub>=1.31.0,<2.0`) only. Do not add new `is_transformers_version_greater_or_equal_to()` gates for versions `<= 5.24.1`.
+- Target `transformers==5.27.0` (paired with `huggingface-hub>=2.4.0,<3.0`) only. Do not add new `is_transformers_version_greater_or_equal_to()` gates for versions `<= 5.27.0`.
 - **5.23+ upstream shifts**:
   - Per-model `*CausalLMOutputWithPast` classes for `qwen2_vl` / `qwen2_5_vl` / `qwen3_vl` / `qwen3_vl_moe` / `qwen2_5_omni` / `qwen3_omni_moe` were replaced upstream by `Multimodal*CausalLMOutputWithPast` (without `rope_deltas`); import VeOmni's subclasses from `veomni/utils/model_outputs.py`, never from `transformers.models.<m>`.
   - `Qwen2_5OmniThinkerModel` / `Qwen3OmniMoeThinkerModel` hoist `audio_tower` / `visual` / `language_model` under `model.`; keep `_checkpoint_conversion_mapping` (excluding already-nested prefixes via negative lookahead) and `_convert_fqn_to_index_mapping` in sync so pre-5.23 flat and 5.23+ nested checkpoints round-trip cleanly.
@@ -35,6 +35,7 @@ Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
 ## Meta Init, Materialization & `VeOmniModelRuntime`
 
 - `VeOmniModelRuntime` (`veomni/models/model_runtime.py`) owns model build, freeze/LoRA, parallelization, optimizer, LR scheduler, grad clipping, and `ModelCheckpointManager` (`veomni/models/checkpoint/manager.py`). `BaseTrainer.model` is the runtime; the raw `nn.Module` is `trainer.model.model`.
+- Job arguments can prepare a model setup action with `_prepare_model_setup(model_args)` before `VeOmniModelRuntime.setup()`. The runtime calls the optional action once with the wrapped model, in its parallel state and before optimizer construction.
 - Materialize meta models through `_to_empty_preserving_nonpersistent_buffers()`, never bare `to_empty()`, so non-persistent buffers (`inv_freq`, `embed_scale`, sinusoidal tables) are preserved.
 - Implement special weight init in `_init_weights` attached to parameter-bearing leaf modules (Transformers v5 can skip parameterless containers during `init_weights()`).
 - Full DCP resume (`train.checkpoint.load_path` without LoRA) sets `should_skip_hf_weight_load=True`; LoRA DCP still loads the HF base weights.

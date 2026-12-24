@@ -7,7 +7,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
 - **Transformers models**: ship **one** self-contained `veomni/models/transformers/<m>/modeling_<m>.py` with upstream tracking headers:
   ```python
   # Upstream-Module: transformers.models.<m>.modeling_<m>
-  # Base-Transformers-Version: 5.24.1
+  # Base-Transformers-Version: 5.27.0
   ```
   Never split into separate `_gpu` and `_npu` files. Inherit `VeOmniPreTrainedModel` (`veomni/models/modeling_base.py`), bind instance-local `VeomniOp` handles from `self.config.ops_config`, and gate rare NPU-only branches explicitly with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`).
 - **Lazy `__init__.py`**: register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` in `<m>/__init__.py` using loader functions so `import veomni.models` does not eagerly import `modeling_<m>.py`, and add `<m>` to the explicit import list in `veomni/models/{transformers,diffusers}/__init__.py`.
@@ -17,6 +17,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
 ## 2. ExtraParallel, Multimodal Metadata & Checkpoints
 
 - **ExtraParallel (MoE / Sharded Embedding)**: add `parallel_plan.py` returning a `ParallelPlan` from `get_parallel_plan()` only when sharding experts or vocab embeddings (FSDP2 wrapping is generic).
+- **Checkpoint converter validation**: checkpoint tensor converters may implement optional `can_handle_tensor(name, tensor)` for content/dtype-based transforms and `validate_full_tensor(name, tensor)` to validate whole checkpoint tensors. Whole-tensor loaders (`load_model_weights`, `rank0_load_and_broadcast_weights`) call `validate_full_tensor` before conversion and ExtraParallel slicing; per-rank streamed loaders (`load_model_weights_ep_sharded`) validate their local slices separately and do not call this hook.
 - **VLM / Omni metadata**: implement `get_metadata_collate_func()` (and `get_extra_collate_infos()` if audio/extra tensors exist) so ViT `cu_seqlens` and grid lists are precomputed on CPU dataloader workers with zero GPU->CPU syncs. Always keep a runtime fallback.
 
 ## 3. Verification Checklist

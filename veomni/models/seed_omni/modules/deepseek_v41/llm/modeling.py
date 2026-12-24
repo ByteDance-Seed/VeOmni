@@ -66,9 +66,16 @@ from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_positi
 from ......utils.tensor_utils import unflatten
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_post_forward,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len, pack_llm_conversations_for_forward, scatter_llm_hidden_states
+from ...base.packing import PACKED_HIDDEN, ensure_packed_batch_dim, masked_scatter_embeds
 from ...base.sp_shard import (
     gather_sp_sharded_groups,
     modality_groups,
@@ -702,6 +709,9 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+_RotaryTables = _generated.DeepseekV4RotaryTables
+
+
 @dataclass
 class SharedAttentionState:
     """What a source layer publishes for the layers that follow it."""
@@ -712,8 +722,8 @@ class SharedAttentionState:
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
     window_indices: torch.Tensor | None = None
-    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
-    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
+    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
 
 
 @dataclass
@@ -741,6 +751,32 @@ def indexer_kl_terms(index_score: torch.Tensor, target: torch.Tensor) -> tuple[t
     return contributions.sum(-1), uniform_kl.detach()
 
 
+def _host_cann_causal_runs(
+    sequence_slices: Sequence[tuple[int, int]],
+    ratio: int,
+    query_start: int,
+    query_end: int,
+) -> tuple[tuple[int, int, int, int, int, int], ...]:
+    """Precompute host-side ``(q0, q1, k0, vis_end, ratio, residual)`` runs with zero D2H sync."""
+    runs: list[tuple[int, int, int, int, int, int]] = []
+    k_offset = 0
+    for begin, end in sequence_slices:
+        length = end - begin
+        groups = length // ratio
+        ov_start = max(begin, query_start)
+        ov_end = min(end, query_end)
+        if ov_start < ov_end:
+            q0 = ov_start - query_start
+            q1 = ov_end - query_start
+            pos_last = ov_end - 1 - begin
+            vis_groups = min((pos_last + 1) // ratio, groups)
+            vis_end = k_offset + vis_groups
+            residual = (pos_last + 1) % ratio
+            runs.append((q0, q1, k_offset, vis_end, ratio, residual))
+        k_offset += groups
+    return tuple(runs)
+
+
 @dataclass
 class CompressionPlan:
     """Which tokens form each compression group, and which groups a query sees."""
@@ -750,6 +786,8 @@ class CompressionPlan:
     window_positions: torch.Tensor
     range_starts: torch.Tensor
     range_ends: torch.Tensor
+    sequence_slices: tuple[tuple[int, int], ...] | None = None
+    query_offset: int = 0
 
     @property
     def compressed_len(self) -> int:
@@ -760,12 +798,22 @@ class CompressionPlan:
         return (groups >= self.range_starts.unsqueeze(-1)) & (groups < self.range_ends.unsqueeze(-1))
 
     def narrow_queries(self, start: int, end: int) -> CompressionPlan:
+        # The range tensors are local to this view, but document boundaries are global.
+        start, end, _ = slice(start, end).indices(self.range_starts.shape[0])
+        offset = self.query_offset + start
+        rs = self.range_starts[start:end]
+        if self.sequence_slices is not None:
+            rs._cann_causal_runs = _host_cann_causal_runs(
+                self.sequence_slices, self.ratio, offset, self.query_offset + end
+            )
         return CompressionPlan(
             ratio=self.ratio,
             window_indices=self.window_indices,
             window_positions=self.window_positions,
-            range_starts=self.range_starts[start:end],
+            range_starts=rs,
             range_ends=self.range_ends[start:end],
+            sequence_slices=self.sequence_slices,
+            query_offset=offset,
         )
 
 
@@ -824,6 +872,13 @@ def build_compression_plans(
     positions = position_ids[0]
     slice_begins = torch.tensor([begin for begin, _ in sequence_slices], device=device, dtype=torch.long)
     slice_lengths = torch.tensor([end - begin for begin, end in sequence_slices], device=device, dtype=torch.long)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
+    seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
+    if (
+        seq_slices_tuple is not None
+        and getattr(position_ids, "_sequence_slices", seq_slices_tuple) != seq_slices_tuple
+    ):
+        seq_slices_tuple = None
     plans: dict[int, CompressionPlan] = {}
     for ratio in sorted({r for r in config.compress_ratios if r > 0}):
         group_counts = slice_lengths // ratio
@@ -852,12 +907,16 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
+        if seq_len > 0 and seq_slices_tuple is not None:
+            range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
+
         plans[ratio] = CompressionPlan(
             ratio=ratio,
             window_indices=window_indices,
             window_positions=positions[window_starts] if window_starts.numel() else window_starts,
             range_starts=range_starts,
             range_ends=range_ends,
+            sequence_slices=seq_slices_tuple,
         )
     return plans
 
@@ -1159,7 +1218,7 @@ class DeepseekV41Attention(nn.Module):
         self.is_kv_source = layer_idx in config.kv_source_layer_ids
         self.is_index_source = layer_idx in config.index_source_layer_ids
 
-        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads, dtype=torch.float32))
+        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
         quant_dtype = linear_quant_dtype(config)
         linear_impl = resolve_module_op_impl(config, "linear_implementation")
 
@@ -1233,10 +1292,9 @@ class DeepseekV41Attention(nn.Module):
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
         batch, seq_len, _ = hidden_states.shape
         cached_rope = shared.compress_rope_cos_sin if self.rope_is_compressed else shared.main_rope_cos_sin
-        if cached_rope is not None and cached_rope[0].shape[1] == position_ids.shape[1]:
-            cos, sin = cached_rope
-        else:
-            cos, sin = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        if cached_rope is None or cached_rope[0].shape[1] != position_ids.shape[1]:
+            cached_rope = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        cos, sin = cached_rope
         can_inplace = not torch.is_grad_enabled()
 
         wq_a_out = dispatch_linear(self.veomni_wq_a, self.wq_a, hidden_states)
@@ -1316,8 +1374,9 @@ class DeepseekV41Attention(nn.Module):
             valid_rows = None if shard is None else shard.valid_rows(query.device)
             indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
+        inverse_sin = cached_rope.inverse_sin if isinstance(cached_rope, _RotaryTables) else -sin
         output = apply_interleaved_rope(
-            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
+            output, cos.unsqueeze(-2), inverse_sin.unsqueeze(-2), inplace=can_inplace, op=self.veomni_rope
         )
         grouped = dispatch_linear(self.veomni_wo_a, self.wo_a, output.reshape(batch, seq_len, self.n_groups, -1))
         return dispatch_linear(self.veomni_wo_b, self.wo_b, grouped.flatten(2)), indexer_loss
@@ -1592,8 +1651,19 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         ngram_embed: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
         capture_draft_input: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, IndexerLossTerms | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        IndexerLossTerms | None,
+        torch.Tensor | None,
+        SharedAttentionState,
+    ]:
         require_fp32_pre_mix(pre_mix)
+        # Keep the caller's SharedAttentionState immutable across the checkpoint/FSDP2 boundary
+        # and return the updated state explicitly; FSDP2 pre-forward hooks may rebuild dataclass
+        # containers holding requires_grad tensors, which would silently drop in-place mutations.
+        shared = dataclasses.replace(shared)
         if self.engram is not None and ngram_embed is not None:
             hidden_streams = self.engram(hidden_streams, ngram_embed, token_mask)
         draft_input = hidden_streams.mean(dim=2) if capture_draft_input else None
@@ -1616,7 +1686,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 
-        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input
+        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input, shared
 
 
 class DeepseekV41Backbone(nn.Module):
@@ -1672,8 +1742,8 @@ class DeepseekV41Backbone(nn.Module):
                 shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
             else:
                 shared.window_indices = first_attn._local_window_indices(shard)
-            shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
-            shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
+            shared.main_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=False))
+            shared.compress_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=True))
 
         hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
         pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
@@ -1687,8 +1757,23 @@ class DeepseekV41Backbone(nn.Module):
             layer_ngram = None if layer.engram is None else ngram_embeds[layer.engram.layer_hash_index]
             capture_draft = return_draft_hiddens and layer_idx in draft_targets
 
-            shared = dataclasses.replace(shared)
-            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input = layer(
+            # Clear fields this layer unconditionally republishes so checkpoint/FSDP2
+            # hooks do not retain dead autograd references to prior source layers.
+            cleared: dict[str, None] = {}
+            if layer.self_attn.is_kv_source:
+                cleared["compress_kv"] = None
+                cleared["compress_ratio"] = None
+                if layer.self_attn.indexer is not None:
+                    cleared["index_k"] = None
+                    cleared["topk_idxs"] = None
+                    if layer.self_attn.indexer.is_candidate_source:
+                        cleared["candidates"] = None
+            elif layer.self_attn.indexer is not None:
+                cleared["topk_idxs"] = None
+            if cleared:
+                shared = dataclasses.replace(shared, **cleared)
+
+            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input, shared = layer(
                 hidden_streams,
                 pre_mix,
                 position_ids,
@@ -1796,6 +1881,7 @@ class TrainingMixin(TrainingModuleMixin):
                 if sample_seqlens and sum(sample_seqlens) == valid_len:
                     self.metric_meter_set_seqlens("forward", sample_seqlens)
                     position_ids._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+                    position_ids._unit_stride_slices = True
                     resolved_seqlens = sample_seqlens
                 else:
                     (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -1806,10 +1892,14 @@ class TrainingMixin(TrainingModuleMixin):
                 ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
                 pad = -valid_len % ps.cp_size
                 if pad:
+                    prev_slices = getattr(position_ids, "_sequence_slices", None)
+                    prev_unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
                     tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
                     position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
-                    if getattr(position_ids, "_sequence_slices", None) is not None:
-                        position_ids._sequence_slices = (*position_ids._sequence_slices, (valid_len, valid_len + pad))
+                    if prev_slices is not None:
+                        position_ids._sequence_slices = (*prev_slices, (valid_len, valid_len + pad))
+                        if prev_unit_stride:
+                            position_ids._unit_stride_slices = True
                 shard = SequenceShard(
                     group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=position_ids, valid_len=valid_len
                 )
@@ -1876,6 +1966,7 @@ class TrainingMixin(TrainingModuleMixin):
         if sample_seqlens and offset == inputs_embeds.shape[1]:
             self.metric_meter_set_seqlens("forward", sample_seqlens)
             position_ids._sequence_slices = tuple(seq_slices)
+            position_ids._unit_stride_slices = True
             resolved_seqlens = sample_seqlens
         else:
             (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -1991,6 +2082,128 @@ class TrainingMixin(TrainingModuleMixin):
                 forwarded["_loss_tokens"] = {"indexer_kl_loss": kl_tokens}
         return forwarded
 
+    @packed_pre_forward("forward")
+    def packed_forward_pre(
+        self,
+        inputs_embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        ngram_embeds: list[torch.Tensor] | None = None,
+        image_mask: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        ps = get_parallel_state()
+        embeds = ensure_packed_batch_dim(inputs_embeds.to(self.device, non_blocking=True))
+        pos = position_ids.to(self.device, non_blocking=True)
+        if pos.dim() == 1:
+            pos = pos.unsqueeze(0)
+        valid_len = int(pos.shape[1])
+
+        if image_mask is not None:
+            mask = image_mask.to(self.device, dtype=torch.bool, non_blocking=True)
+            if mask.dim() == 1:
+                mask = mask.unsqueeze(0)
+        else:
+            mask = None
+
+        if cu_seqlens is not None:
+            cu = cu_seqlens.reshape(-1)
+            sample_seqlens = [int(s) for s in (cu[1:] - cu[:-1]).tolist()]
+        else:
+            (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(pos)
+            sample_seqlens = [
+                int(s) for s in valid_seqlens_from_cu_seqlens(cu_seq_lens_q, tail_padding_length=0).tolist()
+            ]
+        self.metric_meter_set_seqlens("forward", sample_seqlens)
+        pos._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+
+        ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
+
+        if ps.cp_size > 1:
+            pad = -valid_len % ps.cp_size
+            if pad:
+                tail = torch.arange(pad, device=pos.device, dtype=pos.dtype)
+                seq_slices = getattr(pos, "_sequence_slices", None)
+                pos = torch.cat([pos, tail.expand(pos.shape[0], -1)], dim=1)
+                if seq_slices is not None:
+                    pos._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            shard = SequenceShard(
+                group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=pos, valid_len=valid_len
+            )
+            full_embeds = not ps.skip_sp_gather_between_modules
+            if image_embeds is not None and mask is not None and full_embeds:
+                embeds = masked_scatter_embeds(embeds, mask, image_embeds)
+            if full_embeds:
+                if pad:
+                    embeds = torch.cat([embeds, embeds.new_zeros((embeds.shape[0], pad, embeds.shape[2]))], dim=1)
+                embeds = shard.local_rows(embeds)
+            if mask is not None:
+                full_mask = torch.cat([mask, mask.new_zeros((mask.shape[0], pad))], dim=1) if pad else mask
+                local_mask = shard.local_rows(full_mask)
+                if image_embeds is not None and not full_embeds:
+                    n_before = int(full_mask[:, : shard.start].sum().item())
+                    k_local = int(local_mask.sum().item())
+                    flat_img = image_embeds.reshape(-1, image_embeds.size(-1))
+                    embeds = masked_scatter_embeds(embeds, local_mask, flat_img[n_before : n_before + k_local])
+                mask = local_mask
+            if ngram_embeds is not None:
+                sharded_ngram: list[torch.Tensor] = []
+                for rows in ngram_embeds:
+                    if rows.shape[1] == shard.local_len and shard.local_len != valid_len:
+                        sharded_ngram.append(rows)
+                    else:
+                        padded_rows = (
+                            torch.cat([rows, rows.new_zeros((rows.shape[0], pad, *rows.shape[2:]))], dim=1)
+                            if pad
+                            else rows
+                        )
+                        sharded_ngram.append(shard.local_rows(padded_rows))
+                ngram_embeds = sharded_ngram
+            local_pos = shard.local_rows(pos)
+            self._sequence_shard = shard
+            return dict(
+                inputs_embeds=embeds,
+                position_ids=local_pos,
+                ngram_embeds=ngram_embeds,
+                image_mask=mask,
+                sequence_shard=shard,
+            )
+
+        if image_embeds is not None and mask is not None:
+            embeds = masked_scatter_embeds(embeds, mask, image_embeds)
+
+        self._sequence_shard = None
+        return dict(
+            inputs_embeds=embeds,
+            position_ids=pos,
+            ngram_embeds=ngram_embeds,
+            image_mask=mask,
+        )
+
+    @packed_post_forward("forward")
+    def packed_forward_post(self, **outputs: Any) -> dict[str, Any]:
+        hidden_states = outputs["hidden_states"]
+        shard = self._sequence_shard
+        self._sequence_shard = None
+        ps = get_parallel_state()
+
+        if shard is not None:
+            if not ps.skip_sp_gather_between_modules:
+                hidden_states = shard.gather(hidden_states).narrow(1, 0, shard.valid_len)
+            else:
+                valid_rows = sp_valid_in_window(shard.valid_len, shard.rank, shard.size)
+                hidden_states = hidden_states.narrow(1, 0, valid_rows)
+
+        forwarded: dict[str, Any] = {PACKED_HIDDEN: ensure_packed_batch_dim(hidden_states)}
+        kl_loss, kl_tokens = self._fold_and_reduce_indexer_kl(outputs, shard, ps)
+        if kl_loss is not None:
+            forwarded["_loss"] = {"indexer_kl_loss": kl_loss}
+            if kl_tokens is not None:
+                forwarded["_loss_tokens"] = {"indexer_kl_loss": kl_tokens}
+        return forwarded
+
     @staticmethod
     def _indexer_loss_reduce_group(ps: Any, shard: SequenceShard | None = None) -> Any:
         if ps.fsdp_group is not None:
@@ -2042,7 +2255,14 @@ class TrainingMixin(TrainingModuleMixin):
         local_total = 0
         for mb in micro_batches:
             conv = mb.get("conversation_list")
-            valid_len = sum(item_token_len(part) for sample in (conv or []) for part in sample if not part.is_dummy)
+            if conv is not None:
+                valid_len = sum(item_token_len(part) for sample in conv for part in sample if not part.is_dummy)
+            elif mb.get("position_ids") is not None:
+                valid_len = int(mb["position_ids"].shape[-1])
+            elif mb.get("input_ids") is not None:
+                valid_len = int(mb["input_ids"].reshape(-1).numel())
+            else:
+                valid_len = 0
             if ps.cp_size > 1:
                 local_total += sp_valid_in_window(valid_len, ps.cp_rank, ps.cp_size)
             else:
@@ -2169,6 +2389,9 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self.config = config
         self.model = DeepseekV41Backbone(config)
         self.post_init()
+
+    def get_decoder(self) -> nn.Module:
+        return self.model
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs) -> None:
         checkpoint_kwargs = dict(gradient_checkpointing_kwargs or {})
@@ -2354,11 +2577,14 @@ def shard_packed_row(
     valid_len = inputs_embeds.shape[1]
     pad = -valid_len % size
     seq_slices = getattr(position_ids, "_sequence_slices", None)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
     if pad:
         tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
         position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
         if seq_slices is not None:
             position_ids._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            if unit_stride:
+                position_ids._unit_stride_slices = True
         inputs_embeds = pad_rows(inputs_embeds)
         image_mask = None if image_mask is None else pad_rows(image_mask)
     shard = SequenceShard(group=group, rank=rank, size=size, position_ids=position_ids, valid_len=valid_len)

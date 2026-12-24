@@ -75,11 +75,7 @@ class DummyDataset:
                 finally:
                     torch.set_rng_state(previous_cpu_state)
 
-            ds = Dataset.from_generator(
-                _shard_generator,
-                keep_in_memory=True,
-                num_proc=1,
-            )
+            ds = Dataset.from_list(list(_shard_generator()))
             ds.to_parquet(os.path.join(self.save_path, f"{shard_idx}.parquet"))
             shard_idx += 1
 

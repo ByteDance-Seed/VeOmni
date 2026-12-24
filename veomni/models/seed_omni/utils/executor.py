@@ -25,6 +25,7 @@ from contextlib import nullcontext
 from typing import Any, Callable, ContextManager, Dict, Optional
 
 from ..graphs.base import NodeDef
+from ..mixins.training_module_mixin import run_post_forward, run_pre_forward
 from ..modeling_omni import LOSS_KEY
 from .dispatch import call_graph_endpoint, unwrap_graph_module
 from .graph_profiler import GraphProfiler
@@ -37,17 +38,20 @@ def execute_train_node(
     *,
     profiler: Optional[GraphProfiler] = None,
     scope_fn: Optional[Callable[[str], ContextManager]] = None,
+    hook_prefix: str = "carrier",
 ) -> Dict[str, Any]:
     """Run one training node under VeOmni (unwrap + scope + profile + meter).
 
     ``wrapped`` is ``node.module``'s execution module (its DDP/LoRA/FSDP2
     wrapper when there is one, otherwise the bare :class:`PretrainedOmniModule`).
     Scopes its :class:`ParallelState` (via ``scope_fn`` — vocab-parallel ``emb``
-    / MoE EP groups), and runs ``pre_forward`` → method → ``post_forward``,
+    / MoE EP groups), and runs the paired ``hook_prefix`` pre/post hooks
+    (``"carrier"`` by default, ``"packed"`` for flat mask-based packed batches,
+    or any custom prefix registered via ``@pre_forward(..., prefix=...)``),
     dispatching through the **wrapped** module so DDP/FSDP hooks fire
     (non-``forward`` methods via the ``call_graph_endpoint`` trampoline).
-    ``raw`` (the graph hook owner) owns ``pre_forward`` / ``post_forward``;
-    FSDP2 is in-place (``raw is wrapped``) while DDP wraps (``raw = wrapped.module``).
+    ``raw`` (the graph hook owner) owns the hook methods; FSDP2 is in-place
+    (``raw is wrapped``) while DDP wraps (``raw = wrapped.module``).
 
     Returns the (mutated) ``batch``.
     """
@@ -60,18 +64,14 @@ def execute_train_node(
     inputs = batch
 
     with module_context, profile_context:
-        pre_forward = getattr(raw, "pre_forward", None)
-        if pre_forward is not None:
-            inputs = pre_forward(method=method, **inputs)
+        inputs = run_pre_forward(raw, hook_prefix, method, inputs)
 
         if hasattr(raw, "metric_meter_add"):
             raw.metric_meter_add(method)
 
         outputs = call_graph_endpoint(wrapped, raw, method=method, kwargs=inputs)
 
-        post_forward = getattr(raw, "post_forward", None)
-        if post_forward is not None:
-            outputs = post_forward(method=method, **outputs)
+        outputs = run_post_forward(raw, hook_prefix, method, outputs)
 
     batch.update(outputs)
     return batch
@@ -92,9 +92,11 @@ class TrainNodeRunner:
         *,
         profiler: Optional[GraphProfiler] = None,
         scope_fn: Optional[Callable[[str], ContextManager]] = None,
+        hook_prefix: str = "carrier",
     ) -> None:
         self.profiler = profiler
         self.scope_fn = scope_fn
+        self.hook_prefix = hook_prefix
         self._prev_node: Optional[NodeDef] = None
 
     def __call__(self, wrapped: Any, node: NodeDef, batch: Dict[str, Any]) -> None:
@@ -102,7 +104,14 @@ class TrainNodeRunner:
         if profiler is not None and self._prev_node is not None:
             profiler.record(f"transition: -> {node.name}")
 
-        execute_train_node(wrapped, node, batch, profiler=profiler, scope_fn=self.scope_fn)
+        execute_train_node(
+            wrapped,
+            node,
+            batch,
+            profiler=profiler,
+            scope_fn=self.scope_fn,
+            hook_prefix=self.hook_prefix,
+        )
 
         # ``OmniModel.forward`` pops the loss right after this returns, so the
         # per-node loss marker has to be recorded while the key is still here.

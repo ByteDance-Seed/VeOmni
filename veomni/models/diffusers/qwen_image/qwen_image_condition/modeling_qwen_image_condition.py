@@ -10,6 +10,7 @@ from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import CONDITION
 from torchvision.transforms import InterpolationMode, functional
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer, Qwen2VLProcessor
 
+from veomni.data.multimodal.image_utils import resize_and_center_crop
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 from .....distributed.parallel_state import get_parallel_state
@@ -151,12 +152,7 @@ class QwenImageConditionModel(PreTrainedModel):
     def _image_to_tensor(self, image) -> torch.Tensor:
         image = image.convert("RGB")
         if self.config.image_resize_mode == "center_crop":
-            width, height = image.size
-            scale = max(self.config.width / width, self.config.height / height)
-            image = functional.resize(
-                image, (round(height * scale), round(width * scale)), interpolation=InterpolationMode.BILINEAR
-            )
-            image = functional.center_crop(image, (self.config.height, self.config.width))
+            image = resize_and_center_crop(image, self.config.height, self.config.width)
         else:
             image = functional.resize(
                 image, [self.config.height, self.config.width], interpolation=InterpolationMode.BICUBIC

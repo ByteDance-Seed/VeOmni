@@ -80,3 +80,81 @@ def test_all_registered_classes_are_module_mixins():
             f"{name} ({module_cls.__name__}) must not list itself in _no_split_modules "
             "(parallelize_model_fsdp2 shards _no_split_modules entries and then shards the root again)"
         )
+
+
+def test_custom_hook_prefix_registration_dispatch_and_validation():
+    from veomni.models.seed_omni.mixins.training_module_mixin import (
+        module_supports_hook_prefix,
+        packed_post_forward,
+        packed_pre_forward,
+        post_forward,
+        pre_forward,
+        run_post_forward,
+        run_pre_forward,
+    )
+
+    class _MultiPrefixModule(TrainingModuleMixin, nn.Module):
+        @pre_forward("forward")
+        def _carrier_pre(self, **kwargs):
+            return {"tag": "carrier", **kwargs}
+
+        @packed_pre_forward("forward")
+        def _packed_pre(self, **kwargs):
+            return {"tag": "packed", **kwargs}
+
+        @packed_post_forward("forward")
+        def _packed_post(self, **outputs):
+            return {"post": "packed", **outputs}
+
+        @pre_forward("forward", prefix="streaming")
+        def _streaming_pre(self, **kwargs):
+            return {"tag": "streaming", **kwargs}
+
+        @post_forward("forward", prefix="streaming")
+        def _streaming_post(self, **outputs):
+            return {"post": "streaming", **outputs}
+
+        @pre_forward("forward", prefix="dispatch")
+        def _dispatch_pre(self, **kwargs):
+            return {"tag": "dispatch", **kwargs}
+
+        @post_forward("forward", prefix="dispatch")
+        def _dispatch_post(self, **outputs):
+            return {"post": "dispatch", **outputs}
+
+    class _PassThroughModule(TrainingModuleMixin, nn.Module):
+        supported_hook_prefixes = ("carrier", "streaming")
+
+    class _CarrierOnlyModule(TrainingModuleMixin, nn.Module):
+        @pre_forward("forward")
+        def _carrier_pre(self, **kwargs):
+            return kwargs
+
+    class _LegacyOverrideModule(TrainingModuleMixin, nn.Module):
+        def pre_forward(self, method: str, **kwargs):
+            return {"legacy_pre": method, **kwargs}
+
+        def post_forward(self, method: str, **outputs):
+            return {"legacy_post": method, **outputs}
+
+    mod = _MultiPrefixModule()
+    assert run_pre_forward(mod, "carrier", "forward", {"x": 1}) == {"tag": "carrier", "x": 1}
+    assert run_pre_forward(mod, "packed", "forward", {"x": 1}) == {"tag": "packed", "x": 1}
+    assert run_post_forward(mod, "packed", "forward", {"y": 2}) == {"post": "packed", "y": 2}
+    assert run_pre_forward(mod, "streaming", "forward", {"x": 1}) == {"tag": "streaming", "x": 1}
+    assert run_post_forward(mod, "streaming", "forward", {"y": 2}) == {"post": "streaming", "y": 2}
+    assert run_pre_forward(mod, "dispatch", "forward", {"x": 1}) == {"tag": "dispatch", "x": 1}
+    assert run_post_forward(mod, "dispatch", "forward", {"y": 2}) == {"post": "dispatch", "y": 2}
+
+    legacy = _LegacyOverrideModule()
+    assert run_pre_forward(legacy, "carrier", "forward", {"x": 1}) == {"legacy_pre": "forward", "x": 1}
+    assert run_post_forward(legacy, "carrier", "forward", {"y": 2}) == {"legacy_post": "forward", "y": 2}
+
+    assert module_supports_hook_prefix(_MultiPrefixModule, "carrier", "forward")
+    assert module_supports_hook_prefix(_MultiPrefixModule, "packed", "forward")
+    assert module_supports_hook_prefix(_MultiPrefixModule, "streaming", "forward")
+    assert not module_supports_hook_prefix(_MultiPrefixModule, "streaming", "decode")
+    assert module_supports_hook_prefix(_PassThroughModule, "streaming", "forward")
+    assert not module_supports_hook_prefix(_PassThroughModule, "packed", "forward")
+    assert module_supports_hook_prefix(_CarrierOnlyModule, "carrier", "forward")
+    assert not module_supports_hook_prefix(_CarrierOnlyModule, "packed", "forward")
