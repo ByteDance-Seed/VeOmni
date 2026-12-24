@@ -887,6 +887,7 @@ def test_triton_strided_inplace_out_and_signbit(device: str):
         ).unsqueeze(0)
         got_z = triton_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
         ref_z = eager_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
+        assert torch.signbit(ref_z.cpu()[0, 1])
         assert torch.equal(got_z.view(torch.int32), ref_z.view(torch.int32))
 
 
