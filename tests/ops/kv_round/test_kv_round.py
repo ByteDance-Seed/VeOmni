@@ -306,6 +306,8 @@ def test_triton_round_trip_matches_eager(device: str, block_size: int):
 @pytest.mark.parametrize("block_size", [32, 64])
 def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     """``quant_features`` stops the round trip partway; the tail must stay untouched."""
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
     eager = VeomniOp("kv_round", "standard", "eager")
     triton = _triton_op("standard", device)
 
@@ -318,6 +320,18 @@ def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     torch.testing.assert_close(actual, eager(x, block_size=block_size, quant_features=prefix), rtol=0, atol=0)
     torch.testing.assert_close(actual[..., prefix:], x[..., prefix:], rtol=0, atol=0)
 
+    # Unaligned untouched tail (e.g. last=160 with block_size=64, quant_features=128), including out=.
+    x_unaligned = torch.randn(2, 4, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    expected_unaligned = eager(x_unaligned, block_size=block_size, quant_features=prefix)
+    actual_unaligned = triton(x_unaligned, block_size=block_size, quant_features=prefix)
+    torch.testing.assert_close(actual_unaligned, expected_unaligned, rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., prefix:], x_unaligned[..., prefix:], rtol=0, atol=0)
+
+    out_buf = torch.empty_like(x_unaligned)
+    returned = triton_fp8_roundtrip(x_unaligned, block_size=block_size, quant_features=prefix, out=out_buf)
+    assert returned is out_buf
+    torch.testing.assert_close(out_buf, expected_unaligned, rtol=0, atol=0)
+
 
 @_TRITON_DEVICE
 def test_triton_deepseek_v4_variants_match_eager(device: str):
@@ -329,6 +343,12 @@ def test_triton_deepseek_v4_variants_match_eager(device: str):
     # A KV entry: 128 NoPE channels in 64-wide groups, 64 RoPE channels kept.
     kv = torch.randn(2, 3, 192, dtype=torch.bfloat16, device=device)
     torch.testing.assert_close(triton(kv, rope_features=64), eager(kv, rope_features=64), rtol=0, atol=0)
+
+    # A KV entry with an unaligned RoPE tail: 128 NoPE + 32 RoPE -> last=160 (160 % 64 != 0).
+    kv_unaligned = torch.randn(2, 3, 160, dtype=torch.bfloat16, device=device)
+    actual_unaligned = triton(kv_unaligned, rope_features=32)
+    torch.testing.assert_close(actual_unaligned, eager(kv_unaligned, rope_features=32), rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., -32:], kv_unaligned[..., -32:], rtol=0, atol=0)
 
     # An indexer activation: the whole 128-wide head, no RoPE split.
     act = torch.randn(2, 3, 128, dtype=torch.bfloat16, device=device)
