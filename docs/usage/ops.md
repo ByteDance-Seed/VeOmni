@@ -52,8 +52,9 @@ Set `dsa_indexer_implementation` and `dsa_attention_implementation` to
 MLU build of FlashMLA. Use batch size 1. Attention requires 64 local heads
 of dimension 512 after any Ulysses exchange, zero dropout and
 `output_attentions=False`. The indexer requires 32 or 64 heads of dimension
-128 and selects at most 2048 keys per query. With Ulysses, it selects global
-compressed keys for each query shard, including packed samples.
+128 and selects at most 2048 keys per query. It supports complete plain and
+packed sequences. For Ulysses query shards, set `dsa_indexer_implementation`
+to `eager`. The `flashmla_mlu` indexer raises `ValueError` for these shards.
 Keep `dsa_indexer_loss` disabled. The default GPU and NPU CI jobs do not
 exercise these MLU kernels.
 

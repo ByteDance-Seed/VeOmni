@@ -1361,7 +1361,7 @@ def test_dsa_attention_flashmla_mlu_matches_eager():
 @_requires_flashmla_mlu
 @pytest.mark.parametrize("shards,split", [(1, None), (1, 512), (2, None), (2, 511)])
 def test_dsa_indexer_flashmla_mlu_matches_eager(shards, split):
-    """Compare full and Ulysses-sharded selections with global eager top-k pairs."""
+    """Compare complete sequences with eager and reject Ulysses query shards."""
     torch.manual_seed(5)
     seq_len, heads, dim, compress, topk = 768, 64, 128, 4, 96
     q = torch.randn(seq_len, 1, heads, dim, device="mlu", dtype=torch.bfloat16)
@@ -1379,17 +1379,15 @@ def test_dsa_indexer_flashmla_mlu_matches_eager(shards, split):
     inputs = make_grad_leaves(q, k, weights)
     eager = resolve_op("dsa_indexer", "deepseek_v4", "eager").wrapper
     fused = resolve_op("dsa_indexer", "deepseek_v4", "flashmla_mlu").wrapper
+    if shards > 1:
+        rows = slice(seq_len // shards)
+        ranges = dict(cu_seqlen_ks=starts[rows], cu_seqlen_ke=ends[rows])
+        with pytest.raises(ValueError, match="Ulysses.*eager"):
+            fused(inputs[0][rows], inputs[1], inputs[2][rows], compress, topk, packed_sequence_slices=slices, **ranges)
+        return
     ranges = dict(cu_seqlen_ks=starts, cu_seqlen_ke=ends) if split else {}
     expected_scores, expected_indices = eager(*inputs, compress, topk, **ranges)
-    outputs = []
-    for start in range(0, seq_len, seq_len // shards):
-        rows = slice(start, start + seq_len // shards)
-        if shards > 1:
-            ranges = dict(cu_seqlen_ks=starts[rows], cu_seqlen_ke=ends[rows])
-        outputs.append(
-            fused(inputs[0][rows], inputs[1], inputs[2][rows], compress, topk, packed_sequence_slices=slices, **ranges)
-        )
-    actual_scores, actual_indices = (torch.cat(parts, dim=1) for parts in zip(*outputs))
+    actual_scores, actual_indices = fused(*inputs, compress, topk, packed_sequence_slices=slices, **ranges)
     assert not actual_scores.requires_grad
     expected_ids, expected_order = expected_indices.sort()
     actual_ids, actual_order = actual_indices.sort()

@@ -20,8 +20,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ...topk import mask_unselectable_topk_indices
-
 
 @torch.no_grad()
 def wrapper(
@@ -37,7 +35,7 @@ def wrapper(
     position_ids: Tensor | None = None,
     require_score_grad: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Select global compressed keys for full prefill or a shard of its queries."""
+    """Select compressed keys for complete plain or packed prefill sequences."""
     if require_score_grad:
         raise NotImplementedError("flashmla_mlu does not support dsa_indexer_loss.")
     if topk_indices is not None:
@@ -49,6 +47,13 @@ def wrapper(
     seq_len, batch, heads, dim = index_q.shape
     if cu_seqlen_ks is not None and (cu_seqlen_ks.shape != (seq_len,) or cu_seqlen_ke.shape != (seq_len,)):
         raise ValueError("flashmla_mlu requires one compressed key range per query.")
+    slices = packed_sequence_slices
+    # Ulysses shards queries and ranges but keeps the full key table and global packed boundaries.
+    if cu_seqlen_ks is not None and (not slices or slices[-1][1] > seq_len):
+        raise ValueError(
+            "The flashmla_mlu indexer requires complete query sequences. "
+            "For Ulysses query shards, set dsa_indexer_implementation='eager'."
+        )
     if batch != 1 or heads not in (32, 64) or dim != 128:
         raise ValueError("flashmla_mlu requires B=1, H=32 or 64 and D=128.")
     if index_q.dtype != torch.bfloat16 or index_k.dtype != index_q.dtype:
@@ -67,19 +72,7 @@ def wrapper(
     scale = heads**-0.5 * dim**-0.5
     w = (weights.transpose(0, 1).float() / scale).to(q.dtype).contiguous()
     pos = torch.arange(seq_len, device=q.device, dtype=torch.int32)
-    slices = packed_sequence_slices
-    sharded = cu_seqlen_ks is not None and (not slices or slices[-1][1] > seq_len)
-    if sharded:
-        # Ulysses partitions Q and its ranges, but keeps global K and packed boundaries.
-        # FlashMLA aligns its causal mask to the right. Pad K so even row zero
-        # can see every real key, then restrict top-k to each global [start, end).
-        pad = (seq_len + compress_ratio - 1) // compress_ratio
-        padded_k = F.pad(k, (0, 0, 0, pad))
-        logits = indexer_forward_wrapper(q, padded_k.unsqueeze(2), w, ratio=compress_ratio, sm_scale=scale).scores[0]
-        columns = torch.arange(logits.shape[1], device=q.device, dtype=torch.int32)
-        logits.masked_fill_(columns < cu_seqlen_ks[:, None], -torch.inf)
-        lengths = cu_seqlen_ke.clamp(0, k.shape[1])
-    elif cu_seqlen_ks is None:
+    if cu_seqlen_ks is None:
         if k.shape[1] != seq_len // compress_ratio or (
             position_ids is not None and not torch.equal(position_ids, pos[None])
         ):
@@ -87,10 +80,8 @@ def wrapper(
         lengths = (pos + 1) // compress_ratio
         logits = indexer_forward_wrapper(q, k.unsqueeze(2), w, ratio=compress_ratio, sm_scale=scale).scores[0]
     else:
-        if (
-            not slices
-            or slices[-1][1] != seq_len
-            or any(a != (slices[i - 1][1] if i else 0) or a >= b for i, (a, b) in enumerate(slices))
+        if slices[-1][1] != seq_len or any(
+            a != (slices[i - 1][1] if i else 0) or a >= b for i, (a, b) in enumerate(slices)
         ):
             raise ValueError("flashmla_mlu requires contiguous packed prefill slices covering all queries.")
         sizes = [b - a for a, b in slices]
@@ -118,10 +109,7 @@ def wrapper(
     size = min(width, logits.shape[1])
     selected = indexer_top_k_wrapper(logits, lengths.int(), size)
     ids = selected.indices
-    if sharded:
-        # A short range can leave masked prefix slots in the top-k result.
-        ids = mask_unselectable_topk_indices(selected["values"], ids)
-    elif cu_seqlen_ks is not None:
+    if cu_seqlen_ks is not None:
         ids = torch.where(ids >= 0, ids + cu_seqlen_ks[:, None].int(), -1)
     values = selected["values"].masked_fill(ids < 0, -torch.inf)
     if size < width:
