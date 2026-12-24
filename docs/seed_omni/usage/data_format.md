@@ -3,9 +3,10 @@
 This guide describes the **on-disk conversation schema** used by SeedOmni
 (`data_type: seedomni`) and the multisource preprocessors under
 ``veomni/data/seed_omni/preprocess``. Preprocessors normalize each dataset's
-raw `conversations` column into a uniform `system` / `user` / `assistant` turn
-list so the same pipeline feeds understanding (I2T / V2T / A2T), generation
-(T2I), and interleaved editing / UG training.
+raw `conversations` column into a uniform `system` / `user` / `assistant` /
+`tool` turn list so the same pipeline feeds understanding (I2T / V2T / A2T),
+multimodal tool-use SFT, generation (T2I), and interleaved editing / UG
+training.
 
 ## Pipeline overview
 
@@ -80,9 +81,9 @@ Rules:
 - **Media** uses `None` as its tuple placeholder `("image", None[, meta])` and
   is paired positionally with `media_refs[type]` (`images`, `videos`, `audios`).
 - **Input vs target** is determined by **`role`** (and optional `meta["_img_tag"]`):
-  - `role == "user"` + `type == "image"` (`_img_tag: "und"` / `"edit"`) → SigLIP / context encoder input
+  - `role in ("user", "tool")` + `type == "image"` (`_img_tag: "und"` / `"edit"`) → vision / context encoder input (`loss_mask=0`)
   - `role == "assistant"` + `type == "image"` (`_img_tag: "gen"`) → VQVAE / generation target
-  - `role == "user"` + `type == "audio"` → audio-encoder input
+  - `role in ("user", "tool")` + `type == "audio"` → audio-encoder input (`loss_mask=0`)
   - `role == "assistant"` + `type == "audio"` → target speech for a talker
     module.
 
@@ -152,6 +153,31 @@ image (`role="assistant"`, `_img_tag="gen"`):
 `images[0]` pairs with the `human` source placeholder; `images[1]` pairs with
 the `gpt` target placeholder.
 
+### 4. Multimodal tool-use SFT (`insight_doc`)
+
+Standard OpenAI-shaped messages with `system`, `user`, `assistant` (carrying
+`tool_calls` and optional `reasoning_content`), and `tool` (carrying
+`tool_call_id` and interleaved text/image blocks):
+
+```json
+{
+  "source_name": "insight_doc",
+  "conversations": [
+    {"role": "system", "content": "...", "tools": [{"type": "function", "function": {"name": "image_zoom_in_tool", "parameters": {}}}]},
+    {"role": "user", "content": [{"type": "text", "text": "Image 0:"}, {"type": "image"}, {"type": "text", "text": "What is the JOB NO.?"}]},
+    {"role": "assistant", "content": "I will zoom into the top-left corner.", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "image_zoom_in_tool", "arguments": "{\"img_idx\": 0, \"bbox_2d\": [38, 136, 507, 285]}"}}]},
+    {"role": "tool", "tool_call_id": "call_0", "content": [{"type": "text", "text": "Image 1:"}, {"type": "image"}]},
+    {"role": "assistant", "content": "The JOB NO. is 7301275."}
+  ],
+  "images": ["<raw_page_bytes>", "<cropped_zoom_bytes>"]
+}
+```
+
+`images` stays a single ordered list paired positionally with every
+`{"type": "image"}` block across `user` and `tool` turns. Use
+`scripts/multimodal/convert_data/insight_doc_to_parquet.py` to convert
+`m-Just/InSight-doc-SFT-18k` into this schema.
+
 ## After transform: `conversation_list`
 
 `seedomni_transform` constructs a per-sample list of
@@ -163,7 +189,7 @@ dynamic batching and `SeedOmniCollator`):
 ConversationItem(
     type="text" | "image" | "video" | "audio",
     value=torch.Tensor,  # token_ids for text; normalized patches/pixels/waveforms for media
-    role="system" | "user" | "assistant",
+    role="system" | "user" | "assistant" | "tool",
     is_dummy=False | True,  # per-sample FSDP anchor injected when a modality is absent
     meta={
         "_omni_token_len": int,  # token length contributed by this item (used by dyn_bsz)
@@ -181,7 +207,7 @@ because what a system turn means is the text encoder's decision:
 | DeepSeek-V4.1 | a real system block (an opening one, or a mid-conversation one that counts as a user turn for the assistant header) |
 | Qwen3 / Qwen3-VL / Qwen3-Omni | `<\|im_start\|>system` in the ChatML stream |
 | Janus | the text, with no marker — Janus' wire format has no system turn, so check the sample before relying on one |
-| Bagel | dropped: its packing selects `roles=["user", "assistant"]` |
+| Bagel | dropped: its packing selects `exclude_roles=["system"]` |
 
 `tulu-3-sft-mixture` still folds its single leading system message into the first
 user turn rather than emitting a `system` row, because that is what its upstream
@@ -197,7 +223,7 @@ placeholders when it reaches `DynamicBatchingSizeDataset` / `TextBatchingStrateg
 - `dyn_bsz_count_mode: effective` (`get_length_by_labels_fn`) skips
   `is_dummy=True` items and sums `(meta["labels"] != -100).sum()` on text items
   plus `meta["_omni_token_len"]` on `role == "assistant"` media items (`0` on
-  `role == "user"` media items).
+  non-`assistant` `user` / `tool` media items).
 
 `SeedOmniCollator` then groups the selected per-sample dicts into a micro-batch
 `{"conversation_list": [sample_0, sample_1, ...]}` for `OmniModel.forward`

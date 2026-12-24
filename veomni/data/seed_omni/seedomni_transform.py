@@ -80,7 +80,7 @@ import json
 import pickle
 from typing import Any, List
 
-from ...models.seed_omni.utils.conversation import ConversationItem
+from ...models.seed_omni.utils.conversation import VALID_ROLES, ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
 from .utils.media import MEDIA_FETCHERS, fetch_media
@@ -132,13 +132,15 @@ def _build_conversation_list(
         if not turn:
             continue
         role = turn[0]
-        assert role in ["system", "user", "assistant"], f"role must be system, user, or assistant, got {role}"
+        assert role in VALID_ROLES, f"role must be one of {VALID_ROLES}, got {role!r}"
         for entry in turn[1:]:
             assert len(entry) in (2, 3), (
                 f"turn entry must be a (type, value) or (type, value, meta) tuple, got {entry}"
             )
             type_ = entry[0]
             value = entry[1]
+            if role == "system" and type_ != "text":
+                raise ValueError(f"system turns carry text only, got {type_!r}")
 
             # 2-tuples keep an empty meta.
             meta = dict(entry[2]) if len(entry) == 3 else {}
