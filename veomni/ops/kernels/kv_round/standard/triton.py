@@ -62,7 +62,9 @@ def triton_fp8_roundtrip(
     elif last % block_size != 0:
         raise ValueError(f"last dim {last} is not divisible by FP8 block size {block_size}")
     if quant_features != -1 and quant_features < last:
-        quantized = triton_fp8_roundtrip(x[..., :quant_features].contiguous(), block_size, inplace=inplace)
+        quantized = triton_fp8_roundtrip(
+            x[..., :quant_features].contiguous(), block_size, inplace=inplace and out is None
+        )
         res = torch.cat([quantized, x[..., quant_features:]], dim=-1)
         if out is not None:
             out.copy_(res)

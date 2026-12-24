@@ -178,7 +178,7 @@ def test_fp8_roundtrip_allows_unaligned_unquantized_tail_when_quant_features_is_
     torch.testing.assert_close(dsv4_eager.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
     torch.testing.assert_close(dsv4_triton.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
 
-    # Full-tensor mode (quant_features=-1) and misaligned quant_features must still fail.
+    # Full-tensor mode (quant_features=-1), misaligned quant_features, and non-positive block_size must still fail.
     with pytest.raises(ValueError, match="not divisible by FP8 block size"):
         fp8_roundtrip(kv, block_size=64)
     with pytest.raises(ValueError, match="not divisible by FP8 block size"):
@@ -187,6 +187,11 @@ def test_fp8_roundtrip_allows_unaligned_unquantized_tail_when_quant_features_is_
         fp8_roundtrip(kv, block_size=64, quant_features=96)
     with pytest.raises(ValueError, match="divisible by block_size"):
         triton_fp8_roundtrip(kv, block_size=64, quant_features=96)
+    for bad_block_size in (0, -64):
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            fp8_roundtrip(kv, block_size=bad_block_size)
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            triton_fp8_roundtrip(kv, block_size=bad_block_size)
 
 
 def test_deepseek_v4_variant_rounds_whole_indexer_heads():
@@ -331,6 +336,19 @@ def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     returned = triton_fp8_roundtrip(x_unaligned, block_size=block_size, quant_features=prefix, out=out_buf)
     assert returned is out_buf
     torch.testing.assert_close(out_buf, expected_unaligned, rtol=0, atol=0)
+
+    # Single-row contiguous prefix slice: out= must take precedence over inplace=True and leave x untouched.
+    x_single = torch.randn(1, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    x_single_orig = x_single.clone()
+    out_single = torch.empty_like(x_single)
+    returned_single = triton_fp8_roundtrip(
+        x_single, block_size=block_size, quant_features=prefix, inplace=True, out=out_single
+    )
+    assert returned_single is out_single
+    torch.testing.assert_close(
+        out_single, eager(x_single_orig, block_size=block_size, quant_features=prefix), rtol=0, atol=0
+    )
+    assert torch.equal(x_single, x_single_orig)
 
 
 @_TRITON_DEVICE
