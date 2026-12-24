@@ -2712,7 +2712,11 @@ class TestMiniMaxM3VLExport:
 
         def broadcast(tensor, group_src, group):
             calls.append((group_src, group))
-            tensor.copy_(full[group_src * 2 : (group_src + 1) * 2])
+            expected = full[group_src * 2 : (group_src + 1) * 2]
+            if group_src == rank:
+                torch.testing.assert_close(tensor, expected)
+            else:
+                tensor.copy_(expected)
 
         monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
         name = f"model.language_model.layers.1.mlp.experts.{proj}"
