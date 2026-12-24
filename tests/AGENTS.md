@@ -58,10 +58,6 @@ code that must be maintained and scheduled; it has to earn its place.
   `scripts/ci/accelerator/suites/npu.json`).** Keep opt-in or default-disabled
   features `"conditional": true` with path triggers and `--include-conditional`;
   never add per-file `pytest` steps in `.github/workflows/`.
-- **Verify hygiene locally before committing:**
-  ```bash
-  python3 tests/special_sanity/check_test_hygiene.py --base origin/main
-  ```
 
 See `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md` for the full PR
 audit rubric.
