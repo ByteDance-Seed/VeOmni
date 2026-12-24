@@ -2601,6 +2601,8 @@ class TestMiniMaxM3VLExport:
         tensor = torch.randn(4, 4, 3)
 
         class Shard:
+            dtype = tensor.dtype
+
             def to(self, device, non_blocking):
                 calls.append("stage")
                 assert device == torch.device("cpu")
