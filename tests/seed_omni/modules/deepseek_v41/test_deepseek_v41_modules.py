@@ -718,7 +718,7 @@ class TestLinearFactoryAndOpsBinding:
         layer0 = llm.model.layers[0]
         assert isinstance(llm.model.veomni_mhc_collapse, VeomniOp) and llm.model.veomni_mhc_collapse.impl == "eager"
         assert isinstance(layer0.attn_hc.veomni_mhc_pre, VeomniOp) and layer0.attn_hc.veomni_mhc_pre.impl == "eager"
-        assert isinstance(layer0.veomni_mhc_collapse, VeomniOp) and layer0.veomni_mhc_collapse.impl == "eager"
+        assert isinstance(layer0.ffn_hc.veomni_mhc_pre, VeomniOp) and layer0.ffn_hc.veomni_mhc_pre.impl == "eager"
         assert isinstance(layer0.veomni_mhc_post, VeomniOp) and layer0.veomni_mhc_post.impl == "eager"
         assert isinstance(layer0.mlp.experts.veomni_moe, VeomniOp) and layer0.mlp.experts.veomni_moe.impl == "eager"
         assert isinstance(layer0.mlp.shared_experts.veomni_gated_mlp, VeomniOp)

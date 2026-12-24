@@ -2027,6 +2027,14 @@ class OpsImplementationConfig:
             "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
         },
     )
+    compressor_implementation: Literal["eager", "cann"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 KV compressor implementation: 'eager' or 'cann'. 'cann' is the Ascend "
+            "CANN TND compressor from cann_ops_transformer (requires NPU BF16; training needs CANN "
+            "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
+        },
+    )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
@@ -2034,8 +2042,10 @@ class OpsImplementationConfig:
             "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path "
-            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
-            "uses PyTorch."
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
+            "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
+            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre transform); "
+            "'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
@@ -2254,6 +2264,11 @@ class OpsImplementationConfig:
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
+        if self.compressor_implementation not in ("eager", "cann"):
+            raise ValueError(
+                f"compressor_implementation={self.compressor_implementation!r} is invalid; "
+                "expected one of ['eager', 'cann']."
+            )
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):
