@@ -252,6 +252,9 @@ def torchao_fp8_linear(
                 raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
             if bias is not None and bias.shape != (weight.shape[0],):
                 raise ValueError(f"Expected bias of shape ({weight.shape[0]},), got {tuple(bias.shape)}.")
+            # Nothing runs on this path to reject the mismatch, as the GEMM path below does.
+            if weight.device != x.device or (bias is not None and bias.device != x.device):
+                raise ValueError("torchao float8 linear operands must be on the same device.")
             # Same autocast precision as the GEMM path below.
             if torch.is_autocast_enabled(x.device.type):
                 x = x.to(torch.get_autocast_dtype(x.device.type))

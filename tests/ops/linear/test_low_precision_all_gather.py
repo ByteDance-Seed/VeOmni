@@ -193,9 +193,11 @@ def test_tensorwise_empty_input_never_materializes_the_weight(mesh):
     assert len(copies) == 1 and trace.weight_sized[-1][1].count_nonzero() == 0, trace.weight_sized
 
 
-def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
-    """An empty input still has to carry the input features, and the bias the output features."""
+def test_tensorwise_empty_input_rejects_mismatched_operands(mesh):
+    """An empty input still has to match the weight and the bias, and all operands have to share one device."""
     pytest.importorskip("torchao")
+    from torchao.float8.float8_training_tensor import Float8TrainingTensor, GemmInputRole
+
     from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
     from veomni.ops.torchao import _float8_linear_configs
 
@@ -204,6 +206,14 @@ def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
     hook = TensorwiseFP8AllGather(mm_config)
     outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
     weight = hook.post(master, outputs, scale, torch.bfloat16)[0]
+    # A second device without a second accelerator: the wrapper only records it.
+    meta_weight = Float8TrainingTensor(
+        torch.empty(48, 96, device="meta", dtype=torch.float8_e4m3fn),
+        torch.empty((), device="meta"),
+        torch.bfloat16,
+        mm_config,
+        GemmInputRole.WEIGHT,
+    )
 
     with pytest.raises(ValueError, match="Expected 96 input features"):
         torchao_fp8_linear(
@@ -215,6 +225,20 @@ def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
             torch.empty(2, 0, 96, dtype=torch.bfloat16),
             weight,
             torch.empty(47, dtype=torch.bfloat16),
+            recipe="tensorwise",
+            emulated=True,
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16), meta_weight, None, recipe="tensorwise", emulated=True
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16),
+            weight,
+            torch.empty(48, dtype=torch.bfloat16, device="meta"),
             recipe="tensorwise",
             emulated=True,
         )
