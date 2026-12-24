@@ -941,7 +941,11 @@ def test_deepseek_v41_processor_image_url_and_thinking_options(tmp_path):
             "reasoning_content": "Loading image.",
             "content": "",
             "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": "load_img", "arguments": '{"path": "a.png"}'}}
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "load_img", "arguments": '{"path": "a.png"}'},
+                }
             ],
         },
         {

@@ -117,7 +117,9 @@ def _openai_messages_to_conversation_items(
             # Carry ``tool_call_id`` on every item in a multi-part tool message so
             # ``DeepseekV41ChatTemplate._split_user_turn_blocks`` keeps them in one
             # ``<tool_result>`` block and separates adjacent tool calls with different ids.
-            part_base_meta = {"tool_call_id": meta["tool_call_id"]} if role == "tool" and "tool_call_id" in meta else {}
+            part_base_meta = (
+                {"tool_call_id": meta["tool_call_id"]} if role == "tool" and "tool_call_id" in meta else {}
+            )
             for part in content:
                 item_meta = {**part_base_meta, **first_item_meta}
                 if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
