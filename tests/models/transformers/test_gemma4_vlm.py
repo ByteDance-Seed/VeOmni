@@ -672,3 +672,98 @@ def test_gemma4_vlm_composite_checkpoint_load(tmp_path):
         torch.testing.assert_close(loaded[key], value, atol=0, rtol=0)
     assert ours.lm_head.weight is ours.model.language_model.embed_tokens.weight
     torch.testing.assert_close(ours.lm_head.weight, state["model.language_model.embed_tokens.weight"], atol=0, rtol=0)
+
+
+@_CPU
+def test_gemma4_e2b_audio_ple_matches_hf(tmp_path):
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
+
+    torch.manual_seed(224)
+    payload = tiny_gemma4_config().to_dict()
+    text = payload["text_config"]
+    text.update(
+        enable_moe_block=False,
+        hidden_size_per_layer_input=8,
+        vocab_size_per_layer_input=text["vocab_size"],
+        use_bidirectional_attention=None,
+    )
+    text.pop("is_causal", None)
+    payload.update(
+        audio_token_id=122,
+        audio_config=dict(
+            model_type="gemma4_audio",
+            hidden_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            output_proj_dims=24,
+            subsampling_conv_channels=[128, 4],
+            attention_chunk_size=4,
+            attention_context_left=5,
+        ),
+    )
+    hf_config = HFConfig.from_dict(payload)
+    hf_config._attn_implementation = "eager"
+    ref = Reference(hf_config).train()
+    cfg = Gemma4Config.from_dict(payload)
+    cfg._set_ops_implementation(make_eager_ops_config())
+    ours = get_model_class(cfg)(cfg).train()
+    checkpoint = {
+        name: param.detach().contiguous() for name, param in ref.state_dict().items() if name != "lm_head.weight"
+    }
+    save_file(checkpoint, tmp_path / "model.safetensors")
+    load_model_weights(ours, str(tmp_path), init_device="cpu")
+    ids = torch.tensor([[2, 122, 122, 5, 122, 8, 9]])
+    features = torch.randn(2, 8, 128)
+    mask = torch.arange(8)[None, :] < torch.tensor([8, 4])[:, None]
+    kw = dict(
+        input_ids=ids,
+        input_features=features,
+        input_features_mask=mask,
+        labels=ids.masked_fill(ids == 122, -100),
+        use_cache=False,
+    )
+    out = ours(**kw)
+    expected = ref(**kw)
+    torch.testing.assert_close(out.logits, expected.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    out.loss.backward()
+    expected.loss.backward()
+    torch.testing.assert_close(
+        ours.model.embed_audio.embedding_projection.weight.grad,
+        ref.model.embed_audio.embedding_projection.weight.grad,
+        atol=EAGER_GRAD_ATOL,
+        rtol=EAGER_GRAD_RTOL,
+    )
+    batch = dict(
+        audio_features=[features[:1], features[1:, :4]],
+        audio_feature_mask=[mask[:1], mask[1:, :4]],
+        audio_mask=ids == 122,
+    )
+    ours.get_metadata_collate_func()(batch, None)
+    packed = ours(**(kw | batch))
+    torch.testing.assert_close(packed.logits, out.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    with pytest.raises(ValueError, match="per clip"):
+        ours(**(kw | {"input_features": features.flip(0), "input_features_mask": mask.flip(0)}))
+
+    with torch.no_grad():
+        ours.eval()
+        gen_inputs = {key: val for key, val in kw.items() if key not in ("labels", "use_cache")}
+        greedy = ours.generate(**gen_inputs, max_new_tokens=2, do_sample=False)
+        beams = ours.generate(**gen_inputs, max_new_tokens=2, do_sample=False, num_beams=2)
+        assert greedy.shape[1] > ids.shape[1]
+        assert beams.shape[1] > ids.shape[1]
+
+        mixed_ids = torch.cat([ids, torch.full_like(ids, 7), torch.tensor([[2, 122, 5, 6, 7, 8, 9]])])
+        mixed_features = torch.cat([features, features[1:2] + 1])
+        mixed_mask = torch.cat([mask, mask[1:2]])
+        _, expanded = ours._expand_inputs_for_generation(
+            expand_size=2, input_ids=mixed_ids, input_features=mixed_features, input_features_mask=mixed_mask
+        )
+        expected_order = torch.tensor([0, 1, 0, 1, 2, 2])
+        torch.testing.assert_close(expanded["input_features"], mixed_features[expected_order])
+        torch.testing.assert_close(expanded["input_features_mask"], mixed_mask[expected_order])
+        with pytest.raises(ValueError, match="Beam expansion requires unpacked"):
+            ours._expand_inputs_for_generation(
+                expand_size=2,
+                input_ids=ids,
+                **batch,
+            )

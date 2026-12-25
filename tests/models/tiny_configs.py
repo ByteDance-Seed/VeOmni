@@ -299,7 +299,7 @@ def tiny_gemma4_text_config(
         sliding_window=8,
         layer_types=layer_types,
         final_logit_softcapping=final_logit_softcapping,
-        # Match the released 26B config: PLE is not implemented, so keep it off.
+        # Match the released 26B config: keep PLE off.
         hidden_size_per_layer_input=0,
         num_kv_shared_layers=num_kv_shared_layers,
         use_double_wide_mlp=False,

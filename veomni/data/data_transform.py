@@ -503,8 +503,9 @@ def process_sample_minimax_m3_vl(
 
 @DATA_TRANSFORM_REGISTRY.register("gemma4")
 def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192, **kwargs):
-    """Expand image and timestamped video tokens before constructing Gemma 4 SFT labels."""
+    """Expand image, audio, and timestamped video tokens before constructing Gemma 4 SFT labels."""
     from .multimodal import conv_preprocess
+    from .multimodal.audio_utils import fetch_audios
 
     turns = sample.get("conversations", sample.get("messages"))
     if not turns:
@@ -536,10 +537,15 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
     images, videos, metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
     if metadata is not None:
         videos["video_metadata"] = metadata
+    audio_inputs = {}
+    if sample.get("audios"):
+        if processor.feature_extractor is None:
+            raise ValueError("Gemma 4 audio requires a feature extractor.")
+        audio_inputs = processor.feature_extractor(fetch_audios(sample["audios"], **kwargs), return_tensors="pt")
     tokenizer = processor.tokenizer
     ids = [tokenizer.bos_token_id]
     targets = [IGNORE_INDEX]
-    seen = {"image": 0, "video": 0}
+    seen = {"image": 0, "video": 0, "audio": 0}
     for turn_idx, (role, *parts) in enumerate(turns):
         if role not in ("user", "assistant", "system"):
             raise ValueError(f"Unsupported Gemma 4 role: {role}")
@@ -557,8 +563,10 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
                     raise ValueError(f"Missing Gemma 4 {kind} input.")
                 if kind == "image":
                     content.append(processor.replace_image_token(images, index))
-                else:
+                elif kind == "video":
                     content.append(processor.replace_video_token(videos, index))
+                else:
+                    content.append(processor.replace_audio_token(audio_inputs, index))
                 seen[kind] += 1
             else:
                 raise ValueError(f"Unsupported Gemma 4 {role} content: {kind}")
@@ -583,7 +591,10 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
     video_mask = input_ids == processor.video_token_id
     input_ids[image_mask] = IMAGE_INPUT_INDEX
     input_ids[video_mask] = VIDEO_INPUT_INDEX
-    labels[image_mask | video_mask] = IGNORE_INDEX
+    audio_token_id = getattr(processor, "audio_token_id", None)
+    audio_mask = input_ids == audio_token_id if audio_token_id is not None else torch.zeros_like(image_mask)
+    input_ids[audio_mask] = AUDIO_INPUT_INDEX
+    labels[image_mask | video_mask | audio_mask] = IGNORE_INDEX
     if not (labels != IGNORE_INDEX).any():
         raise ValueError("Gemma 4 SFT needs a supervised turn.")
     batch = dict(
@@ -602,6 +613,12 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
         if key in media:
             batch[key] = media[key]
             batch[positions] = media[positions]
+    if audio_token_id is not None:
+        batch["audio_mask"] = audio_mask
+        batch["mm_token_type_ids"] = batch["mm_token_type_ids"] + 3 * audio_mask.long()
+    if audio_inputs:
+        batch["audio_features"] = audio_inputs["input_features"]
+        batch["audio_feature_mask"] = audio_inputs["input_features_mask"]
     if videos:
         batch["num_frames_per_video"] = torch.as_tensor(videos["num_frames_per_video"])
     return [batch]
