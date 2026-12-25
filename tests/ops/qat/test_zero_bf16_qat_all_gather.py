@@ -248,9 +248,18 @@ def _worker_two_gpu_fsdp2():
         opt.zero_grad()
 
         # Step 2: Simulate verl RL CPU offload -> GPU reload + hook re-attach!
+        # Also verify 100% of model sharded GPU bytes are freed on model.cpu() without gc.collect().
         observed.clear()
+        del y, y_ref
         model.reshard()
+        expected_freed = sum(p._local_tensor.numel() * p._local_tensor.element_size() for p in model.parameters())
+        before_offload = get_torch_device().memory_allocated(device)
         model.cpu()
+        get_torch_device().empty_cache()
+        after_offload = get_torch_device().memory_allocated(device)
+        assert before_offload - after_offload >= expected_freed, (
+            f"Leaked GPU memory after model.cpu(): freed {before_offload - after_offload}, expected >= {expected_freed}"
+        )
         model.to(device)
         n_reattached = reattach_low_precision_all_gather(model)
         assert n_reattached == 6, f"Expected 6 reattached hooks after CPU->GPU reload, got {n_reattached}"
