@@ -106,17 +106,17 @@ def test_grouped_gemm_saved_operands(grouped_inputs, need_dx, need_dw):
     assert sorted(packed) == sorted(expected)
 
 
-def _ep_grad_worker(frozen, empty_rank):
+def _ep_grad_worker(frozen, empty_rank, activation="silu"):
     rank = dist.get_rank()
     world = dist.get_world_size()
     _init_parallel_state(dp_size=world, dp_shard_size=world, extra_parallel_sizes=(world,))
     try:
-        _check_ep_gradients(rank, frozen, empty_rank)
+        _check_ep_gradients(rank, frozen, empty_rank, activation)
     finally:
         clear_parallel_state()
 
 
-def _check_ep_gradients(rank, frozen, empty_rank):
+def _check_ep_gradients(rank, frozen, empty_rank, activation="silu"):
     generator = torch.Generator().manual_seed(63)
 
     def values(*shape):
@@ -138,7 +138,15 @@ def _check_ep_gradients(rank, frozen, empty_rank):
     local_down = down[owned].detach().requires_grad_(not frozen)
     with patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as all_to_all:
         actual = npu_fused_moe_forward(
-            num_experts, local_routing, routes[rank], upstream * 0.5, None, None, local_down, local_gate_up
+            num_experts,
+            local_routing,
+            routes[rank],
+            upstream * 0.5,
+            None,
+            None,
+            local_down,
+            local_gate_up,
+            activation=activation,
         )
         actual.backward(grad_output[rank])
     assert all_to_all.call_count == 4
@@ -157,6 +165,7 @@ def _check_ep_gradients(rank, frozen, empty_rank):
         up,
         ref_down,
         num_experts=num_experts,
+        activation=activation,
     ).view_as(hidden)
     reference.backward(grad_output.float())
     comparisons = [(actual, reference[rank]), (upstream.grad, ref_hidden.grad[rank])]
@@ -176,3 +185,11 @@ def _check_ep_gradients(rank, frozen, empty_rank):
 @pytest.mark.parametrize("empty_rank", [False, True], ids=["balanced", "empty_rank"])
 def test_ep_grouped_gemm_gradients(world_size, frozen, empty_rank):
     torchrun(_ep_grad_worker, world_size, frozen, empty_rank)
+
+
+@pytest.mark.launch_plan(provider=from_parameter("world_size"))
+@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("empty_rank", [False, True], ids=["balanced", "empty_rank"])
+def test_ep_grouped_gemm_gradients_gelu_tanh(world_size, empty_rank):
+    """Tanh-GELU traverses the same EP dispatch and per-rank expert math."""
+    torchrun(_ep_grad_worker, world_size, False, empty_rank, "gelu_pytorch_tanh")
