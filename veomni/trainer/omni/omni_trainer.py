@@ -88,8 +88,10 @@ from ...utils.omni_helper import OmniEnvironMeter
 from ..base import VeOmniIter
 from ..callbacks import (
     CheckpointCallback,
+    CommAuditCallback,
     EvaluateCallback,
     GlobalStateCallback,
+    MoERouterMonitorCallback,
     ProfileTraceCallback,
     TensorBoardTraceCallback,
     TqdmCallback,
@@ -384,6 +386,8 @@ class OmniTrainer:
         """Build orchestrator trace callbacks + global / per-module checkpoint schedulers."""
         self.step_metrics_callback = OmniStepMetricsCallback(self)
         self.tqdm_callback = TqdmCallback(self)
+        self.moe_monitor_callback = MoERouterMonitorCallback(self)
+        self.comm_audit_callback = CommAuditCallback(self)
         self.wandb_callback = WandbTraceCallback(self)
         self.tensorboard_callback = TensorBoardTraceCallback(self)
         self.profile_callback = ProfileTraceCallback(self)
@@ -394,6 +398,8 @@ class OmniTrainer:
         self._callbacks = [
             self.step_metrics_callback,
             self.tqdm_callback,
+            self.moe_monitor_callback,
+            self.comm_audit_callback,
             self.wandb_callback,
             self.tensorboard_callback,
             self.profile_callback,
