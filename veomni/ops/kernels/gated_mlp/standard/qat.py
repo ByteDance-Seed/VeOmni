@@ -97,10 +97,9 @@ def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
             layer = getattr(owner, name, None)
             if layer is None:
                 raise ValueError(f"QAT all-gather could not find child projection module at '{child_path}'.")
-            if not isinstance(layer, nn.Linear):
+            if type(layer) is not nn.Linear:
                 raise ValueError(
-                    f"QAT all-gather requires an nn.Linear projection at '{child_path}.weight', "
-                    f"got {type(layer).__name__}."
+                    f"QAT all-gather requires a plain nn.Linear at '{child_path}.weight', got {type(layer).__name__}."
                 )
             targets.append((f"{child_path}.weight", layer.weight))
         return tuple(targets)
@@ -110,5 +109,5 @@ def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
         collect_targets=collect_targets,
         build_hook=build_qat_fp32_hook,
         key=("qat_linear", "qat_fp32"),
-        reject_unselected_aliases=False,
+        reject_unselected_aliases=True,
     )

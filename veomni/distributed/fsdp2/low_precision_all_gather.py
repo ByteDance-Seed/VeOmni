@@ -3,8 +3,8 @@
 
 """Native FSDP2 low-precision parameter all-gather driven by ``OpEntry.all_gather``."""
 
-from collections.abc import Mapping, Sequence
 import weakref
+from collections.abc import Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -84,9 +84,14 @@ class _MXFP4ExpertAllGather:
 
 def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
     """Validate one FSDP2-managed 3D QAT MXFP4 expert weight and build its hook."""
-    from ...ops.qat import FP4_BLOCK_SIZE, FP4_SHIFTED_SCALE_DIVISOR
+    from ...ops.qat import FP4_BLOCK_SIZE
     from ...ops.qat._hardware import require_tilelang_sm90
+    from ...ops.qat.scale import resolve_fp4_scale_divisor
 
+    if param.is_dtensor:
+        raise ValueError(
+            f"MXFP4 expert all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
     local = param._sharded_local_tensor
     shape, dim, world = tuple(param._orig_size), param.fsdp_placement.dim, param.shard_mesh_from_root.size()
     if dim != 0:
@@ -110,7 +115,7 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
             f"and input width divisible by {FP4_BLOCK_SIZE}: {fqn}, {tuple(local.shape)}."
         )
     require_tilelang_sm90()
-    return _MXFP4ExpertAllGather(shape, dim, scale_divisor=FP4_SHIFTED_SCALE_DIVISOR)
+    return _MXFP4ExpertAllGather(shape, dim, scale_divisor=resolve_fp4_scale_divisor(local.dtype))
 
 
 class _QatFP32AllGather:
@@ -136,8 +141,8 @@ class _QatFP32AllGather:
 
     def post(self, local, outputs, metadata, param_dtype, *, out=None):
         src = outputs[0]
-        if src.shape[self.shard_dim] != self.shape[self.shard_dim]:
-            src = src.narrow(self.shard_dim, 0, self.shape[self.shard_dim])
+        if self.shard_dim == 0 and src.shape[0] != self.shape[0]:
+            src = src.narrow(0, 0, self.shape[0])
         src = src.view(self.shape)
         if out is not None:
             target = out.to_local() if isinstance(out, DTensor) else out
@@ -149,6 +154,10 @@ class _QatFP32AllGather:
 
 def build_qat_fp32_hook(param, fqn: str) -> _QatFP32AllGather:
     """Validate one FSDP2-managed QAT parameter and build its FP32 pass-through hook."""
+    if param.is_dtensor:
+        raise ValueError(
+            f"QAT FP32 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
     local = param._sharded_local_tensor
     shape = tuple(param._orig_size)
     padded_size = tuple(param.padded_sharded_param_size)

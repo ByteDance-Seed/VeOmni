@@ -144,6 +144,27 @@ class FP32QatWeight(torch.Tensor):
     __torch_function__ = torch._C._disabled_torch_function_impl
 
 
+class _UnwrapFP32QatWeightToDtype(torch.autograd.Function):
+    """Straight-through cast of :class:`FP32QatWeight` for empty-token forward branches."""
+
+    @staticmethod
+    def forward(ctx, weight: FP32QatWeight, target_dtype: torch.dtype) -> torch.Tensor:
+        ctx.weight_dtype = weight.dtype
+        return weight.fp32_data.to(target_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad = grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
+        return grad, None
+
+
+def unwrap_fp32_qat_weight_to_dtype(weight: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Convert ``weight`` (including :class:`FP32QatWeight`) to ``target_dtype`` preserving autograd."""
+    if isinstance(weight, FP32QatWeight):
+        return _UnwrapFP32QatWeightToDtype.apply(weight, target_dtype)
+    return weight if weight.dtype == target_dtype else weight.to(target_dtype)
+
+
 class MXFP8GatheredWeight(torch.Tensor):
     """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks.
 

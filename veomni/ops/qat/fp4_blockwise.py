@@ -34,7 +34,7 @@ updates do not trigger mass scale flips.
 import torch
 from torch.distributed.tensor import DTensor
 
-from ...utils.device import get_torch_device
+from ...utils.device import get_torch_device, is_nvidia_cuda_device
 from ._hardware import require_tilelang_sm90
 from .scale import FP4_MAX, FP4_SHIFTED_SCALE_DIVISOR, resolve_fp4_scale_divisor
 
@@ -140,10 +140,14 @@ def fp4_dequant_weight(
     Returns:
         Contiguous BF16 tensor of shape ``[..., in_dim]``.
     """
-    if block_size <= 0 or block_size % 2 != 0:
-        raise ValueError(f"block_size must be a positive even integer, got {block_size}")
+    if block_size < 2 or block_size & (block_size - 1):
+        raise ValueError(f"block_size must be a power of two >= 2, got {block_size}")
     if packed.ndim < 2:
         raise ValueError(f"fp4_dequant_weight expects at least 2 dimensions, got {tuple(packed.shape)}")
+    if not is_nvidia_cuda_device(packed.device):
+        raise ValueError(f"fp4_dequant_weight requires an NVIDIA CUDA tensor, got device {packed.device}")
+    if scale.device != packed.device:
+        raise ValueError(f"scale device {scale.device} does not match packed device {packed.device}")
     half_n = packed.shape[-1]
     in_dim = half_n * 2
     if in_dim % block_size != 0:
@@ -156,10 +160,15 @@ def fp4_dequant_weight(
     if out is None:
         out = torch.empty(out_shape, device=packed.device, dtype=torch.bfloat16)
     else:
-        if tuple(out.shape) != out_shape or out.dtype != torch.bfloat16 or not out.is_contiguous():
+        if (
+            out.device != packed.device
+            or tuple(out.shape) != out_shape
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+        ):
             raise ValueError(
-                f"out must be a contiguous bfloat16 tensor of shape {out_shape}, "
-                f"got shape={tuple(out.shape)} dtype={out.dtype} contiguous={out.is_contiguous()}"
+                f"out must be a contiguous bfloat16 tensor on {packed.device} of shape {out_shape}, "
+                f"got device={out.device} shape={tuple(out.shape)} dtype={out.dtype} contiguous={out.is_contiguous()}"
             )
 
     if out.numel() == 0:

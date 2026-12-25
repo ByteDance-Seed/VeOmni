@@ -5,9 +5,6 @@
 
 from __future__ import annotations
 
-import os
-import sys
-
 import pytest
 import torch
 import torch.distributed as dist
@@ -42,10 +39,16 @@ from veomni.ops.qat import (
 )
 from veomni.ops.qat._hardware import quantizer_backend
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
+from veomni.utils.import_utils import is_package_available
 
 
 _LAUNCH = LaunchSpec(nproc=2)
-_HAS_SM90_QAT = IS_CUDA_AVAILABLE and quantizer_backend() == "tilelang"
+_HAS_SM90_QAT = (
+    IS_CUDA_AVAILABLE
+    and quantizer_backend() == "tilelang"
+    and is_package_available("tilelang")
+    and is_package_available("triton")
+)
 
 
 @pytest.mark.skipif(not _HAS_SM90_QAT, reason="Requires NVIDIA SM90+ CUDA GPU with TileLang")
@@ -252,7 +255,7 @@ def _worker_two_gpu_fsdp2():
         observed.clear()
         del y, y_ref
         model.reshard()
-        expected_freed = sum(p._local_tensor.numel() * p._local_tensor.element_size() for p in model.parameters())
+        expected_freed = sum(p.to_local().numel() * p.to_local().element_size() for p in model.parameters())
         before_offload = get_torch_device().memory_allocated(device)
         model.cpu()
         get_torch_device().empty_cache()
@@ -277,9 +280,10 @@ def _worker_two_gpu_fsdp2():
         clear_parallel_state()
 
 
+@pytest.mark.launch_plan(provider=_LAUNCH)
 @pytest.mark.skipif(
     not _HAS_SM90_QAT or runner_device_count() < 2,
-    reason="Requires >=2 NVIDIA SM90+ CUDA GPUs with TileLang",
+    reason="Requires >=2 NVIDIA SM90+ CUDA GPUs with TileLang and Triton",
 )
 def test_zero_bf16_qat_two_gpu_fsdp2_and_rl_reload():
     """2-GPU FSDP2 verifies Order A MXFP4 AG, Order B QAT FP32 AG, STE updates, and CPU->GPU reload survival."""

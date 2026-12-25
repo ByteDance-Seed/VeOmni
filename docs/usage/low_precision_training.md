@@ -382,7 +382,13 @@ For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yaml)
 for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
 for DeepGEMM requirements, `expert_fsdp_shard_dim`, and optional
-`low_precision_all_gather: [fp8]` (or `[auto]`; requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
+`low_precision_all_gather` (`[fp8]` for DeepGEMM, `[mxfp4, qat_fp32]` for direct
+FP32-to-MXFP4/MXFP8 QAT without BF16 intermediate rounding, or `[auto]`;
+requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with
+`torch.compile`). When quantizing FP32 master weights directly with UE8M0
+scales, QAT and DeepSeek-V4.1 export default to anti-cliff divisors (`6.5` for
+FP4 and `464.0` for FP8) so Step-0 checkpoints remain bit-identical while small
+optimizer steps do not trigger mass power-of-two scale flips.
 
 ---
 
