@@ -4,7 +4,7 @@
 """Native FSDP2 low-precision parameter all-gather driven by ``OpEntry.all_gather``."""
 
 from collections.abc import Mapping, Sequence
-from types import MethodType
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -430,6 +430,25 @@ def validate_low_precision_all_gather_after_shard(model: nn.Module, shared_alias
             raise ValueError(f"Shared low-precision weights must belong to the same FSDP unit: {first_name}, {alias}.")
 
 
+def _bind_local_all_gather_hooks(local: torch.Tensor, hook) -> None:
+    """Attach FSDP2 all-gather hooks on ``local`` without a strong reference cycle.
+
+    Using ``MethodType(hook.pre, local)`` creates a ``local -> __dict__ -> bound_method -> local``
+    reference cycle, keeping old GPU sharded weights alive across ``model.cpu()`` until a cyclic
+    GC pass runs. Storing a ``weakref.ref(local)`` lets CPython drop GPU storage immediately.
+    """
+    local_ref = weakref.ref(local)
+
+    def _pre(mesh, outer_size, outer_stride, module, mp_policy):
+        return hook.pre(local_ref(), mesh, outer_size, outer_stride, module, mp_policy)
+
+    def _post(outputs, metadata, param_dtype, *, out=None):
+        return hook.post(local_ref(), outputs, metadata, param_dtype, out=out)
+
+    local.fsdp_pre_all_gather = _pre
+    local.fsdp_post_all_gather = _post
+
+
 def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | None = None) -> dict[str, int]:
     """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
     selected, _ = _collect_selected_params(model, modes)
@@ -469,8 +488,7 @@ def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | N
     # Validate all parameters before installing any hooks.
     for param, local, hook, dtype in pending:
         param._veomni_lp_ag_hook = hook
-        local.fsdp_pre_all_gather = MethodType(hook.pre, local)
-        local.fsdp_post_all_gather = MethodType(hook.post, local)
+        _bind_local_all_gather_hooks(local, hook)
         counts[dtype] = counts.get(dtype, 0) + 1
     return counts
 
@@ -497,8 +515,7 @@ def reattach_low_precision_all_gather(model: nn.Module) -> int:
                 continue
             local = param._sharded_local_tensor
             if not hasattr(local, "fsdp_pre_all_gather") or not hasattr(local, "fsdp_post_all_gather"):
-                local.fsdp_pre_all_gather = MethodType(hook.pre, local)
-                local.fsdp_post_all_gather = MethodType(hook.post, local)
+                _bind_local_all_gather_hooks(local, hook)
                 reattached += 1
     return reattached
 
