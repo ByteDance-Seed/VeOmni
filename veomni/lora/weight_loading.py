@@ -43,6 +43,7 @@ from ..utils import logging
 from ..utils.device import get_device_type
 from .state_dict import (
     collect_lora_adapter_parameters,
+    collect_optional_lora_embedding_parameters,
     insert_adapter_name,
     is_adapter_lora_key,
     load_adapter_state_dict,
@@ -164,9 +165,11 @@ def validate_lora_adapter_state_dict(
     parallel_plan: ParallelPlan | None = None,
 ) -> None:
     """Validate remapped adapter keys and shapes before mutating ``model``."""
-    expected = collect_lora_adapter_parameters(model, adapter_name=adapter_name)
-    unexpected = sorted(set(remapped_sd) - set(expected))
-    missing = sorted(set(expected) - set(remapped_sd))
+    required = collect_lora_adapter_parameters(model, adapter_name=adapter_name)
+    optional = collect_optional_lora_embedding_parameters(model, adapter_name=adapter_name)
+    allowed = {**optional, **required}
+    unexpected = sorted(set(remapped_sd) - set(allowed))
+    missing = sorted(set(required) - set(remapped_sd))
     if unexpected or missing:
         details: list[str] = []
         if missing:
@@ -181,7 +184,7 @@ def validate_lora_adapter_state_dict(
 
     for name, value in remapped_sd.items():
         actual_shape = tuple(value.shape) if isinstance(value, torch.Tensor) else tuple(value)
-        expected_shape = _expected_on_disk_shape(model, name, expected[name], parallel_plan)
+        expected_shape = _expected_on_disk_shape(model, name, allowed[name], parallel_plan)
         if actual_shape != expected_shape:
             raise ValueError(f"Adapter tensor {name!r} shape mismatch: got {actual_shape}, expected {expected_shape}.")
 

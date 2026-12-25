@@ -514,6 +514,89 @@ def test_rank0_broadcast_validates_before_tensor_broadcast(tmp_path, monkeypatch
     assert obj_broadcasts[0][1] is not None and obj_broadcasts[0][1][0] == "FileNotFoundError"
     assert broadcast_calls == []
 
+    # Peer rank receiving rank 0's error payload must raise RuntimeError without broadcasting tensors.
+    recorded_payload = obj_broadcasts[0]
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+
+    def _replay_obj_broadcast(box, src=0):
+        box[0] = recorded_payload
+
+    monkeypatch.setattr(dist, "broadcast_object_list", _replay_obj_broadcast)
+    with pytest.raises(RuntimeError, match="FileNotFoundError"):
+        rank0_load_and_broadcast_lora_weights(target, str(missing_dir), init_device="cpu")
+    assert broadcast_calls == []
+
+
+def test_peft_saved_head_base_layer_weights_validation_and_loading(tmp_path):
+    """PEFT-saved wrapped head ``base_layer`` weights are accepted and shape-checked across load paths."""
+    from veomni.distributed.parallel_plan import ParallelPlan
+    from veomni.models.checkpoint.weights import _stream_lora_adapter_ep_sharded
+
+    class ToyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin1 = nn.Linear(16, 16, bias=False)
+            self.lm_head = nn.Linear(16, 12, bias=False)
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+    torch.manual_seed(7)
+    base = ToyLM()
+    cfg = _base_config(r=4, lora_alpha=8, target_modules=["lin1", "lm_head"])
+    trained = VeOmniLoraModel(copy.deepcopy(base), cfg)
+    _randomize_lora_b(trained)
+    adapter_dir = tmp_path / "peft_head"
+    trained.save_pretrained(str(adapter_dir), safe_serialization=True)
+
+    # Emulate PEFT auto-saving ``lm_head.base_layer.weight`` with a distinct value so silent ignore fails.
+    perturbed_head = base.lm_head.weight.detach().clone() + 0.5
+    sd = load_adapter_state_dict(str(adapter_dir), device="cpu")
+    sd["base_model.model.lm_head.base_layer.weight"] = perturbed_head
+    save_adapter_file(sd, str(adapter_dir), safe_serialization=True)
+
+    # 1) Local eager load via from_pretrained loads the perturbed head weight.
+    loaded_local = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(adapter_dir))
+    torch.testing.assert_close(loaded_local.base_model.model.lm_head.base_layer.weight, perturbed_head)
+
+    # 2) Rank-0 broadcast (single-rank non-dist) and EP safetensors streaming both accept & load it.
+    loaded_bcast = VeOmniLoraModel(copy.deepcopy(base), cfg)
+    rank0_load_and_broadcast_lora_weights(loaded_bcast, str(adapter_dir), init_device="cpu")
+    torch.testing.assert_close(loaded_bcast.base_model.model.lm_head.base_layer.weight, perturbed_head)
+
+    loaded_ep = VeOmniLoraModel(copy.deepcopy(base), cfg)
+    _stream_lora_adapter_ep_sharded(
+        loaded_ep,
+        str(adapter_dir),
+        init_device="cpu",
+        dtensor_factory=None,
+        dtensor_to_cpu=False,
+        parameter_names_to_load={n for n, _ in loaded_ep.named_parameters() if ".lora_" in n},
+        parallel_plan=ParallelPlan({"ep": {}}),
+        parallel_state=None,
+        param_shapes={n: p.shape for n, p in loaded_ep.named_parameters()},
+    )
+    torch.testing.assert_close(loaded_ep.base_model.model.lm_head.base_layer.weight, perturbed_head)
+
+    # 3) Shape mismatch on optional head key and unrelated non-head base_layer key are still rejected.
+    bad_shape_dir = tmp_path / "bad_head_shape"
+    save_adapter_file(
+        {**sd, "base_model.model.lm_head.base_layer.weight": torch.zeros(4, 16)},
+        str(bad_shape_dir),
+        safe_serialization=True,
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(bad_shape_dir), config=cfg)
+
+    unrelated_dir = tmp_path / "unrelated_base"
+    save_adapter_file(
+        {**sd, "base_model.model.lin1.base_layer.weight": base.lin1.weight.detach().clone()},
+        str(unrelated_dir),
+        safe_serialization=True,
+    )
+    with pytest.raises(ValueError, match="unexpected"):
+        VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(unrelated_dir), config=cfg)
+
 
 def test_saved_state_matches_live(tmp_path):
     model = VeOmniLoraModel(Toy(), _base_config())

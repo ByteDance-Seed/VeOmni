@@ -27,13 +27,12 @@ import os
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn as nn
 
 from ..utils import logging
 
 
 if TYPE_CHECKING:
-    import torch.nn as nn
-
     from .config import VeOmniLoraConfig
 
 
@@ -44,6 +43,8 @@ BIN_NAME = "adapter_model.bin"
 
 # Segments that identify a LoRA tensor in a live-model FQN.
 _LORA_SEGMENTS = ("lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B")
+# Standard embedding/output-head module names auto-saved by PEFT (peft.utils.constants.EMBEDDING_LAYER_NAMES).
+_PEFT_EMBEDDING_LAYER_NAMES = ("embed_tokens", "lm_head")
 # MoE expert LoRA spec sub-module names (see moe_layers).
 _MOE_SPEC_NAMES = ("gate_proj", "up_proj", "down_proj")
 
@@ -97,6 +98,52 @@ def collect_lora_adapter_parameters(
             keep = True
         if keep:
             out[name] = param
+    return out
+
+
+def collect_optional_lora_embedding_parameters(
+    model: nn.Module,
+    adapter_name: str = "default",
+) -> dict[str, nn.Parameter]:
+    """Return optional PEFT-saved ``base_layer`` parameters on wrapped input/output heads.
+
+    When an output head (e.g. ``lm_head``) is targeted by dense LoRA, PEFT's
+    ``get_peft_model_state_dict`` auto-saves ``<head>.base_layer.*`` alongside
+    the LoRA tensors even when ``bias="none"`` and ``modules_to_save`` is unset.
+    """
+    from .layers import LoraLinear
+
+    head_ids: set[int] = set()
+    get_base = getattr(model, "get_base_model", None)
+    base = get_base() if callable(get_base) else model
+    for getter_name in ("get_input_embeddings", "get_output_embeddings"):
+        getter = getattr(base, getter_name, None)
+        if not callable(getter):
+            continue
+        try:
+            emb = getter()
+        except NotImplementedError:
+            continue
+        if isinstance(emb, nn.Module):
+            head_ids.add(id(emb))
+            inner_base = getattr(emb, "base_layer", None)
+            if isinstance(inner_base, nn.Module):
+                head_ids.add(id(inner_base))
+
+    out: dict[str, nn.Parameter] = {}
+    for fqn, module in model.named_modules():
+        if not isinstance(module, LoraLinear) or adapter_name not in module.lora_A:
+            continue
+        leaf_name = fqn.rsplit(".", 1)[-1]
+        if (
+            id(module) not in head_ids
+            and id(module.base_layer) not in head_ids
+            and leaf_name not in _PEFT_EMBEDDING_LAYER_NAMES
+        ):
+            continue
+        prefix = f"{fqn}.base_layer." if fqn else "base_layer."
+        for pname, param in module.base_layer.named_parameters(remove_duplicate=False):
+            out[prefix + pname] = param
     return out
 
 
