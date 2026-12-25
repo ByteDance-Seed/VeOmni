@@ -50,7 +50,11 @@ Set `model.ops_implementation.causal_conv1d_implementation: ascendc` to use
 the `fla_npu` AscendC convolution with channels divisible by 128 and SiLU or
 no activation. Packed inputs use a single flattened batch. With 128-wide
 heads and `chunk_gated_delta_rule_implementation: fla_npu`, Qwen4-Exp can
-feed the convolution output to GDN in head-first layout. Select
+feed the convolution output to GDN in head-first layout. All convolution
+implementations support the same optional `head_first=True` call argument for
+128-wide heads. It returns contiguous `[B, D // 128, S, 128]` instead of the
+default `[B, S, D]`. The model selects it automatically for the packed
+AscendC and FLA NPU combination, which avoids a layout conversion. Select
 `rms_norm_gated_implementation: triton` independently for the fused gate.
 
 ## Qwen4-Exp gated residual mixing
@@ -88,6 +92,10 @@ model:
       kwargs:
         use_triton_mask: true
 ```
+
+All QSA attention implementations accept optional `packed_seq_lens` metadata.
+With sequence parallelism off and no cache, the Ascend backend can batch
+equal-length segments. Eager and TileLang use the compact selection directly.
 
 An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
 Set it to `false` to force the native mask. With the scalar form or the

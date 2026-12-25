@@ -367,10 +367,13 @@ def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
 @pytest.mark.parametrize("layout", ("dense", "device_only", "host_lengths"))
 @pytest.mark.parametrize("implementation", ("triton", "ascendc"))
 def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monkeypatch, implementation):
-    _require_npu_gdr_dependencies()
+    if implementation == "ascendc":
+        _require_fla_npu()
+    else:
+        _require_npu_gdr_dependencies()
     packed = layout != "dense"
     lengths = (61, 67) if layout == "host_lengths" else None
-    if lengths is not None:
+    if implementation == "triton" and lengths is not None:
         from veomni.ops.kernels.gated_delta_rule.vendor.triton import convolution
 
         def unexpected_prepare(*args, **kwargs):
@@ -1169,11 +1172,17 @@ def test_fla_npu_as_int_list_accepts_inference_tensors():
     fla_npu._HOST_CU_SEQLENS_LIST_CACHE.clear()
 
 
-@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="AscendC requires an NPU")
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Head-first packed convolution requires an NPU")
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-def test_ascendc_head_first_packed_gradient():
-    _require_npu_gdr_dependencies()
-    conv = resolve_op("causal_conv1d", "standard", "ascendc").wrapper
+@pytest.mark.parametrize("implementation", ("ascendc", "triton"))
+def test_head_first_packed_gradient(implementation):
+    from veomni.ops.kernels.gated_delta_rule import split_conv_qkv
+
+    if implementation == "ascendc":
+        _require_fla_npu()
+    else:
+        _require_npu_gdr_dependencies()
+    conv = resolve_op("causal_conv1d", "standard", implementation).wrapper
     torch.manual_seed(371)
     x = torch.randn(1, 128, 640, dtype=torch.bfloat16, device="npu", requires_grad=True)
     w = torch.randn(640, 4, dtype=torch.bfloat16, device="npu", requires_grad=True)
@@ -1181,7 +1190,9 @@ def test_ascendc_head_first_packed_gradient():
     ref = conv(x, w, None, cu, packed_seq_lens=(61, 67))
     heads = conv(x, w, None, cu, packed_seq_lens=(61, 67), head_first=True)
     assert heads.shape == (1, 5, 128, 128) and heads.is_contiguous()
-    out = heads.transpose(1, 2).reshape_as(x)
+    qkv = split_conv_qkv(heads, 1, 3, 128, 128)
+    assert all(t.transpose(1, 2).is_contiguous() for t in qkv)
+    out = torch.cat(qkv, dim=2).reshape_as(x)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
     dy = torch.randn_like(x)
     for actual, expected in zip(

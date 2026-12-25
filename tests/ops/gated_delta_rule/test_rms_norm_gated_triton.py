@@ -17,9 +17,9 @@ def test_gated_triton_rejects_bias_and_activation():
     """Invalid public arguments fail before launching a device kernel."""
     x = torch.ones(2, 8)
     with pytest.raises(ValueError, match="bias"):
-        fused.wrapper(x, x, x[0], torch.ones(8))
+        fused.forward(x, x, x[0], torch.ones(8))
     with pytest.raises(ValueError, match="activation"):
-        fused.wrapper(x, x, x[0], activation="relu")
+        fused.forward(x, x, x[0], activation="relu")
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -28,7 +28,7 @@ def test_gated_triton_unavailable_is_explicit(monkeypatch):
     monkeypatch.setattr(fused, "triton", None)
     x = torch.ones(2, 8)
     with pytest.raises(RuntimeError, match="triton-ascend"):
-        fused.wrapper(x, x, x[0])
+        fused.forward(x, x, x[0])
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
@@ -76,7 +76,9 @@ def test_gated_triton_forward_backward(activation, dtype, width, fp32_weight, no
     for result, reference in zip(got, want):
         torch.testing.assert_close(result, reference, atol=atol, rtol=rtol)
     with torch.no_grad():
-        inference = fused.wrapper(*inputs, eps=1e-5, activation=activation)
+        inference = resolve_op("rms_norm_gated", "standard", "triton").wrapper(
+            *inputs, eps=1e-5, activation=activation
+        )
     torch.testing.assert_close(inference, expected, atol=atol, rtol=rtol)
 
 
@@ -87,13 +89,13 @@ def test_gated_triton_empty_and_invalid_width():
     x = torch.empty(0, 128, device="npu:0", requires_grad=True)
     g = torch.empty_like(x, requires_grad=True)
     w = torch.ones(128, device="npu:0", requires_grad=True)
-    out = fused.wrapper(x, g, w)
+    out = resolve_op("rms_norm_gated", "standard", "triton").wrapper(x, g, w)
     grads = torch.autograd.grad(out.sum(), (x, g, w))
     assert grads[0].numel() == grads[1].numel() == 0
     torch.testing.assert_close(grads[2], torch.zeros_like(w))
     x = torch.empty(1, 4097, device="npu:0")
     with pytest.raises(ValueError, match="4096"):
-        fused.wrapper(x, x, torch.ones(4097, device="npu:0"))
+        resolve_op("rms_norm_gated", "standard", "triton").wrapper(x, x, torch.ones(4097, device="npu:0"))
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
@@ -110,7 +112,7 @@ def test_gated_triton_low_precision_weight_reduction(dtype):
     xf = x.float()
     normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)
     reference = ((wr.float() * normalized) * torch.sigmoid(g.float())).to(dtype)
-    actual = fused.wrapper(x, g, w, activation="sigmoid")
+    actual = resolve_op("rms_norm_gated", "standard", "triton").wrapper(x, g, w, activation="sigmoid")
     (got,) = torch.autograd.grad(actual, w, grad)
     (want,) = torch.autograd.grad(reference, wr, grad)
     torch.testing.assert_close(got, want, atol=0.025, rtol=0.025)

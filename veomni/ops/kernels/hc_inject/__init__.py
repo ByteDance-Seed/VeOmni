@@ -50,15 +50,22 @@ def _use_a3_tiles(device, dtype, hidden, groups):
     return False
 
 
-def triton_wrapper(hyper_input, hidden_states, injection_weights):
+def triton_forward(hyper_input, hidden_states, injection_weights):
     """Run fused first-order HC injection on Ascend, without silent fallback."""
     _validate(hyper_input, hidden_states, injection_weights)
     if hyper_input.device.type not in ("npu", "privateuseone"):
         raise ValueError("Triton HC injection requires Ascend NPU inputs")
     use_a3 = _use_a3_tiles(hyper_input.device, hyper_input.dtype, hidden_states.shape[-1], injection_weights.shape[-1])
-    from .triton_npu import hc_inject
+    from .triton_npu import forward
 
-    return hc_inject(hyper_input, hidden_states, injection_weights, use_a3=use_a3)
+    return forward(hyper_input, hidden_states, injection_weights, use_a3=use_a3)
+
+
+def triton_backward(grad_output, saved):
+    """Reuse the incoming residual gradient and compute only requested input gradients."""
+    from .triton_npu import backward
+
+    return backward(grad_output, saved)
 
 
 register_op("hc_inject", "standard", "eager", wrapper=eager, description="Broadcast HC residual injection")
@@ -66,7 +73,8 @@ register_op(
     "hc_inject",
     "standard",
     "triton",
-    wrapper=triton_wrapper,
+    triton_forward,
+    triton_backward,
     requirement=NpuKernelRequirement(),
     requires=("triton",),
     description="Ascend fused HC residual injection and gradients",

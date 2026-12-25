@@ -88,7 +88,7 @@ def test_eager_empty_selection_row_is_zero():
     value = torch.randn(1, 1, 4, 8)
     indices = torch.tensor([[[0, -1], [-1, -1], [1, 2], [3, 0]]], dtype=torch.int64)
 
-    actual, _ = _eager_qsa()(query, key, value, indices, scaling=8**-0.5)
+    actual, _ = _eager_qsa()(query, key, value, indices, scaling=8**-0.5, packed_seq_lens=(4,))
 
     assert torch.all(actual[:, 1] == 0)
     assert torch.isfinite(actual).all()
@@ -252,7 +252,7 @@ def test_tilelang_qsa_causal_packed_indices_match_reference():
             indices[:, s, :width] = pool
     scale = dim**-0.5
 
-    actual, _ = qsa(q, k, v, indices, scaling=scale)
+    actual, _ = qsa(q, k, v, indices, scaling=scale, packed_seq_lens=(40, 56))
     expected = _qsa_reference(q, k, v, indices, scale)
     torch.testing.assert_close(actual.float(), expected, rtol=2e-2, atol=2e-2)
 

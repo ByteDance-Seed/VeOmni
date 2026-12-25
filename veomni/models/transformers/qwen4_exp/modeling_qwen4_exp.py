@@ -82,7 +82,7 @@ from veomni.models.transformers.qwen4_exp.packed_ple import (
 )
 from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
 from veomni.ops import VeomniOp
-from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
+from veomni.ops.kernels.gated_delta_rule import split_conv_qkv, supports_grouped_value_heads, use_head_first_conv
 from veomni.utils import logging
 from veomni.utils.constants import IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin
@@ -733,7 +733,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        head_first = False
         if sp_enabled:
             if self.num_k_heads % sp_size != 0 or self.num_v_heads % sp_size != 0:
                 raise ValueError(
@@ -815,8 +814,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         else:
             local_num_k_heads = self.num_k_heads
             local_num_v_heads = self.num_v_heads
-            local_key_dim = self.key_dim
-            local_value_dim = self.value_dim
             if packed_seq_lens is not None:
                 if cache is not None:
                     raise ValueError("Qwen4-Exp packed GDN training does not support recurrent cache state.")
@@ -839,12 +836,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         dim=1,
                     )
                 else:
-                    # AscendC already emits the contiguous head layout that FLA consumes.
-                    head_first = (
-                        self.veomni_causal_conv1d.impl == "ascendc"
-                        and self.veomni_chunk_gated_delta_rule.impl == "fla_npu"
-                        and self.head_k_dim == self.head_v_dim == 128
-                    )
                     mixed_qkv = self.veomni_causal_conv1d(
                         mixed_qkv,
                         conv_weight,
@@ -854,7 +845,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         packed_seq_lens=packed_seq_lens,
                         seq_idx=None,
                         backend="triton",
-                        **({"head_first": True} if head_first else {}),
+                        head_first=use_head_first_conv(
+                            self.veomni_causal_conv1d,
+                            self.veomni_chunk_gated_delta_rule,
+                            self.head_k_dim,
+                            self.head_v_dim,
+                        ),
                     )
             elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
                 cache.increase_count(self.layer_idx, 0)
@@ -884,14 +880,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 if cache is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
-        if head_first:
-            split = mixed_qkv.split((local_num_k_heads, local_num_k_heads, local_num_v_heads), dim=1)
-            query, key, value = (tensor.transpose(1, 2) for tensor in split)
-        else:
-            query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
-            query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-            key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-            value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
+        query, key, value = split_conv_qkv(
+            mixed_qkv, local_num_k_heads, local_num_v_heads, self.head_k_dim, self.head_v_dim
+        )
         beta = b.sigmoid()
 
         if sp_enabled:
@@ -901,13 +892,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         else:
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if self.num_v_heads // self.num_k_heads > 1 and not (
-            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS
-            and not use_precomputed_states
-            and (self.veomni_chunk_gated_delta_rule.impl != "fla_npu" or self.num_v_heads // self.num_k_heads <= 4)
+        ratio = self.num_v_heads // self.num_k_heads
+        if ratio > 1 and (
+            use_precomputed_states or not supports_grouped_value_heads(self.veomni_chunk_gated_delta_rule, ratio)
         ):
-            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            query = query.repeat_interleave(ratio, dim=2)
+            key = key.repeat_interleave(ratio, dim=2)
 
         recurrent_state = cache.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
         if sp_enabled or (packed_seq_lens is not None and self.veomni_chunk_gated_delta_rule.impl != "eager"):
@@ -1302,9 +1292,6 @@ class Qwen4ExpTextAttention(nn.Module):
         # --- Patch.3 ---
         # The compact selection already encodes causality and packed-sample
         # boundaries, so the QSA op takes it instead of a dense mask.
-        qsa_kwargs = {}
-        if not sp_enabled and cache is None and getattr(self.veomni_qsa_attn, "impl", None) == "torch_npu":
-            qsa_kwargs["packed_seq_lens"] = kwargs.get("packed_seq_lens")
         attn_output, attn_weights = self.veomni_qsa_attn(
             query_states,
             key_states,
@@ -1313,7 +1300,7 @@ class Qwen4ExpTextAttention(nn.Module):
             scaling=self.scaling,
             dropout=0.0 if not self.training else self.attention_dropout,
             attention_mask=attention_mask,
-            **qsa_kwargs,
+            packed_seq_lens=kwargs.get("packed_seq_lens") if not sp_enabled and cache is None else None,
         )
         # --- Patch.3 ---
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
@@ -1458,7 +1445,7 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
 
 # ======================================================================
 # [MODIFIED CLASS] Qwen4ExpTextGatedResidual
-# Methods patched: __init__
+# Methods patched: __init__, forward
 # ======================================================================
 
 
@@ -1481,36 +1468,10 @@ class Qwen4ExpTextGatedResidual(nn.Module):
             raise ValueError(
                 f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
             )
-        if self.veomni_qhc.impl != "eager":
-            projections = (self.input_mix_weight_down, self.input_mix_weight_up)
-            if self.block_inject_weight is not None:
-                projections += (self.block_inject_weight,)
-            if any(type(layer) is not nn.Linear or layer.bias is not None for layer in projections):
-                raise ValueError("Fused QHC requires plain bias-free nn.Linear projections; use eager for adapters")
-            result = self.veomni_qhc(
-                hyper_input,
-                self.hc_norm.weight,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-                None if self.block_inject_weight is None else self.block_inject_weight.weight,
-                groups=self.hc_count,
-                hidden_size=self.hidden_size,
-                eps=self.hc_norm.eps,
-            )
-            if self.block_inject_weight is None:
-                return result
-            mixed_input, injection_weights = result
-            return mixed_input, hyper_input, injection_weights
-        hyper_input_normed = self.hc_norm(hyper_input)
-        input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
-        input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
-        input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
-        mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
-            dim=-2
-        )
+        result = self.veomni_qhc(self, hyper_input)
         if self.block_inject_weight is None:
-            return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
+            return result
+        mixed_input, injection_weights = result
         return mixed_input, hyper_input, injection_weights
 
 

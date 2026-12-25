@@ -25,6 +25,7 @@ from torch import Tensor
 from ......utils.device import get_current_stream
 from .....registry import SavedState
 from ...optional import optional_tensor, unused_like
+from . import head_first_output
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class _Meta:
     activation: str | None
     has_bias: bool
     has_cu_seqlens: bool
+    head_first: bool
 
 
 @lru_cache(maxsize=16)
@@ -66,6 +68,7 @@ def forward(
     seq_idx: Tensor | None = None,
     backend: str | None = None,
     packed_seq_lens: tuple[int, ...] | None = None,
+    head_first: bool = False,
 ) -> tuple[Tensor, SavedState]:
     """NPU causal conv1d with FLA ``[D, W]`` weights and optional host lengths.
 
@@ -119,9 +122,11 @@ def forward(
     tensors = (x, weight_wd, bias, cu_seqlens)
     if chunk_indices is not None:
         tensors += (chunk_indices,)
+    if head_first:
+        output = head_first_output(output)
     return output, SavedState(
         tensors,
-        _Meta(activation, bias_opt is not None, cu_opt is not None),
+        _Meta(activation, bias_opt is not None, cu_opt is not None, head_first),
     )
 
 
@@ -132,6 +137,8 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, ...
     meta = saved.metadata
     assert isinstance(meta, _Meta)
     x, weight_wd, bias, cu_seqlens, *indices = saved.tensors
+    if meta.head_first:
+        grad_output = grad_output.transpose(1, 2).reshape_as(x).contiguous()
     chunk_indices = indices[0] if indices else None
     if chunk_indices is not None:
         stream = get_current_stream(x.device)

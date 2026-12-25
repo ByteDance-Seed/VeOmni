@@ -42,20 +42,27 @@ def test_qhc_model_instances_keep_independent_dispatch(monkeypatch):
     from veomni.ops.kernels import qhc
 
     original_resolve = registry.resolve_op
-    eager_entry = original_resolve("qhc", "standard", "eager")
+    entries = {entry.impl: entry for entry in registry.OP_REGISTRY.list_entries("qhc", "standard")}
+    calls = []
+
+    def eager(module, x):
+        calls.append("eager")
+        return entries["eager"].wrapper(module, x)
 
     def resolve(op, variant, impl=None):
-        if op == "qhc" and impl == "ascendc":
-            return replace(eager_entry, impl=impl, wrapper=qhc.ascendc_wrapper)
+        if op == "qhc" and variant == "standard":
+            return replace(entries["eager"], wrapper=eager) if impl == "eager" else entries[impl]
         return original_resolve(op, variant, impl)
 
     monkeypatch.setattr(registry, "resolve_op", resolve)
     monkeypatch.setattr(VeomniOp, "_intern", {})
-    calls = []
 
     def fused(x, wd, wu, *, w_gate, gamma, channels, eps):
-        calls.append(channels)
-        return qhc.eager(x, gamma, wd, wu, w_gate, groups=channels, hidden_size=x.shape[-1] // channels, eps=eps)
+        calls.append("ascendc")
+        assert wd is fused_layer.input_mix_weight_down.weight and wu is fused_layer.input_mix_weight_up.weight
+        assert w_gate is fused_layer.block_inject_weight.weight and gamma is fused_layer.hc_norm.weight
+        assert channels == fused_layer.hc_count and eps == fused_layer.hc_norm.eps
+        return qhc.eager(fused_layer, x)
 
     monkeypatch.setattr(qhc, "qhc_ascendc", fused)
     config = SimpleNamespace(hc_count=2, hidden_size=13, hc_lowrank=5, rms_norm_eps=1e-6)
@@ -63,10 +70,17 @@ def test_qhc_model_instances_keep_independent_dispatch(monkeypatch):
     fused_layer = modeling.Qwen4ExpTextGatedResidual(config)
     config.ops_config.qhc_implementation = "eager"
     eager_layer = modeling.Qwen4ExpTextGatedResidual(config)
+    eager_layer.input_mix_weight_down = torch.nn.Sequential(
+        eager_layer.input_mix_weight_down, torch.nn.Linear(config.hc_lowrank, config.hc_lowrank, bias=False)
+    )
     assert fused_layer.veomni_qhc is not eager_layer.veomni_qhc
     x = torch.randn(1, 3, 26, requires_grad=True)
     outputs = (fused_layer(x), eager_layer(x), fused_layer(x))
-    assert calls == [2, 2]
+    assert calls == ["ascendc", "eager", "ascendc"]
     loss = sum(result[0].square().sum() + result[2].square().sum() for result in outputs)
     grads = torch.autograd.grad(loss, (x, *fused_layer.parameters(), *eager_layer.parameters()))
     assert all(torch.isfinite(grad).all() for grad in grads)
+
+    fused_layer.input_mix_weight_down = torch.nn.Sequential(fused_layer.input_mix_weight_down)
+    with pytest.raises(ValueError, match="use eager for adapters"):
+        fused_layer(x)

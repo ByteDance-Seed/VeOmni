@@ -34,6 +34,7 @@ def wrapper(
     scaling: float,
     dropout: float = 0.0,
     attention_mask: Tensor | None = None,
+    packed_seq_lens: tuple[int, ...] | None = None,
 ) -> tuple[Tensor, None]:
     """Gather the selected K/V rows without materializing a dense score tensor.
 
@@ -46,6 +47,7 @@ def wrapper(
     A nonzero *dropout* falls back to the dense eager reference with a one-time
     warning, because the kernel has no dropout path.
     """
+    del packed_seq_lens  # The compact selection already encodes segment boundaries.
     if attention_mask is not None:
         raise ValueError(
             f"tilelang QSA attention requires no attention_mask; got attention_mask={type(attention_mask).__name__}."

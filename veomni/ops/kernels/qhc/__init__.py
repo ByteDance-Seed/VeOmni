@@ -31,18 +31,35 @@ def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, 
             raise ValueError("QHC inputs and weights must have the same device and dtype")
 
 
-def eager(x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps):
-    """Evaluate QHC using PyTorch, with offset-1 grouped normalization."""
-    _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size)
-    grouped = x.unflatten(-1, (groups, hidden_size)).float()
-    normed = (grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + eps)).flatten(-2)
-    normed = (normed * (1 + norm_weight.float())).to(x.dtype)
-    activated = F.silu(F.linear(normed, down_weight) / groups)
-    gates = torch.sigmoid(F.linear(activated, up_weight))
-    mixed = (gates * normed).unflatten(-1, (groups, hidden_size)).mean(-2)
-    if injection_weight is None:
+def eager(module: torch.nn.Module, x: torch.Tensor):
+    """Run the configured grouped RMSNorm and projections, including adapters."""
+    groups = module.hc_count
+    normed = module.hc_norm(x)
+    activated = F.silu(module.input_mix_weight_down(normed) / groups)
+    gates = torch.sigmoid(module.input_mix_weight_up(activated))
+    shape = (groups, module.hidden_size)
+    mixed = (gates.unflatten(-1, shape) * normed.unflatten(-1, shape)).mean(dim=-2)
+    if module.block_inject_weight is None:
         return mixed
-    return mixed, 2 * torch.sigmoid(F.linear(normed, injection_weight) / groups)
+    return mixed, 2 * torch.sigmoid(module.block_inject_weight(normed) / groups)
+
+
+def _ascendc_from_module(module: torch.nn.Module, x: torch.Tensor):
+    """Extract plain projection weights for the fused CANN operator."""
+    down, up, inject = module.input_mix_weight_down, module.input_mix_weight_up, module.block_inject_weight
+    projections = (down, up) if inject is None else (down, up, inject)
+    if any(type(layer) is not torch.nn.Linear or layer.bias is not None for layer in projections):
+        raise ValueError("Fused QHC requires plain bias-free nn.Linear projections; use eager for adapters")
+    return ascendc_wrapper(
+        x,
+        module.hc_norm.weight,
+        down.weight,
+        up.weight,
+        None if inject is None else inject.weight,
+        groups=module.hc_count,
+        hidden_size=module.hidden_size,
+        eps=module.hc_norm.eps,
+    )
 
 
 def ascendc_wrapper(x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps):
@@ -59,7 +76,7 @@ register_op(
     "qhc",
     "standard",
     "ascendc",
-    wrapper=ascendc_wrapper,
+    wrapper=_ascendc_from_module,
     requirement=NpuKernelRequirement(),
     requires=(ASCENDC_MODULE,),
     description="CANN fused QHC forward and backward",

@@ -7,7 +7,6 @@ import torch
 import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops.kernels.qhc import eager
 
 
 def reference(x, gamma, wd, wu, wg, groups, hidden):
@@ -23,40 +22,10 @@ def reference(x, gamma, wd, wu, wg, groups, hidden):
     return (mixed,) if wg is None else (mixed, 2 * torch.sigmoid(F.linear(normalized, wg) / groups))
 
 
-def inputs(device="cpu", dtype=torch.float32, combine=True, rows=3):
-    """Build small non-power-of-two test operands."""
-    torch.manual_seed(17)
-    return [
-        t.requires_grad_()
-        for t in (
-            torch.randn(2, rows, 26, device=device, dtype=dtype),
-            torch.randn(26, device=device, dtype=dtype) * 0.1,
-            torch.randn(5, 26, device=device, dtype=dtype) * 0.1,
-            torch.randn(26, 5, device=device, dtype=dtype) * 0.1,
-        )
-    ] + [torch.randn(2, 26, device=device, dtype=dtype).requires_grad_() if combine else None]
-
-
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("combine", [True, False])
 @pytest.mark.parametrize("rows", [0, 3])
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_eager_parity(combine, rows):
-    args = inputs(combine=combine, rows=rows)
-    actual = eager(*args, groups=2, hidden_size=13, eps=1e-6)
-    actual = actual if isinstance(actual, tuple) else (actual,)
-    expected = reference(*args, 2, 13)
-    for a, b in zip(actual, expected):
-        torch.testing.assert_close(a, b)
-    tensors = [t for t in args if t is not None]
-    ga = torch.autograd.grad(sum(t.sum() for t in actual), tensors, retain_graph=True)
-    gb = torch.autograd.grad(sum(t.sum() for t in expected), tensors)
-    for a, b in zip(ga, gb):
-        torch.testing.assert_close(a, b)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("combine", [True, False])
-def test_model_wiring_and_checkpoint_keys(combine):
+def test_eager_parity_and_checkpoint_keys(combine, rows):
     from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
     config = SimpleNamespace(
@@ -66,8 +35,11 @@ def test_model_wiring_and_checkpoint_keys(combine):
         rms_norm_eps=1e-6,
         ops_config=SimpleNamespace(qhc_implementation="eager", rms_norm_implementation="eager"),
     )
+    torch.manual_seed(17)
     model = Qwen4ExpTextGatedResidual(config, use_combine=combine)
-    x = inputs()[0]
+    with torch.no_grad():
+        model.hc_norm.weight.normal_(std=0.1)
+    x = torch.randn(2, rows, 26, requires_grad=True)
     result = model(x)
     if combine:
         out, residual, inject = result
@@ -84,8 +56,13 @@ def test_model_wiring_and_checkpoint_keys(combine):
         2,
         13,
     )
-    for output, ref in zip(actual, expected):
+    for output, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(output, ref)
+    tensors = (x, *model.parameters())
+    grads = torch.autograd.grad(sum(t.sum() for t in actual), tensors)
+    ref_grads = torch.autograd.grad(sum(t.sum() for t in expected), tensors)
+    for grad, ref_grad in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(grad, ref_grad)
     keys = {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"}
     if combine:
         keys.add("block_inject_weight.weight")

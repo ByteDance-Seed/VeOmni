@@ -27,6 +27,8 @@ from typing import Optional
 
 import torch
 
+from .....registry import SavedState
+
 
 try:
     import triton
@@ -347,136 +349,7 @@ def _launch_forward(
     return y, (rstd if save_rstd else None)
 
 
-class _Qwen4RMSNormGatedFunction(torch.autograd.Function):
-    """Fused norm/gate autograd with FP32 partial weight gradients."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        gate: torch.Tensor,
-        weight: torch.Tensor,
-        eps: float,
-        activation: str,
-        block_rows: int,
-        program_limit: int,
-        backward_block_rows: int,
-        contiguous_partition: bool,
-    ):
-        """Launch fused normalization, scaling, and activation."""
-        x = hidden_states.contiguous()
-        g = gate.contiguous()
-        w = weight if weight.is_contiguous() else weight.contiguous()
-        y, rstd = _launch_forward(
-            x,
-            g,
-            w,
-            eps,
-            activation,
-            block_rows,
-            program_limit,
-            contiguous_partition,
-            save_rstd=True,
-        )
-        ctx.save_for_backward(x, g, w, rstd)
-        ctx.activation = activation
-        ctx.program_limit = program_limit
-        ctx.backward_block_rows = backward_block_rows
-        ctx.contiguous_partition = contiguous_partition
-        return y
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        """Compute input, gate, and affine-weight gradients."""
-        x, gate, weight, rstd = ctx.saved_tensors
-        dy = grad_output.contiguous()
-        dim = x.shape[-1]
-        num_rows = x.numel() // dim
-        if num_rows == 0:
-            return (
-                torch.empty_like(x) if ctx.needs_input_grad[0] else None,
-                torch.empty_like(gate) if ctx.needs_input_grad[1] else None,
-                (torch.zeros_like(weight) if ctx.needs_input_grad[2] else None),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        block_n = triton.next_power_of_2(dim)
-        # SiLU needs additional live vectors for its derivative. Keep the
-        # larger tile for the common sigmoid gate on 64/128/256-wide heads.
-        tile_limit = _MAX_BACKWARD_TILE_ELEMENTS if ctx.activation == "sigmoid" and block_n <= 256 else 2048
-        effective_rows = _tile_rows(ctx.backward_block_rows, block_n, tile_limit)
-        num_programs = _program_count(
-            num_rows,
-            effective_rows,
-            ctx.program_limit,
-        )
-        prefetch_loads = num_rows >= _PREFETCH_ROW_THRESHOLD
-
-        dx = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-        dgate = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
-        compute_dweight = ctx.needs_input_grad[2]
-        if compute_dweight:
-            partial_dweight = torch.empty(
-                (num_programs, dim),
-                dtype=torch.float32,
-                device=weight.device,
-            )
-            dweight = torch.empty_like(weight)
-        else:
-            partial_dweight = torch.empty(
-                1,
-                dtype=torch.float32,
-                device=weight.device,
-            )
-            dweight = None
-
-        _qwen4_gated_backward_kernel[(num_programs,)](
-            dx,
-            dgate,
-            partial_dweight,
-            dy,
-            x,
-            gate,
-            weight,
-            rstd,
-            num_rows,
-            N=dim,
-            BLOCK_N=block_n,
-            BLOCK_M=effective_rows,
-            EVEN_N=block_n == dim,
-            IS_SILU=ctx.activation == "silu",
-            COMPUTE_DWEIGHT=compute_dweight,
-            CONTIGUOUS_PARTITION=ctx.contiguous_partition,
-            PREFETCH_LOADS=prefetch_loads,
-            **_launch_options(block_n),
-        )
-        if compute_dweight:
-            _qwen4_gated_reduce_dweight_kernel[(1,)](
-                partial_dweight,
-                dweight,
-                num_programs,
-                N=dim,
-                BLOCK_N=block_n,
-            )
-
-        return (
-            dx if ctx.needs_input_grad[0] else None,
-            dgate if ctx.needs_input_grad[1] else None,
-            dweight,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-def wrapper(x, gate, weight, bias=None, *, eps=1e-6, activation="silu"):
+def forward(x, gate, weight, bias=None, *, eps=1e-6, activation="silu", grad_enabled=None):
     """Ascend fused GDN RMSNorm/gate; explicit selection never falls back.
 
     Supports FP16/BF16/FP32 inputs with matching or FP32 weights. The last
@@ -506,8 +379,90 @@ def wrapper(x, gate, weight, bias=None, *, eps=1e-6, activation="silu"):
             "same-dtype or FP32 weight of shape (D,), 1 <= D <= 4096, and numel < 2**31-1"
         )
     activation = "sigmoid" if activation == "sigmoid" else "silu"
+    needs = (x.requires_grad, gate.requires_grad, weight.requires_grad)
     if x.numel() == 0:
-        return (x * weight * gate).to(x.dtype)
-    if torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad or weight.requires_grad):
-        return _Qwen4RMSNormGatedFunction.apply(x, gate, weight, eps, activation, 32, 40, 32, True)
-    return _launch_forward(x, gate, weight, eps, activation, 32, 40, True, save_rstd=False)[0]
+        return torch.empty_like(x), SavedState((x, gate, weight), (activation, needs))
+
+    x, gate, weight = x.contiguous(), gate.contiguous(), weight.contiguous()
+    enabled = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
+    y, rstd = _launch_forward(x, gate, weight, eps, activation, 32, 40, True, save_rstd=enabled and any(needs))
+    if rstd is None:
+        return y, SavedState(())
+    return y, SavedState((x, gate, weight, rstd), (activation, needs))
+
+
+def backward(grad_output: torch.Tensor, saved: SavedState):
+    """Return gradients for the input, gate, affine weight and unused bias slot."""
+    activation, (need_x, need_gate, compute_dweight) = saved.metadata
+    x, gate, weight, *stats = saved.tensors
+    if x.numel() == 0:
+        return (
+            torch.empty_like(x) if need_x else None,
+            torch.empty_like(gate) if need_gate else None,
+            torch.zeros_like(weight) if compute_dweight else None,
+            None,
+        )
+
+    (rstd,) = stats
+    dy = grad_output.contiguous()
+    dim = x.shape[-1]
+    num_rows = x.numel() // dim
+    block_n = triton.next_power_of_2(dim)
+    # SiLU needs additional live vectors for its derivative. Keep the
+    # larger tile for the common sigmoid gate on 64/128/256-wide heads.
+    tile_limit = _MAX_BACKWARD_TILE_ELEMENTS if activation == "sigmoid" and block_n <= 256 else 2048
+    effective_rows = _tile_rows(32, block_n, tile_limit)
+    num_programs = _program_count(
+        num_rows,
+        effective_rows,
+        40,
+    )
+    prefetch_loads = num_rows >= _PREFETCH_ROW_THRESHOLD
+
+    dx = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    dgate = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
+    if compute_dweight:
+        partial_dweight = torch.empty(
+            (num_programs, dim),
+            dtype=torch.float32,
+            device=weight.device,
+        )
+        dweight = torch.empty_like(weight)
+    else:
+        partial_dweight = torch.empty(
+            1,
+            dtype=torch.float32,
+            device=weight.device,
+        )
+        dweight = None
+
+    _qwen4_gated_backward_kernel[(num_programs,)](
+        dx,
+        dgate,
+        partial_dweight,
+        dy,
+        x,
+        gate,
+        weight,
+        rstd,
+        num_rows,
+        N=dim,
+        BLOCK_N=block_n,
+        BLOCK_M=effective_rows,
+        EVEN_N=block_n == dim,
+        IS_SILU=activation == "silu",
+        COMPUTE_DWEIGHT=compute_dweight,
+        CONTIGUOUS_PARTITION=True,
+        PREFETCH_LOADS=prefetch_loads,
+        **_launch_options(block_n),
+    )
+    if compute_dweight:
+        _qwen4_gated_reduce_dweight_kernel[(1,)](
+            partial_dweight,
+            dweight,
+            num_programs,
+            N=dim,
+            BLOCK_N=block_n,
+        )
+
+    return dx if need_x else None, dgate if need_gate else None, dweight, None

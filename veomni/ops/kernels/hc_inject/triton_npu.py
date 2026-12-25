@@ -10,8 +10,8 @@ import functools
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
+from ...registry import SavedState
 from ._triton_a3 import _a3_backward, _a3_forward
 
 
@@ -94,79 +94,64 @@ def _num_programs(device):
     return 40
 
 
-class _HCInjectFunction(torch.autograd.Function):
-    """First-order residual injection; the residual gradient is an identity."""
-
-    @staticmethod
-    def forward(ctx, hyper_input, hidden_states, injection_weights, use_a3):
-        """Fuse broadcast multiplication and residual addition."""
-        hidden, groups = hidden_states.shape[-1], injection_weights.shape[-1]
-        rows = hidden_states.numel() // hidden
-        ctx.hidden, ctx.groups, ctx.rows = hidden, groups, rows
-        ctx.use_a3 = use_a3
-        ctx.lead_shape = hidden_states.shape[:-1]
-        ctx.set_materialize_grads(False)
-        x = hidden_states.reshape(rows, hidden).contiguous()
-        w = injection_weights.reshape(rows, groups).contiguous()
-        ctx.save_for_backward(x, w)
-        output = torch.empty(hyper_input.shape, dtype=hyper_input.dtype, device=hyper_input.device)
-        if rows and use_a3:
-            _a3_forward(hyper_input.contiguous(), x, w, output, _num_programs(x.device))
-        elif rows:
-            programs = min(rows, _num_programs(hyper_input.device))
-            _forward_kernel[(programs,)](
-                hyper_input.contiguous(),
-                x,
-                w,
-                output,
-                rows,
-                GROUPS=groups,
-                HIDDEN=hidden,
-                BLOCK=triton.next_power_of_2(hidden),
-                enable_fp_fusion=False,
-            )
-        return output
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_output):
-        """Compute hidden/gate gradients together and reuse the residual gradient."""
-        if grad_output is None:
-            return None, None, None, None
-        x, w = ctx.saved_tensors
-        need_res, need_x, need_w, _ = ctx.needs_input_grad
-        grad_res = grad_output if need_res else None
-        if not (need_x or need_w):
-            return grad_res, None, None, None
-        grad_x = torch.empty_like(x) if need_x else x
-        grad_w = torch.empty_like(w) if need_w else w
-        if ctx.rows and ctx.use_a3:
-            _a3_backward(grad_output.contiguous(), x, w, grad_x, grad_w, _num_programs(x.device), need_x, need_w)
-        elif ctx.rows:
-            programs = min(ctx.rows, _num_programs(x.device))
-            _backward_kernel[(programs,)](
-                grad_output.contiguous(),
-                x,
-                w,
-                grad_x,
-                grad_w,
-                ctx.rows,
-                GROUPS=ctx.groups,
-                HIDDEN=ctx.hidden,
-                BLOCK=triton.next_power_of_2(ctx.hidden),
-                GROUP_BLOCK=triton.next_power_of_2(ctx.groups),
-                NEED_X=need_x,
-                NEED_W=need_w,
-                enable_fp_fusion=False,
-            )
-        return (
-            grad_res,
-            grad_x.reshape(*ctx.lead_shape, ctx.hidden) if need_x else None,
-            grad_w.reshape(*ctx.lead_shape, ctx.groups) if need_w else None,
-            None,
+def forward(hyper_input, hidden_states, injection_weights, *, use_a3):
+    """Fuse broadcast multiplication and residual addition."""
+    hidden, groups = hidden_states.shape[-1], injection_weights.shape[-1]
+    rows = hidden_states.numel() // hidden
+    x = hidden_states.reshape(rows, hidden).contiguous()
+    w = injection_weights.reshape(rows, groups).contiguous()
+    output = torch.empty(hyper_input.shape, dtype=hyper_input.dtype, device=hyper_input.device)
+    if rows and use_a3:
+        _a3_forward(hyper_input.contiguous(), x, w, output, _num_programs(x.device))
+    elif rows:
+        programs = min(rows, _num_programs(hyper_input.device))
+        _forward_kernel[(programs,)](
+            hyper_input.contiguous(),
+            x,
+            w,
+            output,
+            rows,
+            GROUPS=groups,
+            HIDDEN=hidden,
+            BLOCK=triton.next_power_of_2(hidden),
+            enable_fp_fusion=False,
         )
+    needs = (hyper_input.requires_grad, hidden_states.requires_grad, injection_weights.requires_grad)
+    return output, SavedState((x, w), (use_a3, hidden_states.shape, needs))
 
 
-def hc_inject(hyper_input, hidden_states, injection_weights, *, use_a3=False):
-    """Apply first-order fused injection to validated same-dtype NPU tensors."""
-    return _HCInjectFunction.apply(hyper_input, hidden_states, injection_weights, use_a3)
+def backward(grad_output, saved: SavedState):
+    """Compute hidden/gate gradients together and reuse the residual gradient."""
+    x, w = saved.tensors
+    use_a3, shape, (need_res, need_x, need_w) = saved.metadata
+    rows, hidden = x.shape
+    groups = w.shape[1]
+    grad_res = grad_output if need_res else None
+    if not (need_x or need_w):
+        return grad_res, None, None
+    grad_x = torch.empty_like(x) if need_x else x
+    grad_w = torch.empty_like(w) if need_w else w
+    if rows and use_a3:
+        _a3_backward(grad_output.contiguous(), x, w, grad_x, grad_w, _num_programs(x.device), need_x, need_w)
+    elif rows:
+        programs = min(rows, _num_programs(x.device))
+        _backward_kernel[(programs,)](
+            grad_output.contiguous(),
+            x,
+            w,
+            grad_x,
+            grad_w,
+            rows,
+            GROUPS=groups,
+            HIDDEN=hidden,
+            BLOCK=triton.next_power_of_2(hidden),
+            GROUP_BLOCK=triton.next_power_of_2(groups),
+            NEED_X=need_x,
+            NEED_W=need_w,
+            enable_fp_fusion=False,
+        )
+    return (
+        grad_res,
+        grad_x.reshape(*shape[:-1], hidden) if need_x else None,
+        grad_w.reshape(*shape[:-1], groups) if need_w else None,
+    )

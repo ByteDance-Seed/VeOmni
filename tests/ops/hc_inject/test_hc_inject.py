@@ -5,7 +5,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.ops.kernels.hc_inject import eager, triton_wrapper
+from veomni.ops.kernels.hc_inject import eager, triton_forward
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -45,7 +45,7 @@ def test_eager_matches_independent_reference(rows, strided):
 def test_registry_and_explicit_npu_requirement():
     assert {"eager", "triton"} <= set(OP_REGISTRY.list_registered("hc_inject", "standard"))
     with pytest.raises(ValueError, match="Ascend NPU"):
-        triton_wrapper(*operands())
+        triton_forward(*operands())
     with pytest.raises((ValueError, KeyError, RuntimeError)):
         VeomniOp("hc_inject", "standard", "unknown")
 
@@ -61,7 +61,7 @@ def test_contract_rejects_incompatible_inputs(error):
     else:
         args[0] = args[0][..., :-1]
     with pytest.raises(ValueError):
-        triton_wrapper(*args)
+        triton_forward(*args)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
