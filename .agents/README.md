@@ -10,7 +10,8 @@ Reusable skills and domain knowledge for AI coding agents working on VeOmni. Fol
 │   ├── veomni-new-model/    # New model integration & GPU-to-NPU model adaptation
 │   ├── veomni-new-op/       # New GPU/NPU ops & kernels under veomni/ops/
 │   ├── veomni-profile/      # Profiling, traces, MFU/HFU, and bottleneck analysis
-│   ├── veomni-pr/           # Pre-PR subagent review gate + gh PR creation/update
+│   ├── veomni-pr-submit/    # Pre-PR checks, review gate & gh PR creation/update
+│   ├── veomni-pr-review/    # Read-only PR & branch code review rubric + anti-bloat rules
 │   ├── veomni-dep-update/   # uv, torch/CUDA, Ascend NPU, and transformers updates
 │   └── veomni-seed-omni/    # SeedOmni V2 modules, graphs, and runtime
 ├── knowledge/

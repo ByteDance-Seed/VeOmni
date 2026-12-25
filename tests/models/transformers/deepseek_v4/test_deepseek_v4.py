@@ -66,14 +66,14 @@ def test_deepseek_v4_rope_rejects_impls_without_a_v4_kernel(monkeypatch, impl):
 @pytest.mark.parametrize("impl", ["eager", "cann"])
 def test_deepseek_v4_shares_fp32_rope_tables(monkeypatch, impl):
     from veomni.ops import VeomniOp
-    from veomni.ops.kernels.rope.deepseek_v4.cann import Ascend910CRequirement
+    from veomni.ops.kernels.rope.deepseek_v4.cann import AscendCannRopeRequirement
 
     if impl == "cann":
         # Simulate availability only. CPU tensors exercise the real wrapper's eager fallback.
         monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
         monkeypatch.setattr(VeomniOp, "_intern", {})
         monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "npu")
-        monkeypatch.setattr(Ascend910CRequirement, "matches", lambda self: True)
+        monkeypatch.setattr(AscendCannRopeRequirement, "matches", lambda self: True)
         monkeypatch.setattr("veomni.ops.registry.is_package_available", lambda name: True)
     ops = eager_ops_config()
     ops.rotary_pos_emb_implementation = impl

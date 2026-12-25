@@ -881,11 +881,16 @@ def parallelize_model_fsdp2(
         fsdp_kwargs["ignored_params"] = ignored_params
     # prepare mp_policy kwargs
     if mixed_precision.enable:
+        # Models may opt out of input casting (e.g. DeepSeek-V4.1 mHC `pre_mix`
+        # must stay FP32). A False module flag wins over the config default.
+        cast_forward_inputs = mixed_precision.cast_forward_inputs
+        if getattr(model, "_fsdp_cast_forward_inputs", True) is False:
+            cast_forward_inputs = False
         mp_policy = MixedPrecisionPolicy(
             param_dtype=getattr(torch, mixed_precision.param_dtype) if mixed_precision.param_dtype else None,
             reduce_dtype=getattr(torch, mixed_precision.reduce_dtype) if mixed_precision.reduce_dtype else None,
             output_dtype=getattr(torch, mixed_precision.output_dtype) if mixed_precision.output_dtype else None,
-            cast_forward_inputs=mixed_precision.cast_forward_inputs,
+            cast_forward_inputs=cast_forward_inputs,
         )
         fsdp_kwargs["mp_policy"] = mp_policy
     # prepare offload_policy kwargs
@@ -1034,7 +1039,10 @@ def parallelize_model_fsdp2(
                     # decoder/root FSDP group through the normal bottom-up walk.
                     continue
                 # shard para module (e.g. expert/decoder.moe, embed_tokens/decoder.embed_tokens)
-                fully_shard(_para_mod, **extra_parallel_fsdp_kwargs[para])
+                _para_fsdp_kwargs = extra_parallel_fsdp_kwargs[para]
+                if mp_ignored_classes and isinstance(_para_mod, mp_ignored_classes):
+                    _para_fsdp_kwargs = {k: v for k, v in _para_fsdp_kwargs.items() if k != "mp_policy"}
+                fully_shard(_para_mod, **_para_fsdp_kwargs)
                 # average para (e.g. ep) grads across para (e.g. ep) ranks
                 # NOTE: in torch 2.8 and later we should use
                 # experts_mod.set_gradient_divide_factor(parallel_state.ep_size)
