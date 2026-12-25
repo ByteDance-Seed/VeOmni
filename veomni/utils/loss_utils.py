@@ -31,7 +31,17 @@ def count_loss_token(batches: Union[list[dict[str, torch.Tensor]], dict[str, tor
     }
 
     def _count(obj):
-        if isinstance(obj, dict) and not obj.get("padding_flag", False):
+        if isinstance(obj, dict):
+            if obj.get("padding_flag", False):
+                # Padded micro batches repeat another micro batch only to keep
+                # gradient-accumulation steps aligned across ranks. They carry no
+                # loss tokens, but every ``*_labels`` key still needs a zero count
+                # so losses such as ``mtp_loss`` can read their denominator.
+                for key in obj.keys():
+                    if key.endswith("_labels"):
+                        token_name = key.split("_labels")[0]
+                        token_len.setdefault(f"{token_name}_tokens", torch.tensor(0))
+                return
             token_len["foundation_tokens"] += torch.sum(obj["labels"] != IGNORE_INDEX)  # text tokens
 
             for key in obj.keys():

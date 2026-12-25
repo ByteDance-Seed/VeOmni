@@ -122,7 +122,7 @@ def _linear_child_names(path: str, attr: str) -> tuple[str, ...]:
     if not attr.startswith("veomni_"):
         owner_attr = f"{path}.{attr}" if path else attr
         raise ValueError(
-            f"MXFP8 all-gather expects linear VeomniOp attribute '{owner_attr}' to be named 'veomni_<child_attr>'."
+            f"TorchAO all-gather expects linear VeomniOp attribute '{owner_attr}' to be named 'veomni_<child_attr>'."
         )
     return (attr.removeprefix("veomni_"),)
 

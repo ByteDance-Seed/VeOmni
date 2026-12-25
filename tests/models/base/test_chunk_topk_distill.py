@@ -164,6 +164,24 @@ def test_forward_matches_dense_reference_single_chunk():
     torch.testing.assert_close(teacher_mass, ref[4], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("teacher_dtype", [torch.float32, torch.bfloat16])
+def test_zero_probability_teacher_tokens_match_dense_kl(teacher_dtype):
+    """When fewer than K tokens are allowed, masked teacher logits still appear in the top K."""
+    h, w, labels, _, _ = _make_inputs(B=1, L=2, H=4, V=4, K=3)
+    h.requires_grad_()
+    w.requires_grad_()
+    teacher_logits = torch.tensor([[[-torch.inf, 0.0, -torch.inf, -torch.inf], [0.0, -torch.inf, 1.0, -torch.inf]]])
+    teacher_lp = teacher_logits.log_softmax(dim=-1).to(teacher_dtype)
+    tlp, ids = teacher_lp.topk(3, dim=-1)
+
+    _, _, distill, _, _ = ctkd.chunk_topk_distill_function(h, w, labels, ids, tlp, shift_labels=labels, chunk_size=1)
+    student_lp = F.linear(h, w).log_softmax(dim=-1)
+    ref = F.kl_div(student_lp, teacher_lp.float().exp(), reduction="none").sum(dim=-1)
+
+    torch.testing.assert_close(distill, ref)
+    torch.testing.assert_close(torch.autograd.grad(distill.sum(), (h, w)), torch.autograd.grad(ref.sum(), (h, w)))
+
+
 def test_forward_invariant_across_chunk_sizes():
     """Multi-chunk path = single-chunk path under fp32 deterministic mode."""
     h, w, labels, ids, tlp = _make_inputs(B=2, L=32, H=8, V=64, K=4)

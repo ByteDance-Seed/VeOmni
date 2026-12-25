@@ -1,6 +1,6 @@
 # MiniMax M3 VL
 
-MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.24.1`: `transformers.models.minimax_m3_vl` first shipped in 5.12, and 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`. The VeOmni patches target the 5.24.1 API (5.23.0 split the vision rotary embedding into a separate class).
+MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.27.0`: `transformers.models.minimax_m3_vl` first shipped in 5.12, and 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`. The VeOmni patches target the 5.27.0 API (5.23.0 split the vision rotary embedding into a separate class; 5.27.0 renamed sparse layers to `indexed_attention`).
 
 GPU:
 
@@ -28,6 +28,42 @@ The public checkpoint can be referenced through either Hugging Face or ModelScop
 - `veomni/models/transformers/minimax_m3_vl/parallel_plan.py`
 - `veomni/models/transformers/minimax_m3_vl/checkpoint_tensor_converter.py`
 
+## Public weight export
+
+The model registers `MiniMaxM3VLCheckpointTensorConverter` for public-checkpoint
+loading and explicit public-layout export. Consumers such as verl call
+`get_checkpoint_tensor_converter(model).export_weights(model)`, using the same
+dispatch as DeepSeek V4. No M3 conversion is needed in the consumer.
+
+The hook delegates FSDP gathering, EP reconstruction, and per-expert splitting
+to `veomni.models.checkpoint.convert.export_weights`. Its optional
+`num_experts` argument supplies the global count, validates EP-local stacks,
+and avoids broadcasting stacks already reconstructed across EP. Existing
+callers without that argument retain the EP-local-stack convention.
+
+M3 then reverses the public checkpoint mapping: expert `gate/up/down` become
+`w1/w3/w2`, dense and shared `gate_up` are split, and language, indexer, vision,
+and projector names are restored. Unsupported names and shapes raise errors.
+
+The hook preserves training dtypes and leaves the model state dict unchanged.
+When syncing FP32 weights to a BF16 vLLM or SGLang rollout, the consumer must
+cast them to BF16. The model ignores unexpected `mtp.*` keys on load and does
+not export MTP weights. The export includes the frozen `self_attn.indexer.*`
+weights under their public names.
+
+All ranks must consume the generator in the same order. Consumers can buffer
+exported expert tensors across EP broadcasts without copying them.
+
+This hook does not replace VeOmni's native DCP or HF writers. Training saves
+still use internal names and fused tensors; their existing dtype policy and
+resume behavior are unchanged. Public checkpoints load through `convert()`;
+native fused checkpoints still pass through the loader unchanged.
+
+`tests/models/base/test_checkpoint_tensor_converter.py` covers the complete public
+key layout, export/load round trips, dtype preservation, mocked EP reconstruction,
+DTensor staging, and invalid shapes. Real accelerator collectives require the
+corresponding distributed environment.
+
 ## Data Path
 
 The `minimax_m3_vl` data transform reuses VeOmni's multimodal fetch and collate pipeline, then delegates image/video tensorization and conversation rendering to the MiniMax Hugging Face processor:
@@ -45,6 +81,13 @@ MiniMax placeholder ids are preserved in `input_ids`, and the data transform pre
 
 Conversations may contain `system`, `user`, and `assistant` turns; assistant reasoning written as `<mm:think>…</mm:think>` before the answer is kept in every turn, as the checkpoint template renders it. Assistant-only labels come from rendering the conversation turn by turn, and a sample whose rendering rewrites an earlier turn is rejected. Tool-call conversations are not supported: the checkpoint template requires `tool_calls` to be structured on the preceding assistant turn, which VeOmni's conversation format does not carry.
 
+## Router replay
+
+MiniMax M3 calls the router replay hook once per sparse layer. Dense layers do not call it.
+For rollout traces indexed by absolute decoder layer, map each router to its decoder layer
+or skip dense slots before consuming targets in call order. The router uses the replayed
+indices to gather and normalize the original sigmoid scores without the selection bias.
+
 ## Current Scope
 
 This recipe covers config loading, standalone modeling import, MiniMax processor-shaped VLM samples, FSDP2 training, checkpoint conversion, multimodal metadata wiring, expert parallelism, and packed Ulysses sequence parallelism. Only the multimodal `MiniMaxM3SparseForConditionalGeneration` is supported; the text-only `MiniMaxM3VLForCausalLM` is not registered. Context parallelism is not supported, so keep `cp_size: 1`.
@@ -53,7 +96,7 @@ This recipe covers config loading, standalone modeling import, MiniMax processor
 
 The sparse-attention indexer (`self_attn.indexer.*`) is frozen and keeps its checkpoint values: its top-k block selection is not differentiable and no indexer loss is computed, so it would receive no gradient anyway. The sparse layers rely on this under Ulysses: the index K is gathered with a fixed-size all-gather that is not differentiable, so training the indexer (for example with an indexer loss) would first need an autograd-aware gather there. MiniMax has not published how the indexer is handled in post-training. LoRA has not been validated for this model; because LoRA matches `target_modules` by name suffix, targets such as `q_proj` / `k_proj` would also wrap the frozen indexer projections, so exclude them with a regex (string) `exclude_modules`, e.g. `exclude_modules: '.*\.indexer\..*'`; the list form matches name suffixes only.
 
-`model.ops_implementation.attn_implementation` selects the backend of the vision tower and of the dense (`full_attention`) language layers. Keep it on a FlashAttention variant: neither passes an attention mask, so both rely on the varlen metadata to isolate multiple images/videos and packed samples, and VeOmni's `veomni_*` attention adapter (what `flash_attention_2/3/4` resolve to) performs the Ulysses all-to-all when `ulysses_size > 1`; other backends are rejected for multiple media inputs, and under Ulysses. The dense language layers reject them for any input, even a single sequence: the patched language model builds no causal mask, and eager attention, for one, would then let every token attend to future tokens. Each decoder layer keeps its input and output in local packed `[1, T_local, D]` form and applies RoPE to local Q/K before communication. Sparse (`minimax_m3_sparse`) layers do their own Ulysses exchange: the main Q/K/V use the sequence/head all-to-all, the per-KV-group index Q is split across ranks exactly like K, and the single-head index K is all-gathered with a fixed-size gather. Their block selection and attention then run through the packed TND operators in `veomni/ops/kernels/minimax_sparse_attention/`, which take the standard `cu_seq_lens_q` / `max_length_q` varlen metadata.
+`model.ops_implementation.attn_implementation` selects the backend of the vision tower and of the dense (`full_attention`) language layers. Keep it on a FlashAttention variant: neither passes an attention mask, so both rely on the varlen metadata to isolate multiple images/videos and packed samples, and VeOmni's `veomni_*` attention adapter (what `flash_attention_2/3/4` resolve to) performs the Ulysses all-to-all when `ulysses_size > 1`; other backends are rejected for multiple media inputs, and under Ulysses. The dense language layers reject them for any input, even a single sequence: the patched language model builds no causal mask, and eager attention, for one, would then let every token attend to future tokens. Each decoder layer keeps its input and output in local packed `[1, T_local, D]` form and applies RoPE to local Q/K before communication. Sparse (`indexed_attention`) layers do their own Ulysses exchange: the main Q/K/V use the sequence/head all-to-all, the per-KV-group index Q is split across ranks exactly like K, and the single-head index K is all-gathered with a fixed-size gather. Their block selection and attention then run through the packed TND operators in `veomni/ops/kernels/minimax_sparse_attention/`, which take the standard `cu_seq_lens_q` / `max_length_q` varlen metadata.
 
 Set `model.ops_implementation.minimax_sparse_attention_implementation` to `eager` for the PyTorch reference on any device or `torch_npu` for Ascend fused attention with FP16 or BF16 inputs. By default, Ascend uses `torch_npu.npu_fusion_attention` and other devices use PyTorch. Both implementations right-pad internally. Eager attention broadcasts one mask per KV group across its query heads. Its per-head scores still grow quadratically with the longest sequence in the pack. The NPU backend expands a multi-group mask only when the fused operator requires one mask per query head.
 
@@ -84,4 +127,4 @@ Router auxiliary load balancing is intentionally disabled for MiniMax M3. The up
 
 The public MiniMax checkpoint stores separate per-expert `w1`/`w2`/`w3` tensors. Its runtime converter must first assemble the complete fused expert tensor, so keep `model.extra_parallel_stream_load=false` (the default) when loading this checkpoint. Only enable streaming after exporting the checkpoint in the fused VeOmni/Hugging Face v5 layout.
 
-Exported Hugging Face weights (`save_hf_weights`) use the transformers-native layout: `model.language_model.*`, fused `mlp.experts.gate_up_proj` / `down_proj`, `self_attn.indexer.*`, and a `config.json` with `layer_types` / `index_*` fields. Transformers loads them directly, but vLLM and SGLang read the original MiniMax layout (`language_model.model.*`, per-expert `block_sparse_moe.experts.{j}.w{1,2,3}`, `index_{q,k}_proj`) and the legacy `sparse_attention_config` / `moe_layer_freq` config fields, so an export cannot be served by them without converting back. For the same reason, RL frameworks that sync actor weights into a vLLM/SGLang rollout (e.g. verl's VeOmni engine) are not supported yet: the checkpoint converter does not implement `export_weights`, and the rollout loader silently skips the unmatched names.
+Exported Hugging Face weights (`save_hf_weights`) use the transformers-native layout: `model.language_model.*`, fused `mlp.experts.gate_up_proj` / `down_proj`, `self_attn.indexer.*`, and a `config.json` with `layer_types` / `index_*` fields. Transformers loads them directly. For online actor weight sync to a vLLM or SGLang rollout initialized with the original MiniMax config, use the [public weight export hook](#public-weight-export).

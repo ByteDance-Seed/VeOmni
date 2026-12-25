@@ -1,0 +1,42 @@
+# Per-module training overrides for DiffusionGemma-26B-A4B (3 modules: vision + text_encoder + llm).
+#
+# Deep-merged onto the launcher's `model.*` block, so only what differs per module
+# is restated here.
+diffusion_gemma_vision:
+  model_path: diffusion_gemma_vision
+  accelerator:
+    ep_size: 1
+    gradient_checkpointing:
+      enable: false
+
+diffusion_gemma_text_encoder:
+  model_path: diffusion_gemma_text_encoder
+  model_config:
+    max_seq_len: 1024
+    text_keys: messages
+    canvas_length: 256
+    max_canvases: 2
+    canvas_start: 0
+    compute_all_canvas_df_loss: true
+    canvas_batching: flat_seq_pack
+    self_conditioning_prob: 0.5
+    encoder_ar_loss: true
+  accelerator:
+    ep_size: 1
+    gradient_checkpointing:
+      enable: false
+
+diffusion_gemma_llm:
+  model_path: diffusion_gemma_llm
+  model_config:
+    canvas_length: 256
+    canvas_batching: flat_seq_pack
+    self_conditioning_prob: 0.5
+    encoder_ar_loss: true
+  ops_implementation:
+    attn_implementation: sdpa
+    moe_implementation: fused_triton
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false

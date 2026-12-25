@@ -1,0 +1,5 @@
+# LLaDA-MoE-7B-A1B training DAG:
+#   llada_text_encoder.encode -> llada_moe_llm -> llada_text_encoder.decode -> end
+- { from: llada_text_encoder.encode, to: llada_moe_llm }
+- { from: llada_moe_llm,             to: llada_text_encoder.decode }
+- { from: llada_text_encoder.decode, to: end }

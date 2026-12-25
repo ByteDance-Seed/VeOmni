@@ -37,8 +37,9 @@ from ..arguments.arguments_types import (
 from ..models import load_model_weights, load_model_weights_ep_sharded, rank0_load_and_broadcast_weights
 from ..ops.qat._hardware import reject_qat_without_native_bf16
 from ..utils import logging, recompute_utils
-from ..utils.device import IS_NPU_AVAILABLE, get_device_type
+from ..utils.device import IS_NPU_AVAILABLE, get_device_id, get_device_type
 from .checkpoint import CheckpointFunction
+from .fsdp2.grad_scaling import configure_singleton_gradient_scaling
 from .fsdp2.reduce_scatter import (
     ReduceScatterTransportPolicy,
     register_fp32_reduce_scatter_with_low_precision_transport,
@@ -616,6 +617,7 @@ def parallelize_model_fsdp2(
     should_skip_hf_weight_load: bool = False,
     *,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+    singleton_grad_scaling_groups: Sequence[str] = (),
     **kwargs,
 ) -> "nn.Module":
     """
@@ -879,11 +881,16 @@ def parallelize_model_fsdp2(
         fsdp_kwargs["ignored_params"] = ignored_params
     # prepare mp_policy kwargs
     if mixed_precision.enable:
+        # Models may opt out of input casting (e.g. DeepSeek-V4.1 mHC `pre_mix`
+        # must stay FP32). A False module flag wins over the config default.
+        cast_forward_inputs = mixed_precision.cast_forward_inputs
+        if getattr(model, "_fsdp_cast_forward_inputs", True) is False:
+            cast_forward_inputs = False
         mp_policy = MixedPrecisionPolicy(
             param_dtype=getattr(torch, mixed_precision.param_dtype) if mixed_precision.param_dtype else None,
             reduce_dtype=getattr(torch, mixed_precision.reduce_dtype) if mixed_precision.reduce_dtype else None,
             output_dtype=getattr(torch, mixed_precision.output_dtype) if mixed_precision.output_dtype else None,
-            cast_forward_inputs=mixed_precision.cast_forward_inputs,
+            cast_forward_inputs=cast_forward_inputs,
         )
         fsdp_kwargs["mp_policy"] = mp_policy
     # prepare offload_policy kwargs
@@ -1032,7 +1039,10 @@ def parallelize_model_fsdp2(
                     # decoder/root FSDP group through the normal bottom-up walk.
                     continue
                 # shard para module (e.g. expert/decoder.moe, embed_tokens/decoder.embed_tokens)
-                fully_shard(_para_mod, **extra_parallel_fsdp_kwargs[para])
+                _para_fsdp_kwargs = extra_parallel_fsdp_kwargs[para]
+                if mp_ignored_classes and isinstance(_para_mod, mp_ignored_classes):
+                    _para_fsdp_kwargs = {k: v for k, v in _para_fsdp_kwargs.items() if k != "mp_policy"}
+                fully_shard(_para_mod, **_para_fsdp_kwargs)
                 # average para (e.g. ep) grads across para (e.g. ep) ranks
                 # NOTE: in torch 2.8 and later we should use
                 # experts_mod.set_gradient_divide_factor(parallel_state.ep_size)
@@ -1043,7 +1053,15 @@ def parallelize_model_fsdp2(
                 if IS_NPU_AVAILABLE and (
                     transport_reduction_scales is None or not extra_parallel_transport_enabled[para]
                 ):
-                    _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
+                    para_kwargs = extra_parallel_fsdp_kwargs[para]
+                    para_mp_policy = para_kwargs.get("mp_policy")
+                    if para not in singleton_grad_scaling_groups or not configure_singleton_gradient_scaling(
+                        _para_mod,
+                        mesh_size=para_kwargs["mesh"].size(),
+                        reduce_dtype=para_mp_policy.reduce_dtype if para_mp_policy is not None else None,
+                        gradient_divide_factor=gradient_divide_factor,
+                    ):
+                        _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
                 elif transport_reduction_scales is None:
                     _configure_extra_parallel_reduce_scatter(
                         _para_mod,
@@ -1194,7 +1212,12 @@ def parallelize_model_fsdp2(
             logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
     if materialize_device == "cpu":
-        _move_buffers_to_device(model, get_device_type())
+        accelerator_type = get_device_type()
+        _move_buffers_to_device(model, accelerator_type)
+        if enable_fsdp_cpu_offload and accelerator_type != "cpu":
+            from ..models.modeling_base import set_fsdp_cpu_offload_device
+
+            set_fsdp_cpu_offload_device(model, torch.device(accelerator_type, get_device_id()))
 
     # Register grad norm clipping method for FSDP2
     from .fsdp2 import clip_grad_norm as clip_grad_norm_fn
@@ -1348,7 +1371,7 @@ def build_parallelize_model(
         low_precision_all_gather: Optional quantized FSDP2 parameter all-gather
             mode(s) (e.g. ``"fp8"``, ``"mxfp8"``, ``["fp8", "mxfp8"]``, or
             ``"auto"``). Ignored when the model contains no matching bound ops.
-        freeze_ple_embeddings: Freeze Qwen4-Exp PLE n-gram tables before parallelization.
+        freeze_ple_embeddings: Freeze Qwen4 PLE n-gram tables before parallelization.
         frozen_ple_dtype: Optional storage dtype (``"float32"`` or ``"bfloat16"``) applied
             to frozen PLE tables after parallelization and weight loading.
     """

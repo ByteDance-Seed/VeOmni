@@ -16,6 +16,7 @@ on:
       - "tests/toy_config/**"
       - "configs/dit/qwen_image_edit_2511.yaml"
       - "configs/dit/qwen_image_sft.yaml"
+      - "configs/dit/qwen_image21_*.yaml"
       - "configs/dit/wan2.2_I2V_5B.yaml"
       - "configs/dit/wan2.2_I2V_14B.yaml"
       - .github/workflows/gpu_unit_tests.yml
@@ -31,6 +32,7 @@ on:
       - "tests/toy_config/**"
       - "configs/dit/qwen_image_edit_2511.yaml"
       - "configs/dit/qwen_image_sft.yaml"
+      - "configs/dit/qwen_image21_*.yaml"
       - "configs/dit/wan2.2_I2V_5B.yaml"
       - "configs/dit/wan2.2_I2V_14B.yaml"
       - .github/workflows/gpu_unit_tests.yml
@@ -118,42 +120,14 @@ jobs:
             sleep 3
             nvidia-smi || true
           fi
-      - name: Detect changed paths for conditional tests
-        id: changes
-        run: |
-          BASE_SHA="${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}"
-          CHANGED=$(git diff --name-only "$BASE_SHA" HEAD -- || true)
-          if echo "$CHANGED" | grep -qE '(veomni/distributed/sequence_parallel/|veomni/models/transformers/qwen3_5/)'; then
-            echo "qwen3_5_ulysses=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "qwen3_5_ulysses=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Sync dependencies
         run: |
           uv sync --frozen --extra gpu --group dev
       - name: Run GPU unit tests on eight GPUs
         shell: bash
         env:
-          QWEN3_5_ULYSSES: ${{ steps.changes.outputs.qwen3_5_ulysses }}
-        run: |
-          extra_args=()
-          if [ "$QWEN3_5_ULYSSES" = "true" ]; then
-            extra_args+=(--include-conditional)
-          fi
-          uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit "${extra_args[@]}"
-
-      - name: Run Qwen-Image-2.1 tests with upstream Diffusers support
-        env:
-          VEOMNI_REQUIRE_QWEN_IMAGE21: "1"
-        run: |
-          uv pip install --python .venv/bin/python --no-deps --reinstall \
-            "huggingface-hub==1.33.0" \
-            "git+https://github.com/huggingface/diffusers.git@bdc2bea37a36038c44452811610489ea30ede229"
-          .venv/bin/python -c \
-            "from diffusers import AutoencoderKLQwenImage21, QwenImage21Pipeline, QwenImage21Transformer2DModel; from huggingface_hub import resolve_revision"
-          .venv/bin/python -m scripts.ci.accelerator --backend cuda --suite unit \
-            --only 14-unit --pytest-arg=-k --pytest-arg="qwen_image21 or test_auto_registry" \
-            --output-dir outputs/accelerator-ci/qwen-image21-upstream
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/accelerator/run_suite.sh cuda unit
 
       - name: Sync the torchao extra
         # float8 training and the torchao FP4 QAT rows need torchao, which stays

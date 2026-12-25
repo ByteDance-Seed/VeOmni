@@ -249,7 +249,7 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     hybrid.q_proj = nn.Linear(64, 64)
     hybrid.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
     hybrid.k_proj = nn.Linear(64, 64)
-    # torchao with nvfp4/fp8 declares no all-gather transport today and stays on ordinary BF16 all-gather.
+    # torchao with nvfp4 declares no all-gather transport today and stays on ordinary BF16 all-gather.
     hybrid.veomni_k_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "nvfp4"}))
     hybrid.experts = nn.Module()
     hybrid.experts.veomni_moe = VeomniOp("moe_experts", "standard", OpsSelection(name="deepgemm"))
@@ -260,6 +260,24 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8"], mp) == ("mxfp8",)
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8", "fp8"], mp) == ("fp8", "mxfp8")
     assert resolve_low_precision_all_gather(hybrid, ["auto"], mp) == ("fp8", "mxfp8")
+
+    dense = nn.Module()
+    dense.q_proj = nn.Linear(64, 64)
+    for recipe in (None, "tensorwise", "rowwise_with_gw_hp", "rowwise"):
+        dense.veomni_q_proj = VeomniOp(
+            "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": recipe})
+        )
+        active = ("fp8",) if recipe in (None, "tensorwise") else ()
+        assert resolve_low_precision_all_gather(dense, ["auto"], mp) == active
+        assert resolve_low_precision_all_gather(dense, ["fp8"], mp) == active
+        assert resolve_low_precision_all_gather(dense, ["mxfp8"], mp) == ()
+
+    dense.veomni_q_proj = VeomniOp(
+        "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": "tensor_wise"})
+    )
+    assert resolve_low_precision_all_gather(dense, [], mp) == ()
+    with pytest.raises(ValueError, match="float8 recipe.*tensor_wise"):
+        resolve_low_precision_all_gather(dense, ["auto"], mp)
 
     # DeepGEMM moe_experts respects its handle's dtype instead of assuming every handle is fp8.
     non_fp8_moe = nn.Module()
@@ -626,3 +644,28 @@ def test_meta_init_without_fsdp_names_the_single_rank_config(monkeypatch):
     )
     with pytest.raises(ValueError, match="mixed_precision.enable: false"):
         torch_parallelize.build_parallelize_model(nn.Sequential(nn.Linear(2, 2)), init_device="meta")
+
+
+def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
+    import torch
+
+    from veomni.arguments import TrainingArguments
+    from veomni.arguments.arguments_types import MoEEPBalanceConfig
+
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    model = ModelArguments(config_path="test-config")
+    train = TrainingArguments()
+    assert not train.moe_ep_load_balance.enabled and not train._singleton_grad_scaling_groups
+    with pytest.raises(ValueError, match="requires load balancing enabled"):
+        MoEEPBalanceConfig(optimize_memory=True).validate(model, load_path=None)
+    enabled = MoEEPBalanceConfig(enabled=True)
+    with pytest.raises(ValueError, match="ep_size > 1"):
+        enabled.validate(model, load_path=None)
+    with pytest.raises(ValueError, match="positive integer"):
+        MoEEPBalanceConfig(enabled=True, max_replicas_per_rank=True).validate(model, load_path=None)
+
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    train.moe_ep_load_balance.validate(model, load_path=None)
+    with pytest.raises(ValueError, match="ROCm"):
+        enabled.validate(model, load_path=None)

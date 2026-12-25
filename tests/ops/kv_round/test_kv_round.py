@@ -21,7 +21,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -95,8 +95,12 @@ def test_empty_operand_is_returned_unchanged():
     assert op(x, block_size=32).shape == x.shape
 
 
-def test_explicit_unavailable_impl_raises_on_cpu():
-    """The Triton row is CUDA-only and must fail loudly rather than fall back."""
+def test_explicit_unavailable_impl_raises_on_cpu(monkeypatch: pytest.MonkeyPatch):
+    """The Triton row has no CPU backend and must fail loudly rather than fall back."""
+    import veomni.ops.registry as registry_mod
+
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+    monkeypatch.setattr(registry_mod, "get_device_type", lambda: "cpu")
     with pytest.raises(RuntimeError, match="not registered for device|requires unavailable package"):
         VeomniOp("kv_round", "standard", "triton")
 
@@ -152,6 +156,46 @@ def test_deepseek_v4_variant_rounds_the_nope_prefix_only():
     torch.testing.assert_close(rounded[..., -rope_features:], kv[..., -rope_features:])
     assert not torch.equal(rounded[..., :-rope_features], kv[..., :-rope_features])
     assert dsv4.WINDOW_KV_BLOCK_SIZE == 64
+
+
+def test_fp8_roundtrip_allows_unaligned_unquantized_tail_when_quant_features_is_aligned():
+    """When quant_features is divisible by block_size, trailing untouched channels need not align."""
+    from veomni.ops.kernels.kv_round.deepseek_v4 import eager as dsv4_eager
+    from veomni.ops.kernels.kv_round.deepseek_v4 import triton as dsv4_triton
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
+    torch.manual_seed(0)
+    # 128 NoPE channels (divisible by block_size=64) + 32 untouched RoPE channels -> last=160 (160 % 64 != 0).
+    kv = torch.randn(2, 3, 160, dtype=torch.bfloat16)
+    expected = torch.cat([fp8_roundtrip(kv[..., :128], block_size=64), kv[..., 128:]], dim=-1)
+
+    eager_out = fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_out = triton_fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_buf = torch.empty_like(kv)
+    returned_buf = triton_fp8_roundtrip(kv, block_size=64, quant_features=128, out=triton_buf)
+
+    torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
+    assert returned_buf is triton_buf
+    torch.testing.assert_close(triton_buf, expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_eager.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_triton.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+
+    # Full-tensor mode (quant_features=-1), misaligned quant_features, and non-positive block_size must still fail.
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        triton_fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by block_size"):
+        fp8_roundtrip(kv, block_size=64, quant_features=96)
+    with pytest.raises(ValueError, match="divisible by block_size"):
+        triton_fp8_roundtrip(kv, block_size=64, quant_features=96)
+    for bad_block_size in (0, -64):
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            fp8_roundtrip(kv, block_size=bad_block_size)
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            triton_fp8_roundtrip(kv, block_size=bad_block_size)
 
 
 def test_deepseek_v4_variant_rounds_whole_indexer_heads():
@@ -226,7 +270,14 @@ _TRITON_DEVICE = pytest.mark.parametrize(
             "cuda",
             marks=[
                 pytest.mark.launch_plan(provider=LaunchSpec()),
-                pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="the kv_round Triton row needs CUDA"),
+                pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="the kv_round CUDA Triton row needs CUDA"),
+            ],
+        ),
+        pytest.param(
+            "npu",
+            marks=[
+                pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator")),
+                pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="the kv_round Ascend Triton row needs Ascend NPU"),
             ],
         ),
     ],
@@ -237,12 +288,12 @@ def _triton_op(variant: str, device: str):
     """Return the Triton row, skipping when the registry says it cannot run here.
 
     The availability check goes through the registry rather than reading a compute
-    capability here: the row already declares ``NVIDIA_SM89_PLUS`` and its Triton
-    requirement, and duplicating that as a hand-written version test drifts from it
-    -- an SM86 host satisfies neither, so it must skip rather than fail.
+    capability here: the CUDA row declares ``NVIDIA_SM89_PLUS`` and its Triton
+    requirement, while the NPU row declares ``NpuKernelRequirement`` and Triton.
+    Duplicating those checks here would drift from the registry.
     """
     if device == "cpu":
-        pytest.skip("the kv_round Triton row is CUDA-only")
+        pytest.skip("the kv_round Triton row requires CUDA or Ascend NPU")
     pytest.importorskip("triton")
     if "triton" not in OP_REGISTRY.list_available("kv_round", variant):
         pytest.skip("the registry reports no usable kv_round Triton row on this device")
@@ -271,6 +322,8 @@ def test_triton_round_trip_matches_eager(device: str, block_size: int):
 @pytest.mark.parametrize("block_size", [32, 64])
 def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     """``quant_features`` stops the round trip partway; the tail must stay untouched."""
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
     eager = VeomniOp("kv_round", "standard", "eager")
     triton = _triton_op("standard", device)
 
@@ -283,6 +336,31 @@ def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     torch.testing.assert_close(actual, eager(x, block_size=block_size, quant_features=prefix), rtol=0, atol=0)
     torch.testing.assert_close(actual[..., prefix:], x[..., prefix:], rtol=0, atol=0)
 
+    # Unaligned untouched tail (e.g. last=160 with block_size=64, quant_features=128), including out=.
+    x_unaligned = torch.randn(2, 4, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    expected_unaligned = eager(x_unaligned, block_size=block_size, quant_features=prefix)
+    actual_unaligned = triton(x_unaligned, block_size=block_size, quant_features=prefix)
+    torch.testing.assert_close(actual_unaligned, expected_unaligned, rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., prefix:], x_unaligned[..., prefix:], rtol=0, atol=0)
+
+    out_buf = torch.empty_like(x_unaligned)
+    returned = triton_fp8_roundtrip(x_unaligned, block_size=block_size, quant_features=prefix, out=out_buf)
+    assert returned is out_buf
+    torch.testing.assert_close(out_buf, expected_unaligned, rtol=0, atol=0)
+
+    # Single-row contiguous prefix slice: out= must take precedence over inplace=True and leave x untouched.
+    x_single = torch.randn(1, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    x_single_orig = x_single.clone()
+    out_single = torch.empty_like(x_single)
+    returned_single = triton_fp8_roundtrip(
+        x_single, block_size=block_size, quant_features=prefix, inplace=True, out=out_single
+    )
+    assert returned_single is out_single
+    torch.testing.assert_close(
+        out_single, eager(x_single_orig, block_size=block_size, quant_features=prefix), rtol=0, atol=0
+    )
+    assert torch.equal(x_single, x_single_orig)
+
 
 @_TRITON_DEVICE
 def test_triton_deepseek_v4_variants_match_eager(device: str):
@@ -294,6 +372,12 @@ def test_triton_deepseek_v4_variants_match_eager(device: str):
     # A KV entry: 128 NoPE channels in 64-wide groups, 64 RoPE channels kept.
     kv = torch.randn(2, 3, 192, dtype=torch.bfloat16, device=device)
     torch.testing.assert_close(triton(kv, rope_features=64), eager(kv, rope_features=64), rtol=0, atol=0)
+
+    # A KV entry with an unaligned RoPE tail: 128 NoPE + 32 RoPE -> last=160 (160 % 64 != 0).
+    kv_unaligned = torch.randn(2, 3, 160, dtype=torch.bfloat16, device=device)
+    actual_unaligned = triton(kv_unaligned, rope_features=32)
+    torch.testing.assert_close(actual_unaligned, eager(kv_unaligned, rope_features=32), rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., -32:], kv_unaligned[..., -32:], rtol=0, atol=0)
 
     # An indexer activation: the whole 128-wide head, no RoPE split.
     act = torch.randn(2, 3, 128, dtype=torch.bfloat16, device=device)
@@ -668,3 +752,292 @@ def test_fp4_triton_rounds_midpoints_to_the_even_code(device: str, scale_fmt: st
     for row, (m, even) in enumerate(midpoints.items()):
         stored = got[row, 1].to(torch.float32).item()
         assert stored == even * scale_power, f"midpoint {m} stored as {stored}, expected {even * scale_power}"
+
+
+def _e4m3_parity_inputs() -> torch.Tensor:
+    # Cover all 65,536 bfloat16 bit patterns plus dense ULP sweeps around every
+    # subnormal, normal, tie-to-even (464.0), and overflow (> 464.0) boundary.
+    bf16_vals = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16).float()
+    edge_bits = []
+    for center in (0.0, 2**-10, 2**-9, 2**-8, 2**-7, 2**-6, 1.0, 448.0, 464.0, 480.0):
+        base = torch.tensor([center], dtype=torch.float32).view(torch.int32).item()
+        for delta in range(-32, 33):
+            if base + delta >= 0:
+                edge_bits.append(base + delta)
+                edge_bits.append((base + delta) | -2147483648)
+    edge_bits.extend([0x7F800000, -2147483648 | 0x7F800000, 0x7FC00000, 0x7F800001, 0x7FFFFFFF])
+    return torch.cat([bf16_vals, torch.tensor(edge_bits, dtype=torch.int32).view(torch.float32)])
+
+
+def test_round_e4m3_bits_matches_pytorch_float8_e4m3fn_bitwise():
+    """The NPU bitwise E4M3FN helper must match PyTorch's narrowing cast bitwise."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    x = _e4m3_parity_inputs()
+
+    ref = x.to(torch.float8_e4m3fn).float()
+    got = _round_e4m3_bits(x)
+
+    ref_nan = torch.isnan(ref)
+    assert torch.equal(torch.isnan(got), ref_nan)
+    finite = ~ref_nan
+    assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
+
+    # Non-FP32 inputs are upcast before bit manipulation rather than misread as int32.
+    bf16_raw = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16)
+    got_bf16 = _round_e4m3_bits(bf16_raw)
+    ref_bf16 = bf16_raw.float().to(torch.float8_e4m3fn).float()
+    assert torch.equal(torch.isnan(got_bf16), torch.isnan(ref_bf16))
+    finite_bf16 = ~torch.isnan(ref_bf16)
+    assert torch.equal(got_bf16[finite_bf16].view(torch.int32), ref_bf16[finite_bf16].view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("site", ["window", "compressed"])
+def test_kv_round_bits_matches_native_at_model_sites(monkeypatch, site, dtype):
+    """Eager kv_round wiring matches native float8_e4m3fn cast across E4M3 model sites."""
+    import importlib
+
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    gen = torch.Generator().manual_seed(910)
+    values = (
+        torch.randn(257, 256, generator=gen) * torch.exp2(torch.randint(-15, 12, (257, 1), generator=gen).float())
+    ).to(dtype)
+    values[0].zero_()
+    variant = "standard" if site == "window" else "fp4"
+    module = importlib.import_module(f"veomni.ops.kernels.kv_round.{variant}.eager")
+    op = module.fp8_roundtrip if site == "window" else module.fp4_roundtrip
+    kwargs = {"block_size": 32} if site == "window" else {"block_size": 16, "scale_fmt": "e4m3"}
+    expected = op(values, **kwargs)
+    monkeypatch.setattr(module, "round_e4m3", _round_e4m3_bits)
+    actual = op(values, **kwargs)
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(actual.view(bits), expected.view(bits))
+
+
+def test_pow2_and_ue8m0_scale_mul_matches_lshift():
+    """Integer-multiplication scale builders match the original ``<< 23`` bit-shift formulas."""
+    from veomni.ops.kernels.kv_round.fp4.eager import FP4_MAX, _pow2_scale
+    from veomni.ops.kernels.kv_round.standard.eager import _FP8_MAX_INV, _ue8m0_scale
+
+    gen = torch.Generator().manual_seed(910)
+    amax = torch.exp2(torch.empty(257, 8, 1).uniform_(-20.0, 20.0, generator=gen))
+    amax[0] = 1e-4
+
+    scaled = (amax * _FP8_MAX_INV).contiguous()
+    bits = scaled.view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) - 127
+    log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
+    expected_ue8m0 = ((log2_ceil + 127) << 23).view(torch.float32)
+    assert torch.equal(_ue8m0_scale(amax).view(torch.int32), expected_ue8m0.view(torch.int32))
+
+    ratio = (amax * (1.0 / FP4_MAX)).clamp_min(torch.finfo(torch.float32).tiny).contiguous()
+    ratio_bits = ratio.view(torch.int32)
+    exp_byte = (((ratio_bits >> 23) & 0xFF) + ((ratio_bits & 0x7FFFFF) != 0).to(torch.int32)).clamp(max=254)
+    expected_pow2 = (exp_byte << 23).view(torch.float32)
+    assert torch.equal(_pow2_scale(amax).view(torch.int32), expected_pow2.view(torch.int32))
+
+
+def test_kv_round_eager_avoids_tensor_left_shift(monkeypatch):
+    """Eager kv_round paths must avoid tensor << so Ascend CANN never falls back to AICPU LeftShift."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+
+    def _forbid_lshift(self, other):
+        raise AssertionError("tensor << is forbidden on kv_round eager path (triggers CANN AICPU LeftShift)")
+
+    monkeypatch.setattr(torch.Tensor, "__lshift__", _forbid_lshift)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    _round_e4m3_bits(x.float().clamp(-448.0, 448.0))
+    fp8_roundtrip(x, block_size=32)
+    fp4_roundtrip(x, block_size=16, scale_fmt="e4m3")
+    fp4_roundtrip(x, block_size=16, scale_fmt="ue8m0")
+
+
+def test_round_e4m3_dispatches_by_device(monkeypatch):
+    """``round_e4m3`` uses native fp8 cast off NPU and routes NPU tensors to ``_round_e4m3_bits``."""
+    from types import SimpleNamespace
+
+    from veomni.ops.kernels.kv_round import e4m3
+
+    called = []
+
+    def _spy(values):
+        called.append(values)
+        return values
+
+    monkeypatch.setattr(e4m3, "_round_e4m3_bits", _spy)
+
+    # Non-NPU tensor takes the native cast path without calling the bitwise fallback.
+    cpu_val = torch.tensor([1.25, -448.0], dtype=torch.float32)
+    assert torch.equal(e4m3.round_e4m3(cpu_val), cpu_val.to(torch.float8_e4m3fn).float())
+    assert not called
+
+    # Simulated NPU tensor routes to the bitwise fallback.
+    fake_npu = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert e4m3.round_e4m3(fake_npu) is fake_npu
+    assert called == [fake_npu]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU kv_round device test requires Ascend NPU")
+def test_kv_round_npu_matches_cpu_reference():
+    """Real NPU tensors exercise ``round_e4m3`` and mul-scale paths with bitwise CPU parity."""
+    from veomni.ops.kernels.kv_round.e4m3 import round_e4m3
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+
+    x = _e4m3_parity_inputs()
+    ref = x.to(torch.float8_e4m3fn).float()
+    got = round_e4m3(x.to("npu")).cpu()
+    ref_nan = torch.isnan(ref)
+    assert torch.equal(torch.isnan(got), ref_nan)
+    finite = ~ref_nan
+    assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
+
+    gen = torch.Generator().manual_seed(910)
+    for dtype in (torch.float32, torch.bfloat16):
+        values = (
+            torch.randn(65, 256, generator=gen) * torch.exp2(torch.randint(-15, 12, (65, 1), generator=gen).float())
+        ).to(dtype)
+        values[0].zero_()
+        bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+        for op, kwargs in (
+            (fp8_roundtrip, {"block_size": 32}),
+            (fp4_roundtrip, {"block_size": 16, "scale_fmt": "e4m3"}),
+            (fp4_roundtrip, {"block_size": 32, "scale_fmt": "ue8m0"}),
+        ):
+            expected = op(values, **kwargs)
+            actual = op(values.to("npu"), **kwargs).cpu()
+            assert torch.equal(actual.view(bits), expected.view(bits))
+
+
+@_TRITON_DEVICE
+def test_triton_strided_inplace_out_and_signbit(device: str):
+    """Strided 2D views, ``inplace=True``, ``out=``, and ``-0.0`` signbit match eager bitwise."""
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip as eager_fp4
+    from veomni.ops.kernels.kv_round.fp4.triton import triton_fp4_roundtrip as triton_fp4
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip as eager_fp8
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip as triton_fp8
+
+    _triton_op("standard", device)
+    _triton_op("fp4", device)
+
+    torch.manual_seed(17)
+    base = torch.randn(37, 256, device=device, dtype=torch.bfloat16) * 4.0
+    view = base[:, :128]
+    ref_fp8 = eager_fp8(view, block_size=64)
+    assert torch.equal(triton_fp8(view, block_size=64), ref_fp8)
+
+    out = torch.empty_like(view)
+    ret = triton_fp8(view, block_size=64, out=out)
+    assert ret.data_ptr() == out.data_ptr()
+    assert torch.equal(out, ref_fp8)
+
+    # Non-contiguous transposed ``out`` cannot be addressed by a single row stride.
+    out_t = torch.empty(view.shape[1], view.shape[0], device=device, dtype=view.dtype).t()
+    ret_t = triton_fp8(view, block_size=64, out=out_t)
+    assert ret_t.data_ptr() == out_t.data_ptr()
+    assert torch.equal(out_t, ref_fp8)
+
+    # Empty last dimension must not divide by zero, and non-power-of-two block_size falls back to eager.
+    empty_last = torch.empty(2, 0, device=device, dtype=torch.bfloat16)
+    assert triton_fp8(empty_last, block_size=32).shape == empty_last.shape
+    non_pow2 = torch.randn(2, 48, device=device, dtype=torch.bfloat16)
+    assert torch.equal(triton_fp8(non_pow2, block_size=24), eager_fp8(non_pow2, block_size=24))
+
+    inp = base.clone()
+    triton_fp8(inp[:, :128], block_size=64, inplace=True)
+    assert torch.equal(inp[:, :128], ref_fp8)
+
+    for scale_fmt in ("e4m3", "ue8m0"):
+        ref_fp4 = eager_fp4(view, block_size=16, scale_fmt=scale_fmt)
+        assert torch.equal(triton_fp4(view, block_size=16, scale_fmt=scale_fmt), ref_fp4)
+        neg_zero = torch.tensor(
+            [6.0, -0.0, 0.0, -0.1, 0.1] + [0.0] * 11, device=device, dtype=torch.float32
+        ).unsqueeze(0)
+        got_z = triton_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
+        ref_z = eager_fp4(neg_zero, block_size=16, scale_fmt=scale_fmt)
+        assert torch.signbit(ref_z.cpu()[0, 1])
+        assert torch.equal(got_z.view(torch.int32), ref_z.view(torch.int32))
+
+
+def test_kv_round_npu_requirement_checks_ascend_triton_backend(monkeypatch: pytest.MonkeyPatch):
+    """Generic community Triton without ``libtriton.ascend`` must not satisfy the NPU kv_round rows."""
+    import veomni.ops.kernels.kv_round as kv_round_mod
+    from veomni.ops.platform import NpuKernelRequirement
+
+    monkeypatch.setattr(NpuKernelRequirement, "matches", lambda self: True)
+    monkeypatch.setattr(kv_round_mod, "_is_triton_ascend_available", lambda: False)
+    assert not kv_round_mod._NPU_TRITON.matches()
+    with pytest.raises(RuntimeError, match="Triton-Ascend"):
+        kv_round_mod._NPU_TRITON.check()
+
+    monkeypatch.setattr(kv_round_mod, "_is_triton_ascend_available", lambda: True)
+    assert kv_round_mod._NPU_TRITON.matches()
+    kv_round_mod._NPU_TRITON.check()
+
+
+def test_ensure_ascend_triton_driver_handles_triton_32_driver_config(monkeypatch: pytest.MonkeyPatch):
+    """``_ensure_ascend_triton_driver`` must support Triton 3.2's ``active`` attribute (no ``_active``)."""
+    import sys
+    from types import SimpleNamespace
+
+    pytest.importorskip("triton")
+    import veomni.ops.kernels.kv_round._triton_kernels_asc as asc_mod
+
+    class _FakeAscendDriver:
+        @staticmethod
+        def is_active() -> bool:
+            return True
+
+    class _DriverConfig32:
+        def __init__(self, active):
+            self.active = active
+            self.set_calls = 0
+
+        def set_active(self, drv):
+            self.active = drv
+            self.set_calls += 1
+
+    fake_backends = SimpleNamespace(backends={"ascend": SimpleNamespace(driver=_FakeAscendDriver)})
+    monkeypatch.setitem(sys.modules, "triton.backends", fake_backends)
+
+    # Already using the Ascend driver: must not replace it.
+    already_ascend = _DriverConfig32(_FakeAscendDriver())
+    monkeypatch.setattr(asc_mod, "_triton_driver", already_ascend)
+    asc_mod._ensure_ascend_triton_driver()
+    assert already_ascend.set_calls == 0
+
+    # Shimmed onto a non-NPU driver: must switch to Ascend without crashing on missing ``_active``.
+    wrong_driver = _DriverConfig32(SimpleNamespace())
+    monkeypatch.setattr(asc_mod, "_triton_driver", wrong_driver)
+    asc_mod._ensure_ascend_triton_driver()
+    assert wrong_driver.set_calls == 1
+    assert isinstance(wrong_driver.active, _FakeAscendDriver)
+
+
+def test_ascend_select_groups_per_tile_respects_ub_budget():
+    """Ascend 910B/910C (192 KiB UB) uses conservative tiles while larger-UB chips keep wide tiles."""
+    pytest.importorskip("triton")
+    from veomni.ops.kernels.kv_round._triton_kernels_asc import (
+        _ASCEND_910B_UB_BYTES,
+        _select_groups_per_tile,
+    )
+
+    ub_910b = _ASCEND_910B_UB_BYTES
+    ub_950 = 216 * 1024
+
+    # 192 KiB UB (Ascend 910B/910C): stay well inside UB with multibuffer=True.
+    assert _select_groups_per_tile(32, True, is_fp4=False, ubuf_size_bytes=ub_910b) * 32 == 2048
+    assert _select_groups_per_tile(64, False, is_fp4=False, ubuf_size_bytes=ub_910b) * 64 == 1024
+    assert _select_groups_per_tile(16, True, is_fp4=True, ubuf_size_bytes=ub_910b) * 16 == 1024
+    assert _select_groups_per_tile(16, False, is_fp4=True, ubuf_size_bytes=ub_910b) * 16 == 512
+
+    # Larger UB (e.g. Ascend 950 216 KiB+): preserve peak-bandwidth tile targets.
+    assert _select_groups_per_tile(32, True, is_fp4=False, ubuf_size_bytes=ub_950) * 32 == 4096
+    assert _select_groups_per_tile(64, False, is_fp4=False, ubuf_size_bytes=ub_950) * 64 == 2048
+    assert _select_groups_per_tile(16, True, is_fp4=True, ubuf_size_bytes=ub_950) * 16 == 8192
+    assert _select_groups_per_tile(32, True, is_fp4=True, ubuf_size_bytes=ub_950) * 32 == 4096

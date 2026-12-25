@@ -27,8 +27,8 @@ from ..data_collator import DataCollator
 # keyed by literal field name, not a per-key branch — only these sample tensors
 # already carry the batch axis the base collator appends at the end:
 #
-#   packed_input_ids      (1, T)      -> (1, sum T)
-#   packed_position_ids   (3, 1, T)   -> (3, 1, sum T)
+#   input_ids             (1, T)      -> (1, sum T)
+#   position_ids          (3, 1, T)   -> (3, 1, sum T)
 #   pixel_values          (N, D)      -> (sum N, D)      (one row per visual)
 #   image_grid_thw        (N, 3)      -> (sum N, 3)
 #   visual_is_real        (N,)        -> (sum N,)
@@ -43,9 +43,9 @@ from ..data_collator import DataCollator
 # axes are all dim 0 and ``default_collate`` handles the rest, so a new
 # ``audio_values`` / ``audio_grid`` / ``audio_is_real`` triple needs no code.
 _PACKED_CONCAT_DIM: Dict[str, int] = {
-    "packed_input_ids": 1,
-    "packed_labels": 1,
-    "packed_position_ids": 2,
+    "input_ids": 1,
+    "labels": 1,
+    "position_ids": -1,
     "visual_pos_mask": 1,
     "pixel_values": 0,
     "image_grid_thw": 0,
@@ -53,7 +53,7 @@ _PACKED_CONCAT_DIM: Dict[str, int] = {
 }
 
 # Re-derived from the joined sequence, so the per-sample copies are ignored.
-_PACKED_REBUILT_KEYS = ("packed_cu_seqlens", "packed_max_length")
+_PACKED_REBUILT_KEYS = ("cu_seqlens", "max_length")
 
 
 @dataclass
@@ -113,7 +113,7 @@ class SeedOmniCollator(DataCollator):
                     f"all samples in a batch must carry the same key set."
                 )
         if "conversation_list" not in first_keys:
-            if "packed_input_ids" in first_keys:
+            if "input_ids" in first_keys:
                 return _collate_packed(features, first_keys)
             raise KeyError(
                 "SeedOmniCollator: every sample must have a 'conversation_list' key "
@@ -140,7 +140,7 @@ def _collate_packed(features: Sequence[Dict[str, Any]], keys: set[str]) -> Dict[
     ``default_collate`` joins them the way the meter expects (a tensor of
     per-sample indices, or a list when they are strings).
     """
-    lengths = [int(f["packed_input_ids"].shape[-1]) for f in features]
+    lengths = [int(f["input_ids"].shape[-1]) for f in features]
     batch: Dict[str, Any] = {}
     for key in keys:
         if key in _PACKED_REBUILT_KEYS:
@@ -159,12 +159,12 @@ def _collate_packed(features: Sequence[Dict[str, Any]], keys: set[str]) -> Dict[
         cu.append(cu[-1] + length)
     # Mask each sample boundary in the joined label row. `shift_packed_labels`
     # shifts globally, so without this sample k's first label becomes the target of
-    # sample k-1's last position — a pair that `packed_cu_seqlens` cut attention
+    # sample k-1's last position — a pair that `cu_seqlens` cut attention
     # between. Relying on the chat template to emit a masked leading marker is not
     # enough: a supervised first item would train across the boundary.
-    if "packed_labels" in batch:
+    if "labels" in batch:
         for start in cu[1:-1]:
-            batch["packed_labels"][..., start] = IGNORE_INDEX
-    batch["packed_cu_seqlens"] = torch.tensor(cu, dtype=torch.int32)
-    batch["packed_max_length"] = max(lengths)
+            batch["labels"][..., start] = IGNORE_INDEX
+    batch["cu_seqlens"] = torch.tensor(cu, dtype=torch.int32)
+    batch["max_length"] = max(lengths)
     return batch

@@ -45,26 +45,43 @@ when the selected implementation runs.
 |---|---|---|
 | `attention` | `standard` | `eager`, `veomni_eager`, `sdpa`, `veomni_sdpa`, and FlashAttention/AITER/FlexAttention/MagiAttention/SageAttention names |
 | `async_ulysses_qkv`, `async_ulysses_o` | `standard`, `dit`, `bagel` | `eager` orchestration |
-| `rms_norm` | `standard`, `deepseek_v4`, `unweighted`, `offset` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; all accept optional `group_size` (fused weighted rows delegate grouped calls to eager) |
+| `rms_norm` | `standard`, `deepseek_v4`, `unweighted`, `gemma4`, `offset`, `residual_add`, `residual_add_offset` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; every variant accepts optional `group_size` (fused rows delegate grouped calls to eager); `residual_add` and `residual_add_offset` fuse `s = residual + x` with standard/offset RMSNorm and return `(normed, s)` |
 | `layer_norm` | `standard` | `eager`, `apex` (`fused_layer_norm_cuda`); nested by async Ulysses QKV when `norm_type="layernorm"` |
 | `rope` | `full`, `partial`, `interleave`, `mrope`, `deepseek_v4`, `wan` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; `full` also accepts rank-3 vision layout |
-| `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. Rows take the MLP **module** (`op(self, x, activation=...)`) and pick weights or projections themselves |
+| `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. `standard` rows take the MLP **module** (`op(self, x, activation=..., swiglu_limit=..., clamp_dtype=...)`) and pick weights or projections themselves. Optional `swiglu_limit` / `clamp_dtype` (`fp32` default for DeepSeek-V4 eager, or `input` for HF GLM-5) are **`standard` only** — `geglu` wrappers accept only `activation=` and raise on those clamp kwargs. Quantizing `standard` rows (`qat`, `torchao`) default to `clamp_dtype="input"` (model dtype) while honoring explicit `clamp_dtype="fp32"`; `deepgemm` always clamps in the model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set |
 | `linear` | `standard`, `grouped` | `eager`, `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100). Rows take the projection **module** (`op(self.q_a_proj, x)`), not a weight tensor. A non-quantizing row calls the module, so adapters work; `qat`, `torchao` and `deepgemm` read `weight` and therefore **refuse** a LoRA-wrapped projection — use `eager` for adapter training |
-| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_mlu` as supported by the variant |
+| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_hyper_megamoe` (standard, Ascend), `fused_mlu` as supported by the variant |
 | `moe_experts_lora` | `independent`, `shared` | `eager`, `fused_triton`, `fused_npu` |
-| `cross_entropy_loss` | `standard` | `eager`, `chunk_loss`, `liger_kernel` |
+| `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only) |
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
 | `load_balancing_loss` | `standard` | `eager`, `triton` |
 | `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
-| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant |
-| `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA-only). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
+| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
+| `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+ and Ascend NPU; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA SM89+ and Ascend NPU). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
 | `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
+
+### Hyper MegaMoE
+
+Install and activate HyperMulticore as described in the [MegaMoE setup guide](../../docs/usage/ops.md#hyper-megamoe).
+
+Select MegaMoE in the training YAML and use the usual VeOmni launch command.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: fused_hyper_megamoe
+```
+
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no
+clamping on Ascend. This integration requires EP > 1.
+
+### Other backend notes
 
 The MLU `liger_kernel` rows reuse the CUDA adapters and use
 `MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon
@@ -151,11 +168,22 @@ Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/
 for dependency installation, configuration, precision and distributed coverage.
 
 The common EP combine uses the registered `moe_unpermute/standard` op:
-`triton` on NVIDIA GPUs and `eager` elsewhere or in deterministic mode. It accepts routed tokens
+`triton` on NVIDIA GPUs and `eager` elsewhere. Both paths are deterministic. It accepts routed tokens
 `[R,H]`, route weights `[R]`, valid destination indices `[R]`, and the output
 token count. The Triton implementation fuses weighting with FP32 scatter
 accumulation and computes both token and router-weight gradients without
 expanded intermediate tensors. This optimization also applies to BF16 GEMMs.
+Ascend `fused_npu` EP callers explicitly pass `token_permute_impl="torch_npu"`
+into `dispatch_to_ep_class` to run the paired `moe_token_permute/standard` and
+`moe_token_unpermute/standard` (`torch_npu`) ops on `[N, top_k]` routing tensors
+with `bincount` preprocessing on the same shared EP pipeline, while `eager` rows
+keep the default `token_permute_impl="eager"` (delegating to `moe_utils` /
+`moe_unpermute`) and stay pure PyTorch even on NPU hosts.
+
+For active replicas, `moe_unpermute/alias` takes physical expert rows,
+`[tokens, top_k]` weights and two occurrence permutations. The registered
+CUDA and Ascend Triton implementations combine aligned BF16 rows directly.
+Other layouts restore logical order before the standard backend reduction.
 
 ## Registering an op
 

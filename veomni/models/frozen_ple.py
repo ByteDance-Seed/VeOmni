@@ -1,6 +1,6 @@
 """Frozen PLE lookup tables: optimizer exclusion, dtype conversion, and export filtering.
 
-``is_ple_table``, ``freeze_ple_embeddings``, and ``prepare_ple_storage`` manage Qwen4-Exp
+``is_ple_table``, ``freeze_ple_embeddings``, and ``prepare_ple_storage`` manage Qwen4-Exp and Qwen4 MoE
 ``ple.ple_embedding.ngram_embedding.shard_<n>.weight`` parameters during
 training and in-memory weight export.
 """
@@ -66,9 +66,9 @@ def prepare_ple_storage(model: torch.nn.Module, dtype: str | None, expected_devi
 
 
 def freeze_ple_embeddings(model: torch.nn.Module) -> int:
-    """Freeze Qwen4-Exp PLE tables before parallelization and return their count."""
-    if getattr(getattr(model, "config", None), "model_type", None) != "qwen4_exp":
-        raise ValueError("freeze_ple_embeddings currently supports only qwen4_exp")
+    """Freeze Qwen4 PLE tables before parallelization and return their count."""
+    if getattr(getattr(model, "config", None), "model_type", None) not in ("qwen4_exp", "qwen4_moe"):
+        raise ValueError("freeze_ple_embeddings currently supports only qwen4_exp and qwen4_moe")
 
     count = 0
     for name, param in model.named_parameters():

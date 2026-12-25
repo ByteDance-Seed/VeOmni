@@ -34,7 +34,7 @@ Scope (v1)
   mesh (resharding) works through DCP's byte-level planning -- an EP=4 -> EP=2
   resume at world 8 replayed steps 11-20 with matching printed loss and
   grad_norm in manual validation -- but is not covered by automated tests.
-* The update kernel is ``torch._fused_adamw_`` on CUDA and Ascend NPU, issued
+* The update kernel is ``torch._fused_adamw_`` on CUDA, Ascend NPU and Intel XPU, issued
   once per ``(device, dtype)`` bucket inside a param group, within each
   swapped-in batch (torch's own fused path groups the same way). Other backends
   (CPU unit tests, MLU, ...) take the plain elementwise AdamW path, which is
@@ -132,8 +132,8 @@ class SwapAdamW(HostStateMixin, Optimizer):
         self.chunk_bytes = int(chunk_bytes)
         self._state_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq") + (("max_exp_avg_sq",) if amsgrad else ())
         # ``hasattr`` is always True on modern torch (the op schema is registered
-        # on every build), so gate on the backend explicitly: torch ships CUDA and
-        # CPU kernels and Ascend NPU registers its own; other backends (e.g. MLU)
+        # on every build), so gate on the backend explicitly: torch ships CUDA, XPU
+        # and CPU kernels and Ascend NPU registers its own; other backends (e.g. MLU)
         # take the elementwise fallback.
         self._setup_host_state(device_memory_fraction=device_memory_fraction, pin_memory=pin_memory)
         self._use_fused = self._device_type in FUSED_ADAMW_DEVICE_TYPES and hasattr(torch, "_fused_adamw_")

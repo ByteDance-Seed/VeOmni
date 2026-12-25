@@ -7,14 +7,14 @@ module-swapping patch:
 | Field | Low-precision rows | Supported `dtype` | Execution | Hardware / Extra |
 | --- | --- | --- | --- | --- |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ or Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `gated_mlp_implementation` | `torchao` | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
-| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
+| `gated_mlp_implementation` | `qat` | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ or Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `gated_mlp_implementation` | `deepgemm` (`standard`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad); SiLU / `swish` only | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
 | `moe_implementation` | `deepgemm` | `fp8` only (today) | Native FP8 grouped GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
-| `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA only |
-| `kv_round_implementation` | `triton`, `eager` | — | Stored KV / indexer activation rounding | `triton`: SM89+; `eager`: device-agnostic |
+| `moe_implementation` | `qat` | `fp8`, `fp4` | Blockwise FP8/FP4 fake-quant + Triton / `torch_npu` grouped GEMM | FP8: NVIDIA SM90+ with `tilelang` + `triton`, Ascend NPU with `tilelang`, or AMD gfx942/gfx950 with `triton`; FP4: NVIDIA SM90+ or Ascend NPU with `tilelang` |
+| `kv_round_implementation` | `triton`, `eager` | — | Stored KV / indexer activation rounding | `triton`: NVIDIA SM89+, Ascend NPU (`standard`/`deepseek_v4` also ROCm); `eager`: device-agnostic |
 
 Every projection stays a plain `torch.nn.Linear` (and every expert stack stays
 ordinary floating-point tensors): parameters and optimizer updates remain FP32,
@@ -91,6 +91,30 @@ model:
 - **Hardware**: Native (`emulated: false`) requires NVIDIA CUDA SM89+ (Ada, Hopper, Blackwell). Emulated (`emulated: true`) runs on CPU or CUDA SM80+.
 - **Shapes**: Plain `nn.Linear` projections with `in_features` and `out_features` divisible by 16.
 - **Implementation**: [`veomni/ops/torchao.py`](../../veomni/ops/torchao.py), invoked by [`veomni/ops/kernels/linear/standard/torchao.py`](../../veomni/ops/kernels/linear/standard/torchao.py) and [`veomni/ops/kernels/gated_mlp/standard/torchao.py`](../../veomni/ops/kernels/gated_mlp/standard/torchao.py).
+
+### Tensorwise FP8 parameter AllGather
+
+Set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
+projections above and add `low_precision_all_gather: [fp8]` under
+`model.accelerator.fsdp_config`. The `auto` mode also selects these weights.
+With an empty list, FSDP2 keeps ordinary mixed-precision AllGather.
+The rowwise recipes keep ordinary AllGather.
+
+For each unshard, each rank casts its local master weight to BF16. A
+scalar MAX AllReduce on the shard mesh gives all ranks the same absolute
+maximum for that projection. Each rank quantizes with the common scale
+and gathers one E4M3 byte per element. Forward and input gradients share
+the same weights and scalar scale. This halves the weight payload relative
+to BF16 before padding.
+
+The extra MAX AllReduce per projection adds latency on every unshard.
+For short sequences, that latency can outweigh the savings from the
+smaller payload. Benchmark against BF16 AllGather on your target workload.
+
+Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
+no tensor parallelism, no partial resharding and no parameter offload.
+Shared consumers must use the same recipe and emulation mode in the same
+FSDP unit. Optimizers and checkpoints still use the original master shards.
 
 ### Rollout parity of float8 checkpoints
 
@@ -340,8 +364,9 @@ bash train.sh tasks/train_text.py configs/text/qwen3_nvfp4_qat.yaml
 For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 
 - **TileLang `qat`** (`linear`, `gated_mlp`, `moe_experts`) applies blockwise
-  fake quantization (1x128 activation blocks, 128x128 FP8 weight tiles or
-  1x32 FP4 expert groups) on NVIDIA SM90+ with `tilelang`.
+  fake quantization (1x128 or 1x32 activation blocks, 128x128 or 32x32 FP8 weight
+  tiles, or 1x32 FP4 expert groups) on NVIDIA SM90+ and Ascend NPU with
+  `tilelang`.
 - **`kv_round_implementation: triton`** rounds stored KV / indexer activations
   (SM89+); `none` disables rounding.
 - **`moe_implementation: deepgemm`** runs **native FP8** grouped GEMMs
@@ -385,7 +410,7 @@ and the complete example in
   `torchao` or `qat` (`FSDPLinear` subclasses cannot have their weights read
   directly); use `eager` (or per-site `overrides`) for those layers.
 - **Sequence / context parallel & CPU offload**: Supported (see the `nvfp4`
-  rank-local `amax` note above). Optional MXFP8 AllGather requires master
+  rank-local `amax` note above). Optional tensorwise FP8 and MXFP8 AllGather require master
   shards on the accelerator.
 - **LoRA**: Quantizing rows (`torchao`, `qat`, `deepgemm`) read base weights
   directly and refuse LoRA-wrapped projections (`LoraLinear` / MoE-LoRA) rather

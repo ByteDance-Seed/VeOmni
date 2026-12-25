@@ -29,6 +29,7 @@ _FREEZE_VIT_VLM_CASES = [
     pytest.param("./tests/toy_config/qwen3vlmoe_toy/config.json", id="qwen3_vl_moe"),
     pytest.param("./tests/toy_config/qwen4_exp_toy/config.json", id="qwen4_exp"),
     pytest.param("./tests/toy_config/minimax_m3_vl_toy/config.json", id="minimax_m3_vl"),
+    pytest.param("./tests/toy_config/glm5_next_toy/config.json", id="glm5_next"),
 ]
 
 
@@ -89,8 +90,9 @@ def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):
     assert not vision_param_ids.intersection(id(param) for param in other_group["params"])
 
 
-def test_vlm_data_transform_receives_configured_max_seq_len(monkeypatch):
-    args = SimpleNamespace(data=SimpleNamespace(max_seq_len=16384, mm_configs={}))
+@pytest.mark.parametrize("mm_configs, expected_key", [(None, "dialog"), ({"text_keys": "messages"}, "messages")])
+def test_vlm_data_transform_receives_data_options(monkeypatch, mm_configs, expected_key):
+    args = SimpleNamespace(data=SimpleNamespace(max_seq_len=16384, text_keys="dialog", mm_configs=mm_configs))
     model = SimpleNamespace(
         model_config=SimpleNamespace(model_type="gemma3"),
         processor=object(),
@@ -112,6 +114,7 @@ def test_vlm_data_transform_receives_configured_max_seq_len(monkeypatch):
 
     assert captured["model_type"] == "gemma3"
     assert captured["max_seq_len"] == 16384
+    assert captured["text_keys"] == expected_key
 
 
 @pytest.mark.parametrize("freeze_vit", [False, True])

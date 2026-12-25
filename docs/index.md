@@ -14,6 +14,8 @@ VeOmni is a versatile framework for both single- and multi-modal pre-training an
 :caption: Get Started
 
 get_started/installation/install.md
+get_started/installation/install_ascend_x86.md
+get_started/installation/install_ascend_arm.md
 ```
 
 ```{toctree}
@@ -50,9 +52,11 @@ hardware_support/xpu.md
 examples/qwen3.md
 examples/qwen3_5.md
 examples/qwen4_exp_frozen_ple.md
+examples/qwen4_moe_sft.md
 examples/qwen3_moe.md
 examples/qwen3_vl.md
 examples/qwen_image_edit.md
+examples/qwen_image21.md
 examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
 examples/minimax_h3.md
@@ -63,7 +67,6 @@ examples/hunyuanvideo15.md
 examples/wan2.1.md
 examples/wan2.1_I2V_1.3B.md
 examples/ltx-2.3.md
-examples/qwen-image-2.1.md
 examples/qwen3_dpo.md
 examples/seed_oss.md
 examples/kimi_k3.md
@@ -84,6 +87,7 @@ key_features/lora.md
 key_features/activation_offload.md
 key_features/torch_compile.md
 key_features/moe_router_monitor.md
+key_features/qwen3_5_moe_ep_load_balance.md
 key_features/channel_loss.md
 key_features/dcp_async_save.md
 key_features/mtp.md
@@ -121,6 +125,11 @@ seed_omni/models/qwen3omni.md
 seed_omni/models/qwen3vl.md
 seed_omni/models/bagel.md
 seed_omni/models/deepseek_v41_flash.md
+seed_omni/models/llada.md
+seed_omni/models/llada_moe.md
+seed_omni/models/llada_v.md
+seed_omni/models/llada2_uni.md
+seed_omni/models/diffusion_gemma.md
 ```
 
 ---

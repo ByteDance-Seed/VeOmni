@@ -27,6 +27,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from veomni.utils.device import get_device_type
+
 
 POST_MULTIPLIER = 2.0
 TRITON_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -55,14 +57,17 @@ def unweighted_rms(x: Tensor, eps: float) -> Tensor:
 
 def require_tilelang_input(x: Tensor, hc_mult: int) -> None:
     """Validate tensor placement, dtype, shape, and hyper-connection width."""
-    if not x.is_cuda:
-        raise ValueError("TileKernels mHC requires a CUDA tensor")
+    device_type = get_device_type()
+    if x.device.type != device_type:
+        raise ValueError(f"TileKernels mHC requires a {device_type} tensor, got {x.device.type}")
     if x.dtype != torch.bfloat16:
         raise ValueError(f"TileKernels mHC requires bfloat16 activations, got {x.dtype}")
     if x.ndim != 4:
         raise ValueError(f"TileKernels mHC expects [batch, sequence, hc, hidden], got {tuple(x.shape)}")
     if hc_mult != 4 or x.shape[-2] != 4:
         raise ValueError(f"TileKernels mHC backward currently requires hc_mult=4, got {hc_mult}")
+    if x.device.type == "npu" and x.shape[-1] % 64 != 0:
+        raise ValueError(f"TileKernels mHC on NPU requires hidden dim divisible by 64, got {x.shape[-1]}")
 
 
 def pad_token_axis(x: Tensor, align: int) -> tuple[Tensor, int]:

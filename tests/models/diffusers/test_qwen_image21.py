@@ -1,413 +1,378 @@
-"""Qwen-Image-2.1 conditioning, serialization, and LoRA regression tests."""
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-# ruff: noqa: E402
+"""Strict checkpoint and upstream numerical contracts for Qwen-Image 2.1."""
 
-import copy
-import os
-from io import BytesIO
-from pathlib import Path
-from types import SimpleNamespace
+from __future__ import annotations
+
+import json
+from math import prod
 
 import diffusers
 import pytest
 import torch
 import torch.nn.functional as F
-import yaml
-from PIL import Image
-
-
-_REQUIRED_COMPONENTS = ("AutoencoderKLQwenImage21", "QwenImage21Pipeline", "QwenImage21Transformer2DModel")
-_MISSING_COMPONENTS = [component for component in _REQUIRED_COMPONENTS if not hasattr(diffusers, component)]
-if _MISSING_COMPONENTS and os.environ.get("VEOMNI_REQUIRE_QWEN_IMAGE21") == "1":
-    raise ImportError(
-        "The Qwen-Image-2.1 test job requires a Diffusers build with these components: "
-        + ", ".join(_MISSING_COMPONENTS)
-    )
-if _MISSING_COMPONENTS:
-    pytest.skip("Qwen-Image-2.1 requires a Diffusers build with QwenImage21 support.", allow_module_level=True)
-
-from diffusers import FlowMatchEulerDiscreteScheduler
-from diffusers import QwenImage21Transformer2DModel as DiffusersQwenImage21Transformer2DModel
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.data import build_data_transform
-from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
-from veomni.lora.state_dict import get_lora_state_dict
-from veomni.lora.weight_loading import load_lora_weights
-from veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition import (
-    QwenImage21ConditionModelConfig,
-)
-from veomni.models.diffusers.qwen_image21.qwen_image21_condition.modeling_qwen_image21_condition import (
-    QwenImage21ConditionModel,
-)
-from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.configuration_qwen_image21_transformer import (
-    QwenImage21Transformer2DModelConfig,
-)
+from tests.models.compare import assert_outputs_and_grads_match
+from tests.models.tiny_configs import tiny_qwen_image21_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.distributed.async_offload import apply_async_activation_offload
+from veomni.models import save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
+    QwenImage21Rope,
     QwenImage21Transformer2DModel,
 )
-from veomni.trainer.dit_trainer import DiTDataCollator
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+OfficialTransformer = getattr(diffusers, "QwenImage21Transformer2DModel", None)
+requires_upstream = pytest.mark.skipif(
+    OfficialTransformer is None, reason="Optional Diffusers 0.41 reference comparison"
+)
 
 
-def _toy_model(in_channels=4):
-    config = QwenImage21Transformer2DModelConfig(
-        patch_size=1,
-        in_channels=in_channels,
-        out_channels=in_channels,
-        num_layers=1,
-        attention_head_dim=8,
-        num_attention_heads=1,
-        context_in_dim=16,
-        mlp_ratio=2,
-        axes_dims_rope=(2, 2, 4),
-        causal_condition=True,
-    )
-    return QwenImage21Transformer2DModel(config).eval()
+@pytest.fixture(autouse=True)
+def cpu_diffusers_normalization(monkeypatch):
+    # Package availability must not select NPU RMSNorm for CPU references.
+    monkeypatch.setattr("diffusers.models.normalization.is_torch_npu_available", lambda: False, raising=False)
 
 
-def test_qwen_image21_transformer_does_not_preload_hf_attention(monkeypatch):
-    def forbid_loading(*args, **kwargs):
-        raise AssertionError("Diffusers attention must not be preloaded by the Transformers wrapper")
-
-    monkeypatch.setattr("transformers.modeling_utils.lazy_import_flash_attention", forbid_loading)
-    config = QwenImage21Transformer2DModelConfig.from_pretrained("tests/toy_config/qwen_image21_toy")
-    config._attn_implementation = "veomni_flash_attention_2"
-    model = QwenImage21Transformer2DModel(config)
-    assert model.config._attn_implementation == "veomni_flash_attention_2"
+def tiny_config(attention="veomni_sdpa"):
+    config = tiny_qwen_image21_config()
+    # An explicit HF override preserves raw "sdpa" instead of normalizing it to "veomni_sdpa".
+    config._apply_ops_overrides(ops_implementation=tiny_ops(), attn_implementation=attention)
+    return config
 
 
-def test_qwen_image21_supervised_forward_matches_diffusers_tail():
-    torch.manual_seed(7)
-    model = _toy_model()
-    hidden_states = torch.randn(1, 4, 4)
-    encoder_hidden_states = torch.randn(1, 3, 16)
-    timestep = torch.tensor([0.25])
-    img_shapes = [[(1, 2, 2)]]
-    img_mask = torch.tensor([[False, False, False, True]])
-    target = torch.randn_like(hidden_states)
-
-    with torch.no_grad():
-        upstream = DiffusersQwenImage21Transformer2DModel.forward(
-            model,
-            hidden_states=hidden_states,
-            encoder_hidden_states=encoder_hidden_states,
-            timestep=timestep,
-            img_shapes=img_shapes,
-            img_mask=img_mask,
-            return_dict=False,
-        )[0][:, -hidden_states.shape[1] :]
-        output = model(
-            hidden_states=hidden_states,
-            encoder_hidden_states=encoder_hidden_states,
-            timestep=timestep,
-            img_shapes=img_shapes,
-            img_mask=img_mask,
-            training_target=target,
-            latents=target,
-        )
-
-    torch.testing.assert_close(output.predictions[0], upstream)
-    torch.testing.assert_close(output.loss["mse_loss"], F.mse_loss(upstream.float(), target.float()))
-
-
-def test_qwen_image21_transformer_save_reload(tmp_path):
-    torch.manual_seed(13)
-    model = _toy_model()
-    expected = {key: value.detach().clone() for key, value in model.state_dict().items()}
-
-    model.save_pretrained(str(tmp_path))
-    reloaded = QwenImage21Transformer2DModel.from_pretrained(str(tmp_path))
-
-    assert isinstance(reloaded.config, QwenImage21Transformer2DModelConfig)
-    actual = reloaded.state_dict()
-    assert set(actual) == set(expected)
-    for key in expected:
-        torch.testing.assert_close(actual[key], expected[key])
-
-
-def test_qwen_image21_transformer_restores_config_after_failed_save(monkeypatch, tmp_path):
-    model = _toy_model()
-
-    def fail_save(*args, **kwargs):
-        raise OSError("simulated save failure")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(DiffusersQwenImage21Transformer2DModel, "save_pretrained", fail_save)
-        with pytest.raises(OSError, match="simulated save failure"):
-            model.save_pretrained(str(tmp_path / "failed"))
-
-    assert isinstance(model.config, QwenImage21Transformer2DModelConfig)
-    model.save_pretrained(str(tmp_path / "retry"))
-
-
-def test_qwen_image21_condition_config_propagates_malformed_json(tmp_path):
-    (tmp_path / "config.json").write_text("{", encoding="utf-8")
-
-    with pytest.raises(OSError):
-        QwenImage21ConditionModelConfig.from_pretrained(str(tmp_path))
-
-
-def test_qwen_image21_condition_config_accepts_direct_file(tmp_path):
-    config_path = tmp_path / "condition-config.json"
-    config_path.write_text('{"height": 640, "width": 768}', encoding="utf-8")
-
-    config = QwenImage21ConditionModelConfig.from_pretrained(str(config_path))
-
-    assert config.base_model_path == str(config_path)
-    assert config.height == 640
-    assert config.width == 768
-
-
-def test_qwen_image21_condition_config_accepts_diffusers_root(tmp_path):
-    config = QwenImage21ConditionModelConfig.from_pretrained(str(tmp_path), height=768, width=768)
-
-    assert config.base_model_path == str(tmp_path)
-    assert config.height == 768
-    assert config.width == 768
-
-
-def test_qwen_image21_condition_config_accepts_remote_root_without_config(monkeypatch):
-    cached_file_calls = []
-
-    def missing_config(repo_id, filename, **kwargs):
-        cached_file_calls.append((repo_id, filename, kwargs))
-        return None
-
-    monkeypatch.setattr(
-        "veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition.cached_file",
-        missing_config,
-    )
-    config = QwenImage21ConditionModelConfig.from_pretrained(
-        "Qwen/Qwen-Image-2.1",
-        height=768,
-        cache_dir="/tmp/qwen-image21-cache",
+def tiny_ops(attention="sdpa"):
+    return OpsImplementationConfig(
+        attn_implementation=attention,
+        rms_norm_implementation="eager",
+        rotary_pos_emb_implementation="eager",
     )
 
-    assert config.base_model_path == "Qwen/Qwen-Image-2.1"
-    assert config.height == 768
-    assert not hasattr(config, "cache_dir")
-    assert len(cached_file_calls) == 1
-    assert cached_file_calls[0][1] == "config.json"
-    assert cached_file_calls[0][2]["_raise_exceptions_for_missing_entries"] is False
+
+def sample_inputs(edit=False, requires_grad=True):
+    """Non-square target and two adjacent reference-image spans exercise RoPE and masks."""
+    if edit:
+        # The adjacent three image slots represent TWO distinct reference images.
+        # Collapsing them into one image run produces the wrong causal attention.
+        shapes = [(1, 2, 2), (1, 2, 4), (1, 2, 4)]
+        prompt_mask = [False, True, True, True, False, False]
+    else:
+        shapes = [(1, 2, 4)]
+        prompt_mask = [False, False, False]
+    text_length = len(prompt_mask)
+    target_slots = prod(shapes[-1]) // 4
+    return {
+        "hidden_states": torch.randn(1, sum(prod(shape) for shape in shapes), 8, requires_grad=requires_grad),
+        "encoder_hidden_states": torch.randn(1, text_length, 16, requires_grad=requires_grad),
+        "encoder_hidden_states_mask": torch.tensor([[True] * (text_length - 1) + [False]]),
+        "timestep": torch.tensor([0.37]),
+        "img_shapes": [shapes],
+        "img_mask": torch.tensor([prompt_mask + [True] * target_slots]),
+    }
 
 
-def test_qwen_image21_image_preprocessing_composites_transparency():
-    model = QwenImage21ConditionModel.__new__(QwenImage21ConditionModel)
-    torch.nn.Module.__init__(model)
-    model.config = QwenImage21ConditionModelConfig(height=4, width=4, background_color=(255, 255, 255))
-
-    transparent_red = Image.new("RGBA", (4, 4), (255, 0, 0, 0))
-    image_tensor = model._image_to_tensor(transparent_red)
-
-    assert image_tensor.shape == (1, 4, 1, 4, 4)
-    torch.testing.assert_close(image_tensor, torch.ones_like(image_tensor))
-
-
-@pytest.mark.parametrize("image_input", ["path", "bytes"])
-def test_qwen_image21_dataset_transform_preserves_transparency(tmp_path, image_input):
-    """Exercise PNG decoding before condition-model background compositing."""
-    image_path = tmp_path / "transparent.png"
-    Image.new("RGBA", (32, 32), (255, 0, 0, 0)).save(image_path)
-    data_config = yaml.safe_load(Path("configs/dit/qwen_image21_lora.yaml").read_text())["data"]
-    transform = build_data_transform("dit_online", **data_config.get("mm_configs", {}))
-    image = str(image_path) if image_input == "path" else image_path.read_bytes()
-    features = transform({"text": "a white seed", "image": image}, source_name=data_config["source_name"])
-    batch = DiTDataCollator()(features)
-    model = QwenImage21ConditionModel.__new__(QwenImage21ConditionModel)
-    torch.nn.Module.__init__(model)
-    model.config = QwenImage21ConditionModelConfig(height=32, width=32)
-
-    image_tensor = model._image_to_tensor(batch["images"][0][0])
-
-    torch.testing.assert_close(image_tensor, torch.ones_like(image_tensor))
-
-
-def test_qwen_image21_dataset_batch_reaches_supervised_forward(monkeypatch):
-    """Use real transform/collation and condition math with local component doubles."""
-    modeling_path = "veomni.models.diffusers.qwen_image21.qwen_image21_condition.modeling_qwen_image21_condition"
-    monkeypatch.setattr(f"{modeling_path}.get_device_type", lambda: "cpu")
-    monkeypatch.setattr(f"{modeling_path}.get_parallel_state", lambda: SimpleNamespace(dp_rank=0))
-
-    def fake_load_components(self):
-        self.vae = _FakeVAE()
-        self.scheduler = _FakeScheduler()
-
-    monkeypatch.setattr(QwenImage21ConditionModel, "_load_components", fake_load_components)
-    model = QwenImage21ConditionModel(QwenImage21ConditionModelConfig(height=32, width=32))
-    expected_prompts = ["a white seed", "a second white seed"]
-
-    def encode_prompt(prompt, device):
-        assert prompt == expected_prompts
-        return torch.randn(2, 3, 16), torch.ones(2, 3, dtype=torch.long), torch.zeros(2, 3, dtype=torch.bool)
-
-    model._prompt_pipeline = SimpleNamespace(encode_prompt=encode_prompt)
-    image_bytes = BytesIO()
-    Image.new("RGB", (32, 32), "white").save(image_bytes, format="PNG")
-    transform = build_data_transform("dit_online")
-    features = [
-        transform({"text": prompt, "image": image_bytes.getvalue()}, source_name="Qwen-Image")[0]
-        for prompt in expected_prompts
-    ]
-    batch = DiTDataCollator()(features)
-
-    condition = model.get_condition(**batch)
-    ready = model.process_condition(**condition)
-    transformer = _toy_model(in_channels=64).train()
-    output = transformer(**ready)
-    loss = output.loss["mse_loss"]
-    loss.backward()
-
-    assert len(output.predictions) == 2
-    assert torch.isfinite(loss)
-    assert transformer.proj_out.weight.grad is not None
-    assert torch.isfinite(transformer.proj_out.weight.grad).all()
+def clone_sample(sample):
+    return {
+        key: value.detach().clone().requires_grad_(value.requires_grad) if torch.is_tensor(value) else value
+        for key, value in sample.items()
+    }
 
 
 @pytest.mark.parametrize(
-    "sample_inputs",
+    "attention, causal_condition, edit, training",
     [
-        [("image", None), ("text", "a seed")],
-        [("text", "one"), ("text", "two")],
-        [("text", None)],
-        [],
+        ("eager", True, False, False),
+        ("sdpa", True, True, False),
+        ("veomni_sdpa", True, True, True),
+        ("veomni_sdpa", False, True, True),
     ],
 )
-def test_qwen_image21_rejects_non_text_or_ambiguous_modality_inputs(sample_inputs):
-    """Text-to-image normalization must not silently drop unsupported modalities."""
-    with pytest.raises(ValueError, match="one text prompt"):
-        QwenImage21ConditionModel._text_prompt(sample_inputs)
-
-
-class _FakePosterior:
-    def __init__(self, parameters):
-        self.parameters = parameters
-
-
-class _FakeVAE(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.register_buffer("anchor", torch.zeros(1))
-        self.config = type(
-            "VAEConfig",
-            (),
-            {"z_dim": 64, "latents_mean": [0.0] * 64, "latents_std": [1.0] * 64},
-        )()
-
-    @property
-    def dtype(self):
-        return self.anchor.dtype
-
-    @property
-    def device(self):
-        return self.anchor.device
-
-    def encode(self, image):
-        assert image.shape[:3] == (1, 4, 1)
-        assert image.shape[-2] == image.shape[-1]
-        torch.testing.assert_close(image[:, :3], torch.ones_like(image[:, :3]))
-        torch.testing.assert_close(image[:, 3], torch.ones_like(image[:, 3]))
-        latent_size = image.shape[-1] // 16
-        parameters = image.new_zeros((1, 128, 1, latent_size, latent_size))
-        return type("EncoderOutput", (), {"latent_dist": _FakePosterior(parameters)})()
-
-
-class _FakeScheduler(FlowMatchEulerDiscreteScheduler):
-    def __init__(self):
-        super().__init__(
-            num_train_timesteps=1000,
-            use_dynamic_shifting=True,
-            base_image_seq_len=256,
-            max_image_seq_len=8192,
-            base_shift=0.5,
-            max_shift=0.9,
-            shift_terminal=0.02,
-            time_shift_type="exponential",
-        )
-        self.last_mu = None
-        self.scale_noise_called = False
-
-    def set_timesteps(self, *args, mu=None, **kwargs):
-        self.last_mu = mu
-        return super().set_timesteps(*args, mu=mu, **kwargs)
-
-    def scale_noise(self, *args, **kwargs):
-        self.scale_noise_called = True
-        return super().scale_noise(*args, **kwargs)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Qwen-Image-2.1 condition preprocessing is GPU-only.")
-@pytest.mark.parametrize(("resolution", "latent_size"), [(512, 32), (1024, 64)])
-def test_qwen_image21_condition_uses_resolution_shifted_schedule(monkeypatch, resolution, latent_size):
-    device = torch.device(get_device_type())
-
-    def fake_load_components(self):
-        self.vae = _FakeVAE().to(device)
-        self.scheduler = _FakeScheduler()
-
-    monkeypatch.setattr(QwenImage21ConditionModel, "_load_components", fake_load_components)
-    model = QwenImage21ConditionModel(QwenImage21ConditionModelConfig(height=resolution, width=resolution, seed=11))
-    prompt_embeds = torch.randn(1, 6, 16, device=device)
-    monkeypatch.setattr(
-        model,
-        "encode_prompt",
-        lambda prompt, device=None: (
-            prompt_embeds,
-            torch.ones(1, 6, dtype=torch.long, device=prompt_embeds.device),
-        ),
-    )
-
-    transparent_red = Image.new("RGBA", (resolution, resolution), (255, 0, 0, 0))
-    condition = model.get_condition(["a red seed"], [[transparent_red]])
-    assert condition["latents"][0].shape == (1, 128, 1, latent_size, latent_size)
-    assert condition["img_shapes"] == [[(1, latent_size, latent_size)]]
-
-    ready = model.process_condition(**condition)
-    latent_tokens = latent_size**2
-    expected_mu = (latent_tokens * (0.9 - 0.5) / (8192 - 256)) + 0.5 - ((0.9 - 0.5) * 256 / (8192 - 256))
-    assert model.scheduler.last_mu == pytest.approx(expected_mu)
-    assert model.scheduler.scale_noise_called
-    assert ready["hidden_states"][0].shape == (1, latent_tokens, 64)
-    assert ready["training_target"][0].shape == (1, latent_tokens, 64)
-    assert ready["img_mask"][0].shape == (1, 6 + latent_tokens // 4)
-    assert ready["img_mask"][0][:, :6].sum() == 0
-    assert ready["img_mask"][0][:, 6:].all()
-    assert torch.isfinite(ready["hidden_states"][0]).all()
-    assert torch.isfinite(ready["training_target"][0]).all()
-
-
-def test_qwen_image21_lora_config_round_trips_adapter(tmp_path):
-    config_path = Path("configs/dit/qwen_image21_lora.yaml")
-    model_yaml = yaml.safe_load(config_path.read_text())["model"]
-    assert model_yaml["accelerator"]["init_device"] == "cuda"
-    assert model_yaml["accelerator"]["fsdp_config"]["fsdp_mode"] == "ddp"
-    lora_yaml = model_yaml["lora_config"]
-    assert lora_yaml["lora_modules"] == ["to_q", "to_k", "to_v", "to_out.0"]
-
-    torch.manual_seed(19)
-    base = _toy_model()
-    wrapped = VeOmniLoraModel(copy.deepcopy(base), VeOmniLoraConfig.from_yaml(lora_yaml))
-    trainable = [name for name, parameter in wrapped.named_parameters() if parameter.requires_grad]
-    assert trainable
-    assert all(".lora_A." in name or ".lora_B." in name for name in trainable)
-    with torch.no_grad():
-        for name, parameter in wrapped.named_parameters():
-            if ".lora_B." in name:
-                parameter.normal_()
-
-    expected = {
-        key: value.detach().clone()
-        for key, value in get_lora_state_dict(wrapped, config=wrapped.get_lora_config()).items()
+@requires_upstream
+def test_upstream_predictions_input_and_parameter_gradients(attention, causal_condition, edit, training):
+    torch.manual_seed(41)
+    config = tiny_config(attention)
+    config.causal_condition = causal_condition
+    official = OfficialTransformer(**config.to_diffuser_dict())
+    ours = QwenImage21Transformer2DModel(config)
+    original_state, candidate_state = official.state_dict(), ours.state_dict()
+    assert original_state.keys() == candidate_state.keys()
+    assert {key: tensor.shape for key, tensor in original_state.items()} == {
+        key: tensor.shape for key, tensor in candidate_state.items()
     }
-    wrapped.save_pretrained(str(tmp_path))
-    reloaded = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path))
-    load_lora_weights(reloaded, str(tmp_path), init_device="cpu")
-    actual = get_lora_state_dict(reloaded, config=reloaded.get_lora_config())
+    incompatible = ours.load_state_dict(original_state, strict=True)
+    assert not incompatible.missing_keys and not incompatible.unexpected_keys
+    original_inputs = sample_inputs(edit)
+    candidate_inputs = clone_sample(original_inputs)
+    target_length = prod(original_inputs["img_shapes"][0][-1])
+    target = torch.randn(1, target_length, 8)
+    expected_prediction = None
 
-    assert set(actual) == set(expected)
-    for key in expected:
-        torch.testing.assert_close(actual[key], expected[key])
+    def call(model):
+        nonlocal expected_prediction
+        if model is official:
+            # Upstream returns the joint sequence; the training adapter supervises
+            # only the target image at its tail, excluding both reference images.
+            expected_prediction = model(**original_inputs, return_dict=False)[0][:, -target_length:]
+            return F.mse_loss(expected_prediction, target) if training else expected_prediction
+        if training:
+            output = model(
+                **{key: [value] for key, value in candidate_inputs.items()},
+                training_target=[target],
+            )
+            assert set(output.loss) == {"mse_loss"}
+            assert len(output.predictions) == 1
+            torch.testing.assert_close(output.predictions[0], expected_prediction, atol=2e-6, rtol=1e-5)
+            return output.loss["mse_loss"]
+        return model(**candidate_inputs, return_dict=False)[0]
+
+    assert_outputs_and_grads_match(official, ours, call, atol=2e-6, rtol=1e-5, grad_atol=3e-6, grad_rtol=2e-5)
+    for key in ("hidden_states", "encoder_hidden_states"):
+        assert original_inputs[key].grad is not None
+        torch.testing.assert_close(candidate_inputs[key].grad, original_inputs[key].grad, atol=3e-6, rtol=2e-5)
+    # The last prompt token is padding and cannot affect the target prediction.
+    assert torch.count_nonzero(candidate_inputs["encoder_hidden_states"].grad[:, -1]) == 0
+
+
+@pytest.mark.parametrize("attention", ["sdpa", "veomni_sdpa"])
+def test_attention_dispatch_and_diffusers_reference(attention):
+    # Diffusers 0.41.0 CPU FP32, using the same sorted weight fill and the final eight output tokens.
+    model = QwenImage21Transformer2DModel(tiny_config(attention)).eval()
+    assert model.transformer_blocks[0].attn.attention.impl == attention
+    torch.manual_seed(21)
+    with torch.no_grad():
+        for _, parameter in sorted(model.named_parameters()):
+            parameter.uniform_(-0.25, 0.25)
+    sample = sample_inputs(edit=True)
+    prediction = model(**sample).sample
+    expected = torch.tensor(
+        [
+            [-0.22214869, -0.60401976, -0.12422271, -0.55846083, -0.12554252, 0.96973097, -1.2232115, 0.067278504],
+            [0.17101926, -1.4544606, -2.099124, -2.5931978, 0.64392233, -0.26236635, 0.10028875, -0.97516304],
+            [1.0327895, -1.8657262, -1.3543348, -1.5111932, -0.690588, 0.52092385, 0.30714571, -0.642492],
+            [-0.043953121, -0.4677707, 0.57903916, 1.49543, -1.1769158, -0.40506399, 1.0069174, 0.67039347],
+            [-0.5295307, 0.74581796, -0.37250119, 0.96786815, -0.08853814, 1.0137506, 1.7407414, 0.58508432],
+            [-0.40632015, -0.59577143, 0.99996936, -0.71453488, 2.1749139, 1.8752515, -0.50554985, 0.56063497],
+            [-1.0424423, -0.96536881, 2.1223938, 0.0052807331, -0.67268556, -0.95082819, 0.14930117, -0.23537111],
+            [0.4400188, -0.2994625, 1.3869334, -0.45827383, -0.14331269, -0.27763301, -2.6131072, 0.06315209],
+        ]
+    )
+    torch.testing.assert_close(prediction[0], expected, atol=2e-6, rtol=1e-5)
+    prediction.square().mean().backward()
+    for actual, reference in (
+        (
+            model.transformer_blocks[0].attn.to_q.weight.grad[0, :6],
+            [0.00011102558, -0.00017308215, -4.8009915e-05, -0.00017492013, -0.00025110843, -9.2776672e-06],
+        ),
+        (
+            sample["hidden_states"].grad[0, -1, :6],
+            [-0.015226113, 0.013511425, 0.02729157, -0.047289081, 0.00069150701, -0.0027753357],
+        ),
+        (
+            sample["encoder_hidden_states"].grad[0, 0, :6],
+            [-0.00077565212, 1.1906144e-05, -0.0026364303, 0.0046568275, 0.0034051191, 0.0025869336],
+        ),
+    ):
+        torch.testing.assert_close(actual, torch.tensor(reference), atol=3e-7, rtol=2e-5)
+
+
+def test_weighted_tensor_and_ragged_batch_losses_and_gradients():
+    torch.manual_seed(9)
+    model = QwenImage21Transformer2DModel(tiny_config())
+    samples = [sample_inputs(False), sample_inputs(True)]
+    targets = [torch.randn(1, prod(sample["img_shapes"][0][-1]), 8) for sample in samples]
+    weights = torch.tensor([[1.0], [3.0]])
+    dense = {k: torch.cat([v, v]) if torch.is_tensor(v) else v * 2 for k, v in samples[0].items()}
+    with torch.no_grad():
+        target = model(**dense).sample - weights.view(2, 1, 1)
+        torch.testing.assert_close(
+            model(**dense, training_target=target, loss_weight=weights).loss["mse_loss"], torch.tensor(14.0)
+        )
+        with pytest.raises(ValueError, match="one value per sample"):
+            model(**dense, training_target=target, loss_weight=weights.T)
+
+    reference = QwenImage21Transformer2DModel(tiny_config())
+    reference.load_state_dict(model.state_dict(), strict=True)
+    batch = {key: [sample[key] for sample in samples] for key in samples[0]}
+    actual = model(**batch, training_target=targets, loss_weight=list(weights.flatten()))
+    losses = torch.stack(
+        [F.mse_loss(reference(**sample, return_dict=False)[0], target) for sample, target in zip(samples, targets)]
+    )
+    expected = (losses * weights.flatten()).mean()
+    torch.testing.assert_close(actual.loss["mse_loss"], expected)
+    actual.loss["mse_loss"].backward()
+    expected.backward()
+    for (name, parameter), (reference_name, reference_parameter) in zip(
+        model.named_parameters(), reference.named_parameters(), strict=True
+    ):
+        assert name == reference_name
+        if reference_parameter.grad is not None:
+            torch.testing.assert_close(parameter.grad, reference_parameter.grad, msg=name)
+
+
+@pytest.mark.parametrize(
+    "save_options, load_options",
+    [
+        ({"max_shard_size": "8KB"}, {}),
+        ({"safe_serialization": False}, {"use_safetensors": False}),
+        ({"variant": "ema", "max_shard_size": "8KB"}, {"variant": "ema"}),
+    ],
+    ids=["sharded", "legacy-bin", "sharded-variant"],
+)
+def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, save_options, load_options):
+    torch.manual_seed(7)
+    config = tiny_config()
+    model = QwenImage21Transformer2DModel(config).eval()
+    model.save_pretrained(tmp_path, **save_options)
+    if load_options:
+        # Legacy Diffusers resolution must honor the caller's device-specific op overrides.
+        path = tmp_path / "config.json"
+        saved = json.loads(path.read_text())
+        saved["ops_implementation"].update(
+            rms_norm_implementation="torch_npu", rotary_pos_emb_implementation="torch_npu"
+        )
+        path.write_text(json.dumps(saved))
+    reloaded = QwenImage21Transformer2DModel.from_pretrained(tmp_path, ops_implementation=tiny_ops(), **load_options)
+    assert reloaded.config.model_type == "QwenImage21Transformer2DModel"
+    assert reloaded.config.condition_model_type == "QwenImage21ConditionModel"
+    torch.testing.assert_close(reloaded.state_dict(), model.state_dict(), atol=0, rtol=0)
+    if OfficialTransformer is not None:
+        official = OfficialTransformer.from_pretrained(tmp_path, **load_options)
+        torch.testing.assert_close(official.state_dict(), model.state_dict(), atol=0, rtol=0)
+    sample = sample_inputs(True, requires_grad=False)
+    with torch.no_grad():
+        expected = model(**sample, return_dict=False)[0]
+        actual = reloaded(**sample, return_dict=False)[0]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    if not load_options:
+        # Dtype and config validation need only the default checkpoint layout.
+        cast = QwenImage21Transformer2DModel.from_pretrained(tmp_path, dtype=torch.bfloat16)
+        for name, param in cast.named_parameters():
+            torch.testing.assert_close(param, model.get_parameter(name).to(torch.bfloat16), atol=0, rtol=0)
+        for source in (None, model.config.to_dict(), model.config):
+            with pytest.raises(ValueError, match="patch_size must be 1"):
+                QwenImage21Transformer2DModel.from_pretrained(tmp_path, config=source, patch_size=2)
+        assert model.config.patch_size == 1
+
+
+def test_rope_checks_signed_bounds_before_lookup():
+    rope = QwenImage21Rope((2, 2, 2))
+    cpu = torch.device("cpu")
+    frequencies = rope([(1, 2048, 2)], [True] * 4096, cpu)
+    torch.testing.assert_close(frequencies[0, 1], rope.frequencies[1][-1024, 0])
+    with pytest.raises(ValueError, match="RoPE"):
+        rope([(1, 2050, 2)], [True] * 4100, cpu)
+    frequencies = rope([(1, 2, 2)], [False] * 8191 + [True] * 4, cpu)
+    torch.testing.assert_close(frequencies[-1, 0], rope.frequencies[0][8191, 0])
+    with pytest.raises(ValueError, match="RoPE"):
+        rope([(1, 2, 2)], [False] * 8192 + [True] * 4, cpu)
+
+
+def test_async_offload_preserves_block_recomputation_and_gradients():
+    torch.manual_seed(42)
+    reference = QwenImage21Transformer2DModel(tiny_config()).train()
+    model = QwenImage21Transformer2DModel(tiny_config()).train()
+    model.load_state_dict(reference.state_dict())
+    sample = sample_inputs(requires_grad=False)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    apply_async_activation_offload(model, [])
+    layouts = []
+
+    def record_layout(module, args):
+        _, rotary, segments = args
+        layouts.append((rotary, segments[0][-1]))
+
+    with model.transformer_blocks[0].attn.register_forward_pre_hook(record_layout):
+        prediction = model(**sample).sample
+        assert len(layouts) == 1
+        prediction.square().mean().backward()
+        assert len(layouts) == 2
+        assert layouts[0][0] is layouts[1][0]
+        assert layouts[0][1] is layouts[1][1]
+    expected = reference(**sample).sample
+    expected.square().mean().backward()
+    torch.testing.assert_close(prediction, expected)
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
+
+
+def test_masked_first_prompt_query_has_finite_gradients():
+    torch.manual_seed(11)
+    config = tiny_config("eager")
+    model = QwenImage21Transformer2DModel(config)
+    sample = sample_inputs()
+    # The first causal text query has no valid keys.
+    sample["encoder_hidden_states_mask"][:, 0] = False
+    if OfficialTransformer is not None:
+        official = OfficialTransformer(**config.to_diffuser_dict())
+        official.load_state_dict(model.state_dict(), strict=True)
+
+        def call(module):
+            inputs = clone_sample(sample) if module is official else sample
+            return module(**inputs, return_dict=False)[0][:, -8:]
+
+        assert_outputs_and_grads_match(official, model, call, atol=2e-6, rtol=1e-5, grad_atol=3e-6, grad_rtol=2e-5)
+    else:
+        prediction = model(**sample).sample
+        assert torch.isfinite(prediction).all()
+        prediction.square().mean().backward()
+    for name, param in model.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all(), name
+    for key in ("hidden_states", "encoder_hidden_states"):
+        assert sample[key].grad is not None and torch.isfinite(sample[key].grad).all(), key
+
+
+@pytest.mark.parametrize(
+    "shard_size, safe_serialization",
+    [(8_192, True), (5_000_000_000, False)],
+    ids=["sharded-safetensors", "single-bin"],
+)
+def test_trainer_export_converts_to_diffusers(tmp_path, shard_size, safe_serialization):
+    source = tmp_path / "diffusers"
+    original = QwenImage21Transformer2DModel(tiny_config()).to(torch.bfloat16)
+    original.save_pretrained(source, max_shard_size=shard_size)
+    model, _ = QwenImage21Transformer2DModel.from_pretrained(source, dtype="auto", output_loading_info=True)
+    torch.testing.assert_close(model.state_dict(), original.state_dict(), atol=0, rtol=0)
+    assert not hasattr(model.config, "transformers_weights")
+    export_dir = tmp_path / "hf_export"
+    save_model_weights(
+        str(export_dir),
+        model.state_dict(),
+        shard_size=shard_size,
+        safe_serialization=safe_serialization,
+        model_assets=[model.config],
+    )
+    assert "transformers_weights" not in json.loads((export_dir / "config.json").read_text())
+    # Older configs can contain a Diffusers filename that would override HF discovery.
+    model.config.transformers_weights = "diffusion_pytorch_model.safetensors"
+    assert "transformers_weights" not in model.config.to_dict()
+    reused = QwenImage21Transformer2DModel.from_pretrained(export_dir, config=model.config, dtype="auto")
+    assert model.config.transformers_weights == "diffusion_pytorch_model.safetensors"
+    torch.testing.assert_close(reused.state_dict(), original.state_dict(), atol=0, rtol=0)
+    loaded = QwenImage21Transformer2DModel.from_pretrained(export_dir, dtype="auto", attn_implementation="sdpa")
+    component_dir = tmp_path / "transformer"
+    loaded.save_pretrained(component_dir)
+    # Released Diffusers configs omit VeOmni's ops selections.
+    config_file = component_dir / "config.json"
+    config = json.loads(config_file.read_text())
+    config.pop("ops_implementation")
+    config_file.write_text(json.dumps(config))
+    native = QwenImage21Transformer2DModel.from_pretrained(component_dir, dtype="auto")
+    torch.testing.assert_close(native.state_dict(), model.state_dict(), atol=0, rtol=0)
+    if OfficialTransformer is not None:
+        official = OfficialTransformer.from_pretrained(component_dir, torch_dtype=torch.bfloat16)
+        torch.testing.assert_close(official.state_dict(), model.state_dict(), atol=0, rtol=0)

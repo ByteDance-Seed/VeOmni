@@ -319,7 +319,7 @@ class DeepseekV41VisionPreprocessor(ModulePreprocessorBase):
             expanded: list[ConversationItem] = []
             has_visual = False
             for item in sample:
-                if item.role == "user" and not item.is_dummy and item.type == "video":
+                if item.role != "assistant" and not item.is_dummy and item.type == "video":
                     frames = _extract_video_frames(item.value)
                     if frames:
                         has_visual = True
@@ -340,7 +340,7 @@ class DeepseekV41VisionPreprocessor(ModulePreprocessorBase):
                                     min_pixels=frame_min_pixels,
                                 )
                             )
-                elif item.role == "user" and not item.is_dummy and item.type == "image":
+                elif item.role != "assistant" and not item.is_dummy and item.type == "image":
                     has_visual = True
                     expanded.append(self._patchify_item(item))
                 else:

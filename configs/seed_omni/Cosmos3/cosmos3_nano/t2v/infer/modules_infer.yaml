@@ -1,0 +1,9 @@
+# All modules inherit eager inference and disabled recompute from base.yaml.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+cosmos3_vae:
+  model_path: cosmos3_vae
+cosmos3_mot:
+  model_path: cosmos3_mot
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector

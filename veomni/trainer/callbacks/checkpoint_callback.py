@@ -57,6 +57,7 @@ class CheckpointCallback(Callback):
         self.hf_every_n_epochs = ckpt.hf_save_epochs
         self._last_dcp_step: int = -1
         self._last_hf_step: int = -1
+        self._epoch_start_global_step: int = 0
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         self.trainer.save_model_assets()
@@ -82,7 +83,16 @@ class CheckpointCallback(Callback):
         if self.save_hf_weights and self.hf_every_n_steps and state.global_step % self.hf_every_n_steps == 0:
             self._save_hf(state)
 
+    def on_epoch_begin(self, state: TrainerState, **kwargs) -> None:
+        self._epoch_start_global_step = state.global_step
+
     def on_epoch_end(self, state: TrainerState, **kwargs):
+        if state.global_step <= self._epoch_start_global_step:
+            logger.info_rank0(
+                f"Skipping checkpoint save at epoch_end (epoch {state.epoch}: no training "
+                f"step ran, global_step still {state.global_step})."
+            )
+            return
         if self.dcp_every_n_epochs and (state.epoch + 1) % self.dcp_every_n_epochs == 0:
             if state.global_step != self._last_dcp_step:
                 self._save_dcp(state)

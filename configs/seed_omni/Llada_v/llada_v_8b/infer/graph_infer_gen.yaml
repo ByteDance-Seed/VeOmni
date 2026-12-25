@@ -1,0 +1,17 @@
+# LLaDA-V generation FSM: encode the image once, then denoise across `llada_text_encoder` and `llada_v_llm`.
+initial: prompt_encode
+
+states:
+  prompt_encode:
+    body:
+      - { from: llada_v_vision, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: diffuse }
+
+  diffuse:
+    body:
+      - { from: llada_text_encoder, to: llada_v_llm }
+      - { from: llada_v_llm,        to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
+      - { condition: { type: default }, next_state: diffuse }
