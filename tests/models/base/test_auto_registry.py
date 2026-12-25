@@ -39,6 +39,12 @@ from tests.models.tiny_configs import (
     tiny_gemma3_text_config as _tiny_gemma3_text_config,
 )
 from tests.models.tiny_configs import (
+    tiny_gemma4_config as _tiny_gemma4_config,
+)
+from tests.models.tiny_configs import (
+    tiny_gemma4_text_config as _tiny_gemma4_text_config,
+)
+from tests.models.tiny_configs import (
     tiny_glm5_next_config as _tiny_glm5_next_config,
 )
 from tests.models.tiny_configs import (
@@ -124,6 +130,9 @@ from tests.models.tiny_configs import (
 )
 from tests.models.tiny_configs import tiny_qwen4_moe_config
 from tests.models.tiny_configs import (
+    tiny_qwen_image21_config as _tiny_qwen_image21_config,
+)
+from tests.models.tiny_configs import (
     tiny_qwen_image_config as _tiny_qwen_image_config,
 )
 from tests.models.tiny_configs import (
@@ -158,6 +167,8 @@ _STANDALONE_HF_FAMILIES = frozenset(
         "deepseek_v3",
         "deepseek_v4",
         "gemma3_text",
+        "gemma4",
+        "gemma4_text",
         "glm5_next",
         "glm5_next_text",
         "glm_moe_dsa",
@@ -225,6 +236,8 @@ class _ModelCase:
     # ops selection stamped before HF construction. Families that keep HF attn
     # as eager leave HF attn as eager; stamping sdpa makes PreTrainedModel reject them.
     stamps_hf_attn: bool = True
+    # Some architectures deliberately support only portable attention backends.
+    alternate_op_impl: tuple[str, str] | None = None
 
 
 def _tiny_hunyuanvideo15_config(architecture):
@@ -316,6 +329,40 @@ _MODEL_CASES = (
         isolation_op_path="model.layers.0.self_attn.veomni_attn",
         config_factory=_tiny_gemma3_text_config,
         architectures=("Gemma3ForCausalLM", "Gemma3TextModel"),
+    ),
+    _ModelCase(
+        model_type="gemma4",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.language_model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.language_model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.language_model.layers.0.experts.veomni_moe",
+        config_factory=_tiny_gemma4_config,
+        has_registered_config=True,
+        architectures=("Gemma4ForConditionalGeneration", "Gemma4Model"),
+    ),
+    _ModelCase(
+        model_type="gemma4_text",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.0.self_attn.veomni_rope", "rope"),
+            ("model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.layers.0.self_attn.veomni_attn",
+        config_factory=_tiny_gemma4_text_config,
+        # `gemma4/__init__.py` registers a VeOmni config for this model_type
+        # (MODEL_CONFIG_REGISTRY.register("gemma4_text")), exactly like gemma3_text.
+        # Leaving this at the default False makes the registry gate assert that the
+        # key is absent, which it is not -- the case was simply never flipped when
+        # the config landed.
+        has_registered_config=True,
+        architectures=("Gemma4ForCausalLM", "Gemma4TextModel"),
     ),
     _ModelCase(
         model_type="gpt_oss",
@@ -724,6 +771,18 @@ _MODEL_CASES = (
         stamps_hf_attn=False,
     ),
     _ModelCase(
+        model_type="QwenImage21Transformer2DModel",
+        config_factory=_tiny_qwen_image21_config,
+        architectures=("QwenImage21Transformer2DModel",),
+        has_registered_config=True,
+        registered_config_aliases=("QwenImage21ConditionModel",),
+        registered_model_aliases=("QwenImage21ConditionModel",),
+        eager_ops=(("transformer_blocks.0.attn.attention", "attention"),),
+        isolation_op_path="transformer_blocks.0.attn.attention",
+        stamps_hf_attn=False,
+        alternate_op_impl=("attn_implementation", "veomni_sdpa"),
+    ),
+    _ModelCase(
         model_type="wan",
         eager_ops=(
             ("blocks.0.self_attn.norm_q.veomni_rms_norm", "rms_norm"),
@@ -756,7 +815,13 @@ _MODEL_CASES = (
     [
         case
         for case in _MODEL_CASES
-        if case.model_type in {"WanTransformer3DModel", "LTXVideoTransformerModel", "QwenImageTransformer2DModel"}
+        if case.model_type
+        in {
+            "WanTransformer3DModel",
+            "LTXVideoTransformerModel",
+            "QwenImageTransformer2DModel",
+            "QwenImage21Transformer2DModel",
+        }
     ],
     ids=lambda case: case.model_type,
 )
@@ -823,7 +888,9 @@ def test_build_foundation_model_requires_ops_config():
 
 @pytest.mark.launch_plan(
     provider=lambda context: (
-        _CPU_LAUNCH if context.params["model_case"].model_type == "HunyuanVideo15Model" else _ACCELERATOR_LAUNCH
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
     )
 )
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)
@@ -901,7 +968,7 @@ def test_model_instances_keep_distinct_impls(model_case: _ModelCase, available_n
     selected_op = attrgetter(selected_path)
     assert selected_op(eager).impl == ("veomni_eager" if selected_op_name == "attention" else "eager")
     eager_bindings = _op_bindings(eager, selected_path)
-    field, alternate_impl = _ALTERNATE_OP_IMPLS[selected_op(eager).op]
+    field, alternate_impl = model_case.alternate_op_impl or _ALTERNATE_OP_IMPLS[selected_op(eager).op]
     alternate_config = eager_ops_config()
     setattr(alternate_config, field, alternate_impl)
     alternate = construct(alternate_config)
@@ -925,7 +992,9 @@ def test_model_registry_entries(model_case: _ModelCase):
 
 @pytest.mark.launch_plan(
     provider=lambda context: (
-        _CPU_LAUNCH if context.params["model_case"].model_type == "HunyuanVideo15Model" else _ACCELERATOR_LAUNCH
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
     )
 )
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)
@@ -1221,12 +1290,15 @@ def test_cpu_hf_reference_constructs_without_optional_attention_kernels(monkeypa
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_qwen4_moe_checkpoint_config_round_trips_native_registration(tmp_path):
+    from transformers.models.qwen4_moe import Qwen4MoeConfig
+
     native = tiny_qwen4_moe_config()
     native._set_ops_implementation(eager_ops_config())
     native.save_pretrained(tmp_path)
     config = build_config(str(tmp_path), ops_implementation=eager_ops_config())
 
     for root in (native, config):
+        assert isinstance(root, Qwen4MoeConfig)
         for component in (root, root.text_config, root.vision_config):
             assert component.ops_config.moe_implementation == "eager"
     assert config.model_type == "qwen4_moe"

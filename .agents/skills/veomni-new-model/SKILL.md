@@ -39,6 +39,7 @@ Read `veomni/models/CONTRACT.md` (plus `veomni/distributed/CONTRACT.md` for EP/S
    pytest tests/models/transformers/<family>/   # or: pytest tests/models/diffusers/test_<model>.py
    bash train.sh tasks/train_{text,vlm,dit}.py configs/{text,multimodal,dit}/<model>.yaml
    ```
-   - Add a tiny config in `tests/models/tiny_configs.py` and eager forward/backward parity tests.
+   - Follow `tests/AGENTS.md` (keep tests concise, declare `LaunchSpec(device="cpu")` on CPU-only files, and reuse existing fixtures instead of copy-pasting boilerplate).
+   - Add a tiny config in `tests/models/tiny_configs.py` and concise eager forward/backward parity tests (prefer extending existing parametrized suites over new large files).
    - For distributed E2E coverage, extend `tests/e2e/test_e2e_parallel.py` (default 4-proc matrix: dense `(SP1,EP1)/(SP2,EP1)`, MoE `(SP1,EP1)/(SP2,EP2)`) and verify fresh-process DCP resume.
    - For Ascend NPU migration, verify every op has a registered NPU row (or add one via `/veomni-new-op`) and run focused NPU forward/backward parity.

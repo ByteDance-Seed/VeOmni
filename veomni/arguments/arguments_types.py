@@ -146,7 +146,13 @@ class OptimizerConfig:
     )
     max_grad_norm: float = field(
         default=1.0,
-        metadata={"help": "Clip value for gradient norm."},
+        metadata={
+            "help": (
+                "Clip value for gradient norm. Values <= 0 (or None) disable gradient clipping, "
+                "skip the grad-norm reduction pass (including non-finite grad-norm checks), and "
+                "report 0.0 as grad_norm; use inf to disable scaling while still computing grad_norm."
+            )
+        },
     )
     grad_clip_scope: Literal["per_module", "global"] = field(
         default="per_module",
@@ -1678,14 +1684,16 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "gated_mlp_implementation": frozenset(),
-    "linear_implementation": frozenset(),
-    "kv_round_implementation": frozenset({"none"}),
+    "gated_mlp_implementation": frozenset({"tilelang", "qat"}),
+    "linear_implementation": frozenset({"qat"}),
+    "kv_round_implementation": frozenset({"none", "triton"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "qat"}),
+    "engram_implementation": frozenset({"tilelang"}),
+    "moe_router_implementation": frozenset({"tilelang"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
@@ -1693,9 +1701,9 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
 
@@ -1826,6 +1834,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
+            "'fused_hyper_megamoe' (NPU, EP > 1, megamoe extra) | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
             "and 'fused_triton' otherwise."
@@ -1854,11 +1863,12 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
+            "'tilelang' (TileKernels fused clamped SwiGLU; Ascend NPU) | "
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
             "SiLU only, SM90/SM100) | 'eager'. "
-            "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
+            "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
     linear_implementation: Optional[str] | OpsSelection = field(
@@ -1877,7 +1887,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (Ascend, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },
@@ -1988,15 +1999,18 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
+            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
@@ -2017,15 +2031,39 @@ class OpsImplementationConfig:
             "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
         },
     )
+    compressor_implementation: Literal["eager", "cann"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 KV compressor implementation: 'eager' or 'cann'. 'cann' is the Ascend "
+            "CANN TND compressor from cann_ops_transformer (requires NPU BF16; training needs CANN "
+            "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
+        },
+    )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
-            "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
-            "'cann' enables the Ascend CANN fused pre/post path "
-            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
-            "uses PyTorch."
+            "DeepSeek V4/V4.1 TileKernels forward/backward path on NVIDIA SM90+ and Ascend NPU; "
+            "'triton' enables DeepSeek V4 forward/backward kernels on AMD ROCm and does not support "
+            "V4.1 staggered mHC; 'cann' enables the Ascend CANN fused pre/post path "
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
+            "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
+            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre transform); "
+            "'eager' uses PyTorch."
+        },
+    )
+    engram_implementation: Literal["eager", "tilelang"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 Engram residual-stream gate implementation. 'tilelang' uses "
+            "TileKernels fused Engram gate on Ascend NPU; 'eager' uses PyTorch."
+        },
+    )
+    moe_router_implementation: Literal["eager", "tilelang"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 MoE top-k router implementation. 'tilelang' uses TileKernels "
+            "fused sqrtsoftplus top-k routing on Ascend NPU; 'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(
@@ -2034,7 +2072,7 @@ class OpsImplementationConfig:
             "help": "KV-cache and indexer-activation storage rounding. 'none' leaves stored tensors "
             "unchanged and is the default, because this family has no host default and its reference "
             "row ('eager') does round -- unlike every other field, 'eager' here is not 'off'. "
-            "'triton' (GPU) and 'eager' both round stored KV and indexer operands to their inference "
+            "'triton' (GPU and Ascend NPU) and 'eager' both round stored KV and indexer operands to their inference "
             "storage dtype on every forward, which is what quantization-aware training needs to see "
             "deployment's rounding. A model selects the variant that owns its geometry; this field "
             "only chooses the implementation."
@@ -2244,6 +2282,11 @@ class OpsImplementationConfig:
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
+        if self.compressor_implementation not in ("eager", "cann"):
+            raise ValueError(
+                f"compressor_implementation={self.compressor_implementation!r} is invalid; "
+                "expected one of ['eager', 'cann']."
+            )
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):

@@ -571,7 +571,6 @@ class DeepseekV41HyperConnection(nn.Module):
         self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps, config=config)
         mhc_impl = resolve_module_op_impl(config, "mhc_implementation")
         self.veomni_mhc_pre = VeomniOp("mhc", "pre", mhc_impl)
-        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", mhc_impl)
         self.veomni_mhc_post = VeomniOp("mhc", "post", mhc_impl)
         mix = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
@@ -585,8 +584,16 @@ class DeepseekV41HyperConnection(nn.Module):
         nn.init.zeros_(self.base)
         nn.init.ones_(self.scale)
 
-    def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``[B, S, hc, D]`` -> ``pre[B, S, hc]``, ``post[B, S, hc]``, ``comb[B, S, hc, hc]``."""
+    def forward(
+        self, hidden_streams: torch.Tensor, pre_mix: torch.Tensor | None = None
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        """``[B, S, hc, D]`` (and ``pre_mix[B, S, hc]``) -> ``pre``, ``post``, ``comb[B, S, hc, hc]`` (and ``collapsed``).
+
+        ``collapsed`` is the staggered-mHC input of this site: the ``pre_mix``
+        collapse of ``hidden_streams``, fused into the op when it supports it.
+        """
         return self.veomni_mhc_pre(
             hidden_streams,
             self.fn,
@@ -597,6 +604,7 @@ class DeepseekV41HyperConnection(nn.Module):
             self.hc_sinkhorn_iters,
             self.hc_eps,
             collapse=False,
+            pre_mix=pre_mix,
         )
 
 
@@ -679,6 +687,11 @@ class DeepseekV41EngramConnection(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
+        self.veomni_engram_gate = VeomniOp(
+            "engram",
+            "gate",
+            resolve_module_op_impl(config, "engram_implementation"),
+        )
 
     def forward(
         self,
@@ -687,17 +700,15 @@ class DeepseekV41EngramConnection(nn.Module):
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         kv = dispatch_linear(self.veomni_wkv, self.wkv, ngram_embeds.flatten(-2))
-        key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
-
-        weight = self.q_weight.float() * self.k_weight.float()
-        stream = hidden_streams.float()
-        rstd = torch.rsqrt(stream.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
-        dot = (stream * weight * key).sum(-1) * rstd * self.hidden_size**-0.5
-        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot))
-        if token_mask is not None:
-            gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        return (stream + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden_streams.dtype)
+        return self.veomni_engram_gate(
+            hidden_streams,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            token_mask=token_mask,
+        )
 
 
 def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
@@ -707,6 +718,9 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 # Hybrid sliding-window + compressed-KV attention & two-level DSA indexer
 # ---------------------------------------------------------------------------
+
+
+_RotaryTables = _generated.DeepseekV4RotaryTables
 
 
 @dataclass
@@ -719,8 +733,8 @@ class SharedAttentionState:
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
     window_indices: torch.Tensor | None = None
-    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
-    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
+    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
 
 
 @dataclass
@@ -748,6 +762,32 @@ def indexer_kl_terms(index_score: torch.Tensor, target: torch.Tensor) -> tuple[t
     return contributions.sum(-1), uniform_kl.detach()
 
 
+def _host_cann_causal_runs(
+    sequence_slices: Sequence[tuple[int, int]],
+    ratio: int,
+    query_start: int,
+    query_end: int,
+) -> tuple[tuple[int, int, int, int, int, int], ...]:
+    """Precompute host-side ``(q0, q1, k0, vis_end, ratio, residual)`` runs with zero D2H sync."""
+    runs: list[tuple[int, int, int, int, int, int]] = []
+    k_offset = 0
+    for begin, end in sequence_slices:
+        length = end - begin
+        groups = length // ratio
+        ov_start = max(begin, query_start)
+        ov_end = min(end, query_end)
+        if ov_start < ov_end:
+            q0 = ov_start - query_start
+            q1 = ov_end - query_start
+            pos_last = ov_end - 1 - begin
+            vis_groups = min((pos_last + 1) // ratio, groups)
+            vis_end = k_offset + vis_groups
+            residual = (pos_last + 1) % ratio
+            runs.append((q0, q1, k_offset, vis_end, ratio, residual))
+        k_offset += groups
+    return tuple(runs)
+
+
 @dataclass
 class CompressionPlan:
     """Which tokens form each compression group, and which groups a query sees."""
@@ -757,6 +797,11 @@ class CompressionPlan:
     window_positions: torch.Tensor
     range_starts: torch.Tensor
     range_ends: torch.Tensor
+    sequence_slices: tuple[tuple[int, int], ...] | None = None
+    query_offset: int = 0
+    # Packed-document [start, end) spans of the row for every plan; `sequence_slices` is only
+    # populated for unit-stride position ids.
+    slices: tuple[tuple[int, int], ...] = ()
 
     @property
     def compressed_len(self) -> int:
@@ -767,12 +812,23 @@ class CompressionPlan:
         return (groups >= self.range_starts.unsqueeze(-1)) & (groups < self.range_ends.unsqueeze(-1))
 
     def narrow_queries(self, start: int, end: int) -> CompressionPlan:
+        # The range tensors are local to this view, but document boundaries are global.
+        start, end, _ = slice(start, end).indices(self.range_starts.shape[0])
+        offset = self.query_offset + start
+        rs = self.range_starts[start:end]
+        if self.sequence_slices is not None:
+            rs._cann_causal_runs = _host_cann_causal_runs(
+                self.sequence_slices, self.ratio, offset, self.query_offset + end
+            )
         return CompressionPlan(
             ratio=self.ratio,
             window_indices=self.window_indices,
             window_positions=self.window_positions,
-            range_starts=self.range_starts[start:end],
+            range_starts=rs,
             range_ends=self.range_ends[start:end],
+            sequence_slices=self.sequence_slices,
+            query_offset=offset,
+            slices=self.slices,
         )
 
 
@@ -831,6 +887,13 @@ def build_compression_plans(
     positions = position_ids[0]
     slice_begins = torch.tensor([begin for begin, _ in sequence_slices], device=device, dtype=torch.long)
     slice_lengths = torch.tensor([end - begin for begin, end in sequence_slices], device=device, dtype=torch.long)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
+    seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
+    if (
+        seq_slices_tuple is not None
+        and getattr(position_ids, "_sequence_slices", seq_slices_tuple) != seq_slices_tuple
+    ):
+        seq_slices_tuple = None
     plans: dict[int, CompressionPlan] = {}
     for ratio in sorted({r for r in config.compress_ratios if r > 0}):
         group_counts = slice_lengths // ratio
@@ -859,12 +922,17 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
+        if seq_len > 0 and seq_slices_tuple is not None:
+            range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
+
         plans[ratio] = CompressionPlan(
             ratio=ratio,
             window_indices=window_indices,
             window_positions=positions[window_starts] if window_starts.numel() else window_starts,
             range_starts=range_starts,
             range_ends=range_ends,
+            sequence_slices=seq_slices_tuple,
+            slices=tuple(sequence_slices),
         )
     return plans
 
@@ -967,6 +1035,9 @@ class DeepseekV41Compressor(nn.Module):
         self.norm = DeepseekV4RMSNorm(config.head_dim, eps=config.rms_norm_eps, config=config)
         self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
         self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False) if self.compress_ratio > 1 else None
+        self.veomni_compressor = VeomniOp(
+            "compressor", "deepseek_v41", resolve_module_op_impl(config, "compressor_implementation")
+        )
 
     def forward(
         self,
@@ -986,14 +1057,10 @@ class DeepseekV41Compressor(nn.Module):
                 return self.norm(self.wkv(hidden_states[:, plan.window_indices[:, 0]]))
             return self.norm(shard.gather(self.wkv(hidden_states))[:, plan.window_indices[:, 0]])
 
-        x = hidden_states.float()
-        kv = torch.nn.functional.linear(x, self.wkv.weight.float())
-        gate = torch.nn.functional.linear(x, self.wgate.weight.float())
-        if shard is not None:
-            kv, gate = shard.gather(kv), shard.gather(gate)
-        kv, gate = kv[:, plan.window_indices], gate[:, plan.window_indices]
-        pooled = (kv * gate.softmax(dim=2)).sum(dim=2)
-        return self.norm(pooled.to(hidden_states.dtype))
+        pooled = self.veomni_compressor(
+            hidden_states, self.wkv.weight, self.wgate.weight, plan.window_indices, plan.slices, shard=shard
+        )
+        return self.norm(pooled)
 
 
 def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
@@ -1240,10 +1307,9 @@ class DeepseekV41Attention(nn.Module):
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
         batch, seq_len, _ = hidden_states.shape
         cached_rope = shared.compress_rope_cos_sin if self.rope_is_compressed else shared.main_rope_cos_sin
-        if cached_rope is not None and cached_rope[0].shape[1] == position_ids.shape[1]:
-            cos, sin = cached_rope
-        else:
-            cos, sin = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        if cached_rope is None or cached_rope[0].shape[1] != position_ids.shape[1]:
+            cached_rope = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        cos, sin = cached_rope
         can_inplace = not torch.is_grad_enabled()
 
         wq_a_out = dispatch_linear(self.veomni_wq_a, self.wq_a, hidden_states)
@@ -1323,8 +1389,9 @@ class DeepseekV41Attention(nn.Module):
             valid_rows = None if shard is None else shard.valid_rows(query.device)
             indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
+        inverse_sin = cached_rope.inverse_sin if isinstance(cached_rope, _RotaryTables) else -sin
         output = apply_interleaved_rope(
-            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
+            output, cos.unsqueeze(-2), inverse_sin.unsqueeze(-2), inplace=can_inplace, op=self.veomni_rope
         )
         grouped = dispatch_linear(self.veomni_wo_a, self.wo_a, output.reshape(batch, seq_len, self.n_groups, -1))
         return dispatch_linear(self.veomni_wo_b, self.wo_b, grouped.flatten(2)), indexer_loss
@@ -1481,6 +1548,11 @@ class DeepseekV41TopKRouter(nn.Module):
         self.e_score_correction_bias_vl = (
             nn.Buffer(torch.zeros(self.num_experts)) if config.enable_vision_routing_bias else None
         )
+        self.veomni_moe_router = VeomniOp(
+            "moe_router",
+            "deepseek_v41",
+            resolve_module_op_impl(config, "moe_router_implementation"),
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -1497,6 +1569,22 @@ class DeepseekV41TopKRouter(nn.Module):
             logits = F.linear(flat.float(), self.weight.float())
             if self.gate_temp != 1.0:
                 logits = logits / self.gate_temp
+
+        uniform_route = bool(image_mask is not None and getattr(self, "_uniform_route_image_mask", False))
+        if get_active_replay() is None:
+            weights, indices = self.veomni_moe_router(
+                logits,
+                self.e_score_correction_bias,
+                top_k=self.top_k,
+                scoring_func=self.scoring_func_name,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+                image_bias=self.e_score_correction_bias_vl,
+                image_mask=image_mask,
+                uniform_route_image_mask=uniform_route,
+            )
+            return logits, weights, indices
+
         scores = self.score_fn(logits)
 
         bias = self.e_score_correction_bias.float()
@@ -1508,13 +1596,12 @@ class DeepseekV41TopKRouter(nn.Module):
             )
 
         indices = torch.topk(scores + bias, self.top_k, dim=-1, sorted=False).indices
-        if get_active_replay() is not None:
-            indices = maybe_replay_indices(self, scores, indices)
+        indices = maybe_replay_indices(self, scores, indices)
         weights = scores.gather(1, indices)
         if self.norm_topk_prob and self.top_k > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + TOPK_NORM_EPS)
         weights = weights * self.routed_scaling_factor
-        if image_mask is not None and getattr(self, "_uniform_route_image_mask", False):
+        if uniform_route:
             img_flat = image_mask.reshape(-1, 1)
             ar = torch.arange(indices.shape[0], device=indices.device, dtype=indices.dtype).unsqueeze(1)
             ks = torch.arange(self.top_k, device=indices.device, dtype=indices.dtype).unsqueeze(0)
@@ -1583,7 +1670,6 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
-        self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
     def forward(
@@ -1599,14 +1685,24 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         ngram_embed: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
         capture_draft_input: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, IndexerLossTerms | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        IndexerLossTerms | None,
+        torch.Tensor | None,
+        SharedAttentionState,
+    ]:
         require_fp32_pre_mix(pre_mix)
+        # Keep the caller's SharedAttentionState immutable across the checkpoint/FSDP2 boundary
+        # and return the updated state explicitly; FSDP2 pre-forward hooks may rebuild dataclass
+        # containers holding requires_grad tensors, which would silently drop in-place mutations.
+        shared = dataclasses.replace(shared)
         if self.engram is not None and ngram_embed is not None:
             hidden_streams = self.engram(hidden_streams, ngram_embed, token_mask)
         draft_input = hidden_streams.mean(dim=2) if capture_draft_input else None
         residual = hidden_streams
-        attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+        attn_pre, attn_post, attn_comb, collapsed = self.attn_hc(hidden_streams, pre_mix)
         attn_out, indexer_loss = self.self_attn(
             self.input_layernorm(collapsed),
             position_ids,
@@ -1618,26 +1714,33 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
         residual = hidden_streams
-        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+        ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(hidden_streams, attn_pre)
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 
-        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input
+        return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input, shared
 
 
 class DeepseekV41Backbone(nn.Module):
     """The 40-layer decoder stack, separated from the OmniModule wrapper around it."""
 
-    def __init__(self, config: DeepseekV41LlmConfig) -> None:
+    def __init__(self, config: DeepseekV41LlmConfig | None = None) -> None:
         super().__init__()
-        self.config = config
+        if config is not None:
+            self.config = config
+            self._init_backbone_modules(config)
+
+    def _init_backbone_modules(self, config: DeepseekV41LlmConfig) -> None:
         self.layers = nn.ModuleList(
             [DeepseekV41DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
         self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
+
+    @property
+    def _backbone_config(self) -> DeepseekV41LlmConfig:
+        return self.config
 
     @property
     def has_engram(self) -> bool:
@@ -1652,26 +1755,25 @@ class DeepseekV41Backbone(nn.Module):
         return_draft_hiddens: bool = False,
         shard: SequenceShard | None = None,
     ) -> dict[str, Any]:
+        cfg = self._backbone_config
         if ngram_embeds is None and self.has_engram:
             raise ValueError(
-                f"this backbone has Engram connections at layers {list(self.config.engram_layer_ids)} but no "
+                f"this backbone has Engram connections at layers {list(cfg.engram_layer_ids)} but no "
                 "ngram_embeds were passed. The deepseek_v41_ngram node must run before this one in the graph; "
                 "its absence would train the connections' wkv on nothing while the loss still fell."
             )
-        if ngram_embeds is not None and len(ngram_embeds) != len(self.config.engram_layer_ids):
+        if ngram_embeds is not None and len(ngram_embeds) != len(cfg.engram_layer_ids):
             raise ValueError(
                 f"ngram_embeds has {len(ngram_embeds)} entries but engram_layer_ids names "
-                f"{len(self.config.engram_layer_ids)} layers. They are positional -- entry i belongs to "
-                f"layer {list(self.config.engram_layer_ids)[:1]}... -- so a length mismatch silently "
+                f"{len(cfg.engram_layer_ids)} layers. They are positional -- entry i belongs to "
+                f"layer {list(cfg.engram_layer_ids)[:1]}... -- so a length mismatch silently "
                 "pairs a layer with another layer's table."
             )
 
         token_mask = None if image_mask is None else ~image_mask
 
         row_position_ids = position_ids if shard is None else shard.position_ids
-        plans = build_compression_plans(
-            self.config, row_position_ids, sequence_slices_from_positions(row_position_ids)
-        )
+        plans = build_compression_plans(cfg, row_position_ids, sequence_slices_from_positions(row_position_ids))
         shared = SharedAttentionState()
         if len(self.layers) > 0:
             first_attn = self.layers[0].self_attn
@@ -1679,23 +1781,38 @@ class DeepseekV41Backbone(nn.Module):
                 shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
             else:
                 shared.window_indices = first_attn._local_window_indices(shard)
-            shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
-            shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
+            shared.main_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=False))
+            shared.compress_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=True))
 
-        hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
-        pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
+        hidden_streams = expand_to_streams(inputs_embeds, cfg.hc_mult)
+        pre_mix = identity_pre_mix(hidden_streams, cfg.hc_mult)
 
         router_logits: list[torch.Tensor] = []
         indexer_terms: list[IndexerLossTerms] = []
-        draft_targets = set(self.config.dspark_target_layer_ids)
+        draft_targets = set(cfg.dspark_target_layer_ids)
         draft_inputs: dict[int, torch.Tensor] = {}
 
         for layer_idx, layer in enumerate(self.layers):
             layer_ngram = None if layer.engram is None else ngram_embeds[layer.engram.layer_hash_index]
             capture_draft = return_draft_hiddens and layer_idx in draft_targets
 
-            shared = dataclasses.replace(shared)
-            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input = layer(
+            # Clear fields this layer unconditionally republishes so checkpoint/FSDP2
+            # hooks do not retain dead autograd references to prior source layers.
+            cleared: dict[str, None] = {}
+            if layer.self_attn.is_kv_source:
+                cleared["compress_kv"] = None
+                cleared["compress_ratio"] = None
+                if layer.self_attn.indexer is not None:
+                    cleared["index_k"] = None
+                    cleared["topk_idxs"] = None
+                    if layer.self_attn.indexer.is_candidate_source:
+                        cleared["candidates"] = None
+            elif layer.self_attn.indexer is not None:
+                cleared["topk_idxs"] = None
+            if cleared:
+                shared = dataclasses.replace(shared, **cleared)
+
+            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input, shared = layer(
                 hidden_streams,
                 pre_mix,
                 position_ids,
@@ -1714,10 +1831,10 @@ class DeepseekV41Backbone(nn.Module):
             if indexer_loss is not None:
                 indexer_terms.append(indexer_loss)
 
-        if self.config.dsa_indexer_loss and not indexer_terms:
+        if cfg.dsa_indexer_loss and not indexer_terms:
             raise RuntimeError(
                 "dsa_indexer_loss is enabled but no layer built an indexer KL: index_source_layer_ids="
-                f"{list(self.config.index_source_layer_ids)} selects no layer that owns an indexer, or "
+                f"{list(cfg.index_source_layer_ids)} selects no layer that owns an indexer, or "
                 "dsa_indexer_loss_coef is non-positive. The flag would be accepted and train nothing."
             )
 
@@ -1740,7 +1857,7 @@ class DeepseekV41Backbone(nn.Module):
             outputs["indexer_kl_layers"] = len(indexer_terms)
             outputs["indexer_query_tokens"] = query_tokens
         if return_draft_hiddens:
-            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in self.config.dspark_target_layer_ids]
+            outputs["draft_hiddens"] = [draft_inputs[idx] for idx in cfg.dspark_target_layer_ids]
         return outputs
 
 
@@ -1803,6 +1920,7 @@ class TrainingMixin(TrainingModuleMixin):
                 if sample_seqlens and sum(sample_seqlens) == valid_len:
                     self.metric_meter_set_seqlens("forward", sample_seqlens)
                     position_ids._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+                    position_ids._unit_stride_slices = True
                     resolved_seqlens = sample_seqlens
                 else:
                     (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -1813,10 +1931,14 @@ class TrainingMixin(TrainingModuleMixin):
                 ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
                 pad = -valid_len % ps.cp_size
                 if pad:
+                    prev_slices = getattr(position_ids, "_sequence_slices", None)
+                    prev_unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
                     tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
                     position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
-                    if getattr(position_ids, "_sequence_slices", None) is not None:
-                        position_ids._sequence_slices = (*position_ids._sequence_slices, (valid_len, valid_len + pad))
+                    if prev_slices is not None:
+                        position_ids._sequence_slices = (*prev_slices, (valid_len, valid_len + pad))
+                        if prev_unit_stride:
+                            position_ids._unit_stride_slices = True
                 shard = SequenceShard(
                     group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=position_ids, valid_len=valid_len
                 )
@@ -1883,6 +2005,7 @@ class TrainingMixin(TrainingModuleMixin):
         if sample_seqlens and offset == inputs_embeds.shape[1]:
             self.metric_meter_set_seqlens("forward", sample_seqlens)
             position_ids._sequence_slices = tuple(seq_slices)
+            position_ids._unit_stride_slices = True
             resolved_seqlens = sample_seqlens
         else:
             (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -2493,11 +2616,14 @@ def shard_packed_row(
     valid_len = inputs_embeds.shape[1]
     pad = -valid_len % size
     seq_slices = getattr(position_ids, "_sequence_slices", None)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
     if pad:
         tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
         position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
         if seq_slices is not None:
             position_ids._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            if unit_stride:
+                position_ids._unit_stride_slices = True
         inputs_embeds = pad_rows(inputs_embeds)
         image_mask = None if image_mask is None else pad_rows(image_mask)
     shard = SequenceShard(group=group, rank=rank, size=size, position_ids=position_ids, valid_len=valid_len)

@@ -114,7 +114,7 @@ def preprocess_mot_inputs(
             for item in iter_desired_items(
                 [sample],
                 types=["text", "image", "output"],
-                roles=["user", "assistant"],
+                exclude_roles=["system"],
             )
             if not item.is_dummy
         ]

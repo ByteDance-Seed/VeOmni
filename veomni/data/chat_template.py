@@ -214,6 +214,9 @@ class Qwen4Template(ChatTemplate):
         max_seq_len: int = 8192,
         *,
         image_token_counts: Sequence[int] = (),
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool = True,
     ) -> Dict[str, List[int]]:
         supported_parts = {"text", "image", "image_url"} if image_token_counts else {"text"}
         normalized_messages = []
@@ -228,11 +231,20 @@ class Qwen4Template(ChatTemplate):
                         parts.append({"type": "text", "text": text})
                 content = parts
                 message = {**message, "content": content}
-            if isinstance(content, list) and any(part.get("type") not in supported_parts for part in content):
+            if isinstance(content, list) and any(
+                not isinstance(part, str) and (not isinstance(part, dict) or part.get("type") not in supported_parts)
+                for part in content
+            ):
                 raise ValueError("The qwen4 SFT template supports text and image parts with matching images.")
             normalized_messages.append(message)
 
-        input_ids, labels = self.encoder.render_tokens_and_labels(normalized_messages, add_generation_prompt=False)
+        input_ids, labels = self.encoder.render_tokens_and_labels(
+            normalized_messages,
+            add_generation_prompt=False,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+        )
         if image_token_counts:
             input_ids, labels = self._expand_image_tokens(input_ids, labels, image_token_counts)
             if len(input_ids) > max_seq_len:

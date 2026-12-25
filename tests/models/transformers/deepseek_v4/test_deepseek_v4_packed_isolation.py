@@ -109,8 +109,8 @@ def test_deepseek_v4_stateless_forward_does_not_create_decode_cache():
 
     for layer in model.layers:
 
-        def passthrough(self, hidden_states, past_key_values=None, **kwargs):
-            seen_caches.append(past_key_values)
+        def passthrough(self, hidden_states, cache=None, **kwargs):
+            seen_caches.append(cache)
             return hidden_states
 
         layer.forward = types.MethodType(passthrough, layer)
@@ -122,7 +122,7 @@ def test_deepseek_v4_stateless_forward_does_not_create_decode_cache():
     seen_caches.clear()
     output = model(input_ids=input_ids, use_cache=True)
     assert seen_caches and all(isinstance(cache, DynamicCache) for cache in seen_caches)
-    assert isinstance(output.past_key_values, DynamicCache)
+    assert isinstance(output.cache, DynamicCache)
 
 
 def test_deepseek_v4_packed_compressors_match_independent_sequences():

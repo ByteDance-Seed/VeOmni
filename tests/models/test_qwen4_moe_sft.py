@@ -48,7 +48,8 @@ class Qwen4ChatEncoder:
     def __init__(self, tokenizer):
         assert isinstance(tokenizer, TinyQwen4Tokenizer)
 
-    def render_tokens_and_labels(self, messages, *, add_generation_prompt):
+    def render_tokens_and_labels(self, messages, *, add_generation_prompt, **options):
+        self.options = options
         assert [message["role"] for message in messages] == ["user", "assistant"]
         assert not add_generation_prompt
         if isinstance(messages[0]["content"], list):
@@ -86,12 +87,14 @@ def test_qwen4_moe_sft_keeps_qwen4_exp_packing_and_gradients(tmp_path):
     trainer._build_data_transform()
     messages = [
         {"role": "user", "content": "What is two plus two?"},
-        {"role": "assistant", "content": "Four."},
+        {"role": "assistant", "content": ["Four."]},
     ]
     (example,) = trainer.base.data_transform({"dialog": messages})
     trainer.base.args.data.text_keys = "messages"
+    trainer.base.args.data.mm_configs = {"template_kwargs": {"enable_thinking": False}}
     trainer._build_data_transform()
     (standard,) = trainer.base.data_transform({"messages": messages})
+    assert trainer.base.model.chat_template.encoder.options["enable_thinking"] is False
     torch.testing.assert_close(example, standard)
     assert example["input_ids"].tolist() == [7, 8, 9, 2]
     assert example["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 9, 2]

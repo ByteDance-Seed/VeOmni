@@ -78,6 +78,12 @@ class CheckpointTensorConverter(Protocol):
         """
         ...
 
+    def validate_full_tensor(self, name: str, tensor: "torch.Tensor") -> None:
+        """Optional validation for whole-tensor loaders before converter dispatch or
+        ExtraParallel slicing. Per-rank streaming loaders validate local slices separately.
+        """
+        ...
+
     def finalize(self) -> List["ConvertedCheckpointTensor"]:
         """Flush remaining buffered tensors after all shards are consumed.
 

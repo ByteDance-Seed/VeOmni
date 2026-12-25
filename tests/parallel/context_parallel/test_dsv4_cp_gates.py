@@ -168,7 +168,7 @@ def test_gate_admits_a_native_config_adapted_by_the_builder(monkeypatch):
     load_model.assert_called_once()
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v4", "qwen4_exp"])
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "qwen4_exp", "qwen4_moe"])
 def test_gate_allows_context_parallel_models_on_gpu(monkeypatch, model_type):
     monkeypatch.setattr(auto_module, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(

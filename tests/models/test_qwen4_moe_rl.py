@@ -36,6 +36,7 @@ def test_qwen4_moe_rollout_replay_and_fp32_head(tmp_path):
         config_kwargs={"head_dtype": "float32"},
     )
     validate_model_for_replay(model)
+    model.config.text_config.use_cache = True
     assert freeze_ple_embeddings(model) > 0
     assert all(not p.requires_grad for name, p in model.named_parameters() if is_ple_table(name))
     routes = {}
@@ -47,6 +48,8 @@ def test_qwen4_moe_rollout_replay_and_fp32_head(tmp_path):
 
     model.eval()
     ids = torch.tensor([[1, 7, 8, 9]])
+    with pytest.raises(ValueError, match="use_cache=False"):
+        model(input_ids=ids)
     inputs = dict(input_ids=ids, position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
     with torch.no_grad():
         baseline = model(**inputs).logits

@@ -88,7 +88,7 @@ class LLaDAConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     """
 
     model_type = "llada"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["cache"]
 
     vocab_size: int = 126464
     hidden_size: int = 4096

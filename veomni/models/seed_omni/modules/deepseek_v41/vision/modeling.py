@@ -133,7 +133,9 @@ class DeepseekV41VisionAttention(nn.Module):
         self.is_causal = False
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
-        rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
+        rope_impl = config.ops_implementation.get("rotary_pos_emb_vision_implementation")
+        if rope_impl is None:
+            rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",
@@ -293,6 +295,8 @@ def build_deepseek_v41_vit_metadata(
     rope_dim: int,
     rope_theta: float,
     device: torch.device,
+    *,
+    padded_total: int | None = None,
 ) -> dict[str, Any]:
     """``cu_seqlens`` at the image boundaries plus the concatenated 2D RoPE tables."""
     cu: list[int] = [0]
@@ -305,9 +309,22 @@ def build_deepseek_v41_vit_metadata(
     cos = torch.cat(cos_parts, dim=0).to(device)
     sin = torch.cat(sin_parts, dim=0).to(device)
     if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
-        pad = -cu[-1] % get_parallel_state().sp_size
+        sp_size = get_parallel_state().sp_size
+        if padded_total is not None:
+            if padded_total < cu[-1] or padded_total % sp_size != 0:
+                raise ValueError(
+                    f"padded_total={padded_total} must be >= {cu[-1]} and divisible by sp_size={sp_size}."
+                )
+            pad = padded_total - cu[-1]
+        else:
+            pad = -cu[-1] % sp_size
         if pad:
             cu.append(cu[-1] + pad)
+            if padded_total is not None:
+                pad_shape = list(cos.shape)
+                pad_shape[0] = pad
+                cos = torch.cat((cos, cos.new_zeros(pad_shape)), dim=0)
+                sin = torch.cat((sin, sin.new_zeros(pad_shape)), dim=0)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
     return {
@@ -383,7 +400,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not getattr(self.config, "enable_vision", True):
             self._visual_output_slots = []
             return {"pixel_values": None}
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
         real_items = [item for item in image_items if not item.is_dummy]
         # Mirror ``modality_groups``: run real images when any exist; fall back to
         # the dummy placeholder(s) only on an all-dummy micro-batch so SP scatter

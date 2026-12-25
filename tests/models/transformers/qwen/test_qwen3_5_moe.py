@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -371,3 +372,108 @@ def test_qwen3_5_moe_causal_aux_loss_sp_and_non_2d_mask(monkeypatch):
     for mask in ({"full_attention": None}, torch.zeros((1, 1, 4, 4))):
         out = model(input_ids=ids, attention_mask=mask, use_cache=False, cu_seq_lens_q=_empty_cu_seq_lens())
         assert out.aux_loss is not None and torch.isfinite(out.aux_loss)
+
+
+def test_qwen3_5_moe_dynamic_cache_prefill_and_continuation():
+    """GatedDeltaNet MoE supports 1-token and multi-token DynamicCache continuation and rejects packed cached inputs."""
+    torch.manual_seed(0)
+    config = _tiny_text_config(layer_types=["linear_attention", "full_attention"])
+    model = _build_causal(config).eval()
+    with torch.no_grad():
+        out1 = model(input_ids=torch.randint(3, config.vocab_size, (1, 5)), use_cache=True)
+        out_one = model(input_ids=torch.randint(3, config.vocab_size, (1, 1)), cache=out1.cache, use_cache=True)
+        out_two = model(input_ids=torch.randint(3, config.vocab_size, (1, 2)), cache=out_one.cache, use_cache=True)
+    assert out1.cache is not None and out1.cache.has_previous_state(0, state_idx=0)
+    assert out_one.logits.shape == (1, 1, config.vocab_size) and torch.isfinite(out_one.logits).all()
+    assert out_two.logits.shape == (1, 2, config.vocab_size) and torch.isfinite(out_two.logits).all()
+
+    # Left-padded single sequence with zeroed padding position_ids is valid with cache.
+    with torch.no_grad():
+        padded_out = model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 4)),
+            attention_mask=torch.tensor([[0, 0, 1, 1]]),
+            position_ids=torch.tensor([[0, 0, 0, 1]]),
+            use_cache=True,
+        )
+    assert torch.isfinite(padded_out.logits).all()
+
+    with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+        model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 4)),
+            position_ids=torch.tensor([[0, 1, 0, 1]]),
+            cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            use_cache=True,
+        )
+
+    # Also reject packed position_ids without cu_seq_lens_q on accelerator (or CPU fallback),
+    # both eagerly and under torch.compile (whole model and compiled decoder layer).
+    from veomni.utils.device import get_device_type
+
+    dev = torch.device(get_device_type())
+    dev_model = model.to(dev)
+    packed_ids = torch.randint(3, config.vocab_size, (1, 4), device=dev)
+    packed_pos = torch.tensor([[0, 1, 0, 1]], device=dev)
+    with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+        dev_model(input_ids=packed_ids, position_ids=packed_pos, use_cache=True)
+
+    torch.compiler.reset()
+    try:
+        compiled_model = torch.compile(dev_model, backend="eager")
+        with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+            compiled_model(input_ids=packed_ids, position_ids=packed_pos, use_cache=True)
+
+        # Compiled decoder block rejects direct packed cached calls as well.
+        from transformers.cache_utils import DynamicCache
+
+        compiled_layer = torch.compile(dev_model.model.layers[0], backend="eager")
+        hidden = torch.randn(1, 4, config.hidden_size, device=dev)
+        pos_emb = dev_model.model.rotary_emb(hidden, packed_pos[None, ...].expand(3, 1, 4))
+        with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+            compiled_layer(
+                hidden,
+                position_embeddings=pos_emb,
+                position_ids=packed_pos,
+                cache=DynamicCache(config=config),
+            )
+    finally:
+        torch.compiler.reset()
+
+
+def test_qwen3_5_moe_vlm_three_row_position_ids_cache_guard():
+    """All-linear MoE VLM rejects packed 3-row positions with cache while allowing spatial/padding zeros."""
+    from veomni.utils.device import get_device_type
+
+    devices = ["cpu"]
+    accel = get_device_type()
+    if accel != "cpu":
+        devices.append(accel)
+
+    vl_config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention"])
+    for dev_name in devices:
+        dev = torch.device(dev_name)
+        torch.manual_seed(0)
+        vlm = _build_vlm(vl_config).to(dev).eval()
+        ids = torch.randint(3, vl_config.text_config.vocab_size, (1, 4), device=dev)
+
+        # Collated (B, 3, S) packed multi-segment positions must raise even without cu_seq_lens_q.
+        packed_3d = torch.tensor([[[0, 1, 0, 1], [0, 1, 0, 1], [0, 1, 0, 1]]], device=dev)
+        with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+            vlm(input_ids=ids, position_ids=packed_3d, use_cache=True)
+
+        # Ordinary 2x2 image patch coordinates starting at start_position=0 have zeros in individual
+        # axes (T/H/W) after token 0, which must NOT be treated as a document restart.
+        spatial_zero_3d = torch.tensor([[[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]]], device=dev)
+        with torch.no_grad():
+            out = vlm(input_ids=ids, position_ids=spatial_zero_3d, use_cache=True)
+        assert torch.isfinite(out.logits).all()
+
+        # Left-padded 3-row single sequence with masked leading zeros is valid with cache.
+        left_pad_3d = torch.tensor([[[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]], device=dev)
+        with torch.no_grad():
+            padded_out = vlm(
+                input_ids=ids,
+                attention_mask=torch.tensor([[0, 0, 1, 1]], device=dev),
+                position_ids=left_pad_3d,
+                use_cache=True,
+            )
+        assert torch.isfinite(padded_out.logits).all()

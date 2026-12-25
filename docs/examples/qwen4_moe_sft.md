@@ -2,9 +2,11 @@
 
 Use a `Qwen4MoeForConditionalGeneration` checkpoint and its official tokenizer
 for both text and image conversations. The example configs use Transformers
-5.24.1 and require `xgrammar==0.2.9` for the tokenizer. Set the world size
+5.27.0 and require `xgrammar==0.2.9` for the tokenizer. Set the world size
 to a multiple of eight for the PLE and expert parallel groups of size eight
 and four. Keep Ulysses and context parallel sizes at one with vision SDPA.
+Qwen4 context parallelism is GPU-only. The loader skips the 31 `mtp.*`
+tensors in the released Qwen4-35B-A3B checkpoint. They are not trained.
 
 Put one conversation in each JSONL record under `messages`, or set
 `data.text_keys` to the conversation field in your dataset. Each message
@@ -15,6 +17,20 @@ same order as the user message's `<image>` markers. The transform masks image
 tokens from the loss and rejects a mismatch in counts. Shorten an image
 conversation or reduce image resolution if it exceeds the token budget
 after expansion. The examples do not load video or audio.
+
+The official encoder defaults to high reasoning effort and preserves prior
+reasoning. It adds a system instruction and supervises the closing `</think>`
+token even on plain replies. Left truncation can remove the instruction.
+For non-reasoning SFT such as COCO, set the following under `data.mm_configs`,
+keeping any existing image settings:
+
+```yaml
+template_kwargs:
+  enable_thinking: false
+```
+
+The same mapping accepts the encoder's `reasoning_effort` and
+`preserve_thinking` options. The encoder validates their combination.
 
 ```shell
 bash train.sh tasks/train_vlm.py configs/text/qwen4_moe_sft.yaml \
@@ -32,8 +48,8 @@ and MoE layer. The trainer supplies those IDs through the
 [router replay hook](../../veomni/utils/moe_router_replay.py) during actor
 recomputation. Without an active replay hook the router selects its own experts.
 
-For a single unpadded text sequence without a cache or sequence parallelism,
-the actor can omit `position_ids` and `attention_mask` to use sequential positions.
+For a single unpadded text sequence without sequence parallelism, set
+`use_cache=False` and omit `position_ids` and `attention_mask` to use sequential positions.
 Pass explicit `position_ids` for packed inputs. With Ulysses or context
 parallelism, the collator must also supply `cu_seq_lens_q`, the cumulative
 sequence lengths before splitting the batch across ranks. For two packed

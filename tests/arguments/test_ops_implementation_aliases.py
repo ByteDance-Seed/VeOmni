@@ -110,6 +110,12 @@ def test_qwen3_5_rms_norm_value_is_rejected_at_parse_time(warnings: list[str]):
         OpsImplementationConfig(rms_norm_implementation="qwen3_5")
 
 
+def test_compressor_implementation_is_validated_at_parse_time(warnings: list[str]):
+    assert OpsImplementationConfig(compressor_implementation="cann").compressor_implementation == "cann"
+    with pytest.raises(ValueError, match="compressor_implementation='typo'"):
+        OpsImplementationConfig(compressor_implementation="typo")
+
+
 def test_current_names_do_not_warn(warnings: list[str]):
     config = OpsImplementationConfig(attn_implementation="veomni_flash_attention_2", moe_implementation="fused_triton")
     assert (config.attn_implementation, config.moe_implementation) == ("veomni_flash_attention_2", "fused_triton")

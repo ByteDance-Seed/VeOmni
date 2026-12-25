@@ -19,10 +19,12 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMLP as HFGlm5NextTextMLP
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel as HFGlm5NextTextModel
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_glm5_next_config as _tiny_mm_config
 from tests.models.tiny_configs import tiny_glm5_next_text_config as _tiny_config
@@ -108,19 +110,42 @@ def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     assert model.get_ignore_modules_in_mixed_precision() == (type(sparse.gate),)
 
 
-def test_glm5_next_text_eager_matches_hf(monkeypatch):
+def _extract_hub_kernel_torch_impl(fn):
+    """Extract the pure-PyTorch fallback from ``@use_kernel_func_from_hub_with_fallback``."""
+    if fn is None:
+        return None
+    if hasattr(fn, "__wrapped__"):
+        return inspect.unwrap(fn)
+    fwd = getattr(fn, "forward", None)
+    if callable(fwd):
+        captured = inspect.getclosurevars(fwd).nonlocals.get("func")
+        if captured is not None and hasattr(captured, "__wrapped__"):
+            return inspect.unwrap(captured)
+    return fn
+
+
+def _unwrap_glm5_next_cpu_kernels(monkeypatch):
     import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
 
     import veomni.models.transformers.glm5_next.modeling_glm5_next as veomni_glm5_next
 
-    # Under transformers>=5.24.1, @use_kernel_func_from_hub_with_fallback dispatches
-    # KDA/conv1d to fla/causal_conv1d GPU kernels when installed, which reject CPU
-    # tensors; unwrap both HF and VeOmni to compare pure-PyTorch eager parity on CPU.
     for mod in (hf_glm5_next, veomni_glm5_next):
-        for fn_name in ("chunk_kimi_delta_attention", "causal_conv1d_fn"):
+        for fn_name in (
+            "chunk_kimi_delta_attention",
+            "recurrent_kimi_delta_attention",
+            "causal_conv1d_fn",
+            "causal_conv1d_update",
+        ):
             fn = getattr(mod, fn_name, None)
             if fn is not None:
-                monkeypatch.setattr(mod, fn_name, inspect.unwrap(fn))
+                monkeypatch.setattr(mod, fn_name, _extract_hub_kernel_torch_impl(fn))
+
+
+def test_glm5_next_text_eager_matches_hf(monkeypatch):
+    # Under transformers>=5.27.0, @use_kernel_func_from_hub_with_fallback wraps
+    # KDA/conv1d in a kernels Func; unwrap both HF and VeOmni to compare pure-PyTorch
+    # eager parity on CPU.
+    _unwrap_glm5_next_cpu_kernels(monkeypatch)
     torch.manual_seed(0)
     config = _tiny_config()
     hf = HFGlm5NextTextModel(config)
@@ -130,6 +155,12 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
+    assert ours.layers[1].self_attn.veomni_dsa_attention.impl == "eager"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.op == "dsa_attention"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.variant == "glm"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.impl == "eager"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.op == "dsa_indexer"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.variant == "glm5_next"
     ours.load_state_dict(hf.state_dict())
     # HF keeps indexer params trainable; VeOmni freezes them (no training objective).
     _freeze_dsa_indexers(hf)
@@ -143,6 +174,27 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
         grad_atol=1e-4,
         grad_rtol=1e-4,
     )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_glm5_next_fused_dsa_rejects_dense_mask():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_fused_dsa_dense_mask
+
+    config = _tiny_config()
+    config._set_ops_implementation(eager_ops_config())
+    model = Glm5NextTextModel(config)
+    # Select a fused row at the boundary without resolving the NPU-only row on
+    # this device; the boundary validation must reject before any layer runs.
+    model.config.ops_config.dsa_attention_implementation = "cann"
+    input_ids = torch.randint(3, config.vocab_size, (1, 5))
+    dense_mask = torch.ones(1, 1, 5, 5, dtype=torch.bool)
+    dense_mask[0, 0, 4, 0] = False  # blocks an otherwise causal key
+    with pytest.raises(ValueError, match="2-D"):
+        model(input_ids=input_ids, attention_mask=dense_mask, use_cache=False)
+    # Unset (None) DSA selections resolve to eager and remain mask-compatible.
+    _reject_fused_dsa_dense_mask(dense_mask, None, None)
+    with pytest.raises(ValueError, match="2-D"):
+        _reject_fused_dsa_dense_mask(dense_mask, None, "cann")
 
 
 def test_glm5_next_text_ep_plan_shards_routed_experts():
@@ -749,7 +801,7 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
             self.seen_mask = attention_mask
             return SimpleNamespace(
                 last_hidden_state=inputs_embeds,
-                past_key_values=None,
+                cache=None,
                 hidden_states=None,
                 attentions=None,
             )
@@ -809,3 +861,133 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
     assert isinstance(fake_model.language_model.seen_mask, dict)
     assert fake_model.language_model.seen_mask["indexed_attention"].shape == (1, 4)
     assert fake_model.language_model.seen_mask["linear_attention"].shape == (1, 4)
+
+
+def test_glm5_next_cached_decode_matches_hf(monkeypatch):
+    """DynamicCache and StaticCache prefill, decode, and reset match HF 5.27.0."""
+    import warnings
+
+    from transformers import DynamicCache, StaticCache
+
+    _unwrap_glm5_next_cpu_kernels(monkeypatch)
+    torch.manual_seed(42)
+    config = _tiny_config()
+    hf = HFGlm5NextTextModel(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FutureWarning)
+
+        for cache_kind in ("dynamic", "static"):
+            for padded in (False, True):
+                hf_cache = (
+                    DynamicCache(config=config)
+                    if cache_kind == "dynamic"
+                    else StaticCache(config=config, max_cache_len=16)
+                )
+                our_cache = (
+                    DynamicCache(config=config)
+                    if cache_kind == "dynamic"
+                    else StaticCache(config=config, max_cache_len=16)
+                )
+
+                input_ids = torch.randint(0, config.vocab_size, (2, 6))
+                attn_mask = torch.ones_like(input_ids)
+                if padded:
+                    attn_mask[0, :2] = 0
+
+                with torch.no_grad():
+                    out_hf = hf(input_ids=input_ids, attention_mask=attn_mask, cache=hf_cache, use_cache=True)
+                    out_ours = ours(input_ids=input_ids, attention_mask=attn_mask, cache=our_cache, use_cache=True)
+                    torch.testing.assert_close(
+                        out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
+                    )
+                    assert int(our_cache.get_seq_length(0)) == int(our_cache.get_seq_length(1)) == 6
+
+                    for step in range(3):
+                        nxt = torch.randint(0, config.vocab_size, (2, 1))
+                        attn_mask = torch.cat([attn_mask, torch.ones((2, 1), dtype=attn_mask.dtype)], dim=1)
+                        out_hf = hf(input_ids=nxt, attention_mask=attn_mask, cache=hf_cache, use_cache=True)
+                        out_ours = ours(input_ids=nxt, attention_mask=attn_mask, cache=our_cache, use_cache=True)
+                        torch.testing.assert_close(
+                            out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
+                        )
+                        assert int(our_cache.get_seq_length(0)) == int(our_cache.get_seq_length(1)) == 7 + step
+
+                if cache_kind == "static" and not padded:
+                    hf_cache.reset()
+                    our_cache.reset()
+                    ids2 = torch.randint(0, config.vocab_size, (2, 5))
+                    m2 = torch.ones_like(ids2)
+                    with torch.no_grad():
+                        out_hf = hf(input_ids=ids2, attention_mask=m2, cache=hf_cache, use_cache=True)
+                        out_ours = ours(input_ids=ids2, attention_mask=m2, cache=our_cache, use_cache=True)
+                        torch.testing.assert_close(
+                            out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
+                        )
+                        nxt = torch.randint(0, config.vocab_size, (2, 1))
+                        m2 = torch.cat([m2, torch.ones((2, 1), dtype=m2.dtype)], dim=1)
+                        out_hf = hf(input_ids=nxt, attention_mask=m2, cache=hf_cache, use_cache=True)
+                        out_ours = ours(input_ids=nxt, attention_mask=m2, cache=our_cache, use_cache=True)
+                        torch.testing.assert_close(
+                            out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
+                        )
+
+    assert not caught, f"Unexpected FutureWarnings during cached decode: {[str(w.message) for w in caught]}"
+
+
+def test_glm5_next_generate_dynamic_and_static_matches_hf(monkeypatch):
+    """VLM and CausalLM generate() work under transformers 5.27.0 dynamic and static caches."""
+    from transformers.models.glm5_next.modeling_glm5_next import (
+        Glm5NextForConditionalGeneration as HFGlm5NextForConditionalGeneration,
+    )
+
+    _unwrap_glm5_next_cpu_kernels(monkeypatch)
+    torch.manual_seed(11)
+    mm_config = _tiny_mm_config()
+    hf_vlm = HFGlm5NextForConditionalGeneration(mm_config).eval()
+    ours_vlm = _build_ours(mm_config, architecture="Glm5NextForConditionalGeneration").eval()
+    ours_vlm.load_state_dict(hf_vlm.state_dict())
+
+    prompt = torch.randint(0, mm_config.text_config.vocab_size, (2, 5))
+    mask = torch.ones_like(prompt)
+    mask[0, :1] = 0
+    for cache_impl in ("dynamic", "static"):
+        with torch.no_grad():
+            g_hf = hf_vlm.generate(
+                input_ids=prompt,
+                attention_mask=mask,
+                max_new_tokens=4,
+                do_sample=False,
+                cache_implementation=cache_impl,
+            )
+            g_ours = ours_vlm.generate(
+                input_ids=prompt,
+                attention_mask=mask,
+                max_new_tokens=4,
+                do_sample=False,
+                cache_implementation=cache_impl,
+            )
+        assert torch.equal(g_hf, g_ours), f"VLM generate mismatch for cache_implementation={cache_impl!r}"
+
+    text_config = _tiny_config()
+    ours_clm = _build_ours(text_config, architecture="Glm5NextForCausalLM").eval()
+    prompt_t = torch.randint(0, text_config.vocab_size, (2, 5))
+    mask_t = torch.ones_like(prompt_t)
+    with torch.no_grad():
+        g_dyn = ours_clm.generate(
+            input_ids=prompt_t,
+            attention_mask=mask_t,
+            max_new_tokens=4,
+            do_sample=False,
+            cache_implementation="dynamic",
+        )
+        g_sta = ours_clm.generate(
+            input_ids=prompt_t,
+            attention_mask=mask_t,
+            max_new_tokens=4,
+            do_sample=False,
+            cache_implementation="static",
+        )
+    assert torch.equal(g_dyn, g_sta)
