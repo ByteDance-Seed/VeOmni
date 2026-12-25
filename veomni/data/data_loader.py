@@ -253,13 +253,14 @@ def build_native_dataloader(
         snapshot_every_n_steps = save_steps
     else:
         snapshot_every_n_steps = 1
+    pin_in_dyn_bsz = bool(pin_memory and dyn_bsz and dyn_bsz_runtime == "main")
     dataloader = DistributedDataloader(
         dataset,
         batch_size=dataloader_batch_size,
         sampler=sampler,
         num_workers=num_workers,
         collate_fn=collate_fn,
-        pin_memory=pin_memory,
+        pin_memory=False if pin_in_dyn_bsz else pin_memory,
         pin_memory_device=get_device_type(),
         drop_last=drop_last,
         prefetch_factor=prefetch_factor,
@@ -278,6 +279,7 @@ def build_native_dataloader(
             num_micro_batch=num_micro_batch,
             length=train_steps,
             drop_last=drop_last,
+            pin_memory=pin_in_dyn_bsz,
         )
 
     return dataloader

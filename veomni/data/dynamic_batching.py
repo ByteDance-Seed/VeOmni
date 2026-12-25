@@ -17,9 +17,11 @@ import copy
 import sys
 import traceback
 from collections import deque
+import torch
 from typing import Any, Callable, Dict, Generator, Iterator, Optional
 
 from ..utils import logging
+from ..utils.device import get_device_type
 from .dataset import get_length_fn
 
 
@@ -253,6 +255,21 @@ class TextBatchingStrategy(BaseBatchingStrategy):
         return len(self.buffer) == 0
 
 
+def _pin_batch_tensors(obj: Any) -> Any:
+    """Recursively pin CPU tensors in a collated micro-batch."""
+    if isinstance(obj, torch.Tensor):
+        if obj.device.type == "cpu" and not obj.is_pinned():
+            return obj.pin_memory()
+        return obj
+    if isinstance(obj, dict):
+        return {k: _pin_batch_tensors(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pin_batch_tensors(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_pin_batch_tensors(v) for v in obj)
+    return obj
+
+
 class DynamicBatchSizeDataLoader:
     """Dynamic batch DataLoader.
 
@@ -274,6 +291,7 @@ class DynamicBatchSizeDataLoader:
         num_micro_batch: int = 1,
         length: int = 0,
         drop_last: bool = True,
+        pin_memory: bool = False,
     ) -> None:
         self.batching_strategy = batching_strategy
         self.num_micro_batch = num_micro_batch
@@ -283,6 +301,7 @@ class DynamicBatchSizeDataLoader:
         self._collate_fn = collate_fn
         self._dataloader = dataloader
         self._drop_last = drop_last
+        self.pin_memory = bool(pin_memory)
         self._data_iter: Iterator
         self._resume = False
         self._batch_data_iter: Generator
@@ -311,6 +330,15 @@ class DynamicBatchSizeDataLoader:
     def __next__(self):
         return next(self._batch_data_iter)
 
+    def _maybe_pin(self, micro_batch: Any) -> Any:
+        if not self.pin_memory or get_device_type() == "cpu":
+            return micro_batch
+        try:
+            return _pin_batch_tensors(micro_batch)
+        except RuntimeError:
+            self.pin_memory = False
+            return micro_batch
+
     def batch_data_generator(self):
         batch = []
 
@@ -322,6 +350,7 @@ class DynamicBatchSizeDataLoader:
                 micro_batch = self.batching_strategy.get_micro_batch(self.step)
                 if self._collate_fn:
                     micro_batch = self._collate_fn(micro_batch)
+                micro_batch = self._maybe_pin(micro_batch)
                 batch.append(micro_batch)
                 if len(batch) == self.num_micro_batch:
                     yield batch
@@ -341,6 +370,7 @@ class DynamicBatchSizeDataLoader:
                             micro_batch = self.batching_strategy.get_micro_batch(self.step)
                             if self._collate_fn:
                                 micro_batch = self._collate_fn(micro_batch)
+                            micro_batch = self._maybe_pin(micro_batch)
                             batch.append(micro_batch)
                             if len(batch) == self.num_micro_batch:
                                 yield batch
