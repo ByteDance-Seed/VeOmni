@@ -721,8 +721,6 @@ def _quantize_expert_slab_local(
             torch.empty((0, out_dim, in_dim), dtype=torch.float8_e4m3fn, device=local.device),
             torch.empty((0, out_dim // block, in_dim // block), dtype=SCALE_DTYPE, device=local.device),
         )
-    if local.dtype == torch.float32:
-        local = local.to(torch.bfloat16)
     if expert_dtype == "fp4":
         packed_2d, scale_2d = quant_fp4_blockwise(local.reshape(-1, in_dim), block)
         return (
@@ -903,8 +901,6 @@ def _export_split_llm_weights(
             full = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
             if should_quantize is not None and not should_quantize(key):
                 continue
-            if full.dtype == torch.float32:
-                full = full.to(torch.bfloat16)
             weight, scale = quant_fp8_blockwise(full, (QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE))
             yield key, weight
             yield s_key, scale
