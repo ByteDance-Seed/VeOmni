@@ -55,6 +55,14 @@ def save_lora_adapter_weights(
     are intentionally dropped: at inference time they must come from the original
     base model path the LoRA was trained against.
     """
+    config_dest = os.path.join(output_dir, "adapter_config.json")
+    if adapter_config_path is not None:
+        adapter_config_path = str(adapter_config_path)
+        if not os.path.isfile(adapter_config_path):
+            raise FileNotFoundError(f"--adapter-config-path does not exist: {adapter_config_path}")
+        if os.path.exists(config_dest) and os.path.samefile(adapter_config_path, config_dest):
+            raise shutil.SameFileError(f"{adapter_config_path!r} and {config_dest!r} are the same file")
+
     os.makedirs(output_dir, exist_ok=True)
     logger.info(f"Saving LoRA adapter to {output_dir}")
 
@@ -77,10 +85,7 @@ def save_lora_adapter_weights(
         torch.cuda.empty_cache()
 
     if adapter_config_path is not None:
-        adapter_config_path = str(adapter_config_path)
-        if not os.path.isfile(adapter_config_path):
-            raise FileNotFoundError(f"--adapter-config-path does not exist: {adapter_config_path}")
-        shutil.copyfile(adapter_config_path, os.path.join(output_dir, "adapter_config.json"))
+        shutil.copyfile(adapter_config_path, config_dest)
         logger.info(f"Copied adapter_config.json from {adapter_config_path}")
     else:
         logger.warning(
