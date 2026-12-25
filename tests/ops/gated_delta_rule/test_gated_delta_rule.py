@@ -449,7 +449,8 @@ def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
     torch.testing.assert_close(packed_dh0, torch.cat((dh0_0, dh0_1), dim=0), rtol=1e-2, atol=1e-2)
 
 
-def test_chunk_gated_delta_rule_eager_matches_hf():
+@pytest.mark.parametrize(("seq", "chunk_size"), [(32, 16), (129, 64)])
+def test_chunk_gated_delta_rule_eager_matches_hf(seq, chunk_size):
     """VeOmni's eager kernel against HF's *pure-torch* reference.
 
     The decorated `torch_chunk_gated_delta_rule` is whatever the environment
@@ -462,7 +463,7 @@ def test_chunk_gated_delta_rule_eager_matches_hf():
     reference = torch_gdn_reference()
 
     torch.manual_seed(2)
-    batch, seq, heads, dim = 1, 32, 2, 16
+    batch, heads, dim = 1, 2, 16
     q = torch.randn(batch, seq, heads, dim, dtype=torch.float32)
     k = torch.randn(batch, seq, heads, dim, dtype=torch.float32)
     v = torch.randn(batch, seq, heads, dim, dtype=torch.float32)
@@ -476,7 +477,7 @@ def test_chunk_gated_delta_rule_eager_matches_hf():
         v_h,
         g_h,
         b_h,
-        chunk_size=16,
+        chunk_size=chunk_size,
         use_qk_l2norm_in_kernel=True,
     )
 
@@ -488,7 +489,7 @@ def test_chunk_gated_delta_rule_eager_matches_hf():
         g_e,
         b_e,
         use_qk_l2norm_in_kernel=True,
-        chunk_size=16,
+        chunk_size=chunk_size,
     )
     assert torch.allclose(out_e, out_h, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
