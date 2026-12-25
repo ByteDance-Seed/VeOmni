@@ -324,9 +324,12 @@ class DynamicBatchSizeDataLoader:
                     micro_batch = self._collate_fn(micro_batch)
                 batch.append(micro_batch)
                 if len(batch) == self.num_micro_batch:
-                    yield batch
+                    # Commit the step counter before yielding: a checkpoint taken right
+                    # after this batch must carry the advanced step, not the one that
+                    # already produced it.
                     self.step += 1
-                    batch = []
+                    finished, batch = batch, []
+                    yield finished
 
             try:
                 processing_item = next(self._data_iter)
@@ -343,16 +346,17 @@ class DynamicBatchSizeDataLoader:
                                 micro_batch = self._collate_fn(micro_batch)
                             batch.append(micro_batch)
                             if len(batch) == self.num_micro_batch:
-                                yield batch
                                 self.step += 1
-                                batch = []
+                                finished, batch = batch, []
+                                yield finished
 
                         while len(batch) < self.num_micro_batch:
                             padding_batch = copy.deepcopy(micro_batch)
                             padding_batch["padding_flag"] = True
                             batch.append(padding_batch)
-                        yield batch
                         self.step += 1
+                        finished, batch = batch, []
+                        yield finished
                         return
                     else:
                         return

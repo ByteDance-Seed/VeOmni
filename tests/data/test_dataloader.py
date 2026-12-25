@@ -299,3 +299,32 @@ def test_build_dataloader_rejects_invalid_physical_overflow_ratio(monkeypatch, d
             prefetch_factor=None,
             seed=0,
         )
+
+
+def test_dynamic_batch_size_dataloader_advances_step_before_yield():
+    """The saved step must already count the returned batch so resume keeps the warmup budget."""
+    import torch
+
+    samples = [
+        {"id": i, "input_ids": torch.full((6,), i), "attention_mask": torch.ones(6, dtype=torch.long)}
+        for i in range(24)
+    ]
+    strategy = TextBatchingStrategy(
+        token_micro_bsz=40,
+        buffer_size=1,
+        bsz_warmup_steps=4,
+        bsz_warmup_init_mbtoken=10,
+        get_length_fn=lambda sample: int(sample["attention_mask"].sum()),
+    )
+    loader = DynamicBatchSizeDataLoader(samples, strategy, num_micro_batch=2, length=8, drop_last=False)
+    iterator = iter(loader)
+
+    first = next(iterator)
+    # Step 0 warmup budget is 10 tokens, so one 6-token sample per micro batch.
+    assert [len(micro_batch) for micro_batch in first] == [1, 1]
+    assert loader.step == 1
+    assert loader.state_dict()["step"] == 1
+
+    second = next(iterator)
+    # Step 1 budget is 17 tokens, so two samples per micro batch.
+    assert [len(micro_batch) for micro_batch in second] == [2, 2]
