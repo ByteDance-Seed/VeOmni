@@ -515,15 +515,18 @@ def export_weights(
     converter = get_checkpoint_tensor_converter(model)
     crop_fn = getattr(converter, "crop_hf_export_tensor", None) if converter is not None else None
 
-    device = _get_export_device()
+    device = None
 
     for name, param in params.items():
         if name in frozen_ple_names:
             continue
-        # With ``CPUOffloadPolicy`` or manual param offload the local shard lives on CPU, so
-        # stage each tensor onto the accelerator one at a time before all-gathering / exporting
-        # (consumers such as EP broadcast, quantization kernels, and IPC expect device tensors).
+        # With ``CPUOffloadPolicy`` or manual param offload the sharded DTensor local shard lives on
+        # CPU, so stage each shard onto the accelerator before all-gathering (EP broadcast and
+        # quantization kernels expect device tensors). Plain CPU tensors without EP gather must stay
+        # on CPU without querying an accelerator device.
         if isinstance(param, DTensor):
+            if device is None:
+                device = _get_export_device()
             orig_dtype = param.dtype
             if orig_dtype == getattr(torch, "float8_e8m0fnu", None):
                 local = param.to_local().to(device, non_blocking=True).view(torch.uint8)
@@ -542,7 +545,7 @@ def export_weights(
             else:
                 unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
         else:
-            unsharded_tensor = param.to(device, non_blocking=True)
+            unsharded_tensor = param
 
         is_expert_layer = "mlp.experts." in name
         is_proj = any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
@@ -559,6 +562,8 @@ def export_weights(
 
         if needs_ep_gather:
             ep_rank, ep_size = ps.ep_rank, ps.ep_size
+            if device is None:
+                device = _get_export_device()
             unsharded_tensor = unsharded_tensor.to(device, non_blocking=True).contiguous()
             buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
             for src_ep_rank in range(ep_size):
