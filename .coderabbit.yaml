@@ -31,7 +31,9 @@ knowledge_base:
         applyTo: "tests/**/*.py,scripts/ci/**/*"
       - files: "veomni/*/CONTRACT.md"
         applyTo: "veomni/**/*.py,veomni/**/*.yaml,veomni/**/*.yml,configs/**/*.yaml,configs/**/*.yml"
-      - files: ".agents/skills/veomni-pr/references/doc-ci-anti-bloat.md"
+      - files: ".agents/skills/veomni-pr-review/references/doc-ci-anti-bloat.md"
+        applyTo: "**/*"
+      - files: ".agents/skills/veomni-pr-review/references/review-checklist.md"
         applyTo: "**/*"
 chat:
   auto_reply: false
