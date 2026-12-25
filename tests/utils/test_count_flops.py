@@ -73,6 +73,11 @@ def test_b200_device_flops():
         assert get_device_flops() == 2382.0
 
 
+def test_ascend950_device_flops():
+    with patch("veomni.utils.count_flops.get_device_name", return_value="Ascend950"):
+        assert get_device_flops() == 486.0
+
+
 def _minimax_h3_config():
     return SimpleNamespace(
         model_type="MiniMaxH3DiTModel",
