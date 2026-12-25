@@ -36,7 +36,7 @@ def main():
     """Collect suite cases, batch by device request, and schedule workers across devices."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("unit", "e2e"), required=True)
-    parser.add_argument("--backend", choices=("auto", "cuda", "npu", "xpu", "cpu"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cuda", "npu", "xpu", "musa", "cpu"), default="auto")
     parser.add_argument(
         "--include-conditional",
         nargs="?",
@@ -84,7 +84,7 @@ def main():
     env["VEOMNI_GPU_TEST_PARALLEL"] = "0" if args.serial else "1"
     # Single-node torchrun agents must keep their bootstrap Store alive too.
     env["TORCH_DISABLE_SHARE_RDZV_TCP_STORE"] = "0"
-    manifest_name = {"npu": "npu.json", "xpu": "xpu.json"}.get(caps.backend, "gpu.json")
+    manifest_name = {"npu": "npu.json", "xpu": "xpu.json", "musa": "musa.json"}.get(caps.backend, "gpu.json")
     manifest_path = Path(__file__).parent / "suites" / manifest_name
     manifest = json.loads(manifest_path.read_text())
     suite = [row for row in manifest if row["suite"] == args.suite]

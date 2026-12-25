@@ -61,11 +61,18 @@ def validate_launch(nproc, *, command=None, env=None, nnodes=1, record=True):
         "cuda": "CUDA_VISIBLE_DEVICES",
         "npu": "ASCEND_RT_VISIBLE_DEVICES",
         "xpu": "ZE_AFFINITY_MASK",
+        "musa": "MUSA_VISIBLE_DEVICES",
     }.get(caps.backend, "ASCEND_RT_VISIBLE_DEVICES")
     mask = env.get(key, "")
+    if caps.backend == "musa" and mask:
+        ids = mask.split(",")
+        if not all(ids) or len(set(ids)) != len(ids):
+            raise ResourcePlanError("MUSA_VISIBLE_DEVICES must contain distinct, nonempty device IDs")
     hidden = XPU_HIDDEN_MASK if caps.backend == "xpu" else None
     visible = [value for value in mask.split(",") if value and value != hidden]
     cpu = not visible and any(spec.device == "cpu" for spec in specs)
+    if cpu and caps.backend == "musa" and key not in env:
+        raise ResourcePlanError("A CPU launch on a MUSA runner must set MUSA_VISIBLE_DEVICES to an empty string")
     if cpu and caps.backend == "xpu" and mask != XPU_HIDDEN_MASK:
         # An empty or missing ZE_AFFINITY_MASK exposes every XPU.
         raise ResourcePlanError("A CPU launch on an XPU runner must set ZE_AFFINITY_MASK to the hidden mask")
@@ -206,6 +213,11 @@ def pytest_runtest_protocol(item, nextitem):
     previous_npu_registration_disabled = None
     try:
         if case and all(spec.device == "cpu" for spec in CasePlan.from_dict(case["plan"]).launches):
+            if runner_capabilities().backend == "musa":
+                # CPU workers disable autoload. MUSA builds of CPU Inductor still need
+                # the quantization classes registered by torch_musa (e.g. ConvSiLU2d).
+                import torch_musa  # noqa: F401
+
             import torch.optim.optimizer as optimizer_module
             from torch._inductor.codegen.common import device_op_overrides_dict, register_device_op_overrides
             from torch.utils._foreach_utils import _get_foreach_kernels_supported_devices

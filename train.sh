@@ -40,6 +40,11 @@ elif ! command -v npu-smi &> /dev/null && [[ ! -e /dev/davinci_manager ]] \
   # Intel GPU (XPU). Checked after NPU, like get_device_type(), so Ascend hosts
   # never start Python here. device_count() already honors ZE_AFFINITY_MASK.
   NPROC_PER_NODE=${NPROC_PER_NODE:=${XPU_COUNT}}
+elif command -v mthreads-gmi &> /dev/null && ! command -v npu-smi &> /dev/null && [[ ! -e /dev/davinci_manager ]] \
+  && MUSA_COUNT=$(python3 -c 'import torch; print(torch.musa.device_count() if hasattr(torch, "musa") else 0)' 2>/dev/null) \
+  && [[ "${MUSA_COUNT:-0}" -gt 0 ]]; then
+  # Moore Threads GPU. The runtime respects MUSA_VISIBLE_DEVICES and container visibility.
+  NPROC_PER_NODE=${NPROC_PER_NODE:=${MUSA_COUNT}}
 else
   # NPU
   if [[ -n "${ASCEND_RT_VISIBLE_DEVICES}" ]]; then

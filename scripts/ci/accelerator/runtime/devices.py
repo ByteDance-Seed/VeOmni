@@ -18,6 +18,7 @@ def child_environment(capabilities, assigned, *, cpu=False, environ=None):
     if cpu or capabilities.backend == "cpu":
         env.update(
             CUDA_VISIBLE_DEVICES="",
+            MUSA_VISIBLE_DEVICES="",
             ASCEND_VISIBLE_DEVICES="",
             ASCEND_RT_VISIBLE_DEVICES="",
             ZE_AFFINITY_MASK=XPU_HIDDEN_MASK,
@@ -28,6 +29,8 @@ def child_environment(capabilities, assigned, *, cpu=False, environ=None):
         raise ResourcePlanError("An accelerator worker needs a nonempty device lease")
     elif capabilities.backend == "cuda":
         env["CUDA_VISIBLE_DEVICES"] = ",".join(assigned)
+    elif capabilities.backend == "musa":
+        env["MUSA_VISIBLE_DEVICES"] = ",".join(assigned)
     elif capabilities.backend == "npu":
         ids = [int(value) for value in assigned]
         if ids != sorted(ids):
@@ -59,6 +62,7 @@ def probe(output, requested="auto"):
             "cuda": "CUDA_VISIBLE_DEVICES",
             "npu": "ASCEND_RT_VISIBLE_DEVICES",
             "xpu": "ZE_AFFINITY_MASK",
+            "musa": "MUSA_VISIBLE_DEVICES",
         }[backend]
         visible = os.environ.get(key)
         if visible is None and backend == "npu":

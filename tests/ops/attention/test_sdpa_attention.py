@@ -36,6 +36,7 @@ from tests.ops.tol import (
     EAGER_GRAD_RTOL,
     EAGER_RTOL,
 )
+from tests.tools.launch_utils import musa_launch_plan, require_musa
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.attention import ulysses as ulysses_backend
 from veomni.ops.kernels.attention.mask import sdpa as sdpa_mask
@@ -830,3 +831,36 @@ def test_sdpa_attention_matches_math_reference_on_accelerator(mask_case):
             atol=ATTN_GRAD_ATOL,
             msg=lambda message, tensor_name=name: f"{tensor_name}: {message}",
         )
+
+
+@pytest.mark.launch_plan(provider=musa_launch_plan)
+def test_musa_packed_sdpa():
+    """Exercise int64 token positions against int32 boundaries on the dense BF16 path."""
+    from veomni.models.utils.mask_utils import create_causal_mask
+
+    require_musa()
+    device = get_device_type()
+    module = _FakeAttentionModule()
+    cu = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device=device)
+    metadata = dict(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=4, max_length_k=4)
+    generator = torch.Generator().manual_seed(23)
+    inputs = [torch.randn(1, 2, 9, 64, generator=generator).bfloat16() for _ in range(3)]
+    qkv = clone_qkv(*(x.to(device) for x in inputs))
+    mask = create_causal_mask(module.config, qkv[0][:, 0], None, None, allow_is_causal_skip=False, **metadata)
+    assert mask is not None and mask.device.type == device
+    actual, _ = _sdpa_forward("veomni_sdpa")(module, *qkv, mask, dropout=0.0, **metadata)
+    assert actual.dtype == torch.bfloat16 and actual.device.type == device
+
+    ref = clone_qkv(*(x.float() for x in inputs))
+    segments = torch.repeat_interleave(torch.arange(3), torch.tensor([3, 2, 4]))
+    dense = (segments[:, None] == segments[None, :]).tril()
+    expected, _ = math_sdpa_reference(*ref, dense[None, None], scaling=64**-0.5)
+    torch.testing.assert_close(actual.float().cpu(), expected, atol=ATTN_ATOL, rtol=ATTN_RTOL)
+    grad = torch.randn(actual.shape, generator=generator).bfloat16()
+    grad[:, segments != 1] = 0
+    got = torch.autograd.grad(actual, qkv, grad.to(device))
+    want = torch.autograd.grad(expected, ref, grad.float())
+    for g, r in zip(got, want, strict=True):
+        g = g.float().cpu()
+        assert g[:, :, segments == 1].count_nonzero() and not g[:, :, segments != 1].count_nonzero()
+        torch.testing.assert_close(g, r, atol=ATTN_GRAD_ATOL, rtol=ATTN_GRAD_RTOL)
