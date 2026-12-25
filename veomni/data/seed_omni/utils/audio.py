@@ -52,8 +52,17 @@ from .media_metadata import AUDIO_METADATA_KEY, AudioMetadata
 AudioInput = Union[np.ndarray, ByteString, str, Mapping[str, Any]]
 
 
-def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tuple[np.ndarray, int]:
-    """Load one clip as ``(mono float32 samples, rate)`` at its native rate.
+def load_audio(
+    audio: AudioInput,
+    audio_sampling_rate: int | None = None,
+    audio_mono: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Load one clip as float32 samples at its native rate.
+
+    When ``audio_mono=True`` (default), returns ``(mono 1-D float32, rate)``.
+    When ``audio_mono=False``, preserves multi-channel layout as
+    ``((channels, samples) float32, rate)`` so stereo audio codecs receive both
+    channels intact.
 
     ``audio_sampling_rate`` is *not* a resample request — it is the rate of a
     bare sample array, which carries none. A path or bytes stream states its own
@@ -63,7 +72,7 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
     """
     if isinstance(audio, Mapping):
         if audio.get("bytes") is not None:
-            return load_audio(audio["bytes"], audio_sampling_rate=audio_sampling_rate)
+            return load_audio(audio["bytes"], audio_sampling_rate=audio_sampling_rate, audio_mono=audio_mono)
         if audio.get("array") is not None:
             raw = np.asarray(audio["array"])
             if np.issubdtype(raw.dtype, np.integer):
@@ -72,9 +81,9 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
                 )
             declared_rate = audio.get("sampling_rate")
             rate = audio_sampling_rate if declared_rate is None else declared_rate
-            return load_audio(raw, audio_sampling_rate=rate)
+            return load_audio(raw, audio_sampling_rate=rate, audio_mono=audio_mono)
         if audio.get("path"):
-            return load_audio(audio["path"], audio_sampling_rate=audio_sampling_rate)
+            return load_audio(audio["path"], audio_sampling_rate=audio_sampling_rate, audio_mono=audio_mono)
         raise ValueError(f"load_audio: unsupported audio dict keys: {sorted(audio)}")
 
     if isinstance(audio, np.ndarray):
@@ -90,9 +99,9 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
         rate_int = int(audio_sampling_rate)
         if rate_int <= 0:
             raise ValueError(f"load_audio: audio_sampling_rate must be positive, got {rate_int}")
-        # Channel axis unknown for a bare array, so it is guessed; see
-        # ``_to_mono_float32``. A decoded file does not need the guess.
-        return _to_mono_float32(audio), rate_int
+        if audio_mono:
+            return _to_mono_float32(audio), rate_int
+        return _to_channels_first_float32(audio), rate_int
 
     if isinstance(audio, (bytes, bytearray)):
         source: object = BytesIO(bytes(audio))
@@ -123,46 +132,57 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
         samples, rate = soundfile.read(source, dtype="float32", always_2d=False)
     except soundfile.LibsndfileError:
         # libsndfile covers wav / flac / ogg / mp3 but not the ffmpeg-only
-        # containers (m4a, aac, wma), which ``veomni.data.multimodal`` reaches through
-        # librosa's audioread backend. ``sr=None`` is what keeps the native
-        # rate — librosa's own default would resample to 22.05 kHz and defeat
-        # the point of this file.
-        return _decode_via_audioread(source)
+        # containers (m4a, aac, wma, mp4), which fall back to PyAV / librosa.
+        return _decode_via_audioread(source, audio_mono=audio_mono)
 
     # ``sf.read`` is documented to give ``(frames, channels)``, so the axis is
-    # known rather than guessed. It matters for a degenerate clip: a stereo file
-    # of one frame has fewer frames than channels, and a guess would read its
-    # two channels as two samples.
-    return _to_mono_float32(samples, channel_axis=1), int(rate)
+    # known rather than guessed.
+    if audio_mono:
+        return _to_mono_float32(samples, channel_axis=1), int(rate)
+    return _to_channels_first_float32(samples, channel_axis=1), int(rate)
 
 
-def _decode_via_audioread(source: str | BytesIO) -> tuple[np.ndarray, int]:
-    """Second-chance decode for a container libsndfile does not know.
+def _decode_via_audioread(source: str | BytesIO, *, audio_mono: bool = True) -> tuple[np.ndarray, int]:
+    """Second-chance decode for a container libsndfile does not know."""
+    if not audio_mono:
+        from ...multimodal.audio_utils import extract_audio_from_video
 
-    ``audioread`` picks among ffmpeg / gstreamer / coreaudio, so which one runs
-    depends on the box; with none installed it raises ``NoBackendError``, which
-    names no container. It takes a filename rather than a stream, so a bytes
-    source is spilled — worth the write because a parquet corpus stores its
-    clips inline, making bytes the *likely* form for an m4a source rather than
-    the exotic one. The suffix below is cosmetic: the container is sniffed from
-    content, not from the name.
+        raw_input: str | bytes = source.getvalue() if isinstance(source, BytesIO) else source
+        samples, rate = extract_audio_from_video(raw_input, mono=False)
+        if samples is not None and rate is not None:
+            return _to_channels_first_float32(samples, channel_axis=0), int(rate)
 
-    This route is deprecated upstream (librosa 1.0 drops it) and ``audioread``
-    imports modules removed in Python 3.13, so it is a second reason this
-    project's ``<3.13`` pin cannot move. Revisit when the librosa pin does.
-    """
     import librosa
 
     if isinstance(source, str):
-        samples, rate = librosa.load(source, sr=None, mono=True)
-        return _to_mono_float32(samples), int(rate)
+        samples, rate = librosa.load(source, sr=None, mono=audio_mono)
+        return (_to_mono_float32(samples) if audio_mono else _to_channels_first_float32(samples, channel_axis=0)), int(
+            rate
+        )
 
     source.seek(0)
     with tempfile.NamedTemporaryFile(suffix=".audio") as spill:
         spill.write(source.read())
         spill.flush()
-        samples, rate = librosa.load(spill.name, sr=None, mono=True)
-    return _to_mono_float32(samples), int(rate)
+        samples, rate = librosa.load(spill.name, sr=None, mono=audio_mono)
+    return (_to_mono_float32(samples) if audio_mono else _to_channels_first_float32(samples, channel_axis=0)), int(
+        rate
+    )
+
+
+def _to_channels_first_float32(samples: np.ndarray, channel_axis: int | None = None) -> np.ndarray:
+    """Normalize 1-D or 2-D waveform to ``(channels, samples)`` float32."""
+    array = np.asarray(samples, dtype=np.float32)
+    if array.size == 0:
+        raise ValueError("load_audio: clip is empty — it carries no samples to encode or score against.")
+    if array.ndim == 1:
+        return array[None, :]
+    if array.ndim != 2:
+        raise ValueError(f"load_audio: expected 1-D or 2-D samples, got shape {tuple(array.shape)}")
+    axis = channel_axis if channel_axis is not None else int(array.shape[0] >= array.shape[1])
+    if axis == 1:
+        return np.ascontiguousarray(array.T)
+    return np.ascontiguousarray(array)
 
 
 def _to_mono_float32(samples: np.ndarray, channel_axis: int | None = None) -> np.ndarray:
@@ -209,20 +229,28 @@ def fetch_audios(audios: list[AudioInput], **kwargs) -> list[tuple[np.ndarray, d
     write anyone adds corrupt the other module's input silently.
     """
     audio_sampling_rate = kwargs.get("audio_sampling_rate")
+    audio_mono = bool(kwargs.get("audio_mono", True))
     cache: dict = {}
     out: list[tuple[np.ndarray, dict[str, Any]]] = []
     for audio in audios:
-        key = audio if isinstance(audio, (str, bytes)) else id(audio)
+        key = (audio if isinstance(audio, (str, bytes)) else id(audio), audio_mono)
         if key in cache:
             samples, rate = cache[key]
             samples = samples.copy()
         else:
-            samples, rate = cache[key] = load_audio(audio, audio_sampling_rate=audio_sampling_rate)
-        out.append((samples, {AUDIO_METADATA_KEY: AudioMetadata(sampling_rate=rate, num_samples=len(samples))}))
+            samples, rate = cache[key] = load_audio(
+                audio, audio_sampling_rate=audio_sampling_rate, audio_mono=audio_mono
+            )
+        num_samples = int(samples.shape[-1])
+        out.append((samples, {AUDIO_METADATA_KEY: AudioMetadata(sampling_rate=rate, num_samples=num_samples)}))
     return out
 
 
-def save_audio(path: str, waveform: torch.Tensor, meta: Mapping[str, Any] | None = None) -> None:
+def save_audio(
+    path: str,
+    waveform: torch.Tensor,
+    meta: Mapping[str, Any] | None = None,
+) -> None:
     """Write one generated waveform, however the emitting module shaped it.
 
     ``meta`` is the item's whole ``ConversationItem.meta``, not a rate pulled out
@@ -254,7 +282,8 @@ def save_audio(path: str, waveform: torch.Tensor, meta: Mapping[str, Any] | None
     """
     import soundfile
 
-    sampling_rate = getattr((meta or {}).get(AUDIO_METADATA_KEY), "sampling_rate", None)
+    audio_meta = (meta or {}).get(AUDIO_METADATA_KEY)
+    sampling_rate = getattr(audio_meta, "sampling_rate", None)
     if sampling_rate is None:
         raise ValueError(
             f"save_audio: the audio item for {path} carries no meta[{AUDIO_METADATA_KEY!r}] rate; the emitting "
@@ -268,6 +297,16 @@ def save_audio(path: str, waveform: torch.Tensor, meta: Mapping[str, Any] | None
     # a bug that is not there.
     if samples.ndim == 0:
         samples = samples.reshape(1)
+    declared_channels = int(getattr(audio_meta, "num_channels", 1) or 1)
+    if declared_channels > 1 and samples.ndim == 2 and samples.shape[0] == declared_channels:
+        if samples.numel() == 0:
+            raise ValueError(
+                f"save_audio: the audio item for {path} carries no samples. The emitting module produced an empty "
+                f"waveform — writing it would leave a playable-looking file with nothing in it."
+            )
+        # Emit declared multi-channel waveforms shaped (channels, samples) as (samples, channels) for soundfile.
+        soundfile.write(path, samples.transpose(0, 1).numpy(), int(sampling_rate))
+        return
     if samples.ndim != 1:
         raise ValueError(
             f"save_audio: the audio item for {path} has shape {tuple(waveform.shape)}, which is not a single "
