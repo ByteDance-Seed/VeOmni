@@ -20,7 +20,7 @@ from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
-from ..ops.registry import OpsSelection
+from ..ops.registry import OP_REGISTRY, OpsSelection
 from ..utils import logging
 from ..utils.env import get_env
 
@@ -2159,23 +2159,45 @@ class OpsImplementationConfig:
         self.attn_implementation = self.normalize_attention_backend(self.attn_implementation)
         self._validate_implementations()
 
-    _PER_SITE_FIELDS = (
-        "moe_implementation",
-        "gated_mlp_implementation",
-        "linear_implementation",
-        "kv_round_implementation",
-    )
+    _PER_SITE_FIELDS = {
+        "moe_implementation": "moe_experts",
+        "gated_mlp_implementation": "gated_mlp",
+        "linear_implementation": "linear",
+        "kv_round_implementation": "kv_round",
+    }
 
     def _normalize_selections(self) -> None:
         """Convert mapping-form per-site op fields into ``OpsSelection``."""
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)
             if isinstance(value, dict):
+                # Only KV rounding exports per-variant checkpoint state.
+                if field_name != "kv_round_implementation" and "_variants" in value:
+                    value = {key: item for key, item in value.items() if key != "_variants"}
                 setattr(self, field_name, OpsSelection.from_config_value(value))
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize non-None op implementation selections to a dict."""
         return {k: v for k, v in asdict(self).items() if v is not None}
+
+    @classmethod
+    def _canonical_implementation_name(cls, field_name: str, name: Any, variant: str = "standard") -> Any:
+        """Compare per-site defaults and aliases without rewriting an unset selection."""
+        if name is None:
+            return OP_REGISTRY.default_impl(cls._PER_SITE_FIELDS[field_name], variant)
+        if not isinstance(name, str):
+            return name
+        resolved = _DEPRECATED_IMPLEMENTATION_ALIASES.get(field_name, {}).get(name, name)
+        if field_name == "moe_implementation" and resolved == "fused":
+            from ..utils.device import IS_NPU_AVAILABLE
+            from ..utils.import_utils import is_apex_mlu_available, is_torch_mlu_available
+
+            if IS_NPU_AVAILABLE:
+                return "fused_npu"
+            if is_torch_mlu_available():
+                return "fused_mlu" if is_apex_mlu_available() else "fused_triton"
+            return "fused_quack"
+        return resolved
 
     def _apply_deprecated_aliases(self) -> None:
         """Resolve renamed implementation values and reject values that were never implementations."""
@@ -2200,32 +2222,15 @@ class OpsImplementationConfig:
 
             _rewrite_field(field_name, _reject)
 
-        for field_name, aliases in _DEPRECATED_IMPLEMENTATION_ALIASES.items():
+        for field_name in dict.fromkeys((*_DEPRECATED_IMPLEMENTATION_ALIASES, "moe_implementation")):
 
-            def _alias(name: str, *, _field=field_name, _aliases=aliases) -> str:
-                if name in _aliases:
-                    self._warn_deprecated(_field, name, _aliases[name])
-                    return _aliases[name]
-                return name
+            def _alias(name: str, *, _field=field_name) -> str:
+                resolved = self._canonical_implementation_name(_field, name)
+                if resolved != name:
+                    self._warn_deprecated(_field, name, resolved)
+                return resolved
 
             _rewrite_field(field_name, _alias)
-
-        def _resolve_fused_moe(name: str) -> str:
-            if name != "fused":
-                return name
-            from ..utils.device import IS_NPU_AVAILABLE
-            from ..utils.import_utils import is_apex_mlu_available, is_torch_mlu_available
-
-            if IS_NPU_AVAILABLE:
-                resolved = "fused_npu"
-            elif is_torch_mlu_available():
-                resolved = "fused_mlu" if is_apex_mlu_available() else "fused_triton"
-            else:
-                resolved = "fused_quack"
-            self._warn_deprecated("moe_implementation", "fused", resolved)
-            return resolved
-
-        _rewrite_field("moe_implementation", _resolve_fused_moe)
 
     @staticmethod
     def _warn_deprecated(field_name: str, old: str, new: str) -> None:

@@ -1,17 +1,20 @@
 """Tests for the runtime config / OmniConfig split and per-module runtime args.
 
-Driven by the in-tree ``fake_module_a -> fake_module_b`` chain
-(``configs/seed_omni/fake_model/``) so argument resolution is covered without
-depending on any real model's configs.
+The in-tree fake model and shipped DeepSeek recipes exercise argument
+resolution without loading model weights.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import torch
+from torch import nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.omni_arguments_types import (
@@ -23,6 +26,7 @@ from veomni.arguments.omni_arguments_types import (
     build_omni_module_runtime_args,
 )
 from veomni.models.seed_omni.configuration_omni import OmniConfig
+from veomni.ops import OpsSelection, SiteOverride, VeomniOp
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -423,6 +427,168 @@ def test_a_launcher_yaml_still_wins_where_it_names_the_same_field(tmp_path):
     )
     # Untouched by the YAML, so still the exported value rather than the global.
     assert modules[MODULE_A].ops_implementation.attn_implementation == _exported_attn(exported, MODULE_A)
+
+
+@pytest.fixture
+def cpu_module_args(monkeypatch):
+    # Parse GPU recipes on CPU even when the host has an NPU or MLU package installed.
+    monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    return _omni_args()._to_module_global_args()
+
+
+def test_deepseek_v41_deepgemm_replaces_checkpoint_qat(cpu_module_args, monkeypatch):
+    from veomni.ops.kernels.moe_experts.standard import deepgemm
+
+    monkeypatch.setenv("WORLD_SIZE", "128")
+    recipes = _cfg_dir().parent / "DeepSeek/deepseek_v41_flash"
+    root = cpu_module_args.model_path
+    qat = build_omni_module_runtime_args(cpu_module_args, root, recipes / "qat/modules_train.yaml")
+    checkpoint = OmniModelRuntimeArguments(model_path=root, modules=qat).to_hf_config()._module_entries
+    modules = build_omni_module_runtime_args(
+        cpu_module_args, root, recipes / "deepgemm/modules_train.yaml", checkpoint_modules=checkpoint
+    )
+
+    for name in ("deepseek_v41_llm", "deepseek_v41_mtp"):
+        assert checkpoint[name]["ops_implementation"]["moe_implementation"]["kwargs"]["block_size"] == 32
+        ops = modules[name].ops_implementation
+        assert ops.linear_implementation == ops.gated_mlp_implementation == "deepgemm"
+        assert ops.moe_implementation == OpsSelection(name="deepgemm", kwargs={"dtype": "fp8"})
+        # Check the actual wrapper's keyword contract without requiring a GPU.
+        inspect.signature(deepgemm.wrapper).bind_partial(**ops.moe_implementation.kwargs)
+
+
+def _module_ops(**selections):
+    return {MODULE_A: {"ops_implementation": selections}}
+
+
+def _merge_qat_linear(global_args, override):
+    qat = {
+        "name": "qat",
+        "kwargs": {"dtype": "fp8", "block_size": 32},
+        "overrides": [{"site": "lm_head", "name": "eager"}],
+    }
+    modules = build_omni_module_runtime_args(
+        global_args,
+        global_args.model_path,
+        _module_ops(linear_implementation=override),
+        checkpoint_modules=_module_ops(linear_implementation=qat),
+    )
+    return modules[MODULE_A].ops_implementation.linear_implementation
+
+
+def test_eager_linear_drops_checkpoint_kwargs_and_overrides(cpu_module_args):
+    selection = _merge_qat_linear(cpu_module_args, {"name": "eager"})
+    assert selection == OpsSelection(name="eager")
+    linear, x = nn.Linear(4, 4), torch.randn(2, 4)
+    torch.testing.assert_close(VeomniOp("linear", "standard", selection)(linear, x), linear(x))
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        (
+            {"name": "qat", "kwargs": {"block_size": 64}},
+            OpsSelection(
+                name="qat", kwargs={"dtype": "fp8", "block_size": 64}, overrides=[SiteOverride("lm_head", "eager")]
+            ),
+        ),
+        ({"name": "torchao", "kwargs": {"dtype": "fp8"}}, OpsSelection(name="torchao", kwargs={"dtype": "fp8"})),
+        ({"overrides": []}, OpsSelection(name="qat", kwargs={"dtype": "fp8", "block_size": 32})),
+        ({"kwargs": None}, OpsSelection(name="qat", overrides=[SiteOverride("lm_head", "eager")])),
+        ({"name": None}, OpsSelection()),
+        (None, None),
+        ("qat", "qat"),
+    ],
+    ids=["same-name", "switch", "clear-overrides", "clear-kwargs", "default-name", "clear-site", "bare-name"],
+)
+def test_linear_selection_layering(cpu_module_args, override, expected):
+    assert _merge_qat_linear(cpu_module_args, override) == expected
+
+
+def test_partial_selections_keep_backend_names_without_mutating_inputs(cpu_module_args):
+    cpu_module_args.ops_implementation.kv_round_implementation = OpsSelection(
+        name="triton", overrides=[SiteOverride("window_kv", "eager")]
+    )
+    site = "layers.0.q_a_proj"
+    checkpoint = _module_ops(
+        gated_mlp_implementation="qat",
+        moe_implementation={"name": "qat", "kwargs": {"dtype": "fp8"}},
+        linear_implementation={"overrides": [{"site": site, "name": "qat", "kwargs": {"dtype": "fp8"}}]},
+        kv_round_implementation={"name": "none"},
+    )
+    launcher = _module_ops(
+        gated_mlp_implementation={"kwargs": {"block_size": 64}},
+        moe_implementation={"kwargs": {"block_size": 64}},
+        linear_implementation={"name": "eager"},
+    )
+    before = deepcopy((cpu_module_args, checkpoint, launcher))
+    modules = build_omni_module_runtime_args(
+        cpu_module_args, cpu_module_args.model_path, launcher, checkpoint_modules=checkpoint
+    )
+    ops = modules[MODULE_A].ops_implementation
+    assert ops.gated_mlp_implementation == OpsSelection(name="qat", kwargs={"block_size": 64})
+    assert ops.moe_implementation == OpsSelection(name="qat", kwargs={"dtype": "fp8", "block_size": 64})
+    assert ops.linear_implementation.resolve(site) == ("qat", {"dtype": "fp8"})
+    assert ops.linear_implementation.resolve("lm_head") == ("eager", {})
+    assert ops.kv_round_implementation == OpsSelection(name="none")
+    assert (cpu_module_args, checkpoint, launcher) == before
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "launcher_name", "expected_name", "keeps_override"),
+    [
+        ("fused_triton", "fused_mlu_triton", "fused_triton", True),
+        ("fused_mlu_triton", "fused_triton", "fused_triton", True),
+        ("fused_quack", "fused", "fused_quack", True),
+        ("fused_triton", "fused", "fused_quack", False),
+    ],
+    ids=["to-alias", "from-alias", "same-host-fused", "different-host-fused"],
+)
+def test_moe_alias_layering_compares_canonical_backend_names(
+    cpu_module_args, checkpoint_name, launcher_name, expected_name, keeps_override
+):
+    override = SiteOverride("layers.0.mlp", "eager")
+    checkpoint = _module_ops(
+        moe_implementation={"name": checkpoint_name, "overrides": [{"site": override.site, "name": override.name}]}
+    )
+    launcher = _module_ops(moe_implementation={"name": launcher_name})
+    modules = build_omni_module_runtime_args(
+        cpu_module_args, cpu_module_args.model_path, launcher, checkpoint_modules=checkpoint
+    )
+    expected = OpsSelection(name=expected_name, overrides=[override] if keeps_override else [])
+    assert modules[MODULE_A].ops_implementation.moe_implementation == expected
+
+
+def test_kv_round_inheritance_follows_the_consuming_variant(cpu_module_args, monkeypatch):
+    from veomni.ops import OP_REGISTRY
+    from veomni.ops.platform import GpuKernelRequirement
+
+    # ROCm with Triton defaults to Triton for FP8 but eager for FP4.
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: GpuKernelRequirement.device)
+    monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr("veomni.ops.registry.is_package_available", lambda package: package == "triton")
+    assert [OP_REGISTRY.default_impl("kv_round", v) for v in ("standard", "fp4")] == ["triton", "eager"]
+
+    def load(checkpoint, **selection):
+        return build_omni_module_runtime_args(
+            cpu_module_args,
+            cpu_module_args.model_path,
+            _module_ops(kv_round_implementation=selection),
+            checkpoint_modules=checkpoint,
+        )[MODULE_A]
+
+    rule = {"site": r"layers\.0\.(window_kv|compress_kv|indexer)", "name": "none"}
+    checkpoint = _module_ops(kv_round_implementation={"name": None, "overrides": [rule]})
+    module = load(checkpoint, name="eager")
+    saved = {MODULE_A: json.loads(json.dumps(module.to_hf_config()))}
+    for runtime in (module, load(saved)):
+        selection = runtime.ops_implementation.kv_round_implementation
+        site = "layers.0.compress_kv"  # The same site constructs both handles.
+        assert VeomniOp("kv_round", "standard", selection, site=site).impl == "eager"
+        assert VeomniOp("kv_round", "fp4", selection, site=site).impl == "none"
+    assert load(saved, overrides=[]).ops_implementation.kv_round_implementation == OpsSelection(name="eager")
 
 
 def test_a_checkpoint_accelerator_overlay_reaches_training(tmp_path):

@@ -169,10 +169,13 @@ def test_per_site_op_selection_and_overrides(monkeypatch):
         moe_implementation={
             "name": "fused",
             "overrides": [{"site": r"layers\.0\.experts", "name": "fused"}],
+            # KV checkpoint metadata must not redirect another op family.
+            "_variants": {"standard": {"name": "fused_mlu_triton"}},
         }
     )
     assert fused_mapping.moe_implementation.name == "fused_quack"
     assert fused_mapping.moe_implementation.overrides[0].name == "fused_quack"
+    assert fused_mapping.moe_implementation.all_impls() == ["fused_quack"]
 
     with pytest.raises(ValueError, match="requires Ascend NPU"):
         OpsImplementationConfig(

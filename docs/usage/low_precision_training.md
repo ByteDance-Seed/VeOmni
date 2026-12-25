@@ -394,6 +394,13 @@ accepts a mapping with `overrides` to run selected layers or projections on a
 different row or kwargs (later rules win; `site` is matched with
 `re.fullmatch`).
 
+When a SeedOmni launcher names a backend in a mapping, it inherits checkpoint
+settings only for variants that keep the same backend. On ROCm with Triton,
+setting `kv_round_implementation: {name: eager}` over a selection with `name: null`
+can keep FP4 overrides while clearing FP8 overrides, even at the same site.
+Use `overrides: []` to clear both. Older readers only see the standard (FP8)
+selection when a checkpoint stores distinct settings for the two variants.
+
 See [Op Selection](ops.md)
 and the complete example in
 [`configs/text/deepseek_v4_mixed_precision.yaml`](../../configs/text/deepseek_v4_mixed_precision.yaml).
