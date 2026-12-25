@@ -111,7 +111,7 @@ def check_fqn_match(fqn_pattern: str, fqn: str, prefix: str = None):
     assert isinstance(fqn, str), f"fqn must be a str, got {type(fqn)}"
 
     if prefix:
-        fqn_pattern = [".".join([prefix, pattern]) for pattern in fqn_pattern]
+        fqn_pattern = ".".join([prefix, fqn_pattern])
 
     regex_str = re.escape(fqn_pattern).replace(r"\*", r".*")
     regex_str = f"^{regex_str}$"
