@@ -1,5 +1,5 @@
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -77,6 +77,7 @@ def veomni_clip_grad_norm(
     norm_type: float = 2.0,
     error_if_nonfinite: bool = False,
     foreach: bool | None = None,
+    pre_clip_hook: Callable[[], None] | None = None,
 ):
     """Clip model gradients under the active ``ParallelState``.
 
@@ -87,10 +88,14 @@ def veomni_clip_grad_norm(
     parallel_state = get_parallel_state()
     dp_mode = parallel_state.dp_mode
     if dp_mode == "fsdp2":
-        grad_norm = fsdp2_clip_grad_norm(model, max_norm, norm_type, error_if_nonfinite, foreach)
+        grad_norm = fsdp2_clip_grad_norm(
+            model, max_norm, norm_type, error_if_nonfinite, foreach, pre_clip_hook=pre_clip_hook
+        )
     elif dp_mode == "ddp":
         if parallel_state.sp_size > 1:
             _allreduce_ddp_sp_grads(model, parallel_state)
+        if pre_clip_hook is not None:
+            pre_clip_hook()
         if _is_grad_clip_disabled(max_norm):
             return 0.0
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm, foreach=foreach)
@@ -230,30 +235,49 @@ def veomni_omni_model_clip_grad_norm(
     Each ``clip_grad_norm`` enters the module's own ``ParallelState``; the
     ``global`` rescale re-enters it via ``_scoped()`` for the same reason.
     """
-    runtimes = list(module_runtimes.values())
-    if not runtimes:
-        return 0.0
+    total, _, _ = _omni_model_clip_grad_norm_with_details(
+        module_runtimes, max_grad_norm, grad_clip_scope=grad_clip_scope
+    )
+    return total
+
+
+def _omni_model_clip_grad_norm_with_details(
+    module_runtimes: Mapping[str, "OmniModuleRuntime"],
+    max_grad_norm: float | None,
+    grad_clip_scope: str = "per_module",
+) -> tuple[float, dict[str, float], bool]:
+    """Clip grads across OmniModule runtimes and return ``(total_norm, module_norms, clipped)``."""
+    if not module_runtimes:
+        return 0.0, {}, False
 
     scope = grad_clip_scope or "per_module"
     if scope == "per_module":
-        module_norms = [rt.clip_grad_norm(rt.args.optimizer.max_grad_norm) for rt in runtimes]
-        return math.sqrt(sum(g * g for g in module_norms))
+        module_norms: dict[str, float] = {}
+        any_clipped = False
+        for name, rt in module_runtimes.items():
+            rt_max = rt.args.optimizer.max_grad_norm
+            norm = float(rt.clip_grad_norm(rt_max))
+            module_norms[name] = norm
+            if not _is_grad_clip_disabled(rt_max) and math.isfinite(norm) and norm > float(rt_max):
+                any_clipped = True
+        return math.sqrt(sum(g * g for g in module_norms.values())), module_norms, any_clipped
 
     if scope != "global":
         raise ValueError(f"Unknown grad_clip_scope={scope!r}; expected 'per_module' or 'global'")
 
     if _is_grad_clip_disabled(max_grad_norm):
-        for rt in runtimes:
+        for rt in module_runtimes.values():
             rt.clip_grad_norm(0.0)
-        return 0.0
+        return 0.0, dict.fromkeys(module_runtimes, 0.0), False
 
-    module_norms = [rt.clip_grad_norm(float("inf")) for rt in runtimes]
-    total = math.sqrt(sum(g * g for g in module_norms))
-    if total > float(max_grad_norm):
+    module_norms = {name: float(rt.clip_grad_norm(float("inf"))) for name, rt in module_runtimes.items()}
+    total = math.sqrt(sum(g * g for g in module_norms.values()))
+    clipped = bool(math.isfinite(total) and total > float(max_grad_norm))
+    if clipped:
         coeff = float(max_grad_norm) / (total + 1e-6)
-        for rt in runtimes:
+        for rt in module_runtimes.values():
             with rt._scoped():
                 for p in rt.model.parameters():
                     if p.grad is not None:
                         p.grad.mul_(coeff)
-    return total
+    return total, module_norms, clipped

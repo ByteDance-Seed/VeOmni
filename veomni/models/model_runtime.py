@@ -30,6 +30,8 @@ from dataclasses import fields
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
+import torch.distributed as dist
+from torch.distributed._tensor import DTensor
 from transformers import PretrainedConfig
 
 from ..distributed.clip_grad_norm import veomni_clip_grad_norm
@@ -38,6 +40,7 @@ from ..distributed.parallel_state import (
     use_parallel_state,
 )
 from ..utils import helper, logging, recompute_utils
+from ..utils.startup_timer import track_active_model_build
 
 
 if TYPE_CHECKING:
@@ -60,6 +63,68 @@ def _has_trainable_lora_parameters(module: Optional[torch.nn.Module]) -> bool:
         param.requires_grad and ({"lora_A", "lora_B"} & set(name.split(".")))
         for name, param in module.named_parameters()
     )
+
+
+_CONNECTOR_TOKENS = (
+    ".merger.",
+    ".deepstack_merger_list.",
+    ".multi_modal_projector.",
+    ".audio_tower.proj",
+    ".aligner.",
+    ".connector.",
+    ".projector.",
+)
+_VISION_TOKENS = (".visual.", ".vision_tower.", ".vision.")
+_AUDIO_TOKENS = (".audio_tower.", ".talker.", ".token2wav.", ".audio.")
+
+
+def _classify_param_modality(fqn: str) -> str:
+    """Classify a parameter FQN into ``connector``, ``vision``, ``audio``, or ``language``."""
+    padded = f".{fqn.lower()}."
+    if any(tok in padded for tok in _CONNECTOR_TOKENS):
+        return "connector"
+    if any(tok in padded for tok in _VISION_TOKENS):
+        return "vision"
+    if any(tok in padded for tok in _AUDIO_TOKENS):
+        return "audio"
+    return "language"
+
+
+def _get_ep_size_and_rank(ps: Any) -> tuple[int, int]:
+    """Read ``(ep_size, ep_rank)`` without raising ``KeyError`` when ``ep`` is not in ``extra_parallel_names``."""
+    if ps is None:
+        return 1, 0
+    extra_sizes = getattr(ps, "extra_parallel_sizes", None)
+    if isinstance(extra_sizes, dict):
+        ep_size = int(extra_sizes.get("ep", 1))
+        if ep_size > 1:
+            return ep_size, int(ps.extra_parallel_rank("ep"))
+        return 1, 0
+    ep_size = int(getattr(ps, "ep_size", 1) or 1)
+    if ep_size > 1 or getattr(ps, "ep_enabled", False):
+        return max(ep_size, 2 if getattr(ps, "ep_enabled", False) else 1), int(getattr(ps, "ep_rank", 0))
+    return 1, 0
+
+
+def _rank_owns_unique_shard(param: torch.nn.Parameter, model: Optional[torch.nn.Module], ps: Any) -> bool:
+    """Return ``True`` iff this rank owns a unique (non-replicated) shard of ``param``."""
+    if model is not None and id(param) in getattr(model, "_ep_replicated_lora_param_ids", ()):
+        ep_size, ep_rank = _get_ep_size_and_rank(ps)
+        if ep_size > 1 and ep_rank != 0:
+            return False
+    if isinstance(param, DTensor):
+        mesh = param.device_mesh
+        for dim_idx, placement in enumerate(param.placements):
+            if placement.is_replicate() and mesh.get_local_rank(dim_idx) != 0:
+                return False
+        return True
+    spec = getattr(param, "spec_info", None)
+    if spec is not None and getattr(spec, "placement", None) is not None and spec.placement.is_shard():
+        para_fsdp_mesh = getattr(spec, "para_fsdp_mesh", None)
+        if para_fsdp_mesh is not None:
+            return all(para_fsdp_mesh.get_local_rank(i) == 0 for i in range(para_fsdp_mesh.ndim - 1))
+        return (not getattr(ps, "dp_replicate_enabled", False)) or int(getattr(ps, "dp_replicate_rank", 0)) == 0
+    return dist.get_rank() == 0 if dist.is_initialized() else True
 
 
 class VeOmniModelRuntime:
@@ -127,6 +192,8 @@ class VeOmniModelRuntime:
     processor: Optional[Any] = None
     chat_template: Optional["ChatTemplate"] = None
     model_assets: Optional[List[Any]] = None
+    _capture_modality_grads_next: bool = False
+    last_modality_grad_sq: Optional[Dict[str, torch.Tensor]] = None
 
     def __init__(
         self,
@@ -153,16 +220,19 @@ class VeOmniModelRuntime:
         prepare_model_setup = getattr(train, "_prepare_model_setup", None)
         model_setup = prepare_model_setup(args) if callable(prepare_model_setup) else None
         self.model_assets = []
-        self.setup()
-        with use_parallel_state(self.parallel_state_name):
-            self._build_model()
-            self._freeze_model_module()
-            self._build_parallelized_model()
-            if model_setup is not None:
-                model_setup(self.model)
-            self._build_optimizer()
-        self._build_model_assets()
-        self.build_checkpoint()
+        self._capture_modality_grads_next = False
+        self.last_modality_grad_sq = None
+        with track_active_model_build():
+            self.setup()
+            with use_parallel_state(self.parallel_state_name):
+                self._build_model()
+                self._freeze_model_module()
+                self._build_parallelized_model()
+                if model_setup is not None:
+                    model_setup(self.model)
+                self._build_optimizer()
+            self._build_model_assets()
+            self.build_checkpoint()
 
     def __getattr__(self, name: str) -> Any:
         """Forward unshadowed :class:`torch.nn.Module` APIs to the wrapped model."""
@@ -671,12 +741,66 @@ class VeOmniModelRuntime:
             lr_start=opt.lr_start,
         )
 
+    @torch.no_grad()
+    def capture_modality_grad_norms_sq(self) -> Dict[str, torch.Tensor]:
+        """Record pre-clip local squared L2 grad norms per modality on unique shards.
+
+        Uses ``torch._foreach_norm`` grouped by ``(modality, device, dtype)`` with zero
+        host syncs. Results are stored in :attr:`last_modality_grad_sq` as 0-D ``float64``
+        tensors ready for downstream reduction in diagnostic callbacks.
+        """
+        if self.model is None:
+            self.last_modality_grad_sq = {}
+            return self.last_modality_grad_sq
+        try:
+            ps = self.parallel_state
+        except Exception:
+            ps = None
+        buckets: Dict[tuple[str, torch.device, torch.dtype], List[torch.Tensor]] = {}
+        reduce_device: Optional[torch.device] = None
+        for name, param in self.model.named_parameters():
+            grad = param.grad
+            if grad is None or not _rank_owns_unique_shard(param, self.model, ps):
+                continue
+            local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+            local_grad = local_grad.detach()
+            if local_grad.numel() == 0:
+                continue
+            if reduce_device is None:
+                reduce_device = local_grad.device
+            modality = _classify_param_modality(name)
+            buckets.setdefault((modality, local_grad.device, local_grad.dtype), []).append(local_grad)
+
+        if reduce_device is None:
+            reduce_device = torch.device("cpu")
+
+        result: Dict[str, torch.Tensor] = {}
+        for (modality, _dev, dtype), grads in buckets.items():
+            if dtype in (torch.float16, torch.bfloat16, torch.float32):
+                norms = torch._foreach_norm(grads, ord=2.0, dtype=torch.float32)
+                sq_sum = torch.stack(norms).to(device=reduce_device, dtype=torch.float64).square().sum()
+            else:
+                sq_sum = torch.zeros((), device=reduce_device, dtype=torch.float64)
+                for g in grads:
+                    sq_sum = sq_sum + torch.linalg.vector_norm(g.to(torch.float64), ord=2.0).square().to(reduce_device)
+            result[modality] = result[modality] + sq_sum if modality in result else sq_sum
+
+        self.last_modality_grad_sq = result
+        return result
+
     def clip_grad_norm(self, max_norm: Optional[float] = None):
         """Clip this model's gradients under its own parallelism and return the norm."""
         if max_norm is None:
             max_norm = self.args.optimizer.max_grad_norm
         with use_parallel_state(self.parallel_state_name):
-            return veomni_clip_grad_norm(self.model, max_norm)
+            capture = bool(getattr(self, "_capture_modality_grads_next", False))
+            if capture:
+                self._capture_modality_grads_next = False
+            return veomni_clip_grad_norm(
+                self.model,
+                max_norm,
+                pre_clip_hook=self.capture_modality_grad_norms_sq if capture else None,
+            )
 
     def build_checkpoint(self) -> None:
         """Attach the component that checkpoints this model.

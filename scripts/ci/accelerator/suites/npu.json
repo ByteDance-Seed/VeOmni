@@ -574,5 +574,16 @@
     "env": {
       "VEOMNI_REQUIRE_EP_BALANCE_E2E": "1"
     }
+  },
+  {
+    "name": "rsi-sync-startup-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/trainer/test_sync_and_startup.py"
+    ]
   }
 ]

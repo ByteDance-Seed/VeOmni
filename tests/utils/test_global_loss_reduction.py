@@ -4,7 +4,11 @@ import pytest
 import torch
 
 import veomni.utils.loss_utils as loss_utils
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils.constants import IGNORE_INDEX
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_reduce_global_loss_token_reduces_each_denominator_once(monkeypatch):
@@ -171,3 +175,22 @@ def test_mean_global_loss_uses_independent_denominators_for_unequal_micro_batche
 
     assert first["foundation_loss"].item() + second["foundation_loss"].item() == pytest.approx(8 / 3)
     assert first["mtp_loss"].item() + second["mtp_loss"].item() == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mean_global_loss_preserves_precision_with_large_tensor_denominators(monkeypatch, dtype):
+    monkeypatch.setattr(
+        loss_utils,
+        "get_parallel_state",
+        lambda: SimpleNamespace(sp_enabled=False, fsdp_size=2),
+    )
+    # 131072 exceeds float16 max (65504) and bfloat16 7-bit mantissa granularity;
+    # tensor denominators must scale in float32 before casting back to loss dtype.
+    loss_dict = loss_utils.mean_global_loss(
+        {"foundation_loss": torch.tensor(2.0, dtype=dtype)},
+        {"foundation_tokens": torch.tensor(65536, dtype=torch.int64)},
+        {"foundation_tokens": torch.tensor(65536, dtype=torch.int64)},
+        {"foundation_tokens": torch.tensor(131072, dtype=torch.int64)},
+    )
+    assert loss_dict["foundation_loss"].dtype == dtype
+    assert loss_dict["foundation_loss"].item() == pytest.approx(2.0)
