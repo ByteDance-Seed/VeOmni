@@ -14,13 +14,9 @@ model:
     # logits: eager is the only backend that has that path. The modeling raises
     # at construction if this is left at a fused-linear-only backend.
     cross_entropy_loss_implementation: eager
-    # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
-    # rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
-    # normalizes in fp32, while the mixed-precision policy casts the affine
-    # weight to bf16, and `aclnnRmsNorm` has no fp32-activation + bf16-gamma
-    # overload -- the first layernorm dies with 161002. The eager row keeps both
-    # sides in fp32 and is the only row validated on this checkpoint geometry;
-    # pin it until the fused row selects a supported dtype pair.
+    # The fused `rms_norm/deepseek_v4` row now promotes mismatched x/weight
+    # dtypes to fp32 for `aclnnRmsNorm`. Keep this recipe on eager until a real
+    # Gemma 4 NPU training smoke validates the fused row end-to-end.
     rms_norm_implementation: eager
     # moe_implementation is intentionally unset; it resolves to `fused_npu` on
     # Ascend, but that row delegates the whole non-SiLU path to the eager expert

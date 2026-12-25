@@ -147,7 +147,7 @@ register_op(
     "torch_npu",
     deepseek_v4_npu.forward,
     deepseek_v4_npu.backward,
-    description="torch_npu DeepSeek-V4 RMSNorm with offset 0",
+    description="torch_npu DeepSeek-V4 RMSNorm; mixed dtypes run in fp32",
     requirement=NpuKernelRequirement(),
     default=True,
 )

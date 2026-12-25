@@ -238,23 +238,30 @@ def _fused_matches_eager(
     device: str,
     dtype: torch.dtype,
     *,
+    weight_dtype: torch.dtype | None = None,
     atol: float,
     rtol: float,
     grad_atol: float | None = None,
     grad_rtol: float | None = None,
+    weight_grad_atol: float | None = None,
+    weight_grad_rtol: float | None = None,
     cast_fp32: bool = False,
-) -> None:
+) -> tuple[Tensor, Tensor, Tensor]:
     eager = resolve_op("rms_norm", variant, "eager").wrapper
     other = resolve_op("rms_norm", variant, impl).wrapper
     torch.manual_seed(0)
     hidden = 128
     base_x = torch.randn(2, 16, hidden, device=device, dtype=dtype)
-    base_w = _fused_weight(variant, hidden, device, dtype)
+    base_w = _fused_weight(variant, hidden, device, weight_dtype or dtype)
     eps = 1e-6
     if grad_atol is None:
         grad_atol = atol
     if grad_rtol is None:
         grad_rtol = rtol
+    if weight_grad_atol is None:
+        weight_grad_atol = grad_atol
+    if weight_grad_rtol is None:
+        weight_grad_rtol = grad_rtol
 
     x_e, w_e = make_grad_leaves(base_x, base_w)
     x_o, w_o = make_grad_leaves(base_x, base_w)
@@ -267,7 +274,8 @@ def _fused_matches_eager(
     out_e.backward(go)
     out_o.backward(go)
     assert torch.allclose(x_e.grad, x_o.grad, atol=grad_atol, rtol=grad_rtol)
-    assert torch.allclose(w_e.grad, w_o.grad, atol=grad_atol, rtol=grad_rtol)
+    assert torch.allclose(w_e.grad, w_o.grad, atol=weight_grad_atol, rtol=weight_grad_rtol)
+    return x_o, w_o, out_o
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger RMSNorm needs a GPU")
@@ -401,6 +409,44 @@ def test_npu_standard_matches_eager_fp32():
         atol=RMS_NPU_FP32_ATOL,
         rtol=RMS_NPU_FP32_RTOL,
     )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
+@pytest.mark.parametrize(
+    ("x_dtype", "weight_dtype"),
+    ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)),
+    ids=["fp32-x-bf16-w", "bf16-x-fp32-w"],
+)
+def test_npu_deepseek_v4_mixed_dtype_matches_eager(x_dtype: torch.dtype, weight_dtype: torch.dtype):
+    """Mixed dtypes run in fp32 and return gradients in each input's dtype."""
+    output_atol, output_rtol = (
+        (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if x_dtype == torch.float32 else (RMS_NPU_ATOL, RMS_NPU_RTOL)
+    )
+    x_grad_atol, x_grad_rtol = (
+        (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if x_dtype == torch.float32 else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    )
+    weight_grad_atol, weight_grad_rtol = (
+        (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL)
+        if weight_dtype == torch.float32
+        else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    )
+    x_npu, weight_npu, output_npu = _fused_matches_eager(
+        "deepseek_v4",
+        "torch_npu",
+        "npu",
+        x_dtype,
+        weight_dtype=weight_dtype,
+        atol=output_atol,
+        rtol=output_rtol,
+        grad_atol=x_grad_atol,
+        grad_rtol=x_grad_rtol,
+        weight_grad_atol=weight_grad_atol,
+        weight_grad_rtol=weight_grad_rtol,
+        cast_fp32=True,
+    )
+    assert output_npu.dtype == x_dtype
+    assert x_npu.grad is not None and x_npu.grad.dtype == x_dtype
+    assert weight_npu.grad is not None and weight_npu.grad.dtype == weight_dtype
 
 
 def _npu_forward_only(variant: str, x: Tensor, weight: Tensor, eps: float) -> tuple[Tensor, Tensor]:

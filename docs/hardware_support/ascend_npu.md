@@ -93,11 +93,10 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 
 Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It sets the following three options.
 
-- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
-  `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
-  normalizes in fp32 while the mixed-precision policy casts the affine weight to bf16, and
-  `aclnnRmsNorm` has no fp32-activation + bf16-gamma overload, so the first layer norm fails with
-  `161002`. The eager row keeps both sides in fp32.
+- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row promotes
+  mismatched `x`/`weight` dtypes to fp32 for `aclnnRmsNorm`, preserving the eager
+  row's fp32 affine contract. The recipe stays on eager until a real Gemma 4 NPU
+  training smoke validates the fused row end-to-end.
 - **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
   the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
   accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
