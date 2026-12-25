@@ -30,6 +30,71 @@ if TYPE_CHECKING:
 DATA_TRANSFORM_REGISTRY = Registry("DataTransform")
 
 
+def _replace_gemma3_image_tokens(text: str, processor: "ProcessorMixin", num_crops: torch.Tensor, image_count: int):
+    """Expand each original Gemma 3 image placeholder exactly once."""
+    text_parts = text.split(processor.boi_token)
+    if len(text_parts) != image_count + 1:
+        raise ValueError(
+            f"Gemma 3 chat template produced {len(text_parts) - 1} image placeholders for {image_count} images."
+        )
+
+    replacements = [
+        processor.replace_image_token({"num_crops": num_crops}, image_idx) for image_idx in range(image_count)
+    ]
+    return text_parts[0] + "".join(
+        replacement + suffix for replacement, suffix in zip(replacements, text_parts[1:], strict=True)
+    )
+
+
+def _get_exact_token_id(tokenizer: "PreTrainedTokenizer", token: str, fallback_token: str | None = None) -> int:
+    candidates = (token,) if fallback_token is None else (token, fallback_token)
+    unk_token_id = getattr(tokenizer, "unk_token_id", None)
+    for candidate in candidates:
+        token_id = tokenizer.convert_tokens_to_ids(candidate)
+        if token_id is not None and token_id != unk_token_id:
+            return token_id
+
+    token_names = " or ".join(candidates)
+    raise ValueError(f"Cannot find token ({token_names}) in tokenizer vocab.")
+
+
+def _prepare_vlm_media_inputs(
+    sample: Dict[str, Any], processor: "ProcessorMixin", **kwargs
+) -> tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Any]:
+    """Load and tensorize image/video inputs through a model's HF processor."""
+    from .multimodal.image_utils import fetch_images
+    from .multimodal.video_utils import fetch_videos_metadata
+
+    image_inputs, video_inputs = {}, {}
+    video_metadata = None
+
+    if sample.get("images"):
+        images = fetch_images(sample["images"], **kwargs)
+        image_inputs = processor.image_processor(images=images, return_tensors="pt")
+
+    if sample.get("videos"):
+        video_kwargs = kwargs
+        if "min_frames" not in kwargs:
+            video_processor = getattr(processor, "video_processor", None)
+            temporal_patch_size = getattr(video_processor, "temporal_patch_size", None)
+            if temporal_patch_size:
+                # Qwen-VL video processors reject frame counts below the temporal patch
+                # grid. A floor pads short clips while leaving valid frame counts to the
+                # processor, which pads odd counts itself during patchification.
+                video_kwargs = {**kwargs, "min_frames": temporal_patch_size}
+        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **video_kwargs)
+        video_inputs = processor.video_processor(
+            videos=videos,
+            video_metadata=metadata,
+            do_sample_frames=False,
+            return_tensors="pt",
+            return_metadata=True,
+        )
+        video_metadata = video_inputs.pop("video_metadata", None)
+
+    return image_inputs, video_inputs, video_metadata
+
+
 def build_data_transform(transform_name: str, **kwargs) -> Callable:
     return partial(DATA_TRANSFORM_REGISTRY[transform_name], **kwargs)
 
@@ -278,8 +343,6 @@ def _process_sample_qwen_vl_base(
     **kwargs,
 ):
     from .multimodal import conv_preprocess
-    from .multimodal.image_utils import fetch_images
-    from .multimodal.video_utils import fetch_videos_metadata
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
 
@@ -289,26 +352,17 @@ def _process_sample_qwen_vl_base(
         conversations = sample
     conversations = conv_preprocess(source, conversations, **kwargs)
 
-    token_num_inputs, image_inputs, video_inputs = {}, {}, {}
-    image_grid_thw, video_grid_thw = None, None
-    video_metadata = None
+    token_num_inputs = {}
+    image_inputs, video_inputs, video_metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
+    image_grid_thw = image_inputs["image_grid_thw"] if image_inputs else None
+    video_grid_thw = video_inputs["video_grid_thw"] if video_inputs else None
 
-    if "images" in sample and sample["images"]:
-        images = fetch_images(sample["images"], **kwargs)
-        image_inputs = processor.image_processor(images=images, return_tensors="pt")
-        image_grid_thw = image_inputs["image_grid_thw"]
+    if image_grid_thw is not None:
         merge_length = processor.image_processor.merge_size**2
         image_token_num = image_grid_thw.prod(dim=-1) // merge_length
         token_num_inputs["image"] = image_token_num
 
-    if "videos" in sample and sample["videos"]:
-        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **kwargs)
-        video_inputs = processor.video_processor(
-            videos=videos, video_metadata=metadata, return_tensors="pt", return_metadata=True
-        )
-        video_grid_thw = video_inputs["video_grid_thw"]
-        video_metadata = video_inputs.pop("video_metadata", None)
-
+    if video_grid_thw is not None:
         merge_length = processor.video_processor.merge_size**2
         video_token_num = video_grid_thw.prod(dim=-1) // merge_length
         token_num_inputs["video"] = video_token_num
@@ -338,6 +392,14 @@ def _process_sample_qwen_vl_base(
         "video_grid_thw": video_grid_thw,
         "attention_mask": attention_mask.unsqueeze(0),
     }
+    # Qwen2.5-VL spaces video frames in temporal RoPE by the seconds each temporal
+    # grid covers. Mirror Qwen2_5_VLProcessor: the frames are already sampled, so
+    # the effective rate is VideoMetadata.sampled_fps, not the requested fps.
+    if video_metadata is not None and "second_per_grid_ts" in getattr(processor, "model_input_names", ()):
+        temporal_patch_size = processor.video_processor.temporal_patch_size
+        position_id_func_kwargs["second_per_grid_ts"] = torch.tensor(
+            [temporal_patch_size / metadata.sampled_fps for metadata in video_metadata]
+        )
 
     mm_token_type_ids = torch.zeros_like(input_ids)
     mm_token_type_ids[tokenized_example["image_mask"]] = 1
@@ -374,6 +436,8 @@ def _process_sample_qwen_vl_base(
 @DATA_TRANSFORM_REGISTRY.register("qwen3_vl_moe")
 @DATA_TRANSFORM_REGISTRY.register("qwen3_5")
 @DATA_TRANSFORM_REGISTRY.register("qwen3_5_moe")
+@DATA_TRANSFORM_REGISTRY.register("qwen4_exp")
+@DATA_TRANSFORM_REGISTRY.register("glm5_next")
 def process_sample_qwen_vl(
     sample: Dict[str, Any],
     processor: "ProcessorMixin",
@@ -394,6 +458,242 @@ def process_sample_qwen_vl(
     )
 
 
+@DATA_TRANSFORM_REGISTRY.register("minimax_m3_vl")
+def process_sample_minimax_m3_vl(
+    sample: Dict[str, Any],
+    processor: "ProcessorMixin",
+    chat_template: "ChatTemplate",
+    **kwargs,
+):
+    """Prepare MiniMax M3 VL image/video inputs and packed 1-D text labels."""
+    from .multimodal import conv_preprocess
+
+    source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
+    if "conversations" in sample and sample["conversations"] is not None and len(sample["conversations"]) > 0:
+        conversations = sample["conversations"]
+    else:
+        conversations = sample
+    conversations = conv_preprocess(source, conversations, **kwargs)
+
+    image_inputs, video_inputs, video_metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
+
+    tokenized_example = chat_template.encode_messages(
+        conversations,
+        processor=processor,
+        image_inputs=image_inputs,
+        video_inputs=video_inputs,
+        video_metadata=video_metadata,
+    )
+    tokenized_example = {
+        key: value if isinstance(value, torch.Tensor) else torch.tensor(value)
+        for key, value in tokenized_example.items()
+    }
+
+    input_ids = tokenized_example["input_ids"]
+    image_mask = input_ids == chat_template.image_token_id
+    video_mask = input_ids == chat_template.video_token_id
+    tokenized_example["image_mask"] = image_mask
+    tokenized_example["video_mask"] = video_mask
+    tokenized_example["labels"][image_mask | video_mask] = IGNORE_INDEX
+    tokenized_example["position_ids"] = torch.arange(input_ids.numel(), dtype=torch.long)
+    tokenized_example.update(image_inputs)
+    tokenized_example.update(video_inputs)
+    return [tokenized_example]
+
+
+@DATA_TRANSFORM_REGISTRY.register("gemma4")
+def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192, **kwargs):
+    """Expand image and timestamped video tokens before constructing Gemma 4 SFT labels."""
+    from .multimodal import conv_preprocess
+
+    turns = sample.get("conversations", sample.get("messages"))
+    if not turns:
+        raise ValueError("Gemma 4 requires a non-empty conversation.")
+    loss_masks = None
+    if isinstance(turns[0], dict) and "role" in turns[0]:
+        loss_masks = [turn.get("loss_mask") for turn in turns]
+        converted = []
+        for message in turns:
+            parts = message["content"]
+            if isinstance(parts, str):
+                parts = [{"type": "text", "text": parts}]
+            converted.append([message["role"], *((part["type"], part.get("text")) for part in parts)])
+        turns = converted
+    elif isinstance(turns[0], dict):
+        source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
+        raw_turns = list(turns)
+        turns = conv_preprocess(source, turns, **kwargs)
+        if source in ("sharegpt4v_sft", "sharegpt4v_captioner_sft") and any(
+            turn.get("loss_mask") is not None for turn in raw_turns
+        ):
+            # sharegpt4v_sft_preprocess drops a leading non-human turn; keep masks aligned.
+            if raw_turns and raw_turns[0].get("from") != "human":
+                raw_turns = raw_turns[1:]
+            if len(raw_turns) != len(turns):
+                raise ValueError("Gemma 4 loss_mask alignment requires one output turn per source turn.")
+            loss_masks = [turn.get("loss_mask") for turn in raw_turns]
+
+    images, videos, metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
+    if metadata is not None:
+        videos["video_metadata"] = metadata
+    tokenizer = processor.tokenizer
+    ids = [tokenizer.bos_token_id]
+    targets = [IGNORE_INDEX]
+    seen = {"image": 0, "video": 0}
+    for turn_idx, (role, *parts) in enumerate(turns):
+        if role not in ("user", "assistant", "system"):
+            raise ValueError(f"Unsupported Gemma 4 role: {role}")
+        speaker = "model" if role == "assistant" else role
+        prefix = tokenizer.encode(f"{tokenizer.sot_token}{speaker}\n", add_special_tokens=False)
+        ids.extend(prefix)
+        targets.extend([IGNORE_INDEX] * len(prefix))
+        content = []
+        for kind, value in parts:
+            if kind == "text":
+                content.append(value)
+            elif kind in seen and role == "user":
+                index = seen[kind]
+                if index >= len(sample.get(kind + "s") or []):
+                    raise ValueError(f"Missing Gemma 4 {kind} input.")
+                if kind == "image":
+                    content.append(processor.replace_image_token(images, index))
+                else:
+                    content.append(processor.replace_video_token(videos, index))
+                seen[kind] += 1
+            else:
+                raise ValueError(f"Unsupported Gemma 4 {role} content: {kind}")
+        tokens = tokenizer.encode("".join(content) + tokenizer.eot_token, add_special_tokens=False)
+        ids.extend(tokens)
+        supervise = role == "assistant"
+        if loss_masks is not None and loss_masks[turn_idx] is not None:
+            supervise = supervise and loss_masks[turn_idx] == 1
+        targets.extend(tokens if supervise else [IGNORE_INDEX] * len(tokens))
+        newline = tokenizer.encode("\n", add_special_tokens=False)
+        ids.extend(newline)
+        targets.extend([IGNORE_INDEX] * len(newline))
+
+    if any(n != len(sample.get(k + "s") or []) for k, n in seen.items()):
+        raise ValueError("Gemma 4 media counts do not match the conversation.")
+    if len(ids) > max_seq_len:
+        # Truncation may split a visual block, so skip the sample instead.
+        return []
+    input_ids = torch.tensor(ids)
+    labels = torch.tensor(targets)
+    image_mask = input_ids == processor.image_token_id
+    video_mask = input_ids == processor.video_token_id
+    input_ids[image_mask] = IMAGE_INPUT_INDEX
+    input_ids[video_mask] = VIDEO_INPUT_INDEX
+    labels[image_mask | video_mask] = IGNORE_INDEX
+    if not (labels != IGNORE_INDEX).any():
+        raise ValueError("Gemma 4 SFT needs a supervised turn.")
+    batch = dict(
+        input_ids=input_ids,
+        labels=labels,
+        attention_mask=torch.ones_like(input_ids),
+        position_ids=position_id_func(input_ids=input_ids[None])["position_ids"][0],
+        image_mask=image_mask,
+        video_mask=video_mask,
+        mm_token_type_ids=image_mask.long() + 2 * video_mask.long(),
+    )
+    for media, key, positions in (
+        (images, "pixel_values", "image_position_ids"),
+        (videos, "pixel_values_videos", "video_position_ids"),
+    ):
+        if key in media:
+            batch[key] = media[key]
+            batch[positions] = media[positions]
+    if videos:
+        batch["num_frames_per_video"] = torch.as_tensor(videos["num_frames_per_video"])
+    return [batch]
+
+
+@DATA_TRANSFORM_REGISTRY.register("gemma3")
+def process_sample_gemma3(
+    sample: Dict[str, Any],
+    processor: "ProcessorMixin",
+    position_id_func: "Callable",
+    max_seq_len: int = 8192,
+    **kwargs,
+):
+    """Build a Gemma 3 multimodal SFT sample with assistant-only labels."""
+    from .multimodal import conv_preprocess
+    from .multimodal.image_utils import fetch_images
+
+    source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
+    conversations = sample.get("conversations")
+    if conversations is None:
+        conversations = sample
+    conversations = conv_preprocess(source, conversations, **kwargs)
+
+    images = sample.get("images")
+    if images is None:
+        images = []
+    images = fetch_images(images, **kwargs)
+    if images:
+        image_inputs = processor.image_processor(images=images, return_tensors="pt", do_pan_and_scan=False)
+        num_crops = image_inputs.pop("num_crops", torch.zeros(len(images), dtype=torch.long))
+    else:
+        image_inputs = {}
+        num_crops = torch.empty(0, dtype=torch.long)
+
+    messages = []
+    for conversation in conversations:
+        role = conversation[0]
+        content = []
+        for value_type, value in conversation[1:]:
+            if value_type == "image":
+                content.append({"type": "image"})
+            elif value_type == "text":
+                content.append({"type": "text", "text": value})
+            else:
+                raise ValueError(f"Unsupported Gemma 3 content type: {value_type}")
+        messages.append({"role": role, "content": content})
+
+    def tokenize_prefix(end: int) -> torch.Tensor:
+        prefix_messages = messages[:end]
+        text = processor.apply_chat_template(prefix_messages, tokenize=False, add_generation_prompt=False)
+        image_count = sum(item["type"] == "image" for msg in prefix_messages for item in msg["content"])
+        text = _replace_gemma3_image_tokens(text, processor, num_crops, image_count)
+        return processor.tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"][0]
+
+    input_ids = tokenize_prefix(len(messages))
+    labels = torch.full_like(input_ids, IGNORE_INDEX)
+    previous_length = 0
+    for end, message in enumerate(messages, start=1):
+        current_length = tokenize_prefix(end).numel()
+        if message["role"] == "assistant":
+            labels[previous_length:current_length] = input_ids[previous_length:current_length]
+        previous_length = current_length
+
+    if input_ids.numel() > max_seq_len:
+        input_ids = input_ids[:max_seq_len]
+        labels = labels[:max_seq_len]
+
+    image_token_id = processor.tokenizer.image_token_id
+    expected_image_tokens = len(images) * processor.image_seq_length
+    actual_image_tokens = int((input_ids == image_token_id).sum())
+    if actual_image_tokens != expected_image_tokens:
+        raise ValueError(
+            "Gemma 3 max_seq_len truncated an image placeholder: "
+            f"expected {expected_image_tokens} image tokens, found {actual_image_tokens}."
+        )
+
+    attention_mask = torch.ones_like(input_ids)
+    position_ids = position_id_func(input_ids=input_ids.unsqueeze(0), attention_mask=attention_mask.unsqueeze(0))[
+        "position_ids"
+    ].squeeze(0)
+
+    model_inputs = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "position_ids": position_ids,
+        "token_type_ids": (input_ids == image_token_id).long(),
+        "labels": labels,
+    }
+    model_inputs.update(image_inputs)
+    return [model_inputs]
+
+
 @DATA_TRANSFORM_REGISTRY.register("qwen2_5_omni")
 @DATA_TRANSFORM_REGISTRY.register("qwen3_omni_moe")
 def process_sample_qwen_omni(
@@ -405,7 +705,7 @@ def process_sample_qwen_omni(
     from .multimodal import conv_preprocess
     from .multimodal.audio_utils import fetch_audios
     from .multimodal.image_utils import fetch_images
-    from .multimodal.video_utils import fetch_videos
+    from .multimodal.video_utils import fetch_videos_metadata
 
     QWEN_OMNI_SYSTEM_MESSAGE = (
         "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, "
@@ -414,16 +714,9 @@ def process_sample_qwen_omni(
 
     def get_omni_token_ids(processor: "ProcessorMixin") -> tuple[int, int, int]:
         tokenizer = getattr(processor, "tokenizer", processor)
-        vocab = tokenizer.get_vocab()
-        image_token_id = vocab.get("<|image_pad|>", vocab.get("<|IMAGE|>"))
-        video_token_id = vocab.get("<|video_pad|>", vocab.get("<|VIDEO|>"))
-        audio_token_id = vocab.get("<|audio_pad|>", vocab.get("<|AUDIO|>"))
-        if image_token_id is None:
-            raise ValueError("Cannot find image token (<|image_pad|> or <|IMAGE|>) in tokenizer vocab.")
-        if video_token_id is None:
-            raise ValueError("Cannot find video token (<|video_pad|> or <|VIDEO|>) in tokenizer vocab.")
-        if audio_token_id is None:
-            raise ValueError("Cannot find audio token (<|audio_pad|> or <|AUDIO|>) in tokenizer vocab.")
+        image_token_id = _get_exact_token_id(tokenizer, "<|image_pad|>", "<|IMAGE|>")
+        video_token_id = _get_exact_token_id(tokenizer, "<|video_pad|>", "<|VIDEO|>")
+        audio_token_id = _get_exact_token_id(tokenizer, "<|audio_pad|>", "<|AUDIO|>")
         return image_token_id, video_token_id, audio_token_id
 
     image_token_id, video_token_id, audio_token_id = get_omni_token_ids(processor)
@@ -463,9 +756,9 @@ def process_sample_qwen_omni(
 
     videos = sample.get("videos", [])
     if videos:
-        videos, video_audios = fetch_videos(videos, **kwargs)
+        videos, video_metadata, video_audios, _ = fetch_videos_metadata(videos, **kwargs)
     else:
-        videos, video_audios = [], []
+        videos, video_metadata, video_audios = [], [], []
 
     audios = sample.get("audios", [])
     if audios:
@@ -488,6 +781,8 @@ def process_sample_qwen_omni(
         audios=audios,
         images=images,
         videos=videos,
+        video_metadata=video_metadata,
+        do_sample_frames=False,
         return_tensors="pt",
         padding=True,
     )
@@ -536,11 +831,8 @@ def process_sample_qwen_omni(
 
     labels = torch.full_like(input_ids, fill_value=IGNORE_INDEX)
     tokenizer = getattr(processor, "tokenizer", processor)
-    vocab = tokenizer.get_vocab()
-    user_token_id = vocab.get("user")
-    assistant_token_id = vocab.get("assistant")
-    if user_token_id is None or assistant_token_id is None:
-        raise ValueError("Cannot find user/assistant tokens in tokenizer vocab.")
+    user_token_id = _get_exact_token_id(tokenizer, "user")
+    assistant_token_id = _get_exact_token_id(tokenizer, "assistant")
     user_start_index = torch.where(input_ids == user_token_id)[0].tolist()
     assistant_start_index = torch.where(input_ids == assistant_token_id)[0].tolist()
     user_start_index.append(len(input_ids) + 1)
@@ -550,4 +842,92 @@ def process_sample_qwen_omni(
             user_i += 1
         labels[assis_i + 2 : user_start_index[user_i] - 1] = input_ids[assis_i + 2 : user_start_index[user_i] - 1]
     model_inputs["labels"] = labels
+    return [model_inputs]
+
+
+@DATA_TRANSFORM_REGISTRY.register("kimi_k3")
+def process_sample_kimi_k3(
+    sample: Dict[str, Any],
+    processor: "ProcessorMixin",
+    chat_template: "ChatTemplate",
+    position_id_func: "Callable",
+    max_seq_len: int = 8192,
+    **kwargs,
+):
+    """Kimi K3 multimodal processing (single image + caption).
+
+    One ``<|media_pad|>`` per merged vision token (the pre-expanded form):
+    the image is preprocessed first so ``grid_thws`` fixes the merged patch
+    count, and that many ``<|media_pad|>`` tokens are materialized inline in
+    the text. ``tpool_patch_merger`` in the modeling pools (averages) the
+    temporal axis instead of concatenating it, so an image contributes
+    ``(h // mh) * (w // mw)`` merged tokens regardless of ``t``.
+    The merge inside the modeling is then length-preserving
+    (masked_scatter of the projected features onto the pad slots), which
+    keeps the collator's packed position_ids / cu_seq_lens and the SP label
+    pre-shift valid. Labels supervise only the caption tail (everything up
+    to and including ``<|media_end|>`` is masked, which also covers the
+    expanded media span). Position ids come from the collator (per-sample
+    arange; the modeling itself is NoPE / divided-fixed), so
+    ``position_id_func`` is accepted but unused.
+    """
+    from .multimodal.image_utils import load_image_from_path
+
+    caption = str(sample.get("caption", "")).strip()
+    if not caption:
+        return []
+
+    image = load_image_from_path(str(sample["image"])).convert("RGB")
+    image_processor = getattr(processor, "image_processor", processor)
+    out = image_processor.preprocess([{"type": "image", "image": image}], return_tensors="pt")
+    grid_thws = out["grid_thws"]
+
+    merge_size = getattr(image_processor, "merge_size", None) or (2, 2)
+    mh, mw = int(merge_size[0]), int(merge_size[1])
+    # The vision tower's tpool_patch_merger AVERAGES over the temporal axis
+    # (t is pooled, not concatenated), so an image contributes
+    # (h // mh) * (w // mw) merged tokens regardless of t -- the prod-based
+    # count would multiply in t and overshoot the pad slots for multi-frame
+    # grids. (h % mh != 0 already raises inside tpool_patch_merger, so no
+    # extra guard is needed here.)
+    num_pads = int(((grid_thws[:, 1] // mh) * (grid_thws[:, 2] // mw)).sum().item())
+
+    width = int(sample["width"])
+    height = int(sample["height"])
+    text = f"<|media_begin|>image {width}x{height}<|media_content|>{'<|media_pad|>' * num_pads}<|media_end|> {caption}"
+
+    tokenizer = getattr(processor, "tokenizer", None) or getattr(chat_template, "tokenizer", None)
+    if tokenizer is None:
+        raise ValueError(
+            "kimi_k3 transform needs a tokenizer (processor.tokenizer or chat_template.tokenizer); "
+            "check model.tokenizer_path points at the kimi_k3_hf repository."
+        )
+    media_end_id = tokenizer.encode("<|media_end|>")[0]
+    input_ids = tokenizer.encode(text) + [tokenizer.eos_token_id]
+    media_end_pos = input_ids.index(media_end_id)
+    labels = [-100] * (media_end_pos + 1) + input_ids[media_end_pos + 1 :]
+
+    if len(input_ids) > max_seq_len:
+        # Truncate the caption tail only: a cut into the media span would
+        # desynchronize input_ids from the published grid_thws (the merge
+        # scatters exactly (h // mh) * (w // mw) features per image onto the
+        # pad slots).
+        if media_end_pos + 1 >= max_seq_len:
+            raise ValueError(
+                f"Kimi K3 max_seq_len ({max_seq_len}) truncated the media span "
+                f"(the {num_pads} media_pad tokens end at position {media_end_pos}); "
+                "the sample needs a larger max_seq_len."
+            )
+        input_ids = input_ids[:max_seq_len]
+        labels = labels[:max_seq_len]
+
+    model_inputs = {
+        # 1-D per-sample tensors: MainCollator packs along dim=-1 then unsqueezes
+        # dim 0, so 2-D per-sample tensors would produce a 3-D packed batch.
+        "input_ids": torch.tensor(input_ids, dtype=torch.long),
+        "attention_mask": torch.ones(len(input_ids), dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long),
+        "pixel_values": out["pixel_values"],
+        "grid_thws": grid_thws,
+    }
     return [model_inputs]

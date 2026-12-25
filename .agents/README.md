@@ -1,56 +1,39 @@
 # .agents/ — Shared Agent Configuration
 
-Reusable skills and knowledge for AI coding agents working on VeOmni. Follows the [Agent Skills](https://agentskills.io) open standard — compatible with Gemini, Codex, Claude Code, Cursor, and other agents.
+Reusable skills and domain knowledge for AI coding agents working on VeOmni. Follows the [Agent Skills](https://agentskills.io) open standard.
 
 ## Structure
 
 ```
 .agents/
-├── skills/              # Workflow definitions (each skill = folder with SKILL.md)
-│   ├── veomni-develop/
-│   ├── veomni-debug/
-│   ├── veomni-review/
-│   ├── veomni-new-model/
-│   ├── veomni-migrate-transformers-v5/
-│   ├── veomni-new-op/
-│   ├── veomni-uv-update/
-│   ├── veomni-profile/
-│   └── create-pr/
-├── knowledge/           # Shared knowledge base
-│   ├── architecture.md
-│   ├── constraints.md
-│   ├── multimodal_metadata.md
-│   └── uv.md
-├── setup_agent.sh       # Bootstrap script (see below)
+├── skills/                  # Workflow definitions (folder + SKILL.md)
+│   ├── veomni-new-model/    # New model integration & GPU-to-NPU model adaptation
+│   ├── veomni-new-op/       # New GPU/NPU ops & kernels under veomni/ops/
+│   ├── veomni-profile/      # Profiling, traces, MFU/HFU, and bottleneck analysis
+│   ├── veomni-pr-submit/    # Pre-PR checks, review gate & gh PR creation/update
+│   ├── veomni-pr-review/    # Read-only PR & branch code review rubric + anti-bloat rules
+│   ├── veomni-dep-update/   # uv, torch/CUDA, Ascend NPU, and transformers updates
+│   └── veomni-seed-omni/    # SeedOmni V2 modules, graphs, and runtime
+├── knowledge/
+│   └── veomni-seed-omni.md  # SeedOmni V2 architecture & hard constraints
+├── setup_agent.sh           # Symlink bootstrap for tools requiring .<agent>/
 └── README.md
 ```
 
+Domain invariants for the core packages live next to the code they govern:
+- `veomni/models/CONTRACT.md`
+- `veomni/ops/CONTRACT.md`
+- `veomni/distributed/CONTRACT.md`
+- `veomni/data/CONTRACT.md`
+
 ## Quick Start
 
-Some agents natively support the `.agents/` directory and will auto-discover skills and knowledge — no extra setup needed.
-
-For agents that require their own dotfile directory, run the bootstrap script:
+For tools that expect a tool-specific dotfile directory:
 
 ```bash
-# Example: set up for Gemini (replace with your agent name)
-bash .agents/setup_agent.sh gemini
+bash .agents/setup_agent.sh <agent-name>
 ```
 
-This will:
+## Verification
 
-1. Create a `.<agent_name>/` directory in the project root
-2. Symlink `skills/`, `knowledge/`, and `README.md` from `.agents/` into it
-3. Add `.<agent_name>/` to `.git/info/exclude` (local-only, not committed)
-
-## Skills
-
-See [skills/README.md](skills/README.md) for the full skill index and how to add new ones.
-
-## Knowledge
-
-The `knowledge/` directory contains domain-specific context loaded by agents on session start:
-
-- **architecture.md** — module map, trainer hierarchy, data flow
-- **constraints.md** — hard constraints checked before any code change
-- **multimodal_metadata.md** — canonical multimodal metadata keys and ownership
-- **uv.md** — dependency management architecture
+Run `make check-agent-docs` (`python3 scripts/ci/docs/check_agent_doc_paths.py`) to verify repo paths and `/skill-name` references across `AGENTS.md`, `.agents/`, `.cursor/rules/`, and `veomni/*/CONTRACT.md` (frozen SeedOmni docs under `.agents/{skills/veomni-seed-omni,knowledge/veomni-seed-omni.md}` and Python source comments are excluded). Use `<angle brackets>` for placeholders.

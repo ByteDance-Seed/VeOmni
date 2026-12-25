@@ -1,256 +1,381 @@
-# `veomni.ops` — Kernel Registry and Dispatch
+# `veomni.ops`
 
-This package houses every optimized kernel VeOmni selects at runtime
-(attention, cross-entropy loss, RMSNorm, RoPE, SwiGLU MLP, fused MoE, …) and
-the dispatch machinery that picks the right implementation based on
-`OpsImplementationConfig`.
+`veomni.ops` owns VeOmni's tensor-level operation registry and concrete kernel
+implementations. Model-specific input normalization, Hugging Face-compatible
+signatures, and loss policy belong in `veomni.models`.
 
-## Directory layout
+Importing `veomni.ops` registers every built-in op family and applies
+the process-wide attention integration from `install.py`.
 
-```
+## Layout
+
+```text
 veomni/ops/
-├── config/                 Dispatch infrastructure (no kernels here)
-│   ├── registry.py         OpSpec / BackendSpec / OpScope + register_op,
-│   │                       apply_global_ops, apply_per_model_patches
-│   └── singleton.py        get_ops_config / set_ops_config — bridges the
-│                           resolved config from BaseTrainer to device_patch.py
-├── kernels/                Kernel implementations, one subpackage per op
-│   ├── attention/          Flash attention v2/3/4 + SP-aware wrappers
-│   ├── cross_entropy/      eager / liger / npu-chunk loss (+ ForCausalLMLoss)
-│   ├── deepseek_v4/        TileLang sparse attention/indexer + precision helpers
-│   ├── load_balancing_loss/  eager + triton fused kernel
-│   ├── mhc/                TileKernels mHC pre/post/head adapters
-│   ├── rms_norm/           Liger / NPU / triton batch-invariant
-│   ├── rotary/             Liger / NPU / deterministic / Wan Triton
-│   ├── swiglu/             Liger SwiGLU MLP
-│   └── moe/                Fused MoE + _kernels/ (group_gemm, quack_gemm)
-├── platform/               Platform-specific runtime patches
-│   └── npu/                HCCL pre-mul sum patch
-└── batch_invariant_ops/    Opt-in deterministic-mode toggle
+├── __init__.py          Register built-in families and apply global integrations
+├── registry.py          OpEntry, register_op, resolve_op, VeomniOp
+├── platform/            GPU platform constraints plus GPU, NPU, and MLU requirements
+├── compound.py          Saved-state helpers for ops that call other raw ops
+├── config.py            Installed op-selection config read during model construction
+├── install.py           Idempotent process-wide attention integration
+├── batch_invariant/     Opt-in ATen patch; not a registered op family
+├── layout/              Tensor layout helpers; not a registered op family
+└── kernels/             Tensor-level implementations and registrations
 ```
 
-## Dispatch model
+Python modules maintained by VeOmni document every module, class, and
+callable. Directories named `vendor/` mirror external implementations and
+retain their upstream source layout and documentation style.
 
-All kernel selection is driven by `OpsImplementationConfig` fields
-(`model.ops_implementation.*` in YAML). There are **four** dispatch scopes
-depending on when and where the kernel is bound:
+Registered rows use the identity:
 
-| Scope | Who binds | When | What gets replaced |
-|-------|-----------|------|--------------------|
-| **import-time** | `apply_ops_patch()` | `import veomni` | Registers VeOmni attention kernels in HF's `ALL_ATTENTION_FUNCTIONS`. Gated by `MODELING_BACKEND`. |
-| **LOSS_MAPPING** | `install_loss_mapping()` via `apply_ops_config()` | Before model build, in `BaseTrainer` | `LOSS_MAPPING["ForCausalLM"/"ForConditionalGeneration"/"ForSequenceClassification"]` bound to `partial(<wrapper>, cross_entropy_fn=<impl>)`. |
-| **GLOBAL** | `apply_global_ops()` via `apply_ops_config()` | Before model build, in `BaseTrainer` | Module-level function pointer shared by all models (e.g. `veomni.ops.kernels.load_balancing_loss._load_balancing_loss`). |
-| **PER_MODEL** | `apply_per_model_patches()` in each model's `device_patch.py` | During `build_foundation_model()` | `setattr(hf_module, "<ClassOrFuncName>", …)` on the HF modeling module (different class name per model). |
-| **build-time** | `apply_veomni_fused_moe_patch()` | During `build_foundation_model()` | `veomni.ops.kernels.moe._fused_moe_forward`; NPU auto-overrides to the NPU group-gemm kernel. |
+```text
+(op, variant, implementation, device)
+```
 
-### All kernels at a glance
+Callers select the public `(op, variant, implementation)` triple. The
+registry derives `device` from the row's requirement and resolves the current
+device first, followed by a device-agnostic row. A row's `requires` metadata
+is then checked for discoverable optional module paths without importing vendor
+code. This is a static discovery check; actual vendor initialization happens
+when the selected implementation runs.
 
-| Kernel | Config key | Scope | Default | Available backends |
-|---|---|:-:|---|---|
-| Attention | `attn_implementation` | import-time | `flash_attention_2` | `eager`, `sdpa`, `flash_attention_2/3/4`, `native-sparse` |
-| Cross-entropy loss | `cross_entropy_loss_implementation` | LOSS_MAPPING | `eager` | `eager`, `liger_kernel`, `npu` (chunked loss) |
-| Load-balancing loss | `load_balancing_loss_implementation` | GLOBAL | `eager` | `eager`, `triton` |
-| RMSNorm | `rms_norm_implementation` | PER_MODEL | `eager` | `liger_kernel`, `npu`, `triton`\* |
-| Rotary pos emb | `rotary_pos_emb_implementation` | PER_MODEL | `eager` | `liger_kernel`, `npu`, `triton`\* |
-| SwiGLU MLP | `swiglu_mlp_implementation` | PER_MODEL | `eager` | `liger_kernel` |
-| mHC | `mhc_implementation` | build-time `OpSlot` | `eager` | `tilelang` (DeepSeek V4, SM90+; provided by `tile-kernels`) |
-| Fused MoE | `moe_implementation` | build-time | `eager` | `eager`, `fused_triton` (group-gemm, SM70+), `fused_quack` (CUTLASS/CuTe, SM90+), `fused_npu` (Ascend). Mismatches raise instead of falling back. |
+## Built-in families
 
-\* The `triton` backend is registered per-model via `extra_backends`: DeepSeek
-V3 exposes a batch-invariant RMSNorm + deterministic RoPE, and Wan exposes its
-own Triton RMSNorm/rotary. See the per-model table below.
-
-### Backend availability requirements
-
-| Backend | Requirement | How it's checked |
+| Op | Variants | Implementations |
 |---|---|---|
-| `eager` | — | Always available |
-| `liger_kernel` | `liger-kernel` package | `BackendSpec.requires=("liger_kernel",)` → `is_liger_kernel_available()` |
-| `npu` | `torch_npu` + Ascend NPU | `BackendSpec.requires=("torch_npu",)` → `is_torch_npu_available()` |
-| `triton` | Triton + CUDA | Validated by the model `extra_backends` registration |
-| `flash_attention_2/3/4` | `flash-attn` / `flash-attn-interface` / `flash-attn.cute` | Validated in `OpsImplementationConfig.__post_init__` |
-| `moe_implementation=fused_triton` | Triton, SM70+ | `is_fused_moe_available()` |
-| `moe_implementation=fused_quack` | `quack` package, SM90+ | `is_quack_gemm_available()` |
-| `moe_implementation=fused_npu` | `torch_npu` + Ascend NPU | `is_torch_npu_available()` |
-| `mhc_implementation=tilelang` | `tile-kernels==1.0.0`, BF16, NVIDIA SM90+ | `KernelSpec(HardwareRequirement(..., min_compute_capability=90))` |
+| `attention` | `standard` | `eager`, `veomni_eager`, `sdpa`, `veomni_sdpa`, and FlashAttention/AITER/FlexAttention/MagiAttention/SageAttention names |
+| `async_ulysses_qkv`, `async_ulysses_o` | `standard`, `dit`, `bagel` | `eager` orchestration |
+| `rms_norm` | `standard`, `deepseek_v4`, `unweighted`, `gemma4`, `offset`, `residual_add`, `residual_add_offset` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; every variant accepts optional `group_size` (fused rows delegate grouped calls to eager); `residual_add` and `residual_add_offset` fuse `s = residual + x` with standard/offset RMSNorm and return `(normed, s)` |
+| `layer_norm` | `standard` | `eager`, `apex` (`fused_layer_norm_cuda`); nested by async Ulysses QKV when `norm_type="layernorm"` |
+| `rope` | `full`, `partial`, `interleave`, `mrope`, `deepseek_v4`, `wan` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; `full` also accepts rank-3 vision layout |
+| `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. `standard` rows take the MLP **module** (`op(self, x, activation=..., swiglu_limit=..., clamp_dtype=...)`) and pick weights or projections themselves. Optional `swiglu_limit` / `clamp_dtype` (`fp32` default for DeepSeek-V4 eager, or `input` for HF GLM-5) are **`standard` only** — `geglu` wrappers accept only `activation=` and raise on those clamp kwargs. Quantizing `standard` rows (`qat`, `torchao`) default to `clamp_dtype="input"` (model dtype) while honoring explicit `clamp_dtype="fp32"`; `deepgemm` always clamps in the model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set |
+| `linear` | `standard`, `grouped` | `eager`, `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100). Rows take the projection **module** (`op(self.q_a_proj, x)`), not a weight tensor. A non-quantizing row calls the module, so adapters work; `qat`, `torchao` and `deepgemm` read `weight` and therefore **refuse** a LoRA-wrapped projection — use `eager` for adapter training |
+| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_hyper_megamoe` (standard, Ascend), `fused_mlu` as supported by the variant |
+| `moe_experts_lora` | `independent`, `shared` | `eager`, `fused_triton`, `fused_npu` |
+| `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only) |
+| `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
+| `load_balancing_loss` | `standard` | `eager`, `triton` |
+| `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
+| `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
+| `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
+| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
+| `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+ and Ascend NPU; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA SM89+ and Ascend NPU). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
+| `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
+| `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
+| `qsa_indexer` | `standard` | `eager` |
+| `minimax_sparse_indexer` | `standard` | `eager` |
+| `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
 
-### Per-model PER_MODEL coverage
+### Hyper MegaMoE
 
-Each model's `device_patch.py` or patchgen config binds the PER_MODEL ops to
-the HF modeling symbols it uses:
+Install and activate HyperMulticore as described in the [MegaMoE setup guide](../../docs/usage/ops.md#hyper-megamoe).
 
-| Model | `rms_norm` target | `rotary_pos_emb` target | `swiglu_mlp` target | Extras |
-|---|---|---|---|---|
-| `llama` | `LlamaRMSNorm` | `apply_rotary_pos_emb` | `LlamaMLP` | — |
-| `qwen2` | `Qwen2RMSNorm` | `apply_rotary_pos_emb` | `Qwen2MLP` | — |
-| `qwen3` | `Qwen3RMSNorm` | `apply_rotary_pos_emb` | `Qwen3MLP` | — |
-| `qwen3_moe` | `Qwen3MoeRMSNorm` | `apply_rotary_pos_emb` | `Qwen3MoeMLP` | — |
-| `seed_oss` | `SeedOssRMSNorm` | `apply_rotary_pos_emb` | `SeedOssMLP` | — |
-| `qwen2_vl` | `Qwen2RMSNorm` | `apply_multimodal_rotary_pos_emb` | `Qwen2MLP` | `rotary_pos_emb.npu` disabled; vision RoPE via `custom_patches` |
-| `qwen3_vl` | `Qwen3VLTextRMSNorm` | `apply_rotary_pos_emb` | *(n/a)* | `liger_kernel` disabled for RMSNorm/RoPE; vision RoPE via `custom_patches` |
-| `deepseek_v3` | `DeepseekV3RMSNorm` | `apply_rotary_pos_emb` | `DeepseekV3MLP` | `triton` adds batch-invariant RMSNorm + deterministic RoPE (patches `DeepseekV3RotaryEmbedding.forward` via `target_override`) |
-| `deepseek_v4` | `DeepseekV4RMSNorm` + `DeepseekV4UnweightedRMSNorm` | *(eager only)* | `DeepseekV4MLP` shared experts | Patchgen OpSlots; routed experts remain on clamp-aware fused MoE |
-| `wan` (DiT) | `RMSNorm` | `rope_apply` | *(n/a)* | `triton` RMSNorm/rotary via `extra_backends`; attention block wired via `custom_patches` |
-
-### Full YAML example
+Select MegaMoE in the training YAML and use the usual VeOmni launch command.
 
 ```yaml
 model:
   ops_implementation:
-    attn_implementation: flash_attention_2
-    moe_implementation: fused
-    cross_entropy_loss_implementation: liger_kernel
-    load_balancing_loss_implementation: triton
-    rms_norm_implementation: liger_kernel
-    rotary_pos_emb_implementation: liger_kernel
-    swiglu_mlp_implementation: eager   # keep HF MLP even when Liger is on
+    moe_implementation: fused_hyper_megamoe
 ```
 
-See `docs/design/kernel_selection.md` for the user-facing lifecycle diagram.
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no
+clamping on Ascend. This integration requires EP > 1.
 
-### DeepSeek V4 library kernels
+### Other backend notes
 
-`kernels/deepseek_v4/` contains model-specific library ops adapted from the
-Apache-2.0 `radixark/miles` implementation: TileLang sparse-attention and
-Lightning Indexer forward/backward kernels, block-wise FP8 activation
-quantization, and a BF16-input/FP32-accumulation linear autograd function.
-`kernels/mhc/` adapts TileKernels' training-capable DeepSeek V4 mHC pre,
-post, and head kernels behind registry `OpSlot`s.
-The package does not import TileLang eagerly, so CPU and NPU installations can
-still import VeOmni. Callers that use a TileLang entry point must have the GPU
-extra installed. The GPU extra pins `tilelang==0.1.9` and
-`tile-kernels==1.0.0`; the uv override resolves FlashQLA's older 0.1.8 metadata
-pin against the shared, validated TileLang version.
+The MLU `liger_kernel` rows reuse the CUDA adapters and use
+`MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon
+liger build keeps the upstream `liger_kernel.ops.*` API, and the registry
+checks its `__mlu_version__` marker so upstream GPU liger on an MLU host is
+never selected.
 
-DeepSeek-V4 selects these kernels with `dsa_indexer_implementation: tilelang` and
-`dsa_attention_implementation: tilelang`. Both default to `eager`; unsupported
-cache, position, or dropout layouts retain the upstream eager implementation.
-DeepSeek V4 selects the mHC adapters with `mhc_implementation: tilelang`; once
-selected, unsupported dtype, layout, or hardware raises instead of falling
-back to eager.
+DeepSeek-V4 `dsa_attention` takes the full-resolution and compressed KV
+separately, plus `position_ids` and the compressor's `CompressedCandidates`,
+and derives visibility itself rather than reading a dense mask. Each row
+expands that contract its own way: `eager`, `tilelang`, and `triton` build explicit
+candidate slots, where repeated valid indices participate once per occurrence
+and sentinel entries contribute no attention mass, while `cann` passes mask
+modes to the kernel. With `return_lse=True`, `eager`, `tilelang`, and `triton` return a
+detached base-2 log-sum-exp tensor. The `triton` row is ROCm-only.
 
----
+Qwen4-Exp `qsa_attention` takes the indexer's compact `[B, S, K]` selection of
+global K/V token indices, where `-1` marks an unused slot. The selection
+already encodes causality and packed-sample boundaries, so the model computes
+it and runs any Ulysses exchange before calling the op. `eager` expands the
+selection to a dense mask and is the portable reference. `tilelang` gathers the
+selected rows without materializing the quadratic score tensor, which is what
+makes 16K-token training feasible. It raises on an attention mask and falls
+back to `eager` with a one-time warning for nonzero dropout. Its dK/dV backward
+uses KV-owned reduction over sorted reverse CSR tiles instead of floating-point
+atomic scatter, at the cost of sorting and a partial-gradient workspace.
+`torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
+aligned), builds a local boolean mask via `int8` scatter, and calls
+`torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
+replay.
 
-## Recipe 1: Add a new backend to an existing op
+`qsa_indexer` is the block top-k in front of that selection. It receives
+ReLU block scores and a visibility mask. Projections, RoPE, packed metadata,
+and the compressed-row gather stay in the model. `eager` fills invisible
+blocks with `-1.0`, which stays below ReLU scores (`>= 0`) and avoids the
+`-inf` rows that fault Ascend `TopKV2`. The NPU validity gather uses `int8`.
 
-Example: add a `triton` backend for `rms_norm` on GPU.
+MiniMax M3 uses two packed TND ops with `cu_seqlens` and `max_seqlen`.
+`minimax_sparse_indexer` returns sequence-local int32 block indices
+`[T, G, topk]` per query and KV group, with unused slots set to -1.
+`minimax_sparse_attention` consumes these indices and enforces token-level
+causality. Set `minimax_sparse_attention_implementation` to `eager` for the
+PyTorch reference or `torch_npu` for Ascend fusion with matching FP16/BF16 Q/K/V.
+An omitted selection uses `torch_npu` on Ascend and `eager` elsewhere. Dense
+MiniMax layers select standard attention through `attn_implementation`. MoE
+`swiglu_oai` keeps the merged gate/up layout and replaces SiLU with the clamped
+`(up + 1) * gate * sigmoid(alpha * gate)` activation on the standard fused
+Triton and NPU paths, including EP.
 
-1. Put the kernel under `veomni/ops/kernels/rms_norm/triton.py`, exporting a
-   callable (module class or function, whichever matches the op's shape).
-2. Register it by extending the `OpSpec.backends` dict in
-   `veomni/ops/kernels/rms_norm/__init__.py`:
+The registry is the source of truth for the exact rows available in a given
+revision:
 
-   ```python
-   "triton": BackendSpec(
-       entry="veomni.ops.kernels.rms_norm.triton:TritonRMSNorm",
-   ),
-   ```
+```python
+from veomni.ops import OP_REGISTRY
 
-3. (Optional) For a *model-specific* override (doesn't belong in the global
-   registry), pass it via `extra_backends` from that model's
-   `device_patch.py`:
+OP_REGISTRY.list_registered("rms_norm", "standard")
+OP_REGISTRY.list_available("rms_norm", "standard")
+OP_REGISTRY.list_entries("rms_norm", "standard")
+```
 
-   ```python
-   apply_per_model_patches(
-       hf_module=hf_deepseek_v3,
-       model_name="DeepseekV3",
-       targets={"rms_norm": "DeepseekV3RMSNorm"},
-       extra_backends={
-           "rms_norm": {
-               "triton": BackendSpec(
-                   entry="veomni.ops.kernels.rms_norm.triton_batch_invariant:BatchInvariantRMSNorm",
-                   replace_forward=True,
-               ),
-           },
-       },
-   )
-   ```
+`list_registered` includes every known implementation. `list_available`
+filters those rows using the current device, hardware requirement, and
+discoverable optional-module requirements.
+`list_entries` returns the complete device-specific rows, including their
+descriptions, hardware requirements, and package requirements; an
+implementation registered for multiple devices therefore appears more than
+once.
 
-4. Users pick it with `model.ops_implementation.rms_norm_implementation=triton`.
-   The registry validates availability via `BackendSpec.requires`.
+FlexAttention is registered for NVIDIA GPUs. Its adapter selects FA4 on SM90+
+when supported and otherwise uses Triton. MagiAttention requires NVIDIA SM100+
+and is optional; install it with:
 
----
+```bash
+uv sync --extra gpu --extra magi --dev
+```
 
-## Recipe 2: Add a brand-new op
+The opt-in `deepgemm` MoE backend uses native FP8 grouped GEMMs
+for forward, input gradients and weight gradients on Hopper and Blackwell SM100.
+Its hidden states and weight interface remain BF16; optional FSDP2
+`low_precision_all_gather: [fp8]` supplies block-quantized expert payloads directly. Routing
+weights retain their supplied dtype. Hopper uses a bounded FP32 wgrad workspace; SM100 writes BF16
+gradients directly from the FP32 accumulator in the GEMM epilogue. Recomputing
+Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/low_precision_training.md)
+for dependency installation, configuration, precision and distributed coverage.
 
-Example: add `layer_norm` as a per-model op.
+The common EP combine uses the registered `moe_unpermute/standard` op:
+`triton` on NVIDIA GPUs and `eager` elsewhere. Both paths are deterministic. It accepts routed tokens
+`[R,H]`, route weights `[R]`, valid destination indices `[R]`, and the output
+token count. The Triton implementation fuses weighting with FP32 scatter
+accumulation and computes both token and router-weight gradients without
+expanded intermediate tensors. This optimization also applies to BF16 GEMMs.
+Ascend `fused_npu` EP callers explicitly pass `token_permute_impl="torch_npu"`
+into `dispatch_to_ep_class` to run the paired `moe_token_permute/standard` and
+`moe_token_unpermute/standard` (`torch_npu`) ops on `[N, top_k]` routing tensors
+with `bincount` preprocessing on the same shared EP pipeline, while `eager` rows
+keep the default `token_permute_impl="eager"` (delegating to `moe_utils` /
+`moe_unpermute`) and stay pure PyTorch even on NPU hosts.
 
-1. Add a field to `OpsImplementationConfig`
-   (`veomni/arguments/arguments_types.py`):
+For active replicas, `moe_unpermute/alias` takes physical expert rows,
+`[tokens, top_k]` weights and two occurrence permutations. The registered
+CUDA and Ascend Triton implementations combine aligned BF16 rows directly.
+Other layouts restore logical order before the standard backend reduction.
 
-   ```python
-   layer_norm_implementation: str = "eager"
-   ```
+## Registering an op
 
-2. Create `veomni/ops/kernels/layer_norm/` with:
-   - `<backend>.py` files containing the actual kernels (e.g.
-     `liger.py`, `triton.py`).
-   - `__init__.py` that calls `register_op`:
+Each row provides either:
 
-     ```python
-     from ...config.registry import BackendSpec, OpScope, OpSpec, register_op
+- a raw `forward` and `backward` pair, from which the registry generates a
+  `torch.autograd.Function` wrapper; or
+- one opaque `wrapper`, for eager PyTorch or a library API that already owns
+  its autograd behavior.
 
-     register_op(
-         OpSpec(
-             name="layer_norm",
-             config_field="layer_norm_implementation",
-             label="LayerNorm",
-             scope=OpScope.PER_MODEL,
-             default="eager",
-             backends={
-                 "liger_kernel": BackendSpec(
-                     entry="veomni.ops.kernels.layer_norm.liger:LigerLayerNorm",
-                     requires=("liger_kernel",),
-                 ),
-             },
-         )
-     )
-     ```
+Do not provide both forms for one row.
 
-3. Import the subpackage from `veomni/ops/kernels/__init__.py` so registration
-   runs on `import veomni`.
+```python
+from veomni.ops import register_op
+from veomni.ops.platform import GpuKernelRequirement, NvidiaGpuPlatform
 
-4. Reference the op in each model's `device_patch.py`:
+register_op(
+    "example",
+    "standard",
+    "eager",
+    description="PyTorch reference implementation of the example operation",
+    wrapper=eager_example,
+)
 
-   ```python
-   apply_per_model_patches(
-       hf_module=hf_llama,
-       model_name="Llama",
-       targets={"layer_norm": "LlamaLayerNorm"},
-   )
-   ```
+register_op(
+    "example",
+    "standard",
+    "triton",
+    forward=triton_forward,
+    backward=triton_backward,
+    description="Triton implementation of the example operation",
+    requirement=GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=80),)),
+    requires=("triton",),
+)
+```
 
-### GLOBAL instead of PER_MODEL
+Descriptions identify the implementation source, algorithm, layout, or other
+stable semantic differences. Device and compute-capability support belong in
+the hardware requirement, while optional import packages belong in `requires`,
+so availability metadata cannot drift into the description.
 
-For ops that are a single function pointer shared across all models (like
-`load_balancing_loss`), set `scope=OpScope.GLOBAL` and provide a
-`global_slot="<module>:<attr>"`. `apply_global_ops()` writes the selected
-backend to that slot; callers `from ... import <attr>` and call it. See
-`kernels/load_balancing_loss/__init__.py` for the full pattern.
+Implementation names identify the implementation source, not the device it
+runs on, so no row is named for the `npu` device alone. An Ascend row is named
+after what it calls: `torch_npu`, `triton` for vendored Triton-Ascend, `cann`
+for `cann_ops_transformer`, or `fla_npu`. PyTorch math that only runs on NPU is
+`eager`. MoE keeps the `fused_npu` name to match the other `fused_*`
+group-gemm backends. A library that runs on several devices, such as `fla`,
+registers one row per device under its library name.
 
-Cross-entropy is handled separately via `LOSS_MAPPING` scope (see
-`install_loss_mapping` in `kernels/cross_entropy/__init__.py`) — it needs
-three distinct wrapper shapes (`ForCausalLM`, `ForConditionalGeneration`,
-`ForSequenceClassification`) rather than a single function pointer, so the
-GLOBAL slot pattern does not fit.
+For a raw pair, `forward` returns `(output, SavedState)`, and `backward`
+returns one gradient entry for every positional tensor passed to the generated
+wrapper. Tensor inputs must therefore be positional; non-tensor attributes
+must be keyword arguments.
 
----
+```python
+from veomni.ops.registry import SavedState
 
-## Edge cases
 
-- **Hardware requirements**: list the import guard in `BackendSpec.requires`
-  (`"liger_kernel"` and `"torch_npu"` are supported today; extend
-  `_check_requires` in `registry.py` to add more).
-- **Replace `.forward` instead of the class** (NPU RMSNorm): set
-  `replace_forward=True`.
-- **Factory backends** (DeepSeek V3 deterministic RoPE): set
-  `entry_is_factory=True`; `entry` becomes a zero-arg callable returning the
-  actual replacement.
-- **Different target attribute per backend** (DeepSeek V3 Triton RoPE patches
-  `DeepseekV3RotaryEmbedding` while Liger/NPU patch `apply_rotary_pos_emb`):
-  set `target_override` on the `BackendSpec`.
-- **Disable a default backend for one model** (Qwen2-VL has no NPU RoPE
-  support for multimodal RoPE): pass `extra_backends={"rotary_pos_emb":
-  {"npu": None}}` to `apply_per_model_patches`.
-- **Truly one-off patches** (Wan model's custom rotary in forward): use the
-  `custom_patches=` callback hook of `apply_per_model_patches`.
+def raw_forward(x, *, scale):
+    return x * scale, SavedState((), scale)
+
+
+def raw_backward(grad_output, saved):
+    return (grad_output * saved.metadata,)
+```
+
+An explicit non-eager selection never silently falls back. Unknown rows raise
+`KeyError`; rows for the wrong device, unmet hardware requirements, or missing
+optional packages raise `RuntimeError` during resolution.
+
+## Calling an op from modeling
+
+Models construct a local handle once from `config.ops_config` and call it directly:
+
+```python
+from veomni.ops import VeomniOp
+
+
+rms_norm_impl = config.ops_config.rms_norm_implementation if config is not None else "eager"
+self.veomni_rms_norm = VeomniOp("rms_norm", "standard", rms_norm_impl)
+
+hidden_states = self.veomni_rms_norm(hidden_states, self.weight, eps=self.variance_epsilon)
+```
+
+`VeomniOp` resolves its row at construction, is interned by the resolved
+triple, and always calls the row's wrapper. `models.build_foundation_model`
+attaches `ops_implementation` onto the model `PretrainedConfig` (exposed as
+`config.ops_config: OpsImplementationConfig`) before constructing the model.
+Changing `config.ops_implementation` later does not retarget handles that
+already exist.
+
+Unset fields on `OpsImplementationConfig` remain `None`, and
+`resolve_op(op, variant, None)` / `VeomniOp(op, variant, None)` selects the
+host default for that `(op, variant)` from `OP_REGISTRY.default_impl`: the
+first `default=True` row on the active device whose hardware and software
+requirements are satisfied, or explicitly `eager` when no default candidate
+is available. Registration order only determines priority among available
+default candidates. An explicit implementation never falls back when its
+requirements are unmet. For example, `rms_norm/unweighted` has no Ascend kernel,
+so an unset `rms_norm_implementation` resolves `rms_norm/standard` to
+`torch_npu` and `rms_norm/unweighted` to `eager` on NPU.
+
+Consumers read `config.ops_config.<field>` directly. On NPU, `unweighted`
+RMSNorm supports only `eager`; an explicit `torch_npu` or deprecated `npu`
+selection raises at module construction. Leave the selection unset to use each
+variant's device default.
+
+The `veomni_eager` row implements pure-PyTorch eager attention with Ulysses SP
+support under `veomni/ops/kernels/attention/standard/eager.py`. Under
+`MODELING_BACKEND=veomni`, `OpsImplementationConfig` normalizes `eager` to
+`veomni_eager`, while direct `eager` lookup runs the same pure-PyTorch kernel
+locally with `skip_ulysses=True`.
+
+Full RoPE's eager and Liger implementations store fixed cos/sin tables in the
+query dtype for backward. Forward computation still receives the original
+tables. This keeps saved metadata stable when FSDP2 casts vision tables on the
+first forward but non-reentrant checkpoint recomputation sees FP32 tables.
+Trainable tables continue through the eager path with table gradients.
+
+The registry wrapper is the canonical tensor contract for an op variant;
+it is not a collection of model-specific adapters. Transformations that vary
+by consumer stay with that consumer. For example:
+
+- causal shifting and sequence-parallel loss reduction live in
+  `models/loss_utils/cross_entropy_loss.py`;
+- concatenating per-layer router logits and applying attention masks live in
+  `models/loss_utils/load_balancing_loss.py`;
+- generated model patches construct the appropriate variant and translate
+  model-owned parameters into its tensor contract.
+
+## Compound ops
+
+A compound raw op must call another row's raw `forward`/`backward`, not its
+autograd wrapper. `compound.py` provides `resolve_inner_op`, `append_inner`,
+and `take_inner` so nested `SavedState` tensors and metadata can be flattened
+into the outer custom-autograd state.
+
+## Process-wide integrations
+
+The `sdpa` and `veomni_sdpa` attention rows accept ordinary dense attention
+masks, while the underlying
+[`torch.nn.functional.scaled_dot_product_attention` signature](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+has `attn_mask` and no `cu_seqlens` arguments. `packed_causal_mask`
+composes segments into a dense block-diagonal mask for these
+implementations. Their attention calls and the VeOmni SDPA mask builder drop
+cumulative-length and varlen maximum-length metadata when it describes at most
+one segment per batch row, or when the call carries a 3-D/4-D dense mask. When
+an `sdpa`, `veomni_sdpa`, `eager`, `veomni_eager`, or `veomni_sage_attention`
+attention call has `attention_mask=None` and `batch_size == 1` with multiple
+segments, the wrapper splits `Q/K/V` along the sequence dimension by the segment
+lengths derived from `cu_seqlens` (after any Ulysses gather) and concatenates
+the per-segment outputs. Multi-segment metadata with a 2-D mask or
+`batch_size != 1` raises, as does multi-segment metadata passed to
+`sdpa_attention_mask_builder` or `eager_attention_mask_builder`. Opaque dense
+masks are not inspected to infer whether they encode sequence boundaries.
+
+The VeOmni SDPA mask builder only honors causal mask-elision hints for the
+canonical causal predicate with equal Q/K lengths and offsets. Bidirectional
+elision requires the canonical bidirectional predicate and an explicit hint.
+Sliding-window and custom predicates always retain an explicit mask, including
+when callers enable skip hints. Transformers still checks padding before any
+permitted elision. Eager shape masks always request an explicit mask.
+
+`install.py` contains idempotent process-wide integration only. Currently it
+registers VeOmni attention names and mask builders on Transformers registries
+and patches the Transformers hub-kernel loader for local FlashAttention
+implementations. It is skipped when `MODELING_BACKEND=hf`.
+
+`batch_invariant/` is deliberately separate from `kernels/`: it temporarily
+patches ATen implementations through `set_batch_invariant_mode(...)` and is not
+selected through `VeomniOp`. `layout/` is separate for the same reason.
+`confusion_transpose` follows the tensor device and is not a `VeomniOp` row.
+
+## Tests and further documentation
+
+- Registry and generated-autograd contract: `tests/ops/base/test_op_entry.py`
+- Per-family math and hardware behavior: `tests/ops/<family>/`
+- Model-facing integration and helpers: `tests/models/`
+- User-facing selection and lifecycle: `docs/usage/ops.md`
+
+When adding a row, test its numerical contract, registration, hardware
+requirement, and optional-package requirements. When adding model-specific
+argument policy, test it in `tests/models` rather than duplicating it in
+the raw-kernel suite.
+
+### GDN projection exchange
+
+Qwen4-Exp, Qwen3.5 and Qwen3.5-MoE automatically coalesce same-dtype Q/K/V,
+beta and decay projections before their explicit-group sequence exchange.
+Mixed projection dtypes retain five separate collectives without casting.
+The packed width retains the key/value head ratio. Peer packets are padded to
+512 bytes, then unpadded before interpreting the sequence; backward inverts the
+same permutation without rescaling. Output exchange, recurrence and packed
+boundaries are unchanged, and existing head-divisibility requirements remain.
+No `OpsImplementationConfig` flag is needed for this layout optimization.

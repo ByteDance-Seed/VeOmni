@@ -67,13 +67,13 @@ If a turn carries audio that is **not** paired with any video (a voice query,
 a sound effect, narration over a silent clip, …), use the existing
 `sample["audios"]` field and an `<audio>` marker:
 
-```json
+```json5
 {
-  "videos": [{"frames": [...], "audio": "<wav-bytes>"}],
+  "videos": [{"frames": ["<frame-bytes>"], "audio": "<wav-bytes>"}],
   "audios": ["<voice_query.wav>"],
   "conversations": [
     {"from": "human", "value": "<video>\nDescribe this. Also listen: <audio>"},
-    {"from": "gpt",   "value": "..."}
+    {"from": "gpt", "value": "Description and transcript."}
   ]
 }
 ```
@@ -185,9 +185,8 @@ Point `model_path` at the stock HF checkpoint — no offline MoE merge required.
 The runtime `CheckpointTensorConverter` registered on the Qwen3-Omni modeling
 class folds per-expert HF safetensor keys into VeOmni's fused
 `gate_up_proj` / `down_proj` layout at load time. See
-`docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the format
-matrix and how to convert a VeOmni-format checkpoint back to per-expert HF
-keys for inference engines.
+[Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to convert a
+VeOmni-format checkpoint back to per-expert HF keys for inference engines.
 
 ---
 
@@ -203,7 +202,7 @@ A self-contained smoke test ships at
 3. *(Optional, gated on `QWEN3_OMNI_MODEL_PATH`)* The full
    `process_sample_qwen_omni` pipeline produces an `input_ids` whose
    `<|video_pad|>` and `<|audio_pad|>` token runs are **interleaved** (the
-   standard Qwen3-Omni omni layout), and `video_grid_thw` matches the
+   standard Qwen3-Omni layout), and `video_grid_thw` matches the
    sampled frame count.
 
 Run:

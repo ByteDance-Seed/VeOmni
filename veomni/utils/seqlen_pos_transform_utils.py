@@ -35,6 +35,24 @@ def culen2len(cu_seqlens: "torch.Tensor") -> "torch.Tensor":
     return cu_seqlens.diff()
 
 
+def packed_sequence_slices_from_cu_seqlens(cu_seqlens: "torch.Tensor") -> tuple[tuple[int, int], ...]:
+    """Turn CPU cumulative lengths into half-open ``(start, end)`` slices.
+
+    Collators derive this on the host so packed model forwards do not need to
+    copy GPU ``cu_seq_lens`` back to Python. Passing a GPU tensor here would
+    synchronize the device, so that is rejected.
+    """
+    if cu_seqlens.device.type != "cpu":
+        raise ValueError(
+            "packed_sequence_slices_from_cu_seqlens requires CPU cu_seqlens; "
+            "a GPU tensor would synchronize the device."
+        )
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+        raise ValueError(f"cu_seqlens must have shape [n_seg + 1], got {tuple(cu_seqlens.shape)}")
+    boundaries = cu_seqlens.tolist()
+    return tuple(zip(boundaries[:-1], boundaries[1:], strict=True))
+
+
 def pos2culen(position_ids: "torch.Tensor") -> "torch.Tensor":
     """
     Converts the position ids to cumulative sequence lengths.
@@ -75,7 +93,9 @@ def prepare_fa_kwargs_from_position_ids(position_ids):
     """
     tensor_kwargs = {"dtype": torch.int32, "device": position_ids.device}
 
-    position_ids = position_ids.view(-1)
+    # ``reshape`` rather than ``view``: callers flatten a ``(batch, dim, seq)``
+    # slice like ``position_ids[:, 0, :]``, which is non-contiguous when batch > 1.
+    position_ids = position_ids.reshape(-1)
     indices_q = (position_ids == 0).nonzero().view(-1)
 
     cu_seq_lens_q = torch.cat(
@@ -139,5 +159,5 @@ def valid_seqlens_from_cu_seqlens(cu_seqlens: torch.Tensor, tail_padding_length:
         valid_end = torch.clamp(cu_seqlens[-1:] - tail_padding_length, min=0)
         return diff[cu_seqlens[1:] <= valid_end]
 
-    pad = int((torch.flip(diff == 1, (0,)).cumprod(0)).sum().item())
+    pad = int((torch.flip(diff == 1, (0,)).int().cumprod(0)).sum().item())
     return diff[:-pad] if pad else diff

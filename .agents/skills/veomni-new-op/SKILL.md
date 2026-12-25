@@ -1,147 +1,39 @@
 ---
 name: veomni-new-op
-description: "Use this skill when adding a new optimized kernel or operator to veomni/ops/. Covers the full lifecycle: understanding VeOmni's ops architecture (KERNEL_REGISTRY + OpSlot dispatch, with a thin function-pointer shim for a few legacy global ops), implementing the kernel, registering it, adding tests, and documenting it. Trigger: 'add op', 'new kernel', 'add attention variant', 'new fused op', 'add triton kernel', 'optimize operator'."
+description: "Add or optimize a GPU (Triton/QuACK/CUDA) or Ascend NPU op under veomni/ops/kernels/, register OpEntry metadata, wire VeomniOp handles, and add numerical + registry tests."
 ---
 
-## Before You Start
+# New Op / Kernel Workflow (GPU & Ascend NPU)
 
-1. Read `.agents/knowledge/constraints.md` — especially rules about NPU guards (#19, #20).
-2. Read `docs/design/kernel_selection.md` and `docs/design/unified_kernel_registry.md` — understand the kernel lifecycle, the `KERNEL_REGISTRY`, and `OpSlot` dispatch.
-3. Familiarize yourself with the ops architecture below.
+Read `veomni/ops/CONTRACT.md` and inspect the closest peer family under `veomni/ops/kernels/` before writing code.
 
-## VeOmni Ops Architecture
+## Reference Routing
 
-Most VeOmni ops in v5 are **registry-driven**: a kernel registers itself in
-`veomni.ops.kernel_registry.KERNEL_REGISTRY` and is dispatched at model-build
-time through `OpSlot` instances declared in the patchgen-generated modeling
-files (see `veomni/ops/dispatch.py` and `_bind_veomni_ops()` in
-`veomni/models/auto.py`).
+| Kernel Pattern | Reference |
+|---|---|
+| Raw `(forward, backward)` autograd pair & Triton/QuACK kernels | `references/pure_autograd.md` |
+| Opaque wrappers, MoE, QAT / quantizing rows | `references/moe_wrapper.md` |
+| Ascend NPU kernels (`NpuKernelRequirement`, `torch_npu`, Triton-Ascend) | `references/npu_kernel.md` |
 
-```
-veomni/ops/
-├── __init__.py          # apply_ops_patch / apply_ops_config entry points
-├── kernel_registry.py   # KERNEL_REGISTRY (the single source of truth)
-├── dispatch.py          # OpSlot + binding helpers
-├── config/              # OpsImplementationConfig + per-op registry helpers
-├── kernels/             # all registry-driven kernels
-│   ├── attention/       # FA2/3/4 + sequence-parallel wrappers
-│   ├── cross_entropy/   # eager + liger fused CE
-│   ├── load_balancing_loss/
-│   ├── moe/             # fused MoE (group_gemm / quack / npu_group_gemm)
-│   ├── rms_norm/        # eager / liger / batch-invariant
-│   ├── rotary/          # default / triton-deterministic
-│   ├── swiglu/          # eager / liger
-│   └── gated_delta_rule/
-├── batch_invariant_ops/ # ATen-level interception for bitwise determinism
-├── liger/               # Liger kernel adapters
-└── platform/            # NPU-specific helpers
-```
+## Workflow
 
-**Two complementary mechanisms** coexist:
-
-1. **`KERNEL_REGISTRY` + `OpSlot`** (preferred for new ops). Each kernel
-   registers itself under a `(slot_name, variant)` pair (e.g.
-   `("cross_entropy_loss", "causal")`, `("moe_experts", "standard")`).
-   Patchgen-generated modeling code declares matching `OpSlot` instances; at
-   model-build time `_bind_veomni_ops()` walks the generated module, finds
-   each `OpSlot`, and binds it to the concrete registry entry chosen by
-   `OpsImplementationConfig` (`config/registry.py`).
-2. **Legacy global function pointer shim** (kept for a few global ops that
-   are dispatched outside generated modeling). Public-API functions like
-   `fused_moe_forward` and `load_balancing_loss` still expose a thin pointer
-   that is rebound by `apply_ops_config()` so call sites in non-patchgen code
-   (DeepSeek MLA inference paths, NPU custom forwards) can keep importing the
-   public name without going through an `OpSlot`.
-
-Pick mechanism 1 for any kernel that lives inside a patchgen-generated
-modeling file. Use mechanism 2 only when the kernel must be callable from
-unpatched (or non-Transformers) Python code.
-
-## Phase 1: Design
-
-1. **Determine op category**:
-   - **Registry-driven kernel** (the common case, used inside patchgen-generated modeling): register under a `(slot_name, variant)` in `KERNEL_REGISTRY` and add a matching `OpSlot` in the relevant `<model>_patch_gen_config.py`. No global mutation; selection is driven by `OpsImplementationConfig`.
-   - **Global op with public API** (e.g. `fused_moe_forward`, `load_balancing_loss`): expose a public function in `veomni/ops/__init__.py` and rebind it from `apply_ops_config()` based on the active `OpsImplementationConfig`. Only use this when a non-patchgen call site (NPU MLA forward, manual inference scripts, etc.) needs to import the kernel directly.
-   - **Library op** (no dispatch — called directly by model code): just create the module, no registry entry needed.
-   - **NPU variant**: add alongside the GPU implementation behind an `is_torch_npu_available()` guard.
-
-2. **Decide selection mechanism**: read `docs/design/kernel_selection.md` and `docs/design/unified_kernel_registry.md` to determine if you need:
-   - Config field in `OpsImplementationConfig` (`veomni/arguments/arguments_types.py`)
-   - Environment variable
-   - Both
-
-3. **Determine binding timing**:
-   - **Model build time** (default): registry entries are resolved by `_bind_veomni_ops()` in `veomni/models/auto.py` when a model is constructed. New kernels just need to register themselves at import time.
-   - **`apply_ops_config()` time**: legacy global ops (rebound function pointers) are wired in `veomni/ops/__init__.py::apply_ops_config(ops_config)`.
-
-## Phase 2: Implement
-
-1. **Create the op directory** under `veomni/ops/kernels/<op_name>/`.
-
-2. **Implement each kernel variant** in its own file (e.g. `triton_kernel.py`, `eager.py`, `npu_kernel.py`). Each variant declares a concrete function with the kernel's canonical signature.
-
-3. **Register the kernel** in `veomni/ops/kernels/<op_name>/__init__.py`:
-   ```python
-   from veomni.ops.kernel_registry import KERNEL_REGISTRY
-
-   from .eager import my_op_eager
-   from .triton_kernel import my_op_triton
-
-   KERNEL_REGISTRY.register(slot="my_op", variant="eager")(my_op_eager)
-   KERNEL_REGISTRY.register(slot="my_op", variant="triton")(my_op_triton)
+1. **Design the tensor contract**:
+   - Define `(op, variant, implementation)`: **variant** owns the tensor contract/geometry; **implementation** owns the backend (`eager`, `triton`, `liger_kernel`, `torch_npu`, `fused_quack`, `qat`, `deepgemm`). Never make `eager` a variant.
+   - Keep model-specific reshaping, HF signatures, and loss policy in `veomni/models/`, not `veomni/ops/`.
+   - Choose **either** raw `(forward, backward)` **or** opaque `wrapper` — never both.
+2. **Implement & register (`veomni/ops/kernels/<family>/`)**:
+   - Register every row via `register_op(..., description="...", requirement=...)` in `veomni/ops/kernels/<family>/__init__.py` (`GpuKernelRequirement`, `NpuKernelRequirement`, `MluKernelRequirement`, or `None` for device-agnostic eager; pass optional package dependencies via `requires=(...)` on `register_op`).
+   - Import the family from `veomni/ops/kernels/__init__.py`.
+   - Write English docstrings for all public modules, classes, functions, and `forward`/`backward`/`wrapper`/`__call__` methods (`tests/ops/base/test_op_documentation.py`).
+3. **Wire consumers**:
+   - Bind instance-local `VeomniOp(op, variant, config.ops_config.<field>)` in model `__init__`. Never import implementation modules directly in `modeling_<m>.py`.
+   - If adding a new `OpsImplementationConfig` field in `veomni/arguments/arguments_types.py`, validate it in `__post_init__` and document it in `docs/usage/ops.md`.
+4. **Verify**:
+   ```bash
+   make quality && make check-agent-docs
+   python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
+   pytest tests/ops/<family>/ tests/ops/base/ tests/arguments/
    ```
-
-   Then declare a matching `OpSlot` in the patchgen config of every model that uses it:
-   ```python
-   from veomni.ops.dispatch import OpSlot
-   veomni_my_op = OpSlot("my_op", "eager")  # default variant
-   ```
-   `_bind_veomni_ops()` will swap this for the registry entry selected by `OpsImplementationConfig`.
-
-4. **Wire the config field** (if the user needs to choose a variant):
-   - Add a field to `OpsImplementationConfig` in `veomni/arguments/arguments_types.py`.
-   - In `veomni/ops/config/registry.py`, map the new config field to the `(slot, variant)` tuple consumed by `_bind_veomni_ops()`.
-
-5. **For legacy global ops** (only when needed): add the public function to `veomni/ops/__init__.py` and rebind it from `apply_ops_config(ops_config)`.
-
-6. **NPU support**:
-   - Always guard NPU imports with `is_torch_npu_available()`.
-   - Put NPU implementations in a separate file (e.g., `npu_kernel.py`).
-   - Register the NPU variant under the same slot with a distinct variant name.
-
-## Phase 3: Test
-
-1. **Add unit tests** to `tests/ops/`:
-   - Test correctness: compare output against a reference implementation (eager PyTorch)
-   - Test numerical precision: verify tolerance for bf16/fp16
-   - Test edge cases: empty inputs, single-element tensors, extreme shapes
-
-2. **Add benchmark** (optional but recommended for performance-critical ops):
-   - Use `veomni/ops/kernels/moe/_kernels/utils/benchmark_utils.py` as reference
-   - Compare against baseline implementation
-
-3. Run: `pytest tests/ops/ -v`
-
-## Phase 4: Document
-
-1. **Update `docs/design/kernel_selection.md`**:
-   - Add the new op to the Quick Reference table
-   - Describe the selection mechanism
-
-2. **Update `.agents/knowledge/architecture.md`** if the op adds a new subdirectory to `veomni/ops/`.
-
-## Phase 5: Finalize
-
-1. Run `/veomni-review` skill.
-2. Run `make quality`.
-3. Verify the new variant shows up in `KERNEL_REGISTRY.dump()` and that the relevant `OpSlot` is rebound after `build_foundation_model`.
-
-## Common Pitfalls
-
-- **Forgetting to register in `KERNEL_REGISTRY`**: the variant is invisible to `_bind_veomni_ops()` and `OpSlot` will fall through to its default — you'll silently exercise the wrong kernel.
-- **Forgetting to add the matching `OpSlot` to the patchgen config**: registering a kernel alone has no effect — generated modeling code must declare an `OpSlot` for it to be picked up.
-- **Unconditional NPU imports**: importing NPU modules without an `is_torch_npu_available()` guard crashes on GPU-only environments.
-- **Binding at wrong time**: registry entries are resolved when `build_foundation_model` runs `_bind_veomni_ops()`. Kernels that depend on per-model config must be picked at that point — not at module-import time.
-- **Sequence parallel interaction**: ops that touch attention or loss must handle sequence parallel correctly — use `get_parallel_state().sp_enabled` to check and dispatch.
-- **Mixed precision**: fused kernels often require specific dtypes (bf16/fp16). Add assertions at the public API level to catch dtype mismatches early.
-- **Not exporting public APIs**: if the op provides a public function (legacy global ops), export it from `veomni/ops/__init__.py`'s `__all__`.
+   - Follow `tests/AGENTS.md`: keep tests concise and parametrized (`@pytest.mark.parametrize`) rather than cloning separate functions per dtype/shape/error case; declare `LaunchSpec(device="cpu")` on pure-CPU tests.
+   - Test forward & backward numerical parity against eager, key dtype/shape boundaries, `OpEntry` registration, single-tensor `torch.compile` inference if applicable, and explicit failure when requirements are unmet (no silent eager fallback).
+   - GPU and NPU unit CI manifests collect `tests/ops/` (excluding benchmark tests and `test_op_documentation.py`, which runs in lint CI); verify cases skip cleanly on non-matching hardware via requirement markers.

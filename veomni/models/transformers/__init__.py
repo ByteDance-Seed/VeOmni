@@ -12,14 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Transformer modeling that calls local ``VeomniOp`` handles.
+
+Importing this package registers the models listed below on the
+``models`` registries. Add the next model here when it is ready.
+"""
+
 from . import (
     deepseek_v3,
     deepseek_v4,
+    deepseek_v41,
     flux,
+    gemma3,
+    gemma4,
+    glm5_next,
     glm_moe_dsa,
     gpt_oss,
-    janus,
+    kimi_k3,
     llama,
+    minimax_m3_vl,
     movqgan,
     qwen2,
     qwen2_5_omni,
@@ -32,6 +43,7 @@ from . import (
     qwen3_omni_moe,
     qwen3_vl,
     qwen3_vl_moe,
+    qwen4_exp,
     seed_oss,
     wan,
 )
@@ -40,10 +52,16 @@ from . import (
 __all__ = [
     "deepseek_v3",
     "deepseek_v4",
+    "deepseek_v41",
     "flux",
+    "gemma3",
+    "gemma4",
+    "glm5_next",
+    "glm_moe_dsa",
     "gpt_oss",
-    "janus",
+    "kimi_k3",
     "llama",
+    "minimax_m3_vl",
     "movqgan",
     "qwen2",
     "qwen2_5_omni",
@@ -54,9 +72,9 @@ __all__ = [
     "qwen3_5_moe",
     "qwen3_moe",
     "qwen3_omni_moe",
-    "seed_oss",
-    "wan",
     "qwen3_vl",
     "qwen3_vl_moe",
-    "glm_moe_dsa",
+    "qwen4_exp",
+    "seed_oss",
+    "wan",
 ]

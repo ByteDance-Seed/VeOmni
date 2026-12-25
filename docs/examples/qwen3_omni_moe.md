@@ -3,9 +3,9 @@
 ## Download multisource dataset
 
 ### sharegpt4v_cap_100k + COCO2017
-Download the [COCO2017](https://images.cocodataset.org/zips/train2017.zip) dataset and download the data annotation JSON file [sharegpt4v_instruct_gpt4-vision_cap100k.json](https://huggingface.co/datasets/Lin-Chen/ShareGPT4V/tree/main).
+Download the [COCO2017](https://images.cocodataset.org/zips/train2017.zip) dataset and the [sharegpt4v_instruct_gpt4-vision_cap100k.json](https://huggingface.co/datasets/Lin-Chen/ShareGPT4V/tree/main) annotation file.
 
-Modify the `sharegpt4v_instruct_gpt4-vision_cap100k.json` and genrate `sharegpt4v_instruct_gpt4-vision_cap100k_coco.json`.
+Modify `sharegpt4v_instruct_gpt4-vision_cap100k.json` to generate `sharegpt4v_instruct_gpt4-vision_cap100k_coco.json`.
 
 ```python
 import json
@@ -119,20 +119,31 @@ python3 scripts/download_hf_model.py \
     --local_dir .
 ```
 
-## Start training on GPU
+## Start training on GPU/NPU
+
+On GPU, use the `fused_triton` MoE backend selected by `qwen3_omni.yaml`.
 
 ```shell
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
     --model.model_path Qwen3-Omni-30B-A3B-Instruct
 ```
 
+### Qwen3-Omni on Ascend NPU
+
+On Ascend, override the MoE backend in the same configuration with `fused_npu`.
+
+```shell
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
+    --model.model_path Qwen3-Omni-30B-A3B-Instruct \
+    --model.ops_implementation.moe_implementation fused_npu
+```
+
 > **Note.** VeOmni's runtime `CheckpointTensorConverter` folds per-expert HF
 > safetensor keys into VeOmni's fused `gate_up_proj` / `down_proj` layout at
 > load time, so the stock HF checkpoint can be passed directly to training —
 > no offline merge step is required. See
-> `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the full
-> format matrix and how to convert a VeOmni-format training checkpoint back
-> to per-expert HF keys for inference engines.
+> [Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to convert
+> a VeOmni-format training checkpoint back to per-expert HF keys for inference engines.
 >
 > `scripts/moe_ckpt_merge/moe_merge.py` is deprecated. It still works and may
 > be useful as a one-time optimization for very large checkpoints (e.g.

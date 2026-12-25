@@ -1,0 +1,49 @@
+name: Check test hygiene
+
+on:
+  pull_request:
+    paths:
+      - "tests/**/*.py"
+      - "scripts/ci/check_test_hygiene.py"
+      - ".github/workflows/check_test_hygiene.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "tests/**/*.py"
+      - "scripts/ci/check_test_hygiene.py"
+      - ".github/workflows/check_test_hygiene.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check_test_hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check test hygiene on changed test files
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_REF="${{ github.event.before }}"
+          fi
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && git cat-file -e "origin/${{ github.base_ref }}^{commit}" 2>/dev/null; then
+              BASE_REF="origin/${{ github.base_ref }}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="HEAD~1"
+            else
+              echo "No reachable base commit available; skipping diff-scoped hygiene check."
+              exit 0
+            fi
+          fi
+          python3 scripts/ci/check_test_hygiene.py --diff-base "$BASE_REF"

@@ -1,0 +1,29 @@
+# Per-module inference overrides for DiffusionGemma-26B-A4B (3 modules: vision + text_encoder + llm).
+#
+# Single-process eager, not FSDP2 + EP: block-diffusion decoding drives the
+# encoder/decoder KV cache directly on one device.
+diffusion_gemma_vision:
+  model_path: diffusion_gemma_vision
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+
+diffusion_gemma_text_encoder:
+  model_path: diffusion_gemma_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+
+diffusion_gemma_llm:
+  model_path: diffusion_gemma_llm
+  ops_implementation:
+    attn_implementation: sdpa
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager

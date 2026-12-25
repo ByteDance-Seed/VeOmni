@@ -83,10 +83,21 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
             **kwargs,
         )
 
-        seconds_per_chunk = output_kwargs["videos_kwargs"].pop("seconds_per_chunk")
-        position_id_per_seconds = output_kwargs["videos_kwargs"].pop("position_id_per_seconds")
+        # transformers 5.23.0 moved these two out of `videos_kwargs` into top-level
+        # processor kwargs (per-modality use is deprecated, removed in 5.29). Mirror
+        # the qwen3 processor: read the legacy `videos_kwargs` location when it is
+        # still used, otherwise the merged top-level value, which `_merge_kwargs`
+        # already filled from the processor-class attribute. The family default
+        # (25 here, 13 for qwen3-omni) therefore comes from the class, never from a
+        # literal — a hard-coded one would silently desynchronise video position
+        # ids from the RoPE, since the modeling side reads the config value.
+        videos_kwargs = output_kwargs["videos_kwargs"]
+        seconds_per_chunk = videos_kwargs.pop("seconds_per_chunk", output_kwargs["seconds_per_chunk"])
+        position_id_per_seconds = videos_kwargs.pop(
+            "position_id_per_seconds", output_kwargs["position_id_per_seconds"]
+        )
         # --- Patch.2 ---
-        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video")
+        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video", None)
         # --- Patch.2 ---
 
         if audios:
@@ -117,15 +128,18 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
             image_grid_thw = iter([])
 
         if videos:
+            output_kwargs["videos_kwargs"]["return_metadata"] = True
             videos_inputs = self.video_processor(videos=videos, **output_kwargs["videos_kwargs"])
-
-            # --- Patch.2 ---
-            # TODO: fps parse from args
-            fps = output_kwargs["videos_kwargs"].get("fps", 2.0)
-            # --- Patch.2 ---
+            video_metadata = videos_inputs.pop("video_metadata")
 
             video_grid_thw = videos_inputs["video_grid_thw"]
-            second_per_grid_ts = [self.video_processor.temporal_patch_size / fps] * len(video_grid_thw)
+            # Preserve FPS-only calls when source metadata is unavailable.
+            fallback_fps = output_kwargs["videos_kwargs"].get("fps", 2.0)
+            second_per_grid_ts = [
+                self.video_processor.temporal_patch_size
+                / (metadata.sampled_fps if metadata.fps is not None else fallback_fps)
+                for metadata in video_metadata
+            ]
             videos_inputs["video_second_per_grid"] = second_per_grid_ts
 
             video_grid_thw = iter(video_grid_thw)
@@ -189,6 +203,8 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
                     image_seq_length = next(image_grid_thw).prod() // merge_length_image
                     sample = sample.replace(self.image_token, "<|image_placeholder|>" * image_seq_length, 1)
                 elif special_token == self.video_token:
+                    # Every video consumes its timing entry, including videos without audio.
+                    current_second_per_grid = next(video_second_per_grid)
                     # --- Patch.2 ---
                     audio_length = next(audio_lengths)
                     use_audio_in_video = audio_length != 0
@@ -203,12 +219,13 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
                         curr_video_grid_thw = next(video_grid_thw)
                         height = curr_video_grid_thw[1] // self.video_processor.merge_size
                         width = curr_video_grid_thw[2] // self.video_processor.merge_size
-                        video_token_indices = np.arange(curr_video_grid_thw[0]).reshape(-1, 1, 1)
+                        # Match the float32 timeline used by position precomputation.
+                        video_token_indices = np.arange(curr_video_grid_thw[0], dtype=np.float32).reshape(-1, 1, 1)
                         video_token_indices = np.broadcast_to(
                             video_token_indices, (video_token_indices.shape[0], height, width)
                         ).reshape(-1)
                         video_token_indices = (
-                            video_token_indices * next(video_second_per_grid) * position_id_per_seconds
+                            video_token_indices * np.float32(current_second_per_grid) * position_id_per_seconds
                         )
 
                         tokens_per_chunk = int(position_id_per_seconds * seconds_per_chunk)

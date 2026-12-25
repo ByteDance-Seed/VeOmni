@@ -15,9 +15,10 @@
 
 """Import utils"""
 
+import importlib.machinery
 import importlib.metadata
-import importlib.util
 import subprocess
+import sys
 from functools import lru_cache
 from typing import TYPE_CHECKING, Dict
 
@@ -28,8 +29,43 @@ if TYPE_CHECKING:
     from packaging.version import Version
 
 
+def _find_spec_without_import(fullname: str, path) -> object | None:
+    """Ask active meta-path finders for a spec without executing a parent loader."""
+    for finder in tuple(sys.meta_path):
+        find_spec = getattr(finder, "find_spec", None)
+        if find_spec is None:
+            continue
+        lookup_name = fullname
+        if path is not None and finder is importlib.machinery.PathFinder:
+            lookup_name = fullname.rpartition(".")[2]
+        spec = find_spec(lookup_name, path, None)
+        if spec is not None:
+            return spec
+    return None
+
+
 def _is_package_available(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    """Return whether a module path is discoverable without importing its parents."""
+    try:
+        search_path = None
+        parts = name.split(".")
+        for index in range(len(parts)):
+            fullname = ".".join(parts[: index + 1])
+            if fullname in sys.modules:
+                loaded = sys.modules[fullname]
+                if index == len(parts) - 1:
+                    return loaded is not None
+                search_path = getattr(loaded, "__path__", None)
+            else:
+                spec = _find_spec_without_import(fullname, search_path)
+                if spec is None:
+                    return False
+                search_path = spec.submodule_search_locations
+            if index != len(parts) - 1 and search_path is None:
+                return False
+        return True
+    except (ImportError, AttributeError, KeyError, ValueError):
+        return False
 
 
 def _get_package_version(name: str) -> "Version":
@@ -43,6 +79,8 @@ _PACKAGE_FLAGS: Dict[str, bool] = {
     "flash_attn": _is_package_available("flash_attn"),
     "liger_kernel": _is_package_available("liger_kernel"),
     "torch_npu": _is_package_available("torch_npu"),
+    "torch_mlu": _is_package_available("torch_mlu"),
+    "apex": _is_package_available("apex"),
     "diffusers": _is_package_available("diffusers"),
     "av": _is_package_available("av"),
     "librosa": _is_package_available("librosa"),
@@ -69,6 +107,38 @@ def is_torch_npu_available() -> bool:
     return _PACKAGE_FLAGS["torch_npu"]
 
 
+def is_torch_mlu_available() -> bool:
+    if _PACKAGE_FLAGS["torch_mlu"]:
+        try:
+            import torch
+
+            return torch.mlu.is_available()
+        except importlib.metadata.PackageNotFoundError:
+            return False
+    else:
+        return False
+
+
+def is_apex_mlu_available() -> bool:
+    if not _PACKAGE_FLAGS["apex"]:
+        return False
+    try:
+        return _is_package_available("apex.contrib.grouped_gemm")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+@lru_cache
+def is_liger_kernel_mlu_available() -> bool:
+    if not _PACKAGE_FLAGS["liger_kernel"]:
+        return False
+    try:
+        import liger_kernel
+    except ImportError:
+        return False
+    return hasattr(liger_kernel, "__mlu_version__")
+
+
 def is_diffusers_available() -> bool:
     return _PACKAGE_FLAGS["diffusers"]
 
@@ -76,7 +146,11 @@ def is_diffusers_available() -> bool:
 def is_fused_moe_available() -> bool:
     import torch
 
-    return torch.cuda.is_available() and not _PACKAGE_FLAGS["torch_npu"] and _PACKAGE_FLAGS["triton"]
+    return (
+        (torch.cuda.is_available() or _PACKAGE_FLAGS["torch_mlu"])
+        and not _PACKAGE_FLAGS["torch_npu"]
+        and _PACKAGE_FLAGS["triton"]
+    )
 
 
 def is_quack_package_available() -> bool:
@@ -88,7 +162,12 @@ def is_quack_gemm_available() -> bool:
     """Check if quack GEMM kernels can run (package installed + SM90+ GPU)."""
     from .device import is_sm90_or_above
 
-    return is_quack_package_available() and not _PACKAGE_FLAGS["torch_npu"] and is_sm90_or_above()
+    return (
+        is_quack_package_available()
+        and not _PACKAGE_FLAGS["torch_npu"]
+        and not _PACKAGE_FLAGS["torch_mlu"]
+        and is_sm90_or_above()
+    )
 
 
 def is_video_audio_available() -> bool:

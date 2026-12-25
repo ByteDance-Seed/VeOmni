@@ -65,10 +65,12 @@ Run:
 from __future__ import annotations
 
 import warnings
+from unittest import mock
 
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.lora import resolve_fused_moe_lora_targets
 from veomni.lora.moe_layers import (
     _LORA_SPEC_KEYS,
@@ -77,12 +79,16 @@ from veomni.lora.moe_layers import (
     apply_independent_moe_lora,
     apply_shared_moe_lora,
 )
+from veomni.models.configuration_base import as_veomni_config
+from veomni.ops.kernels.moe_experts_lora.routing import group_routing_assignments
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 from .utils import (
     build_toy,
     experts_module_globs,
     find_all_matching_modules,
     find_first_matching_module,
+    fused_triton_moe_ops,
     load_lora_config,
 )
 
@@ -130,6 +136,42 @@ _MODE_CASES = [
     pytest.param("independent", id="independent"),
 ]
 
+_GPU_DEVICE = get_device_type()
+
+
+@pytest.mark.parametrize(
+    ("top_k_index", "num_experts"),
+    [
+        (torch.tensor([[3], [1], [3], [0]]), 5),
+        (torch.tensor([[2, 1], [2, 2], [0, 1], [2, 0]]), 4),
+        (torch.randint(0, 64, (257, 8), generator=torch.Generator().manual_seed(0)), 64),
+    ],
+)
+def test_group_routing_assignments_matches_one_hot_reference(top_k_index, num_experts):
+    expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=num_experts).permute(2, 1, 0)
+    expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+    expected = []
+    for expert_idx in expert_hit:
+        expert_idx = expert_idx[0]
+        top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+        expected.append((int(expert_idx), top_k_pos, token_idx))
+
+    actual = list(group_routing_assignments(top_k_index, num_experts))
+
+    assert len(actual) == len(expected)
+    for actual_group, expected_group in zip(actual, expected, strict=True):
+        assert actual_group[0] == expected_group[0]
+        assert torch.equal(actual_group[1], expected_group[1])
+        assert torch.equal(actual_group[2], expected_group[2])
+
+
+def test_group_routing_assignments_skips_padding_expert():
+    top_k_index = torch.tensor([[0, 3], [3, 1]])
+
+    actual = list(group_routing_assignments(top_k_index, num_experts=3))
+
+    assert [expert_idx for expert_idx, _, _ in actual] == [0, 1]
+
 
 def _select_yaml_then_build(toy_dir: str):
     """``load_lora_config`` first → ``build_toy`` second.
@@ -147,7 +189,7 @@ def _select_yaml_then_build(toy_dir: str):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = build_toy(toy_dir)
-    # Mirror BaseTrainer._setup_lora: map any semantic MoE module names
+    # Mirror VeOmniModelRuntime._setup_lora: map any semantic MoE module names
     # (gate_proj / up_proj / down_proj) onto the model's fused expert
     # target_parameters. No-op for configs that already list explicit patterns.
     lora_cfg = resolve_fused_moe_lora_targets(model, lora_cfg)
@@ -210,6 +252,176 @@ def test_layout_validate_and_wrap(toy_dir: str, mode: str):
 
 
 @pytest.mark.parametrize("mode", _MODE_CASES)
+def test_wrapper_selects_op_impl(mode: str):
+    """Wrapper constructs ``moe_experts_lora`` from the experts' ``moe_experts`` handle."""
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, _ = find_first_matching_module(model, experts_module_globs(patterns))
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper_e = model.get_submodule(sample_fqn)
+    assert wrapper_e.veomni_moe_lora.op == "moe_experts_lora"
+    assert wrapper_e.veomni_moe_lora.variant == mode
+    assert wrapper_e.veomni_moe_lora.impl == "eager"
+
+    if not IS_CUDA_AVAILABLE:
+        return
+    torch.manual_seed(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model_f = build_toy("qwen3_moe_toy", ops=fused_triton_moe_ops())
+    lora_cfg_f = resolve_fused_moe_lora_targets(model_f, load_lora_config("qwen3_moe_toy"))
+    fqn_f, _ = find_first_matching_module(model_f, experts_module_globs(lora_cfg_f["target_parameters"]))
+    _apply(
+        mode,
+        model_f,
+        target_parameter_patterns=lora_cfg_f["target_parameters"],
+        r=lora_cfg_f["rank"],
+        lora_alpha=lora_cfg_f["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper_f = model_f.get_submodule(fqn_f)
+    assert wrapper_f.veomni_moe_lora.impl == "fused_triton"
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_wrapper_follows_experts_handle_after_config_changes(mode: str):
+    """A config change after model build must not change the wrapped experts' impl."""
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, experts = find_first_matching_module(model, experts_module_globs(patterns))
+    assert experts.veomni_moe.impl == "eager"
+    as_veomni_config(model.config, validate=False)._set_ops_implementation({"moe_implementation": None})
+    assert model.config.ops_config.moe_implementation is None
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    assert model.get_submodule(sample_fqn).veomni_moe_lora.impl == "eager"
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+@pytest.mark.parametrize("base_impl", ["fused_triton", "fused_quack"])
+def test_wrapper_uses_eager_when_lora_row_is_unavailable(monkeypatch, mode: str, base_impl: str):
+    from types import SimpleNamespace
+
+    from veomni.lora.moe_layers import _moe_lora_op
+    from veomni.ops import OP_REGISTRY
+
+    monkeypatch.setattr(OP_REGISTRY, "list_available", lambda op, variant: ["eager"])
+    base_layer = SimpleNamespace(veomni_moe=SimpleNamespace(impl=base_impl))
+
+    assert _moe_lora_op(base_layer, mode).impl == "eager"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_wrapper_rejects_deepgemm_before_moving_parameters(mode: str):
+    from types import SimpleNamespace
+
+    base_layer = torch.nn.Module()
+    base_layer.num_experts = 2
+    base_layer.hidden_dim = 8
+    base_layer.intermediate_dim = 8
+    base_layer.act_fn = torch.nn.SiLU()
+    base_layer.gate_up_proj = torch.nn.Parameter(torch.empty(2, 16, 8))
+    base_layer.down_proj = torch.nn.Parameter(torch.empty(2, 8, 8))
+    base_layer.register_buffer("residual_mask", torch.ones(2))
+    base_layer.veomni_moe = SimpleNamespace(impl="deepgemm")
+    original_parameters = dict(base_layer.named_parameters())
+    original_buffers = dict(base_layer.named_buffers())
+
+    with pytest.raises(ValueError, match="deepgemm.*does not support MoE-LoRA"):
+        _wrapper_cls(mode)(base_layer, r=2, lora_alpha=4)
+
+    assert dict(base_layer.named_parameters()).keys() == original_parameters.keys()
+    assert dict(base_layer.named_buffers()).keys() == original_buffers.keys()
+    for name, parameter in base_layer.named_parameters():
+        assert parameter is original_parameters[name]
+        assert parameter.requires_grad
+    for name, buffer in base_layer.named_buffers():
+        assert buffer is original_buffers[name]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_moe_lora_rejects_a_quantizing_expert_row(mode: str):
+    """`qat` has no `moe_experts_lora` row, so substituting `eager` would round nothing.
+
+    The adapter forward multiplies the base weights it is handed; silently falling
+    back to a full-precision base while `moe_implementation='qat'` is set is the
+    same silent-precision-loss failure the `deepgemm` guard covers.
+    """
+    from types import SimpleNamespace
+
+    from veomni.lora.moe_layers import _moe_lora_op
+
+    base_layer = SimpleNamespace(veomni_moe=SimpleNamespace(impl="qat"))
+
+    with pytest.raises(ValueError, match="qat.*does not support MoE-LoRA"):
+        _moe_lora_op(base_layer, mode)
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_wrapper_constructs_on_mocked_mlu_with_default_ops_config(monkeypatch, mode: str):
+    """MLU keeps the default ``fused_triton`` MoE row, but has no ``fused_triton`` MoE-LoRA row."""
+    pytest.importorskip("triton")
+    from transformers import Qwen3MoeConfig
+
+    from veomni.arguments import OpsImplementationConfig
+    from veomni.models.transformers.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
+    from veomni.ops import OP_REGISTRY, VeomniOp
+
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: True)
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "mlu")
+    monkeypatch.setattr("veomni.ops.platform.requirement.IS_MLU_AVAILABLE", True)
+    # Handles are interned by triple; keep CUDA-resolved rows out and MLU-resolved rows in this test.
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+
+    ops = OpsImplementationConfig()
+    assert ops.moe_implementation is None
+    assert "fused_triton" not in OP_REGISTRY.list_available("moe_experts_lora", mode)
+    with pytest.raises(RuntimeError, match="not registered for device 'mlu'"):
+        VeomniOp("moe_experts_lora", mode, "fused_triton")
+
+    config = Qwen3MoeConfig(
+        hidden_size=16,
+        moe_intermediate_size=8,
+        num_experts=4,
+        hidden_act="silu",
+        ops_implementation=ops,
+    )
+    as_veomni_config(config, validate=False)
+    experts = Qwen3MoeExperts(config)
+    assert experts.veomni_moe.impl == "fused_triton"
+    wrapper = _wrapper_cls(mode)(experts, r=2, lora_alpha=4)
+    assert wrapper.veomni_moe_lora.impl == "eager"
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_wrapper_rejects_non_silu_experts(mode: str):
+    from transformers.activations import GELUActivation
+
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    _, experts = find_first_matching_module(model, experts_module_globs(lora_cfg["target_parameters"]))
+    experts.act_fn = GELUActivation()
+
+    with pytest.raises(ValueError, match="only supports SiLU"):
+        _wrapper_cls(mode)(experts, r=lora_cfg["rank"], lora_alpha=lora_cfg["alpha"])
+    assert "gate_up_proj" in experts._parameters
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
 @pytest.mark.parametrize("toy_dir", _MODEL_CASES)
 def test_eager_forward_no_op_at_init(toy_dir: str, mode: str):
     """Direct experts.forward() with kaiming-A / zero-B must reproduce the base output exactly."""
@@ -241,6 +453,141 @@ def test_eager_forward_no_op_at_init(toy_dir: str, mode: str):
         wrap_out = wrapper(h, top_k_index, top_k_weights)
     diff = (wrap_out - base_out).abs().max().item()
     assert diff == 0.0, f"{toy_dir}/{mode}: LoRA must be no-op at init, got max|delta|={diff}"
+
+
+def test_independent_eager_gate_up_accumulates_with_addmm(monkeypatch):
+    """Independent eager gate/up LoRA should accumulate into the split base outputs."""
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, exp = find_first_matching_module(model, experts_module_globs(patterns))
+    p0 = next(exp.parameters())
+    _apply(
+        "independent",
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper = model.get_submodule(sample_fqn)
+    hidden_states = torch.randn(4, exp.hidden_dim, dtype=p0.dtype, device=p0.device)
+    top_k_index = torch.zeros(4, 1, dtype=torch.long, device=p0.device)
+    top_k_weights = torch.ones(4, 1, dtype=p0.dtype, device=p0.device)
+    calls = []
+    original_addmm = torch.addmm
+
+    def recording_addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None):
+        calls.append((input.shape, mat1.shape, mat2.shape, alpha))
+        return original_addmm(input, mat1, mat2, beta=beta, alpha=alpha, out=out)
+
+    monkeypatch.setattr(torch, "addmm", recording_addmm)
+    wrapper(hidden_states, top_k_index, top_k_weights)
+
+    assert len(calls) == 2
+    assert all(call[0][-1] == exp.intermediate_dim for call in calls)
+    assert all(call[3] == wrapper._lora_scale_value for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype", "rtol", "atol"),
+    [
+        pytest.param("cpu", torch.float64, 1e-12, 1e-12, id="cpu-fp64"),
+        pytest.param(
+            _GPU_DEVICE,
+            torch.float16,
+            2e-3,
+            2e-3,
+            id="gpu-fp16",
+            marks=pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="GPU is unavailable"),
+        ),
+        pytest.param(
+            _GPU_DEVICE,
+            torch.bfloat16,
+            2e-2,
+            2e-2,
+            id="gpu-bf16",
+            marks=pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="GPU is unavailable"),
+        ),
+    ],
+)
+def test_gate_up_addmm_matches_nonzero_reference_and_gradients(device, dtype, rtol, atol):
+    """The accumulated form must preserve nonzero LoRA values and gradients."""
+    torch.manual_seed(0)
+    shapes = ((3, 7), (10, 7), (2, 7), (5, 2), (2, 7), (5, 2))
+    reference_inputs = [torch.randn(shape, dtype=dtype, device=device, requires_grad=True) for shape in shapes]
+    candidate_inputs = [value.detach().clone().requires_grad_() for value in reference_inputs]
+    scale = 1 / 3
+
+    x, weight, a_gate, b_gate, a_up, b_up = reference_inputs
+    gate_delta = torch.nn.functional.linear(torch.nn.functional.linear(x, a_gate), b_gate) * scale
+    up_delta = torch.nn.functional.linear(torch.nn.functional.linear(x, a_up), b_up) * scale
+    reference = torch.nn.functional.linear(x, weight) + torch.cat((gate_delta, up_delta), dim=-1)
+
+    x, weight, a_gate, b_gate, a_up, b_up = candidate_inputs
+    gate, up = torch.nn.functional.linear(x, weight).chunk(2, dim=-1)
+    gate = torch.addmm(gate, torch.nn.functional.linear(x, a_gate), b_gate.T, alpha=scale)
+    up = torch.addmm(up, torch.nn.functional.linear(x, a_up), b_up.T, alpha=scale)
+    candidate = torch.cat((gate, up), dim=-1)
+
+    output_grad = torch.randn_like(reference)
+    reference_grads = torch.autograd.grad(reference, reference_inputs, output_grad)
+    candidate_grads = torch.autograd.grad(candidate, candidate_inputs, output_grad)
+    torch.testing.assert_close(candidate, reference, rtol=rtol, atol=atol)
+    for candidate_grad, reference_grad in zip(candidate_grads, reference_grads, strict=True):
+        torch.testing.assert_close(candidate_grad, reference_grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_scale_cache_tracks_loaded_state(mode):
+    """Loading the persistent scale buffer must also update the hot-path float cache."""
+    from veomni.checkpoint.dcp_checkpointer import ModelState
+
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, _ = find_first_matching_module(model, experts_module_globs(patterns))
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper = model.get_submodule(sample_fqn)
+    state_dict = wrapper.state_dict()
+    loaded_scaling = torch.tensor(1 / 3, dtype=torch.float64)
+    state_dict["lora_scaling"] = loaded_scaling
+    wrapper.load_state_dict(state_dict)
+
+    assert wrapper._lora_scale_value == wrapper.lora_scaling.item()
+    assert wrapper._lora_scale_value != loaded_scaling.item()
+
+    wrapper._lora_scale_value = 0.0
+    ModelState(wrapper).load_state_dict(wrapper.state_dict())
+    assert wrapper._lora_scale_value == wrapper.lora_scaling.item()
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_scale_cache_load_is_meta_safe(mode):
+    """Scale cache loading must not read from an unmaterialized destination buffer."""
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, _ = find_first_matching_module(model, experts_module_globs(patterns))
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper = model.get_submodule(sample_fqn).to("meta")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wrapper.load_state_dict({"lora_scaling": torch.tensor(1.75)}, strict=False)
+
+    assert wrapper.lora_scaling.is_meta
+    assert wrapper._lora_scale_value == 1.75
 
 
 @pytest.mark.parametrize("mode", _MODE_CASES)
@@ -294,6 +641,55 @@ def test_backward_isolates_to_lora_params(toy_dir: str, mode: str):
         f"{toy_dir}/{mode}: expected at least 3 lora_B params with grad "
         f"(gate + up + down halves), got {n_lora_with_grad}"
     )
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_eager_forward_does_not_materialize_one_hot_routing(mode: str):
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, experts = find_first_matching_module(model, experts_module_globs(patterns))
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper = model.get_submodule(sample_fqn)
+    parameter = next(wrapper.parameters())
+    hidden_states = torch.randn(8, experts.hidden_dim, dtype=parameter.dtype, device=parameter.device)
+    top_k_index = torch.randint(0, experts.num_experts, (8, 2), device=parameter.device)
+    top_k_weights = torch.softmax(torch.randn(8, 2, dtype=torch.float32, device=parameter.device), dim=-1).to(
+        parameter.dtype
+    )
+
+    with mock.patch.object(torch.nn.functional, "one_hot", side_effect=AssertionError("one-hot routing used")):
+        wrapper(hidden_states, top_k_index, top_k_weights)
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_eager_forward_skips_padding_expert(mode: str):
+    model, lora_cfg = _select_yaml_then_build("qwen3_moe_toy")
+    patterns = lora_cfg["target_parameters"]
+    sample_fqn, experts = find_first_matching_module(model, experts_module_globs(patterns))
+    _apply(
+        mode,
+        model,
+        target_parameter_patterns=patterns,
+        r=lora_cfg["rank"],
+        lora_alpha=lora_cfg["alpha"],
+        freeze_base_model=True,
+    )
+    wrapper = model.get_submodule(sample_fqn)
+    parameter = next(wrapper.parameters())
+    hidden_states = torch.randn(2, experts.hidden_dim, dtype=parameter.dtype, device=parameter.device)
+    top_k_index = torch.tensor([[0, experts.num_experts], [1, 0]], device=parameter.device)
+    top_k_weights = torch.softmax(torch.randn(2, 2, dtype=torch.float32, device=parameter.device), dim=-1).to(
+        parameter.dtype
+    )
+
+    wrapper(hidden_states, top_k_index, top_k_weights)
 
 
 # ---------------------------------------------------------------------------
@@ -398,3 +794,107 @@ def test_save_reload_round_trip_qwen3_moe(tmp_path, mode: str):
     assert set(s1) == set(s2), f"{mode}: reload key set mismatch"
     for k in s1:
         assert torch.equal(s1[k], s2[k]), f"{mode}: value mismatch: {k}"
+
+
+@pytest.mark.parametrize("mode", _MODE_CASES)
+def test_qwen3_fused_lora_model_matches_eager_gradients_and_update(tmp_path, mode, monkeypatch):
+    """Run nonzero adapters through a registered model and compare a full update."""
+    from tests.ops.utils import require_nvidia_cuda
+
+    require_nvidia_cuda("triton")
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
+
+    from transformers import Qwen3MoeConfig
+
+    from tests.ops.moe_experts_lora.test_moe_experts_lora import (
+        _FWD_L2REL_TOL,
+        _GRAD_L2REL_TOL,
+        _l2_rel,
+    )
+    from veomni.ops.kernels.moe_experts.shared import group_gemm
+
+    from .utils import build_lora_test_model, full_eager_ops
+
+    config = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        attention_dropout=0.0,
+        use_cache=False,
+    )
+    config.save_pretrained(tmp_path)
+    lora_config = load_lora_config("qwen3_moe_toy")
+
+    def build(ops):
+        model = build_lora_test_model(
+            str(tmp_path),
+            weights_path=None,
+            torch_dtype="bfloat16",
+            init_device=get_device_type(),
+            ops_implementation=ops,
+        )
+        resolved = resolve_fused_moe_lora_targets(model, lora_config)
+        _apply(
+            mode,
+            model,
+            target_parameter_patterns=resolved["target_parameters"],
+            r=resolved["rank"],
+            lora_alpha=resolved["alpha"],
+            freeze_base_model=True,
+        )
+        return model.eval()
+
+    torch.manual_seed(20261105)
+    reference = build(full_eager_ops())
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            if parameter.requires_grad:
+                parameter.normal_(mean=0.0, std=0.02)
+    actual = build(fused_triton_moe_ops())
+    actual.load_state_dict(reference.state_dict())
+    reference_params = {n: p for n, p in reference.named_parameters() if p.requires_grad}
+    actual_params = {n: p for n, p in actual.named_parameters() if p.requires_grad}
+    assert actual_params.keys() == reference_params.keys() and actual_params
+    frozen = {n: p.detach().clone() for n, p in actual.named_parameters() if not p.requires_grad}
+    prefix_calls = []
+    original = group_gemm.merged_same_nk_tile_prefix
+
+    def record(*args, **kwargs):
+        prefix = original(*args, **kwargs)
+        prefix_calls.append(prefix)
+        return prefix
+
+    monkeypatch.setattr(group_gemm, "merged_same_nk_tile_prefix", record)
+    ids = torch.arange(32, device=get_device_type()).reshape(2, 16) % config.vocab_size
+    with torch.no_grad():
+        expected_logits = reference(input_ids=ids, use_cache=False).logits
+        observed_logits = actual(input_ids=ids, use_cache=False).logits
+    assert _l2_rel(observed_logits, expected_logits) <= _FWD_L2REL_TOL
+    prefix_calls.clear()
+    expected = reference(input_ids=ids, labels=ids, use_cache=False)
+    observed = actual(input_ids=ids, labels=ids, use_cache=False)
+    assert len(prefix_calls) == config.num_hidden_layers and all(p is not None for p in prefix_calls)
+    torch.testing.assert_close(observed.loss, expected.loss, rtol=_FWD_L2REL_TOL, atol=0)
+    expected.loss.backward()
+    observed.loss.backward()
+    for name in actual_params:
+        assert actual_params[name].grad is not None and reference_params[name].grad is not None, name
+        assert _l2_rel(actual_params[name].grad, reference_params[name].grad) <= _GRAD_L2REL_TOL, name
+    before = {n: p.detach().clone() for n, p in actual_params.items()}
+    torch.optim.SGD(reference_params.values(), lr=0.1).step()
+    torch.optim.SGD(actual_params.values(), lr=0.1).step()
+    assert any(not torch.equal(p, before[n]) for n, p in actual_params.items())
+    for name in actual_params:
+        assert _l2_rel(actual_params[name], reference_params[name]) <= _GRAD_L2REL_TOL, name
+    for name, parameter in actual.named_parameters():
+        if not parameter.requires_grad:
+            assert parameter.grad is None, name
+            torch.testing.assert_close(parameter, frozen[name], rtol=0, atol=0, msg=name)

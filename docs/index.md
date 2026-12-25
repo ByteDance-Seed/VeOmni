@@ -5,9 +5,7 @@
 [![Documentation](https://img.shields.io/badge/Documentation-blue)](https://veomni.readthedocs.io/en/latest/)
 [![WeChat](https://img.shields.io/badge/WeChat-green?logo=wechat&amp)](https://raw.githubusercontent.com/ByteDance-Seed/VeOmni/refs/heads/main/docs/assets/wechat.png)
 
-
 VeOmni is a versatile framework for both single- and multi-modal pre-training and post-training. It empowers users to seamlessly scale models of any modality across various accelerators, offering both flexibility and user-friendliness.
-
 
 ---
 
@@ -24,35 +22,27 @@ get_started/installation/install_ascend_arm.md
 :maxdepth: 1
 :caption: Usage
 
-
 usage/arguments.md
-usage/basic_modules.md
+usage/ops.md
+usage/parallelism.md
+usage/checkpoint.md
+usage/trainer.md
+usage/adding_models.md
 usage/multimodal_data_processing.md
 usage/data_packing_and_dyn_bsz.md
-usage/support_new_models/guide_and_checklist.md
-usage/support_new_models/qwen3_vl_example.md
-usage/support_new_models/qwen3_omni_moe_example.md
-usage/support_new_models/dit_model_guide.md
-usage/checkpoint_conversion.md
-usage/trainer.md
-usage/agent_workflow.md
+usage/dit_microbatching.md
+usage/low_precision_training.md
 usage/hdfs_fuse_patch.md
-testing.md
 ```
 
 ```{toctree}
 :maxdepth: 1
 :caption: Hardware Support
 
-hardware_support/get_started_npu.md
-hardware_support/typical_usage.md
-hardware_support/npu_variables.md
-hardware_support/precision_analysis.md
-hardware_support/profiling_analysis.md
-hardware_support/AscendDockerUsage/build_a2_docker.md
-hardware_support/AscendDockerUsage/build_a3_docker.md
-hardware_support/FAQ.md
-hardware_support/rocm/README.md
+hardware_support/ascend_npu.md
+hardware_support/rocm.md
+hardware_support/mlu.md
+hardware_support/xpu.md
 ```
 
 ```{toctree}
@@ -61,14 +51,24 @@ hardware_support/rocm/README.md
 
 examples/qwen3.md
 examples/qwen3_5.md
+examples/qwen4_exp_frozen_ple.md
 examples/qwen3_moe.md
 examples/qwen3_vl.md
+examples/qwen_image_edit.md
+examples/qwen_image21.md
 examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
+examples/minimax_h3.md
+examples/minimax_h3_smoke_test.md
+examples/minimax_m3_vl.md
+examples/minimax_h3_image.md
+examples/hunyuanvideo15.md
 examples/wan2.1.md
 examples/wan2.1_I2V_1.3B.md
 examples/ltx-2.3.md
 examples/qwen3_dpo.md
+examples/seed_oss.md
+examples/kimi_k3.md
 ```
 
 ```{toctree}
@@ -78,29 +78,57 @@ examples/qwen3_dpo.md
 key_features/model_loader.md
 key_features/preprocessor_registry.md
 key_features/ep_fsdp2.md
+key_features/hyper_parallel.md
 key_features/extra_parallel.md
+key_features/sharded_embedding.md
 key_features/ulysses.md
 key_features/lora.md
-
+key_features/activation_offload.md
+key_features/torch_compile.md
+key_features/moe_router_monitor.md
+key_features/qwen3_5_moe_ep_load_balance.md
+key_features/channel_loss.md
+key_features/dcp_async_save.md
+key_features/mtp.md
 ```
 
 ```{toctree}
 :maxdepth: 1
-:caption: Design
+:caption: SeedOmni
 
-design/kernel_selection.md
-design/fused_moe_kernels.md
-design/local_parallel_state.md
-design/patchgen.md
-design/unified_kernel_registry.md
-design/verl_topk_distill_integration.md
+seed_omni/design/architecture.md
+seed_omni/design/media.md
+seed_omni/usage/training_and_inference.md
+seed_omni/usage/data_format.md
+seed_omni/usage/adding_a_model.md
+seed_omni/usage/hf_layout.md
+seed_omni/distributed/per_module_parallelism.md
+seed_omni/distributed/sequence_parallel.md
+seed_omni/mixins/module_preprocessor.md
+seed_omni/mixins/metric_meter.md
+seed_omni/mixins/loss_tokens.md
+seed_omni/mixins/offline_encoding.md
+seed_omni/mixins/configure_optimizer.md
+seed_omni/mixins/module_rng_state.md
 ```
 
 ```{toctree}
 :maxdepth: 1
-:caption: Transformers v5 Updates
+:caption: SeedOmni Models
 
-transformers_v5/index.md
+seed_omni/models/cosmos3.md
+seed_omni/models/janus.md
+seed_omni/models/qwen3.md
+seed_omni/models/qwen3_moe.md
+seed_omni/models/qwen3omni.md
+seed_omni/models/qwen3vl.md
+seed_omni/models/bagel.md
+seed_omni/models/deepseek_v41_flash.md
+seed_omni/models/llada.md
+seed_omni/models/llada_moe.md
+seed_omni/models/llada_v.md
+seed_omni/models/llada2_uni.md
+seed_omni/models/diffusion_gemma.md
 ```
 
 ---

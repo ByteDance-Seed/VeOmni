@@ -1,0 +1,171 @@
+# VeOmni on Ascend NPU
+
+VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs with PyTorch 2.10.0 and CANN 9.x.
+
+```{toctree}
+:maxdepth: 1
+
+Get Started with Ascend NPU <ascend_npu/get_started_npu.md>
+Docker images <ascend_npu/AscendDockerUsage/overview.md>
+Environment variables <ascend_npu/npu_variables.md>
+Precision troubleshooting <ascend_npu/precision_analysis.md>
+Profiling <ascend_npu/profiling_analysis.md>
+```
+
+## Installation
+
+Host installations use `torch-npu==2.10.0`. For CANN setup and installation with `uv` or `pip`, follow the
+[x86 guide](../get_started/installation/install_ascend_x86.md) or the
+[ARM guide](../get_started/installation/install_ascend_arm.md).
+
+Choose the extra matching your host CPU architecture. The `npu`,
+`npu_aarch64` and `gpu` extras are mutually exclusive. To enable the optional
+HyperParallel backend on Ascend SuperPoD, use the command for your host:
+
+```bash
+uv sync --locked --extra npu --extra hyper          # x86_64
+uv sync --locked --extra npu_aarch64 --extra hyper  # ARM / aarch64
+```
+
+### Optional ARM `torchcodec` Source Build
+
+For video or audio decoding on ARM, follow the
+[TorchCodec source build instructions](../get_started/installation/install_ascend_arm.md#videoaudio-processing-dependencies-optional).
+
+### Docker Images & Container Runtime
+
+The A2, A3 and A5 examples use CANN 9.2.1 and `torch-npu==2.10.0.post7`.
+See the [Ascend Docker overview](ascend_npu/AscendDockerUsage/overview.md) for published images and build guides.
+
+Standalone Dockerfiles live under `docker/ascend/` (named by CANN version, `torch-npu` version, SoC `910b`/`a3`/`a5`, and arch `.x86`/`.arm`). Build from repo root:
+
+```bash
+docker build -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.x86 -t veomni:ascend-a2 .
+```
+
+The following command starts the A2 image with one NPU. For A5, see
+[Ascend 950PR/950DT device mappings](ascend_npu/AscendDockerUsage/build_a5_docker.md#basic-container-start).
+
+```bash
+docker run --runtime=runc -it --shm-size=64G \
+  --device=/dev/davinci0 --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
+  -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
+  -v /usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools:ro \
+  -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro \
+  veomni:ascend-a2 /bin/bash
+```
+
+Kimi K3 workloads require the Ascend runtime and privileged mode (`--runtime=ascend --privileged` instead of `--runtime=runc`); see the [Kimi K3 training guide](../examples/kimi_k3.md).
+
+See [Ascend Docker tags](ascend_npu/AscendDockerUsage/supported_tags.md) for image names and release examples.
+
+## Recommended Environment Variables
+
+```bash
+export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+export TASK_QUEUE_ENABLE=2
+export CPU_AFFINITY_CONF=1
+export HCCL_CONNECT_TIMEOUT=1800
+export HCCL_EXEC_TIMEOUT=1800
+```
+
+See [Ascend environment variables](ascend_npu/npu_variables.md) for parameter values and launcher defaults.
+
+## Supported Models
+
+See the [Ascend model support table](ascend_npu/get_started_npu.md#supported-models)
+for model sizes and supported parallelism strategies.
+
+## Model & Op Defaults on NPU
+
+HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `VeomniOp` dispatch (`veomni/ops/registry.py`):
+
+- **Attention**: `flash_attention_2` (default via `torch_npu.npu_fusion_attention`), or `sdpa` / `eager` (`torch_npu` for MiniMax sparse attention / QSA)
+- **RMSNorm & RoPE**: `torch_npu` (unweighted RMSNorm uses `eager`)
+- **Cross-entropy**: `chunk_loss`
+- **MoE experts**: `fused_npu`
+- **HyperParallel (optional)**: set `model.accelerator.fsdp_config.fsdp_mode: hyper_fsdp2` and/or `model.optimizer.type: hyper_muon`.
+- **GLM-5.3-Flash (`glm5_next`)**: prototype eager KDA/DSA + mHC via VeomniOp (`eager`/`cann`, where `cann` requires `cann_ops_transformer`); DSA fused NPU rows are wired (`dsa_indexer_implementation: cann` runs `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse FlashMLA, both opt-in outside Ulysses SP; out-of-contract calls such as padded or cached sequences raise and require `eager`); Ulysses SP requires both DSA rows to stay `eager` (the fused rows refuse the query-window / non-eager geometry); EP via routed experts; Ulysses SP (KDA head-shard + DSA hybrid); CP refused (`cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; KDA fused NPU rows are not wired yet. Configs: `configs/text/glm5_next.yaml`, `configs/multimodal/glm5_next/glm5_next.yaml`.
+
+### Gemma 4 (26B-A4B)
+
+#### Text-only training
+
+Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It sets the following three options.
+
+- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
+  `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
+  normalizes in fp32 while the mixed-precision policy casts the affine weight to bf16, and
+  `aclnnRmsNorm` has no fp32-activation + bf16-gamma overload, so the first layer norm fails with
+  `161002`. The eager row keeps both sides in fp32.
+- **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
+  the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
+  accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
+  construction when the softcap and such a backend are combined.
+- **`attn_implementation: eager`** — the released checkpoint mixes `head_dim` 256
+  (25 sliding layers) with `global_head_dim` 512 (5 full layers, 2 KV heads). FlashAttention-2
+  CUDA kernels support head_dim up to 256 for fp16/bf16, so this is the only attention row that
+  runs unchanged on both backends. On Ascend `veomni_flash_attention_2` has no such cap and is the
+  faster choice; the two are not numerically interchangeable (measured loss/grad_norm drift
+  1e-3 .. 2e-2), so switch between them only together with a fresh parity baseline.
+
+Text-only parallelism:
+
+| Feature | Status on Ascend |
+|---|---|
+| FSDP2 | supported |
+| Expert parallel (`ep_size`) | Supported. EP2 and EP4 matched EP1 loss and gradient norm within tolerance on a layer-reduced FP32 fixture. BF16 results differ across EP sizes. |
+| Ulysses SP (`ulysses_size`) | SP2 verified with flash attention on a layer-reduced fixture at sequence length 64. Larger groups can repeat KV heads when divisibility permits. SP4 is unverified. |
+| Context parallel | not supported |
+| Packed sequences | supported when `past_key_values` is not passed; a packed call with a cache raises |
+
+Keep `ulysses_size: 1` with the default eager attention. Eager SP2 matched SP1 masks and
+logits on a tiny packed FP32 fixture. Long-context SP remains unverified.
+
+The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
+activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates
+to eager and no grouped GEMM is exercised. The unsharded loop reads the expert counts
+once per nonempty layer. Sharded experts reuse the host offsets from all-to-all dispatch.
+FSDP2 can cast routing weights to BF16 at the sharded expert boundary. EP combine also
+accumulates weighted contributions in FP32, while the local loop rounds each contribution
+to the hidden dtype before adding it.
+
+#### Image and video SFT
+
+Use [the multimodal recipe](../../configs/multimodal/gemma4.yaml) with a local Gemma 4
+26B-A4B model and its processor. The vision path requires `ulysses_size: 1`. Use eager
+attention for bidirectional visual blocks on sliding layers. The text-only FlashAttention
+and SP2 results above do not apply here. Keep eager RMSNorm and cross entropy. This
+recipe does not support audio or per-layer embeddings.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/gemma4.yaml \
+    --model.model_path /path/to/gemma-4-26B-A4B \
+    --data.train_path /path/to/gemma4_sft.jsonl
+```
+
+Provide one conversation per JSONL record. Place images and videos in their respective
+arrays in placeholder order. For example, a record with one image and one video looks like this:
+
+```json
+{"messages":[{"role":"user","content":[{"type":"image"},{"type":"video"},{"type":"text","text":"What changed?"}]},{"role":"assistant","content":[{"type":"text","text":"The light turned green."}]}],"images":["frame.jpg"],"videos":["clip.mp4"]}
+```
+
+The Gemma 4 transform expands visual placeholders through the processor. Only assistant
+turns contribute to loss. Set `loss_mask` to 0 to exclude an assistant turn. A sample
+exceeding `max_seq_len` is skipped to avoid splitting a visual block. Set
+`train.freeze_vit` to freeze the vision encoder while training the projection.
+
+The image and video paths have been checked against HF using a tiny model. The
+two-rank EP1 and EP2 training checks used synthetic images and text. These checks
+do not establish full-checkpoint accuracy or BF16 equivalence across EP sizes.
+
+## Typical Launch & Profiling
+
+See the [Qwen3-VL training example](../examples/qwen3_vl.md) for dataset
+preparation and the 8B launch command. For
+[Qwen3-VL-30B on Ascend NPU](../examples/qwen3_vl.md#qwen3-vl-30b-on-ascend-npu),
+override the MoE backend with `--model.ops_implementation.moe_implementation fused_npu`.
+
+For performance analysis, see [profiling with MindStudio Insight](ascend_npu/profiling_analysis.md).
+For numerical differences, start with the [precision troubleshooting guide](ascend_npu/precision_analysis.md).

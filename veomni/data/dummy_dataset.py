@@ -49,6 +49,8 @@ class DummyTextDataset(Dataset):
 
 
 class DummyQwenVLDataset(Dataset):
+    _media_shape = (2, 10, 4, 4)  # image count, video frames, grid height and width
+
     def __init__(
         self, size: int, seq_length: int, patch_size: int = 14, temporal_patch_size: int = 2, merge_size: int = 2
     ):
@@ -61,9 +63,7 @@ class DummyQwenVLDataset(Dataset):
         self.seq_length = seq_length
         self.vocab_size = 1024
 
-        image_t = 2
-        video_t = 10
-        h, w = 4, 4
+        image_t, video_t, h, w = self._media_shape
         channel_size = 3
 
         self.image_size = [image_t * h * w, patch_size * patch_size * temporal_patch_size * channel_size]
@@ -87,13 +87,16 @@ class DummyQwenVLDataset(Dataset):
         return self.size
 
     def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        input_ids = torch.randint(low=0, high=self.vocab_size, size=(self.seq_length,))
+        return self._make_example()
+
+    def _make_example(self, generator=None) -> List[Dict[str, "torch.Tensor"]]:
+        input_ids = torch.randint(low=0, high=self.vocab_size, size=(self.seq_length,), generator=generator)
         attention_mask = torch.ones((self.seq_length,), dtype=torch.long)
         labels = input_ids.clone()
         labels[0] = IGNORE_INDEX
         position_ids = torch.arange(0, self.seq_length).unsqueeze(0).repeat(3, 1)
-        pixel_values = torch.rand(self.image_size, dtype=torch.float32)
-        pixel_values_videos = torch.rand(self.video_size, dtype=torch.float32)
+        pixel_values = torch.rand(self.image_size, dtype=torch.float32, generator=generator)
+        pixel_values_videos = torch.rand(self.video_size, dtype=torch.float32, generator=generator)
         return [
             {
                 "input_ids": input_ids,
@@ -108,6 +111,47 @@ class DummyQwenVLDataset(Dataset):
                 "video_grid_thw": self.video_grid_thw,
             }
         ]
+
+
+class DummyQwen4ExpDataset(DummyQwenVLDataset):
+    """Small VLM batch matching the Qwen4-Exp toy configuration.
+
+    Qwen4-Exp's toy vocabulary is intentionally tiny and its vision patch size
+    differs from the existing Qwen2/3-VL fixtures. Multimodal positions contain
+    the same zeroed ids produced by the real Qwen-VL data transform; the model
+    reconstructs image/video ids from the explicit masks before PLE hashing.
+    """
+
+    def __init__(self, size: int, seq_length: int):
+        super().__init__(size=size, seq_length=seq_length, patch_size=4)
+        self.vocab_size = 120
+
+    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
+        example = super().__getitem__(index)[0]
+        multimodal_mask = self.image_mask | self.video_mask
+        example["input_ids"].masked_fill_(multimodal_mask, 0)
+        example["labels"].masked_fill_(multimodal_mask, IGNORE_INDEX)
+        return [example]
+
+
+class DummyMiniMaxM3VLDataset(DummyQwenVLDataset):
+    """One image and one video with MiniMax's 1-D text positions."""
+
+    _media_shape = (1, 1, 2, 2)
+
+    def __init__(
+        self, size: int, seq_length: int, patch_size: int = 14, temporal_patch_size: int = 2, merge_size: int = 2
+    ):
+        super().__init__(size, seq_length, patch_size, temporal_patch_size, merge_size)
+        self.vocab_size = 256
+        if self.text_seqlen <= 0:
+            raise ValueError("MiniMax M3 VL dummy seq_length must leave room for text tokens.")
+
+    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
+        example = self._make_example(generator=torch.Generator().manual_seed(index))[0]
+        example["position_ids"] = torch.arange(self.seq_length)
+        example["labels"].masked_fill_(self.image_mask | self.video_mask, IGNORE_INDEX)
+        return [example]
 
 
 class DummyQwenOmniDataset(Dataset):
@@ -222,105 +266,6 @@ class DummyQwen3OmniMoeDataset(DummyQwenOmniDataset):
         return output_lengths
 
 
-class DummyUGDataset(Dataset):
-    def __init__(
-        self, size: int, seq_length: int, patch_size: int = 14, temporal_patch_size: int = 2, merge_size: int = 2
-    ):
-        """
-        Args:
-            size (int): Nums of datasets
-            seq_length (int, optional): seq_length
-            dummy_data:
-            [input_ids, input_image_token, input_audio_token, input_video_token, output_image_token]
-        """
-        self.size = size
-        self.seq_length = seq_length
-        self.vocab_size = 1024
-
-        h, w = 18, 18
-        image_t = 2
-        video_t = 10
-        channel_size = 3
-
-        self.input_image_size = [image_t * h * w, patch_size * patch_size * temporal_patch_size * channel_size]
-        self.input_image_grid_thw = torch.tensor([[1, h, w]] * image_t, dtype=torch.long)
-        self.input_image_seq_length = image_t * h * w // (merge_size**2)
-
-        audio_token_num = 100
-        audio_num = 2
-        self.input_audio_size = [4 * audio_token_num * audio_num, 128]
-        self.input_audio_feature_lengths = torch.tensor([4 * audio_token_num] * audio_num, dtype=torch.long)
-        self.input_audio_seq_length = audio_num * audio_token_num
-
-        output_image_token_num = 1024
-        output_image_num = 1
-        self.output_image_size = [output_image_num, 3, 256, 256]
-        self.output_image_seq_length = output_image_num * output_image_token_num
-
-        rest_seq_length = self.seq_length - (
-            self.input_image_seq_length + self.input_audio_seq_length + self.output_image_seq_length
-        )
-
-        self.input_video_size = [video_t * h * w, patch_size * patch_size * temporal_patch_size * channel_size]
-        self.input_video_grid_thw = torch.tensor([[video_t, h, w]], dtype=torch.long)
-        self.video_seq_length = video_t * h * w // (merge_size**2)
-
-        self.text_seq_length = rest_seq_length - self.video_seq_length
-
-        self.seq_length = (
-            self.text_seq_length
-            + self.input_image_seq_length
-            + self.input_audio_seq_length
-            + self.video_seq_length
-            + self.output_image_seq_length
-        )
-        mask = torch.zeros((self.seq_length,), dtype=torch.bool)
-        start_index = self.text_seq_length
-        self.image_input_mask = mask.clone()
-        self.image_input_mask[start_index : start_index + self.input_image_seq_length] = 1
-        self.audio_input_mask = mask.clone()
-        start_index += self.input_image_seq_length
-        self.audio_input_mask[start_index : start_index + self.input_audio_seq_length] = 1
-        self.video_input_mask = mask.clone()
-        start_index += self.input_audio_seq_length
-        self.video_input_mask[start_index : start_index + self.video_seq_length] = 1
-        self.image_output_mask = mask.clone()
-        start_index += self.video_seq_length
-        self.image_output_mask[start_index : start_index + self.output_image_seq_length] = 1
-
-    def __len__(self) -> int:
-        return self.size
-
-    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        input_ids = torch.randint(low=0, high=self.vocab_size, size=(self.seq_length,))
-        attention_mask = torch.ones((self.seq_length,), dtype=torch.long)
-        labels = input_ids.clone()
-        position_ids = torch.arange(0, self.seq_length).unsqueeze(0).repeat(3, 1)
-        image_input_features = torch.rand(self.input_image_size, dtype=torch.float32)
-        audio_input_features = torch.rand(self.input_audio_size, dtype=torch.float32)
-        video_input_features = torch.rand(self.input_video_size, dtype=torch.float32)
-        image_output_features = torch.rand(self.output_image_size, dtype=torch.float32)
-        return [
-            {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-                "labels": labels,
-                "position_ids": position_ids,
-                "image_input_features": image_input_features,
-                "audio_input_features": audio_input_features,
-                "video_input_features": video_input_features,
-                "image_output_features": image_output_features,
-                "image_input_mask": self.image_input_mask,
-                "audio_input_mask": self.audio_input_mask,
-                "video_input_mask": self.video_input_mask,
-                "image_output_mask": self.image_output_mask,
-                "image_input_grid_thw": self.input_image_grid_thw,
-                "video_input_grid_thw": self.input_video_grid_thw,
-                "audio_input_feature_lengths": self.input_audio_feature_lengths,
-            }
-        ]
-
-
 class WanT2VDataset(Dataset):
     """
     Generates ready-to-use WAN T2V transformer inputs for CI/SP-alignment testing.
@@ -431,12 +376,14 @@ def build_dummy_dataset(task_type: str, size: int, max_seq_len: int) -> "Dataset
         return DummyQwenVLDataset(size=size, seq_length=max_seq_len, patch_size=14)
     elif task_type == "qwen3vl":
         return DummyQwenVLDataset(size=size, seq_length=max_seq_len, patch_size=16)
+    elif task_type == "qwen4exp":
+        return DummyQwen4ExpDataset(size=size, seq_length=max_seq_len)
+    elif task_type == "minimax_m3_vl":
+        return DummyMiniMaxM3VLDataset(size=size, seq_length=max_seq_len)
     elif task_type == "qwen2omni":
         return DummyQwenOmniDataset(size=size, seq_length=max_seq_len, patch_size=14)
     elif task_type == "qwen3omni":
         return DummyQwen3OmniMoeDataset(size=size, seq_length=max_seq_len, patch_size=16)
-    elif task_type == "ug":
-        return DummyUGDataset(size=size, seq_length=max_seq_len)
     elif task_type == "wan_t2v":
         return WanT2VDataset(size=size)
     elif task_type == "qwen_image":

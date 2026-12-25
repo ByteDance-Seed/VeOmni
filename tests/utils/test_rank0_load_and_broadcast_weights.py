@@ -1,8 +1,10 @@
-import random
+import os
+import socket
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -10,13 +12,22 @@ from safetensors.torch import save_file
 from torch import distributed as dist
 from torch import nn
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, parse_args
 from veomni.distributed.parallel_plan import ParallelPlan
-from veomni.distributed.parallel_state import init_parallel_state
+from veomni.distributed.parallel_state import (
+    _init_parallel_state,
+    clear_parallel_state,
+    get_parallel_state,
+    use_parallel_state,
+)
 from veomni.distributed.torch_parallelize import build_parallelize_model
-from veomni.models.module_utils import load_model_weights, rank0_load_and_broadcast_weights
+from veomni.models.checkpoint.weights import load_model_weights, rank0_load_and_broadcast_weights
 from veomni.utils import helper
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
+
+
+_CI_LAUNCH = LaunchSpec(nproc=4)
 
 
 try:
@@ -33,9 +44,13 @@ logger = helper.create_logger(__name__)
 @dataclass
 class BroadcastTestArguments:
     weights_path: str = ""
-    device_type: str = get_device_type()
-    backend: str = get_dist_comm_backend()
-    mode: str = "broadcast"  # "broadcast" | "load_weights"
+    parallel_weights_path: str = ""
+    standard_weights_path: str = ""
+    # Resolve lazily so CPU-only pytest workers can import this mixed-plan module
+    # without an accelerator communication backend.
+    device_type: str = field(default_factory=get_device_type)
+    backend: str = field(default_factory=get_dist_comm_backend)
+    mode: str = "broadcast"  # "broadcast" | "load_weights" | "all"
 
 
 @dataclass
@@ -210,406 +225,486 @@ def _assert_model_parameters_on_device(model: nn.Module, expected_device_type: s
         )
 
 
-def run_rank0_broadcast_test(args: Arguments) -> None:
-    weights_path = Path(args.test.weights_path)
+def _check_rank0_broadcast(args: Arguments, weights_path: Path, *, cpu_offload: bool) -> None:
     if not weights_path.exists():
-        raise ValueError("`--test.weights_path` must point to an existing directory.")
-
-    get_torch_device().set_device(args.train.local_rank)
-    dist.init_process_group(backend=args.test.backend)
-
-    init_parallel_state(
-        dp_size=args.train.accelerator.dp_size,
-        dp_replicate_size=args.train.accelerator.dp_replicate_size,
-        dp_shard_size=args.train.accelerator.dp_shard_size,
-        tp_size=args.train.accelerator.tp_size,
-        pp_size=args.train.accelerator.pp_size,
-        cp_size=args.train.accelerator.cp_size,
-        ulysses_size=args.train.accelerator.ulysses_size,
-        extra_parallel_sizes=args.train.accelerator.extra_parallel_sizes,
-        extra_parallel_placement_innermost=args.train.accelerator.extra_parallel_placement_innermost,
-        extra_parallel_names=args.train.accelerator.extra_parallel_names,
-        dp_mode=args.train.accelerator.fsdp_config.fsdp_mode,
-    )
+        raise ValueError("`weights_path` must point to an existing directory.")
 
     dtensor_factory = distribute_tensor if distribute_tensor is not None else None
     if dtensor_factory is None:
         raise RuntimeError("torch.distributed.tensor.distribute_tensor is required for fsdp2 weight loading test")
-    dtensor_to_cpu = args.train.accelerator.fsdp_config.offload
-    load_device = "cpu" if dtensor_to_cpu else get_device_type()
+    load_device = "cpu" if cpu_offload else get_device_type()
 
-    try:
-        rank0_load_model = ToyMoeAndEmbedModel()
-        all_rank_load_model = ToyMoeAndEmbedModel()
-        """
-        model before parallelize:
-        ToyMoeAndEmbedModel(
-            (input_embed_tokens): ToyEmbed()
-            (output_embed_tokens): ToyEmbed()
-            (linear1): Linear(in_features=4, out_features=3, bias=True)
-            (linear2): Linear(in_features=3, out_features=2, bias=False)
-            (linear3): Linear(in_features=2, out_features=1, bias=True)
-            (extra_embed_tokens): ToyEmbed()
-            (decoder): ToyMoeAndEmbedDecoderLayer(
-                (extra_embed_tokens): ToyEmbed()
-                (moe): ToyMoeExperts()
-            )
-        )
+    rank0_load_model = ToyMoeAndEmbedModel()
+    all_rank_load_model = ToyMoeAndEmbedModel()
 
-        model after parallelize:
-        FSDPToyMoeAndEmbedModel(
-            (input_embed_tokens): FSDPToyEmbed()
-            (output_embed_tokens): FSDPToyEmbed()
-            (linear1): Linear(in_features=4, out_features=3, bias=True)
-            (linear2): Linear(in_features=3, out_features=2, bias=False)
-            (linear3): Linear(in_features=2, out_features=1, bias=True)
-            (extra_embed_tokens): FSDPToyEmbed()
-            (decoder): FSDPToyMoeAndEmbedDecoderLayer(
-                (extra_embed_tokens): FSDPToyEmbed()
-                (moe): FSDPToyMoeExperts()
-            )
-        )
-        """
+    # 1.1 rank0_load_model init with no weights_path
+    rank0_load_model = build_parallelize_model(
+        rank0_load_model,
+        weights_path=None,
+        init_device=args.model.accelerator.init_device,
+        mixed_precision=args.model.accelerator.fsdp_config.mixed_precision,
+        enable_gradient_checkpointing=False,
+        enable_fsdp_offload=cpu_offload,
+        basic_modules=[],
+        broadcast_model_weights_from_rank0=True,
+    )
 
-        # 1.1 rank0_load_model init with no weights_path
-        rank0_load_model = build_parallelize_model(
-            rank0_load_model,
-            weights_path=None,
-            init_device=args.train.init_device,
-            mixed_precision=args.train.accelerator.fsdp_config.mixed_precision,
-            enable_gradient_checkpointing=False,
-            enable_fsdp_offload=args.train.accelerator.fsdp_config.offload,
-            basic_modules=[],
-            broadcast_model_weights_from_rank0=True,
-        )
+    cpu_load_param_name = None
+    if hasattr(rank0_load_model, "get_parallel_plan"):
+        cpu_load_param_name = getattr(rank0_load_model.get_parallel_plan(), "cpu_load_param_name", None)
 
-        cpu_load_param_name = None
-        if hasattr(rank0_load_model, "get_parallel_plan"):
-            cpu_load_param_name = getattr(rank0_load_model.get_parallel_plan(), "cpu_load_param_name", None)
+    # 1.2 rank0_load_model load from weights_path
+    rank0_load_and_broadcast_weights(
+        rank0_load_model,
+        str(weights_path),
+        init_device=load_device,
+        dtensor_factory=dtensor_factory,
+        cpu_load_param_name=cpu_load_param_name,
+        max_load_broadcast_size=0.0,
+    )
 
-        # 1.2 rank0_load_model load from weights_path
-        rank0_load_and_broadcast_weights(
-            rank0_load_model,
-            str(weights_path),
-            init_device=load_device,
-            dtensor_factory=dtensor_factory,
-            cpu_load_param_name=cpu_load_param_name,
-            max_load_broadcast_size=0.0,
-        )
+    # 2.1 all_rank_load_model init with no weights_path
+    all_rank_load_model = build_parallelize_model(
+        all_rank_load_model,
+        weights_path=None,
+        init_device=args.model.accelerator.init_device,
+        mixed_precision=args.model.accelerator.fsdp_config.mixed_precision,
+        enable_gradient_checkpointing=False,
+        enable_fsdp_offload=cpu_offload,
+        basic_modules=[],
+        broadcast_model_weights_from_rank0=False,
+    )
 
-        # 2.1 all_rank_load_model init with no weights_path
-        all_rank_load_model = build_parallelize_model(
-            all_rank_load_model,
-            weights_path=None,
-            init_device=args.train.init_device,
-            mixed_precision=args.train.accelerator.fsdp_config.mixed_precision,
-            enable_gradient_checkpointing=False,
-            enable_fsdp_offload=args.train.accelerator.fsdp_config.offload,
-            basic_modules=[],
-            broadcast_model_weights_from_rank0=False,
-        )
-
-        # 2.2 all_rank_load_model load from weights_path
-        load_model_weights(
-            all_rank_load_model,
-            str(weights_path),
-            init_device=load_device,
-            dtensor_factory=dtensor_factory,
-        )
-        if dtensor_to_cpu:
-            _assert_model_parameters_on_device(rank0_load_model, "cpu")
-            _assert_model_parameters_on_device(all_rank_load_model, "cpu")
-        torch.testing.assert_close(
-            rank0_load_model.get_input_embeddings().weight,
-            all_rank_load_model.get_input_embeddings().weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.get_output_embeddings().weight,
-            all_rank_load_model.get_output_embeddings().weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.linear1.weight,
-            all_rank_load_model.linear1.weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.linear1.bias,
-            all_rank_load_model.linear1.bias,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.linear2.weight,
-            all_rank_load_model.linear2.weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.buffer,
-            all_rank_load_model.buffer,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.linear3.weight,
-            all_rank_load_model.linear3.weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.linear3.bias,
-            all_rank_load_model.linear3.bias,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.extra_embed_tokens.weight,
-            all_rank_load_model.extra_embed_tokens.weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.decoder.moe.experts,
-            all_rank_load_model.decoder.moe.experts,
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            rank0_load_model.decoder.extra_embed_tokens.weight,
-            all_rank_load_model.decoder.extra_embed_tokens.weight,
-            atol=0.0,
-            rtol=0.0,
-        )
-
-        assert (
-            all_rank_load_model.get_input_embeddings().weight.data_ptr()
-            == all_rank_load_model.get_output_embeddings().weight.data_ptr()
-        )
-
-        dist.barrier()
-    finally:
-        dist.destroy_process_group()
-        from veomni.distributed.parallel_state import clear_parallel_state
-
-        clear_parallel_state()
-
-
-@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed required")
-@pytest.mark.parametrize("cpu_offload", [False, True], ids=["no_offload", "cpu_offload"])
-def test_load_dist_model_weights_matches_standard(tmp_path: Path, cpu_offload: bool) -> None:
-    checkpoint_dir = tmp_path / "ckpt"
-    weights_path = _write_checkpoint(checkpoint_dir, is_parallel=True)
-
-    world_size = 4
-    port = 12345 + random.randint(0, 100)
-    command = [
-        "torchrun",
-        f"--nproc_per_node={world_size}",
-        f"--master_port={port}",
-        "tests/utils/test_rank0_load_and_broadcast_weights.py",
-        "--model.config_path=test",
-        "--data.train_path=tests",
-        "--train.checkpoint.output_dir=.tests/cache",
-        "--train.accelerator.fsdp_config.fsdp_mode=fsdp2",
-        "--train.init_device=meta",
-        "--train.accelerator.fsdp_config.mixed_precision.enable=False",
-        "--train.gradient_checkpointing.enable=False",
-        "--train.broadcast_model_weights_from_rank0=True",
-        "--train.accelerator.ep_size=2",
-        "--train.accelerator.ep_outside=False",
-        "--train.accelerator.extra_parallel_sizes=2",
-        "--train.accelerator.extra_parallel_placement_innermost=False",
-        "--train.accelerator.extra_parallel_names=emb",
-        f"--test.weights_path={weights_path}",
-        f"--test.device_type={get_device_type()}",
-        f"--test.backend={get_dist_comm_backend()}",
-        "--test.mode=broadcast",
-    ]
+    # 2.2 all_rank_load_model load from weights_path
+    load_model_weights(
+        all_rank_load_model,
+        str(weights_path),
+        init_device=load_device,
+        dtensor_factory=dtensor_factory,
+    )
     if cpu_offload:
-        command.append("--train.accelerator.fsdp_config.offload=True")
+        _assert_model_parameters_on_device(rank0_load_model, "cpu")
+        _assert_model_parameters_on_device(all_rank_load_model, "cpu")
+    torch.testing.assert_close(
+        rank0_load_model.get_input_embeddings().weight,
+        all_rank_load_model.get_input_embeddings().weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.get_output_embeddings().weight,
+        all_rank_load_model.get_output_embeddings().weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.linear1.weight,
+        all_rank_load_model.linear1.weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.linear1.bias,
+        all_rank_load_model.linear1.bias,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.linear2.weight,
+        all_rank_load_model.linear2.weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.buffer,
+        all_rank_load_model.buffer,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.linear3.weight,
+        all_rank_load_model.linear3.weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.linear3.bias,
+        all_rank_load_model.linear3.bias,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.extra_embed_tokens.weight,
+        all_rank_load_model.extra_embed_tokens.weight,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.decoder.moe.experts,
+        all_rank_load_model.decoder.moe.experts,
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        rank0_load_model.decoder.extra_embed_tokens.weight,
+        all_rank_load_model.decoder.extra_embed_tokens.weight,
+        atol=0.0,
+        rtol=0.0,
+    )
 
-    result = subprocess.run(command, check=True)
-    assert result.returncode == 0
+    assert (
+        all_rank_load_model.get_input_embeddings().weight.data_ptr()
+        == all_rank_load_model.get_output_embeddings().weight.data_ptr()
+    )
+
+    del rank0_load_model, all_rank_load_model
+    dist.barrier()
+
+
+def _check_load_weights_no_scatter(args: Arguments, weights_path: Path, *, cpu_offload: bool) -> None:
+    if not weights_path.exists():
+        raise ValueError("`weights_path` must point to an existing directory.")
+
+    fsdp_model = build_parallelize_model(
+        ToyModel(),
+        weights_path=str(weights_path),
+        init_device=args.model.accelerator.init_device,
+        mixed_precision=args.model.accelerator.fsdp_config.mixed_precision,
+        enable_gradient_checkpointing=False,
+        enable_fsdp_offload=cpu_offload,
+        basic_modules=[],
+    )
+
+    reference_model = ToyModel().to(get_device_type())
+    load_model_weights(reference_model, str(weights_path), init_device=get_device_type())
+    reference_model = reference_model.cpu()
+
+    if cpu_offload:
+        _assert_model_parameters_on_device(fsdp_model, "cpu")
+
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.get_input_embeddings().weight),
+        reference_model.get_input_embeddings().weight.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.get_output_embeddings().weight),
+        reference_model.get_output_embeddings().weight.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.linear1.weight),
+        reference_model.linear1.weight.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.linear1.bias),
+        reference_model.linear1.bias.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.linear2.weight),
+        reference_model.linear2.weight.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.buffer),
+        reference_model.buffer.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.linear3.weight),
+        reference_model.linear3.weight.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        _clone_to_cpu(fsdp_model.linear3.bias),
+        reference_model.linear3.bias.detach().cpu(),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    assert fsdp_model.get_input_embeddings().weight is fsdp_model.get_output_embeddings().weight
+
+    del fsdp_model, reference_model
+    dist.barrier()
+
+
+def run_rank0_broadcast_test(args: Arguments) -> None:
+    weights_path = Path(args.test.weights_path)
+    get_torch_device().set_device(args.train.local_rank)
+    dist.init_process_group(backend=args.test.backend)
+    extra_parallel_names, extra_parallel_sizes, extra_parallel_placement_innermost = (
+        args.model.accelerator.resolved_extra_parallel
+    )
+    ps = _init_parallel_state(
+        dp_size=args.model.accelerator.dp_size,
+        dp_replicate_size=args.model.accelerator.dp_replicate_size,
+        dp_shard_size=args.model.accelerator.dp_shard_size,
+        tp_size=args.model.accelerator.tp_size,
+        pp_size=args.model.accelerator.pp_size,
+        cp_size=args.model.accelerator.cp_size,
+        ulysses_size=args.model.accelerator.ulysses_size,
+        extra_parallel_sizes=extra_parallel_sizes,
+        extra_parallel_placement_innermost=extra_parallel_placement_innermost,
+        extra_parallel_names=extra_parallel_names,
+        dp_mode=args.model.accelerator.fsdp_config.fsdp_mode,
+        name="broadcast",
+    )
+    try:
+        with use_parallel_state(ps):
+            _check_rank0_broadcast(args, weights_path, cpu_offload=args.model.accelerator.fsdp_config.offload)
+    finally:
+        try:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+        finally:
+            clear_parallel_state()
 
 
 def run_load_weights_test(args: Arguments) -> None:
-    """
-    Worker entrypoint for test_load_weights_no_scatter.
-
-    Verifies that load_model_weights (which now passes src_data_rank=None to
-    distribute_tensor) produces bit-for-bit identical parameters to a reference
-    single-rank load. This is the code path fixed in:
-    https://github.com/ByteDance-Seed/VeOmni/issues/637
-    """
     weights_path = Path(args.test.weights_path)
-    if not weights_path.exists():
-        raise ValueError("`--test.weights_path` must point to an existing directory.")
+    get_torch_device().set_device(args.train.local_rank)
+    dist.init_process_group(backend=args.test.backend)
+    extra_parallel_names, extra_parallel_sizes, extra_parallel_placement_innermost = (
+        args.model.accelerator.resolved_extra_parallel
+    )
+    ps = _init_parallel_state(
+        dp_size=args.model.accelerator.dp_size,
+        dp_replicate_size=args.model.accelerator.dp_replicate_size,
+        dp_shard_size=args.model.accelerator.dp_shard_size,
+        tp_size=args.model.accelerator.tp_size,
+        pp_size=args.model.accelerator.pp_size,
+        cp_size=args.model.accelerator.cp_size,
+        ulysses_size=args.model.accelerator.ulysses_size,
+        extra_parallel_sizes=extra_parallel_sizes,
+        extra_parallel_placement_innermost=extra_parallel_placement_innermost,
+        extra_parallel_names=extra_parallel_names,
+        dp_mode=args.model.accelerator.fsdp_config.fsdp_mode,
+        name="load_weights",
+    )
+    try:
+        with use_parallel_state(ps):
+            _check_load_weights_no_scatter(args, weights_path, cpu_offload=args.model.accelerator.fsdp_config.offload)
+    finally:
+        try:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+        finally:
+            clear_parallel_state()
+
+
+def run_all_tests(args: Arguments) -> None:
+    parallel_weights_path = Path(args.test.parallel_weights_path)
+    standard_weights_path = Path(args.test.standard_weights_path)
 
     get_torch_device().set_device(args.train.local_rank)
     dist.init_process_group(backend=args.test.backend)
+    world_size = dist.get_world_size()
 
-    init_parallel_state(
-        dp_size=args.train.accelerator.dp_size,
-        dp_replicate_size=args.train.accelerator.dp_replicate_size,
-        dp_shard_size=args.train.accelerator.dp_shard_size,
-        tp_size=args.train.accelerator.tp_size,
-        pp_size=args.train.accelerator.pp_size,
-        cp_size=args.train.accelerator.cp_size,
-        ulysses_size=args.train.accelerator.ulysses_size,
-        extra_parallel_sizes=args.train.accelerator.extra_parallel_sizes,
-        extra_parallel_placement_innermost=args.train.accelerator.extra_parallel_placement_innermost,
-        extra_parallel_names=args.train.accelerator.extra_parallel_names,
-        dp_mode=args.train.accelerator.fsdp_config.fsdp_mode,
+    ps_broadcast = _init_parallel_state(
+        dp_size=world_size,
+        dp_shard_size=world_size,
+        extra_parallel_sizes=(2, 2),
+        extra_parallel_placement_innermost=(False, False),
+        extra_parallel_names=("ep", "emb"),
+        dp_mode="fsdp2",
+        name="broadcast_ep2_emb2",
+    )
+    ps_load_weights = _init_parallel_state(
+        dp_size=world_size,
+        dp_shard_size=world_size,
+        extra_parallel_sizes=(1,),
+        extra_parallel_placement_innermost=(False,),
+        extra_parallel_names=("ep",),
+        dp_mode="fsdp2",
+        name="load_weights_no_extra",
     )
 
+    scenarios = [
+        (
+            "broadcast_no_offload",
+            ps_broadcast,
+            lambda: _check_rank0_broadcast(args, parallel_weights_path, cpu_offload=False),
+        ),
+        (
+            "broadcast_cpu_offload",
+            ps_broadcast,
+            lambda: _check_rank0_broadcast(args, parallel_weights_path, cpu_offload=True),
+        ),
+        (
+            "load_weights_no_offload",
+            ps_load_weights,
+            lambda: _check_load_weights_no_scatter(args, standard_weights_path, cpu_offload=False),
+        ),
+        (
+            "load_weights_cpu_offload",
+            ps_load_weights,
+            lambda: _check_load_weights_no_scatter(args, standard_weights_path, cpu_offload=True),
+        ),
+    ]
+    if os.environ.get("VEOMNI_REVERSE_SCENARIOS") == "1":
+        scenarios = list(reversed(scenarios))
+
     try:
-        # build_parallelize_model with weights_path triggers load_model_weights
-        # (the every-rank-reads-from-disk path, fixed in issue #637).
-        fsdp_model = build_parallelize_model(
-            ToyModel(),
-            weights_path=str(weights_path),
-            init_device=args.train.init_device,
-            mixed_precision=args.train.accelerator.fsdp_config.mixed_precision,
-            enable_gradient_checkpointing=False,
-            enable_fsdp_offload=args.train.accelerator.fsdp_config.offload,
-            basic_modules=[],
-        )
-        """
-        fsdp_model:
-        FSDPToyModel(
-            (input_embed_tokens): ToyEmbed()
-            (output_embed_tokens): ToyEmbed()
-            (linear1): Linear(in_features=4, out_features=3, bias=True)
-            (linear2): Linear(in_features=3, out_features=2, bias=False)
-            (linear3): Linear(in_features=2, out_features=1, bias=True)
-        )
-
-        reference_model:
-        ToyModel(
-            (input_embed_tokens): ToyEmbed()
-            (output_embed_tokens): ToyEmbed()
-            (linear1): Linear(in_features=4, out_features=3, bias=True)
-            (linear2): Linear(in_features=3, out_features=2, bias=False)
-            (linear3): Linear(in_features=2, out_features=1, bias=True)
-        )
-
-        """
-
-        reference_model = ToyModel().to(get_device_type())
-        load_model_weights(reference_model, str(weights_path), init_device=get_device_type())
-        reference_model = reference_model.cpu()
-
-        if args.train.accelerator.fsdp_config.offload:
-            _assert_model_parameters_on_device(fsdp_model, "cpu")
-
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.get_input_embeddings().weight),
-            reference_model.get_input_embeddings().weight.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.get_output_embeddings().weight),
-            reference_model.get_output_embeddings().weight.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.linear1.weight),
-            reference_model.linear1.weight.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.linear1.bias),
-            reference_model.linear1.bias.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.linear2.weight),
-            reference_model.linear2.weight.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.buffer),
-            reference_model.buffer.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.linear3.weight),
-            reference_model.linear3.weight.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-        torch.testing.assert_close(
-            _clone_to_cpu(fsdp_model.linear3.bias),
-            reference_model.linear3.bias.detach().cpu(),
-            atol=0.0,
-            rtol=0.0,
-        )
-
-        assert fsdp_model.get_input_embeddings().weight is fsdp_model.get_output_embeddings().weight
-
+        for label, ps, fn in scenarios:
+            with use_parallel_state(ps):
+                assert get_parallel_state() is ps, f"[{label}] unexpected parallel state"
+                fn()
         dist.barrier()
     finally:
-        dist.destroy_process_group()
-        from veomni.distributed.parallel_state import clear_parallel_state
+        try:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+        finally:
+            clear_parallel_state()
 
-        clear_parallel_state()
 
-
+@pytest.mark.launch_plan(provider=_CI_LAUNCH)
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed required")
-@pytest.mark.parametrize("cpu_offload", [False, True], ids=["no_offload", "cpu_offload"])
-def test_load_weights_no_scatter(tmp_path: Path, cpu_offload: bool) -> None:
-    """
-    Regression test for https://github.com/ByteDance-Seed/VeOmni/issues/637.
+def test_load_dist_model_weights_matches_standard(tmp_path: Path) -> None:
+    """Fused 4-rank worker covering broadcast (EP2+emb2) and load_weights (no scatter) across no_offload/cpu_offload."""
+    parallel_weights_path = _write_checkpoint(tmp_path / "ckpt_parallel", is_parallel=True)
+    standard_weights_path = _write_checkpoint(tmp_path / "ckpt_standard", is_parallel=False)
 
-    Ensures load_model_weights with src_data_rank=None (all-ranks-read path)
-    loads bit-for-bit correct parameters into an FSDP2 model.
-    The rank0_load_and_broadcast_weights path is tested separately in
-    test_load_dist_model_weights_matches_standard.
-    """
-    checkpoint_dir = tmp_path / "ckpt"
-    weights_path = _write_checkpoint(checkpoint_dir, is_parallel=False)
-
-    world_size = 4
-    port = 12345 + random.randint(0, 100)
+    world_size = _CI_LAUNCH.nproc
     command = [
         "torchrun",
         f"--nproc_per_node={world_size}",
-        f"--master_port={port}",
+        "--standalone",
         "tests/utils/test_rank0_load_and_broadcast_weights.py",
         "--model.config_path=test",
         "--data.train_path=tests",
         "--train.checkpoint.output_dir=.tests/cache",
-        "--train.accelerator.fsdp_config.fsdp_mode=fsdp2",
-        "--train.init_device=meta",
-        "--train.accelerator.fsdp_config.mixed_precision.enable=False",
-        "--train.gradient_checkpointing.enable=False",
-        "--train.broadcast_model_weights_from_rank0=False",
-        f"--test.weights_path={weights_path}",
+        "--model.accelerator.fsdp_config.fsdp_mode=fsdp2",
+        "--model.accelerator.init_device=meta",
+        "--model.accelerator.fsdp_config.mixed_precision.enable=False",
+        "--model.accelerator.gradient_checkpointing.enable=False",
+        f"--test.parallel_weights_path={parallel_weights_path}",
+        f"--test.standard_weights_path={standard_weights_path}",
         f"--test.device_type={get_device_type()}",
         f"--test.backend={get_dist_comm_backend()}",
-        "--test.mode=load_weights",
+        "--test.mode=all",
     ]
-    if cpu_offload:
-        command.append("--train.accelerator.fsdp_config.offload=True")
 
     result = subprocess.run(command, check=True)
     assert result.returncode == 0
+
+
+def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
+    import veomni.models.checkpoint.weights as weights_mod
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    results = []
+    try:
+        with (
+            mock.patch.object(weights_mod, "get_device_type", return_value="cpu"),
+            use_parallel_state(SimpleNamespace(global_rank=rank)),
+        ):
+            for mode in ("validate", "finalize", "duplicate_finalize"):
+
+                class _Converter:
+                    def can_handle(self, name):
+                        return False
+
+                    def convert(self, name, tensor):
+                        raise AssertionError("convert should not be called")
+
+                    def finalize(self, _mode=mode):
+                        if _mode == "finalize":
+                            raise ValueError("finalize failure")
+                        if _mode == "duplicate_finalize":
+                            return [
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                                SimpleNamespace(name="weight", tensor=torch.ones(2, 4)),
+                            ]
+                        return []
+
+                    def validate_full_tensor(self, name, tensor, _mode=mode):
+                        if _mode == "validate" and tuple(tensor.shape) != (2, 4):
+                            raise ValueError(f"shape mismatch for {name}: {tuple(tensor.shape)}")
+
+                class _Model(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.weight = nn.Parameter(torch.zeros(2, 4))
+
+                    @staticmethod
+                    def _create_checkpoint_tensor_converter(model):
+                        return _Converter()
+
+                weights_path = os.path.join(weights_root, mode)
+                try:
+                    rank0_load_and_broadcast_weights(_Model(), weights_path, init_device="cpu")
+                    results.append("no-error")
+                except Exception as exc:
+                    results.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    queue.put((rank, results))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -> None:
+    import torch.multiprocessing as torch_mp
+
+    for mode, tensors in (
+        ("validate", {"weight": torch.ones(2, 1)}),
+        ("finalize", {"weight": torch.ones(2, 4)}),
+        ("duplicate_finalize", {"seed": torch.ones(2, 4)}),
+    ):
+        path = tmp_path / mode
+        path.mkdir()
+        save_file(tensors, str(path / "model.safetensors"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    ctx = torch_mp.get_context("spawn")
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_rank0_validation_error_worker,
+            args=(rank, 2, str(tmp_path), port, queue),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    try:
+        results = dict(queue.get(timeout=60) for _ in procs)
+        for proc in procs:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+    for rank in range(2):
+        assert results[rank][0].startswith("ValueError:"), results[rank]
+        assert "shape mismatch" in results[rank][0]
+        assert results[rank][1].startswith("ValueError:"), results[rank]
+        assert "finalize failure" in results[rank][1]
+        assert results[rank][2].startswith("ValueError:"), results[rank]
+        assert "Duplicate checkpoint key" in results[rank][2]
 
 
 if __name__ == "__main__":
     args = parse_args(Arguments)
-    if getattr(args.test, "mode", "broadcast") == "load_weights":
+    mode = getattr(args.test, "mode", "broadcast")
+    if mode == "all":
+        run_all_tests(args)
+    elif mode == "load_weights":
         run_load_weights_test(args)
     else:
         run_rank0_broadcast_test(args)

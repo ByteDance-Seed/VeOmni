@@ -4,7 +4,7 @@ model:
     attn_implementation: flash_attention_2
     cross_entropy_loss_implementation: eager
     rms_norm_implementation: eager
-    swiglu_mlp_implementation: eager
+    gated_mlp_implementation: eager
     rotary_pos_emb_implementation: eager
   lora_config:
     rank: 8
@@ -12,16 +12,16 @@ model:
     lora_modules:
       - q_proj
       - v_proj
+  accelerator:
+    init_device: meta
+    fsdp_config:
+      fsdp_mode: fsdp2
 
 data:
   train_path: dummy
   max_seq_len: 128
 
 train:
-  accelerator:
-    fsdp_config:
-      fsdp_mode: fsdp2
-  init_device: meta
   global_batch_size: 4
   micro_batch_size: 1
   max_steps: 3

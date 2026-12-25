@@ -1,125 +1,45 @@
 ---
 name: veomni-new-model
-description: "Use this skill when adding support for a new model to VeOmni. Covers the full lifecycle: analyzing the HuggingFace model, creating model patches, defining parallel plans, writing configs, integrating with the trainer, and testing. Trigger: 'add model', 'support new model', 'integrate a model', 'new model support'."
+description: "Integrate a new model (Dense LLM, MoE, VLM, DiT) into VeOmni, update standalone `veomni/models/transformers/<m>/modeling_<m>.py`, or adapt an existing GPU model to Ascend NPU."
 ---
 
-## Before You Start: Create Todos
+# New Model & GPU-to-NPU Model Adaptation
 
-Use TodoWrite to track all phases:
+Read `veomni/models/CONTRACT.md` (plus `veomni/distributed/CONTRACT.md` for EP/SP and `veomni/data/CONTRACT.md` for VLM/DiT) before editing code.
 
-```
-Phase 1: Analyze HF model             -> in_progress
-Phase 2: Create model patch            -> pending
-Phase 3: Define parallel plan          -> pending
-Phase 4: Write training config         -> pending
-Phase 5: Integrate with trainer        -> pending
-Phase 6: Test                          -> pending
-```
+## Reference Routing
 
-## Phase 1: Analyze HuggingFace Model
+| Model Family / Task | Reference |
+|---|---|
+| Dense LLM & Ascend NPU adaptation | `references/dense_llm.md` |
+| MoE models, `ParallelPlan`, EP, Muon, router replay | `references/moe_ep.md` |
+| VLM / Omni multimodal wrappers & metadata precompute | `references/vlm.md` |
+| Diffusion Transformers (`veomni/models/diffusers/`) | `references/dit.md` |
 
-1. **Identify the model** on HuggingFace. Read its `config.json`, `modeling_*.py`, and any processor configs.
+## Workflow
 
-2. **Determine model category**:
-   - Text-only LLM -> `veomni/models/transformers/<model_name>/`
-   - Vision-Language -> `veomni/models/transformers/<model_name>/` + `veomni/data/multimodal/`
-   - MoE model -> additional `veomni/distributed/moe/` integration
-   - Diffusion model -> `veomni/models/diffusers/<model_name>/`
-   - Omni model -> `veomni/models/seed_omni/`
-
-3. **Check existing similar models**: Find the closest existing model in `veomni/models/transformers/` and use it as a reference. E.g., if adding a new Qwen variant, reference `qwen3/` or `qwen3_vl/`.
-
-4. **Identify required patches**: VeOmni uses a patchgen system (`veomni/patchgen/`) to auto-generate model patches from HuggingFace models. Check if a patch spec already exists or if one needs to be created.
-
-## Phase 2: Create Model Patch
-
-1. **Create the model directory**: `veomni/models/transformers/<model_name>/`
-
-2. **Required files**:
-   - `__init__.py` — model registration (`MODELING_REGISTRY` / `MODEL_CONFIG_REGISTRY` / `MODEL_PROCESSOR_REGISTRY`)
-   - `<model_name>_gpu_patch_gen_config.py` — declarative patchgen config (replace_class / override_method / replace_function / modify_init / add_post_import_block / drop_import_names) defining all VeOmni patches against the upstream HF modeling
-   - `<model_name>_npu_patch_gen_config.py` — NPU patchgen config (often just imports the GPU config and applies NPU-specific overrides via `name_map`)
-   - `parallel_plan.py` — FSDP / TP / EP sharding plan
-   - `generated/patched_modeling_<model_name>_{gpu,npu}.py` — patchgen output (do NOT edit manually)
-
-3. **Patch patterns** — follow existing models:
-   - Sequence parallel: declare an `OpSlot` for attention/loss and override `forward` via patchgen
-   - MoE: stack per-expert weights (`gate_up_proj [E, 2*I, H]` / `down_proj [E, H, I]`) and add a `veomni_moe_experts_forward` `OpSlot`
-   - Cross-entropy: add a `veomni_causal_lm_loss` `OpSlot` and return `CausalLMOutputWithLogProbs`
-   - Register the model class in the model package `__init__.py` (no entry in `veomni/models/auto.py` is needed for transformers models — registration happens via the per-model `MODELING_REGISTRY` decorators)
-
-4. **Run patchgen**: `make patchgen` regenerates every `generated/patched_modeling_*.py` from the matching `*_patch_gen_config.py`.
-
-## Phase 3: Define Parallel Plan
-
-1. Create `parallel_plan.py` in the model directory.
-
-2. Define FSDP/FSDP2 sharding strategy:
-   - Which layers to wrap (typically transformer blocks)
-   - Activation checkpointing granularity
-   - Parameter dtype policies
-
-3. If the model is MoE, define expert parallelism plan in addition to FSDP.
-
-4. Reference existing parallel plans for guidance (e.g., `veomni/models/transformers/qwen3_moe/parallel_plan.py`).
-
-## Phase 4: Write Training Config
-
-1. **Model config**: Create `configs/model_configs/<model_family>/<ModelName>.json` matching HuggingFace format.
-
-2. **Training config**: Create YAML in the appropriate directory:
-   - Text: `configs/text/<model_name>.yaml`
-   - Multimodal: `configs/multimodal/<model_name>/<model_name>.yaml`
-   - DiT: `configs/dit/<model_name>.yaml`
-
-3. Config must include: model path, data config, optimizer settings, parallelism config, checkpoint settings.
-
-4. **Verify against existing configs** — match the structure of similar model configs.
-
-## Phase 5: Integrate with Trainer
-
-1. Verify the model works with the appropriate trainer:
-   - Text -> `TextTrainer` (`veomni/trainer/text_trainer.py`)
-   - VLM -> `VLMTrainer` (`veomni/trainer/vlm_trainer.py`)
-   - DiT -> `DitTrainer` (`veomni/trainer/dit_trainer.py`)
-
-2. If the model needs custom data preprocessing:
-   - Add transform in `veomni/data/data_transform.py` or `veomni/data/multimodal/`
-   - Register the transform for the model
-
-3. If the model needs custom collator logic:
-   - Extend `veomni/data/data_collator.py`
-
-4. **VLM only — multimodal metadata precompute**: to keep the ViT forward free
-   of host-device CUDA syncs, derive ViT `cu_seqlens` / `max_seqlen` in the
-   collator rather than the forward. Follow the checklist in
-   `.agents/knowledge/multimodal_metadata.md` ("Adding the hook to a new model"):
-   a `collate_multimodal_metadata` patchgen helper + a `get_metadata_collate_func`
-   override, the per-modality `vit_metadata` sub-dict threaded through
-   Model.forward → ViT.forward (with a runtime fallback), and the model added to
-   `_MM_METADATA_WIRED_CASES` in the sync gate test.
-
-## Phase 6: Test
-
-1. **Create toy config**: Add `tests/toy_config/<model_name>_toy/config.json` with minimal parameters for fast testing.
-
-2. **Unit tests**: Add tests in `tests/models/` to verify:
-   - Model loads correctly via `veomni.models.auto`
-   - Forward pass produces correct output shape
-   - Model patch applies without errors
-
-3. **E2e tests** (if feasible): Test a short training run using the toy config.
-
-4. Run `make quality` and `pytest tests/models/`.
-
-5. **Update documentation**:
-   - Add usage example to `docs/` (training command, config reference).
-   - Update `.agents/knowledge/architecture.md` if the model adds a new module or trainer path.
-   - Update supported models table in project `README.md` if applicable.
-
-## Common Pitfalls
-
-- **Model registry**: Registration must happen at import time in `__init__.py`. If the model's `AutoConfig` type is not registered, `build_foundation_model()` will fail.
-- **Generated files**: Never edit files in `generated/` directories — they are overwritten by patchgen. Edit the matching `<model>_{gpu,npu}_patch_gen_config.py` and re-run `make patchgen` instead.
-- **Tokenizer compatibility**: Some models require specific tokenizer versions or custom chat templates — verify in `veomni/data/chat_template.py`.
-- **Transformers version**: All modeling targets `transformers==5.9.0` (pinned by the `transformers-stable` default dependency group). Models register through the patchgen-generated path under `generated/`; do not introduce legacy `modeling_<m>.py` files or `apply_veomni_<m>_patch()` helpers.
+1. **Inspect source & pick route**: Record upstream revision, component roles (trainable vs frozen), checkpoint format, and loss semantics.
+   - HF-derived models: author **one** standalone `veomni/models/transformers/<m>/modeling_<m>.py` with `# Upstream-Module:` and `# Base-Transformers-Version:` headers. Never split into `_gpu`/`_npu` files.
+   - Diffusion backbones: place under `veomni/models/diffusers/<m>/`.
+   - SeedOmni V2 composed models: use `/veomni-seed-omni` instead.
+2. **Implement modeling & lazy registration**:
+   - Subclass `VeOmniPreTrainedModel` (`veomni/models/modeling_base.py`) and register checkpoint conversion / LoRA mapping hooks.
+   - Bind instance-local `VeomniOp` handles from `self.config.ops_config`; never import specific kernel modules directly in modeling. Gate rare structural NPU differences with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`).
+   - Register config/modeling/processor in `<m>/__init__.py` without eagerly importing `modeling_<m>.py` at module top level, and add `<m>` to the explicit subpackage import list in `veomni/models/{transformers,diffusers}/__init__.py` (for new HF-derived `modeling_<m>.py` files, also bump `_EXPECTED_HF_MODEL_COUNT` in `tests/models/transformers/test_generated_modeling_imports.py`).
+3. **Audit checkpoint & Muon grouping on CPU**:
+   Verify zero missing/unexpected/mismatched keys, valid `ParallelPlan`, and ensure custom 2D router gates, indexers, or score heads are routed to AdamW rather than `DistributedMuon` (`veomni/optim/muon.py`).
+4. **Integrate data & config**:
+   - Reuse transforms/collators in `veomni/data/`; add a training YAML under `configs/{text,multimodal,dit}/`.
+   - Prefer `TextTrainer`, `VLMTrainer`, or `DiTTrainer` and runtime-owned `ModelCheckpointManager`.
+5. **Validate in increasing cost order** (choose the test dir, task script, and config matching your family: `text`, `vlm`, or `dit`):
+   ```bash
+   make quality && make check-agent-docs
+   python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
+   pytest tests/models/transformers/test_generated_modeling_imports.py tests/models/base/test_auto_registry.py
+   pytest tests/models/transformers/<family>/   # or: pytest tests/models/diffusers/test_<model>.py
+   bash train.sh tasks/train_{text,vlm,dit}.py configs/{text,multimodal,dit}/<model>.yaml
+   ```
+   - Follow `tests/AGENTS.md` (keep tests concise, declare `LaunchSpec(device="cpu")` on CPU-only files, and reuse existing fixtures instead of copy-pasting boilerplate).
+   - Add a tiny config in `tests/models/tiny_configs.py` and concise eager forward/backward parity tests (prefer extending existing parametrized suites over new large files).
+   - For distributed E2E coverage, extend `tests/e2e/test_e2e_parallel.py` (default 4-proc matrix: dense `(SP1,EP1)/(SP2,EP1)`, MoE `(SP1,EP1)/(SP2,EP2)`) and verify fresh-process DCP resume.
+   - For Ascend NPU migration, verify every op has a registered NPU row (or add one via `/veomni-new-op`) and run focused NPU forward/backward parity.

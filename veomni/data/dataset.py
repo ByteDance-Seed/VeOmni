@@ -13,17 +13,18 @@
 # limitations under the License.
 
 import copy
+import math
 import os
 import random
 import traceback
 from functools import partial
+from itertools import islice
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
 import torch
 from datasets import IterableDataset as HFIterableDataset
 from datasets import interleave_datasets, load_dataset
-from datasets.distributed import split_dataset_by_node
 from huggingface_hub import hf_hub_download
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
@@ -52,24 +53,57 @@ def build_dataset(dataset_name: str, **kwargs) -> "Dataset":
 
 
 class MappingDataset(Dataset):
-    def __init__(self, data: "Dataset", transform: Optional[Callable] = None):
+    """Map every global index to a reproducible sample.
+
+    The first pass keeps source order. Each later cycle uses ``seed + cycle``
+    without changing global RNG state, so the mapping is independent of access
+    order and worker-local dataset state. Only the most recently used later
+    cycle is cached to bound per-worker memory; non-monotonic reads remain
+    correct but may rebuild a cycle permutation.
+    """
+
+    def __init__(self, data: "Dataset", transform: Optional[Callable] = None, seed: int = 42):
         self._data = data
         self._transform = transform
-        self.indices = list(range(len(self._data)))
-        self.data_len = len(self.indices)
+        self.seed = seed
+        self.data_len = len(self._data)
+        self._current_cycle: Optional[int] = None
+        self._cycle_indices: Optional[List[int]] = None
 
     def __len__(self) -> int:
         return self.data_len
 
+    def _get_mapped_index(self, index: int) -> int:
+        if self.data_len == 0:
+            raise IndexError("Cannot index an empty dataset")
+        if index < -self.data_len:
+            raise IndexError(f"Index {index} out of range for dataset of length {self.data_len}")
+        if index < 0:
+            return self.data_len + index
+        if index < self.data_len:
+            return index
+
+        cycle, index = divmod(index, self.data_len)
+        cycle_indices = self._cycle_indices
+        if cycle != self._current_cycle or cycle_indices is None:
+            cycle_indices = list(range(self.data_len))
+            random.Random(self.seed + cycle).shuffle(cycle_indices)
+            self._current_cycle = cycle
+            self._cycle_indices = cycle_indices
+        return cycle_indices[index]
+
+    def _transform_sample(self, sample):
+        return self._transform(sample) if self._transform is not None else sample
+
     def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        if index >= len(self.indices):
-            random.shuffle(self.indices)
-            index = index % len(self.indices)
-        mapped_idx = self.indices[index]
-        if self._transform is not None:
-            return self._transform(self._data[mapped_idx])
-        else:
+        mapped_idx = self._get_mapped_index(index)
+        if self._transform is None:
             return self._data[mapped_idx]
+        for offset in range(self.data_len):
+            features = self._transform_sample(self._data[(mapped_idx + offset) % self.data_len])
+            if features:
+                return features
+        raise ValueError("All transformed samples are empty; cannot assemble a sample.")
 
 
 class IterativeDataset(IterableDataset):
@@ -80,18 +114,204 @@ class IterativeDataset(IterableDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                yield self._transform(sample)
+                features = self._transform(sample)
+                if not features:
+                    continue
+                yield features
             else:
                 yield sample
 
     def load_state_dict(self, state_dict):
-        self._data.load_state_dict(state_dict["dataset"])
+        inner = state_dict.get("dataset")
+        if inner is not None and hasattr(self._data, "load_state_dict"):
+            self._data.load_state_dict(inner)
 
     def state_dict(self):
-        return {"dataset": self._data.state_dict()}
+        if hasattr(self._data, "state_dict"):
+            return {"dataset": self._data.state_dict()}
+        return {"dataset": None}
 
     def set_epoch(self, epoch: int):
-        self._data.set_epoch(epoch)
+        if hasattr(self._data, "set_epoch"):
+            self._data.set_epoch(epoch)
+
+
+def _shards_across_workers(dataset) -> bool:
+    """Whether ``dataset`` already splits its source shards across DataLoader workers.
+
+    Hugging Face ``IterableDataset`` does this itself: when iterated inside a
+    DataLoader worker it dispatches to ``_iter_pytorch`` and assigns each worker
+    its own source shards. Splitting such a stream by worker again would drop
+    every row that HF handed to the other workers. Plain iterables (lists,
+    generators, custom iterables) do not do this and still need our worker split.
+    """
+    seen = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, HFIterableDataset):
+            return True
+        for attr in ("_data", "_dataset"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None:
+                current = nxt
+                break
+        else:
+            return False
+    return False
+
+
+class ShardedIterableDataset(IterableDataset):
+    """Row-level DP shard. One pass drops an incomplete last round.
+
+    ``repeat=True`` replays so training can reach ``max_steps`` on a short dump.
+    """
+
+    def __init__(self, dataset, dp_rank: int = 0, dp_size: int = 1, repeat: bool = False, seed: int = 42):
+        self._dataset = dataset
+        self._dp_rank = dp_rank
+        self._dp_size = dp_size
+        self._repeat = repeat
+        self._seed = seed
+        self._epoch = 0
+        self._pass_i = 0
+        self._index = 0
+        self._pass_consumed = 0
+        self._active_dataset = None
+        self._resume_state: Optional[dict] = None
+
+    def set_epoch(self, epoch: int):
+        if epoch != self._epoch:
+            # Starting a new epoch invalidates any unconsumed resume state from an earlier epoch.
+            self._resume_state = None
+            self._pass_i = 0
+            self._index = 0
+            self._pass_consumed = 0
+            self._active_dataset = None
+        self._epoch = epoch
+
+    def state_dict(self) -> dict:
+        # Preserve pending resume state if checkpointed again before __iter__ runs.
+        if self._resume_state is not None:
+            return copy.deepcopy(self._resume_state)
+        # Read from the worker-private deepcopy when iterating so we capture the live stream cursor.
+        ds = self._active_dataset if self._active_dataset is not None else self._dataset
+        inner_state = ds.state_dict() if hasattr(ds, "state_dict") else None
+        return {
+            "epoch": self._epoch,
+            "pass_i": self._pass_i,
+            "index": self._index,
+            "pass_consumed": self._pass_consumed,
+            "inner_state": inner_state,
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        if not state_dict:
+            return
+        self._epoch = int(state_dict.get("epoch", 0))
+        self._pass_i = int(state_dict.get("pass_i", 0))
+        self._index = int(state_dict.get("index", 0))
+        self._pass_consumed = int(state_dict.get("pass_consumed", 0))
+        # Defer restoring the underlying stream until __iter__ creates the worker-private copy.
+        self._resume_state = copy.deepcopy(state_dict)
+
+    def __iter__(self):
+        worker_info = get_worker_info()
+        worker_id = 0 if worker_info is None else worker_info.id
+        num_workers = 1 if worker_info is None else worker_info.num_workers
+        dataset = self._dataset
+        if _shards_across_workers(dataset):
+            # The wrapped stream already assigns source shards to DataLoader
+            # workers, so splitting by worker a second time would silently drop
+            # every row that was handed to another worker.
+            worker_id, num_workers = 0, 1
+            # HF keeps ``_epoch`` in shared memory across DataLoader workers, so the
+            # per-pass ``set_epoch`` below must run on a worker-private copy.
+            dataset = copy.deepcopy(dataset)
+        # Keep a reference to the live iterable so state_dict() observes its advancing cursor.
+        self._active_dataset = dataset
+
+        resume = self._resume_state
+        self._resume_state = None
+        if resume is not None:
+            index = self._index
+            pass_i = self._pass_i
+            skip_in_pass = self._pass_consumed
+            inner_state = resume.get("inner_state")
+            resumed_this_pass = self._pass_consumed > 0
+        else:
+            index = 0
+            pass_i = 0
+            skip_in_pass = 0
+            inner_state = None
+            resumed_this_pass = False
+            self._index = 0
+            self._pass_i = 0
+            self._pass_consumed = 0
+
+        pending: List[Any] = []
+        while True:
+            n_before = index
+            if hasattr(dataset, "set_epoch"):
+                dataset.set_epoch(self._seed + self._epoch + pass_i)
+            source_iter = dataset
+            if inner_state is not None and hasattr(dataset, "load_state_dict"):
+                # Seek directly to the saved shard/row cursor when the inner stream is stateful (e.g. HF IterableDataset).
+                dataset.load_state_dict(inner_state)
+                inner_state = None
+                skip_in_pass = 0
+            elif skip_in_pass > 0:
+                # Fallback for plain Python iterables without state_dict: fast-forward past rows already consumed in this pass.
+                source_iter = islice(dataset, skip_in_pass, None)
+                skip_in_pass = 0
+
+            for sample in source_iter:
+                if index % self._dp_size == self._dp_rank and (index // self._dp_size) % num_workers == worker_id:
+                    pending.append(sample)
+                index += 1
+                self._index = index
+                self._pass_i = pass_i
+                self._pass_consumed += 1
+                if index % self._dp_size == 0:
+                    yield from pending
+                    pending = []
+
+            # Clear HF's sticky _starting_state_dict so subsequent repeat passes start from row 0 instead of the old checkpoint.
+            if getattr(dataset, "_starting_state_dict", None) is not None:
+                dataset._starting_state_dict = None
+
+            produced = index - n_before
+            if not self._repeat:
+                return
+            # A resumed pass only consumes its remaining tail, so a short or empty tail must advance to the next pass rather than exit.
+            if not resumed_this_pass and produced == 0:
+                return
+            # Drop an incomplete last DP round so it cannot leak into the next pass.
+            pending = []
+            remainder = index % self._dp_size
+            if remainder:
+                index += self._dp_size - remainder
+            if not resumed_this_pass and produced < self._dp_size:
+                return
+            pass_i += 1
+            self._index = index
+            self._pass_i = pass_i
+            self._pass_consumed = 0
+            resumed_this_pass = False
+
+
+def _transform_interleaved_sample(transform, sample):
+    ds_idx = sample["ds_idx"]
+    source_name = sample.get("source_name", None)
+    transformed_sample = transform(sample, source_name=source_name)
+    if not transformed_sample:
+        return None
+    if isinstance(transformed_sample, List):
+        for idx in range(len(transformed_sample)):
+            transformed_sample[idx]["ds_idx"] = ds_idx
+    else:
+        transformed_sample["ds_idx"] = ds_idx
+    return transformed_sample
 
 
 class InterleavedIterableDataset(IterativeDataset):
@@ -102,42 +322,16 @@ class InterleavedIterableDataset(IterativeDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                ds_idx = sample["ds_idx"]
-                source_name = sample.get("source_name", None)
-                transformed_sample = self._transform(sample, source_name=source_name)
-                if isinstance(transformed_sample, List):
-                    for idx in range(len(transformed_sample)):
-                        transformed_sample[idx]["ds_idx"] = ds_idx
-                    yield transformed_sample
-                else:
-                    transformed_sample["ds_idx"] = ds_idx
+                transformed_sample = _transform_interleaved_sample(self._transform, sample)
+                if transformed_sample:
                     yield transformed_sample
             else:
                 yield sample
 
 
 class InterleavedMappingDataset(MappingDataset):
-    def __init__(self, data: "Dataset", transform: Optional[Callable] = None):
-        super().__init__(data, transform)
-
-    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        if index >= len(self.indices):
-            random.shuffle(self.indices)
-            index = index % len(self.indices)
-        mapped_idx = self.indices[index]
-        if self._transform is not None:
-            sample = self._data[mapped_idx]
-            ds_idx = sample["ds_idx"]
-            source_name = sample.get("source_name", None)
-            transformed_sample = self._transform(sample, source_name=source_name)
-            if isinstance(transformed_sample, List):
-                for idx in range(len(transformed_sample)):
-                    transformed_sample[idx]["ds_idx"] = ds_idx
-            else:
-                transformed_sample["ds_idx"] = ds_idx
-            return transformed_sample
-        else:
-            return self._data[mapped_idx]
+    def _transform_sample(self, sample):
+        return _transform_interleaved_sample(self._transform, sample)
 
 
 class EnergonDataset(IterativeDataset):
@@ -194,7 +388,9 @@ class EnergonDataset(IterativeDataset):
                     sample = sample_dict
 
                 if self._transform is not None:
-                    yield self._transform(sample)
+                    transformed_sample = self._transform(sample)
+                    if transformed_sample:
+                        yield transformed_sample
                 else:
                     yield sample
         finally:
@@ -274,25 +470,102 @@ def _numel_sequence_like(value: Any) -> int:
     return int(value)
 
 
-def get_length_by_attention_mask_fn(sample):
-    """Return token length from ``attention_mask``.
+_OMNI_TOKEN_LEN_KEY = "_omni_token_len"
+
+
+def _conversation_total_length(conversation_list: Any) -> int:
+    """Return total token length across all items (including ``is_dummy=True`` items) in a SeedOmni sample."""
+    total = 0
+    for item in conversation_list:
+        meta = getattr(item, "meta", None) or {}
+        token_len = meta.get(_OMNI_TOKEN_LEN_KEY)
+        if token_len is not None:
+            total += int(token_len)
+            continue
+        if "attention_mask" in meta:
+            total += _sum_sequence_like(meta["attention_mask"])
+            continue
+        value = getattr(item, "value", None)
+        if getattr(item, "type", None) == "text":
+            if isinstance(value, (torch.Tensor, np.ndarray, list, tuple)):
+                total += _numel_sequence_like(value)
+            elif isinstance(value, str):
+                total += len(value)
+    if total == 0 and conversation_list:
+        return len(conversation_list)
+    return total
+
+
+def _conversation_effective_length(conversation_list: Any) -> int:
+    """Return effective (loss-contributing) token length across non-dummy items in a SeedOmni sample."""
+    total = 0
+    for item in conversation_list:
+        if getattr(item, "is_dummy", False):
+            continue
+        meta = getattr(item, "meta", None) or {}
+        item_type = getattr(item, "type", None)
+        item_role = getattr(item, "role", None)
+        if item_type == "text":
+            if "labels" in meta:
+                labels = meta["labels"]
+                if isinstance(labels, torch.Tensor):
+                    total += int((labels != IGNORE_INDEX).sum().item())
+                elif isinstance(labels, np.ndarray):
+                    total += int((labels != IGNORE_INDEX).sum())
+                elif isinstance(labels, list):
+                    total += sum(1 for label in labels if label != IGNORE_INDEX)
+            elif item_role == "assistant":
+                token_len = meta.get(_OMNI_TOKEN_LEN_KEY)
+                if token_len is not None:
+                    total += int(token_len)
+                elif isinstance(getattr(item, "value", None), (torch.Tensor, np.ndarray, list, tuple)):
+                    total += _numel_sequence_like(item.value)
+                elif isinstance(getattr(item, "value", None), str):
+                    total += len(item.value)
+        elif item_role == "assistant":
+            token_len = meta.get(_OMNI_TOKEN_LEN_KEY)
+            if token_len is not None:
+                total += int(token_len)
+    return total
+
+
+def get_length_fn(sample: Any) -> int:
+    """Return total/physical token length from ``attention_mask`` (with ``input_ids`` fallback) or ``conversation_list``.
 
     Defined as a top-level helper instead of an inline lambda because ``spawn``
     worker mode requires the callable to be pickleable.
     """
-    return _sum_sequence_like(sample["attention_mask"])
+    if sample is None:
+        return 0
+    if isinstance(sample, list):
+        return sum(get_length_fn(item) for item in sample)
+    if not isinstance(sample, dict):
+        return 1
+
+    if "attention_mask" in sample:
+        return _sum_sequence_like(sample["attention_mask"])
+    if "input_ids" in sample:
+        return _numel_sequence_like(sample["input_ids"])
+    if "conversation_list" in sample:
+        return _conversation_total_length(sample["conversation_list"])
+    return 1
 
 
-def get_length_by_input_ids_fn(sample):
-    """Return physical token length from ``input_ids``."""
-    return _numel_sequence_like(sample["input_ids"])
+def _count_supervised_labels(labels: Any) -> int | None:
+    if isinstance(labels, torch.Tensor):
+        return int((labels != IGNORE_INDEX).sum().item())
+    if isinstance(labels, np.ndarray):
+        return int((labels != IGNORE_INDEX).sum())
+    if isinstance(labels, list):
+        return sum(1 for label in labels if label != IGNORE_INDEX)
+    return None
 
 
 def get_length_by_labels_fn(sample: Any) -> int:
     """Return effective token length from ``labels`` (i.e. tokens contributing to loss).
 
     A token contributes to loss iff its label is not ``IGNORE_INDEX``. Falls back to
-    ``attention_mask`` when ``labels`` is absent (e.g. some unsupervised pipelines).
+    :func:`get_length_fn` when ``labels`` is absent (e.g. some unsupervised pipelines).
 
     Note: this counts pre-pack labels; ``PackingCollator`` and SP label shifting may
     set additional ``IGNORE_INDEX`` positions later, but balancing is decided here at
@@ -306,46 +579,27 @@ def get_length_by_labels_fn(sample: Any) -> int:
         return 1
 
     if "labels" in sample:
-        labels = sample["labels"]
-        if isinstance(labels, torch.Tensor):
-            return int((labels != IGNORE_INDEX).sum().item())
-        if isinstance(labels, np.ndarray):
-            return int((labels != IGNORE_INDEX).sum())
-        if isinstance(labels, list):
-            return sum(1 for label in labels if label != IGNORE_INDEX)
+        counted = _count_supervised_labels(sample["labels"])
+        if counted is not None:
+            return counted
 
-    if "attention_mask" in sample:
-        attention_mask = sample["attention_mask"]
-        if isinstance(attention_mask, torch.Tensor):
-            return int(attention_mask.sum().item())
-        if isinstance(attention_mask, np.ndarray):
-            return int(attention_mask.sum())
-        if isinstance(attention_mask, list):
-            return int(sum(attention_mask))
+    if "conversation_list" in sample:
+        return _conversation_effective_length(sample["conversation_list"])
 
-    if "input_ids" in sample:
-        input_ids = sample["input_ids"]
-        if isinstance(input_ids, torch.Tensor):
-            return int(input_ids.numel())
-        if isinstance(input_ids, np.ndarray):
-            return int(input_ids.size)
-        if isinstance(input_ids, list):
-            return len(input_ids)
-
-    return 1
+    return get_length_fn(sample)
 
 
 def get_length_fn_by_count_mode(count_mode: str):
     """Return the per-sample length callable selected by ``count_mode``.
 
-    - ``"total"``: count all tokens via ``attention_mask`` (legacy behavior; matches
+    - ``"total"``: count all tokens via :func:`get_length_fn` (legacy behavior; matches
       the physical-token budget ``micro_batch_size * max_seq_len``).
     - ``"effective"``: count only tokens with ``labels != IGNORE_INDEX``. A separate
       physical-token cap should still be enforced by dynamic batching to avoid
       unbounded prompt-heavy micro batches.
     """
     if count_mode == "total":
-        return get_length_by_attention_mask_fn
+        return get_length_fn
     if count_mode == "effective":
         return get_length_by_labels_fn
     raise ValueError(f"Unknown dyn_bsz count_mode: {count_mode!r} (expected 'total' or 'effective')")
@@ -355,6 +609,60 @@ def _supports_output_index_for_resume(dataset: Any) -> bool:
     return callable(getattr(dataset, "get_item", None)) and hasattr(dataset, "output_index_for_resume")
 
 
+def _detach_hf_epoch_for_worker(dataset) -> None:
+    """Replace shared-memory ``HFIterableDataset._epoch`` with a worker-local int.
+
+    Hugging Face ``IterableDataset`` stores ``_epoch`` in a shared-memory tensor
+    across DataLoader workers so ``set_epoch`` updates it in-place across
+    processes. Inside a worker process, rebinding ``_epoch`` to a plain ``int``
+    isolates per-worker reset epochs without deepcopying transforms or
+    allocating extra ``/dev/shm`` tensors.
+    """
+    seen = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ShardedIterableDataset):
+            return
+        if isinstance(current, HFIterableDataset):
+            current._epoch = int(current._epoch)
+            return
+        for attr in ("_data", "_dataset"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None:
+                current = nxt
+                break
+        else:
+            return
+
+
+def _clear_hf_starting_state_dict(dataset) -> None:
+    """Clear stale resume state on wrapped streams before a reset pass."""
+    seen = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ShardedIterableDataset):
+            current._resume_state = None
+            current._pass_i = 0
+            current._index = 0
+            current._pass_consumed = 0
+            if current._active_dataset is not None:
+                _clear_hf_starting_state_dict(current._active_dataset)
+                current._active_dataset = None
+        if isinstance(current, HFIterableDataset):
+            if getattr(current, "_starting_state_dict", None) is not None:
+                current._starting_state_dict = None
+            return
+        for attr in ("_data", "_dataset"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None:
+                current = nxt
+                break
+        else:
+            return
+
+
 class WeightedMultiSourceDataset(IterableDataset):
     """Multi-source dataset with weighted sampling.
 
@@ -362,7 +670,9 @@ class WeightedMultiSourceDataset(IterableDataset):
     (possibly token-adjusted) weight distribution.
 
     It supports:
-    - Per-epoch deterministic randomness (seeded by epoch, dp rank, and worker id).
+    - Per-epoch deterministic randomness (seeded by epoch and worker id, plus the dp
+      rank when ``upstream_sharded`` is True; unsharded upstreams need every rank
+      to draw the same source sequence for the modulo split to stay disjoint).
     - Optional distributed sharding behavior controlled by ``upstream_sharded``.
     - Stopping strategies for how to behave when an upstream source is exhausted.
     - Optional resume-index passthrough for checkpointing buffers by index.
@@ -439,6 +749,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         self._random_state = np.random.RandomState(seed=self._seed)
         self._iters: List[Any] = []
         self._epoch = 0
+        self._shared_epoch = torch.tensor(0, dtype=torch.int64).share_memory_()
+        self._reset_counts = [0 for _ in range(self._ds_num)]
         self._exhausted = [False for _ in range(self._ds_num)]
         if self._weights.shape[0] != self._ds_num:
             raise ValueError("weights length must match datasets length")
@@ -525,6 +837,7 @@ class WeightedMultiSourceDataset(IterableDataset):
             epoch: Current epoch number.
         """
         self._epoch = epoch
+        self._shared_epoch.fill_(epoch)
         for dataset in self._datasets:
             set_epoch_fn = getattr(dataset, "set_epoch", None)
             if callable(set_epoch_fn):
@@ -540,16 +853,37 @@ class WeightedMultiSourceDataset(IterableDataset):
         """
         worker_info = get_worker_info()
         worker_id = worker_info.id if worker_info is not None else 0
+        if worker_info is not None:
+            self._epoch = int(self._shared_epoch.item())
+            for ds in self._datasets:
+                _detach_hf_epoch_for_worker(ds)
         if not self._just_resumed:
-            seed_seq = np.random.SeedSequence([self._seed, self._epoch, self.dp_rank, worker_id])
+            # Without upstream sharding every rank reads the same full upstream
+            # streams and keeps every ``dp_size``-th draw, so all ranks must draw
+            # the same source sequence; otherwise their per-source cursors drift
+            # apart and the modulo split hands the same samples to several ranks.
+            rank_seed = self.dp_rank if self._upstream_sharded else 0
+            seed_seq = np.random.SeedSequence([self._seed, self._epoch, rank_seed, worker_id])
             current_seed = int(seed_seq.generate_state(1, dtype=np.uint32)[0])
             self._random_state = np.random.RandomState(current_seed)
+            for idx, ds in enumerate(self._datasets):
+                _clear_hf_starting_state_dict(ds)
+                if worker_info is not None or self._reset_counts[idx] > 0:
+                    set_epoch_fn = getattr(ds, "set_epoch", None)
+                    if callable(set_epoch_fn):
+                        set_epoch_fn(self._epoch)
             self._exhausted = [False for _ in range(self._ds_num)]
+            self._reset_counts = [0 for _ in range(self._ds_num)]
             self._avg_len_sum = [0.0 for _ in range(self._ds_num)]
             self._avg_len_count = [0 for _ in range(self._ds_num)]
             self._global_sample_idx = 0
         else:
             self._just_resumed = False
+            for idx, ds in enumerate(self._datasets):
+                if worker_info is not None or self._reset_counts[idx] > 0:
+                    set_epoch_fn = getattr(ds, "set_epoch", None)
+                    if callable(set_epoch_fn):
+                        set_epoch_fn(self._epoch + self._reset_counts[idx])
 
         self._iters = [iter(ds) for ds in self._datasets]
         while True:
@@ -634,6 +968,11 @@ class WeightedMultiSourceDataset(IterableDataset):
                 logger.warning(
                     f"Data source #{ds_idx} (source_name: {self._source_names[ds_idx]}) is exhausted, reset and continue"
                 )
+                self._reset_counts[ds_idx] += 1
+                _clear_hf_starting_state_dict(self._datasets[ds_idx])
+                set_epoch_fn = getattr(self._datasets[ds_idx], "set_epoch", None)
+                if callable(set_epoch_fn):
+                    set_epoch_fn(self._epoch + self._reset_counts[ds_idx])
                 self._iters[ds_idx] = iter(self._datasets[ds_idx])
                 try:
                     return next(self._iters[ds_idx])
@@ -680,25 +1019,7 @@ class WeightedMultiSourceDataset(IterableDataset):
         Returns:
             Estimated token length as a float.
         """
-        if sample is None:
-            return 0
-        if isinstance(sample, list):
-            return float(sum(self._default_sample_token_len(item) for item in sample))
-        if not isinstance(sample, dict):
-            return 1.0
-        if "attention_mask" in sample:
-            attention_mask = sample["attention_mask"]
-            if isinstance(attention_mask, torch.Tensor):
-                return float(attention_mask.sum().item())
-            if isinstance(attention_mask, list):
-                return float(sum(attention_mask))
-        if "input_ids" in sample:
-            input_ids = sample["input_ids"]
-            if isinstance(input_ids, torch.Tensor):
-                return float(input_ids.numel())
-            if isinstance(input_ids, list):
-                return float(len(input_ids))
-        return 1.0
+        return float(get_length_fn(sample))
 
     def state_dict(self) -> dict:
         """Return a checkpointable state dict for this dataset."""
@@ -715,8 +1036,9 @@ class WeightedMultiSourceDataset(IterableDataset):
             dataset_states_by_id[source_id] = ds_state
         avg_len_sum_by_id = {source_id: self._avg_len_sum[idx] for idx, source_id in enumerate(self._source_ids)}
         avg_len_count_by_id = {source_id: self._avg_len_count[idx] for idx, source_id in enumerate(self._source_ids)}
-        # save _exhausted state
+        # save _exhausted and _reset_counts state
         exhausted_by_id = {source_id: self._exhausted[idx] for idx, source_id in enumerate(self._source_ids)}
+        reset_counts_by_id = {source_id: self._reset_counts[idx] for idx, source_id in enumerate(self._source_ids)}
         return {
             "version": 0,
             "topology": {
@@ -731,6 +1053,7 @@ class WeightedMultiSourceDataset(IterableDataset):
                 "avg_len_sum": avg_len_sum_by_id,
                 "avg_len_count": avg_len_count_by_id,
                 "exhausted": exhausted_by_id,
+                "reset_counts": reset_counts_by_id,
                 "global_sample_idx": self._global_sample_idx,
                 "dataset_states": dataset_states_by_id,
             },
@@ -801,15 +1124,195 @@ class WeightedMultiSourceDataset(IterableDataset):
             if callable(load_state_fn):
                 load_state_fn(ds_state)
 
-        # Ensure _exhausted is re-initialized for the current source count
+        # Ensure _exhausted and _reset_counts are re-initialized for the current source count
         # This is important when sources are added/removed during checkpoint resume
         if "exhausted" in runtime and isinstance(runtime["exhausted"], dict):
             exhausted_dict = runtime["exhausted"]
             self._exhausted = [bool(exhausted_dict.get(source_id, False)) for source_id in self._source_ids]
         else:
             self._exhausted = [False for _ in range(self._ds_num)]
+        if "reset_counts" in runtime and isinstance(runtime["reset_counts"], dict):
+            reset_counts_dict = runtime["reset_counts"]
+            self._reset_counts = [int(reset_counts_dict.get(source_id, 0)) for source_id in self._source_ids]
+        else:
+            self._reset_counts = [0 for _ in range(self._ds_num)]
 
         self._just_resumed = True
+
+
+class _MapStyleSamplerWrapper(IterableDataset):
+    """Internal wrapper that re-creates the sampler for a map-style dataset.
+
+    This is *not* a general-purpose dataset and is not meant to be used directly.
+    It exists only for one internal path: ``DynamicBatchingSizeDataset``
+    (``dyn_bsz_runtime="worker"``) accepts iterable upstreams only, so a map-style
+    dataset gets wrapped into an ``IterableDataset`` *before* the sampler decision in
+    ``build_native_dataloader`` and silently loses the ``StatefulDistributedSampler``
+    that would otherwise shard it. This wrapper puts that sampler back, inline, on top
+    of the map-style dataset:
+
+    1. Rank split: indices are deterministically shuffled with ``seed + epoch`` and
+       partitioned across ``num_replicas`` with the exact same padding and
+       strided-slice scheme as ``torch.utils.data.DistributedSampler``.
+    2. Worker split: inside each DataLoader worker, the rank's indices are further
+       strided-sliced by ``worker_id`` so that workers read disjoint samples with
+       balanced counts (difference <= 1).
+    3. Resume: the number of yielded samples is tracked per worker and exposed via
+       ``state_dict()`` / ``load_state_dict()``, composing with ``StatefulDataLoader``
+       per-worker snapshots (the same ``num_workers`` must be used on resume). On
+       resume the iterator skips the already-consumed prefix of the same
+       deterministic permutation.
+
+    It also implements the ``get_item()`` / ``output_index_for_resume`` protocol
+    required by ``DynamicBatchingSizeDataset(save_by_idx=True)``: yielded resume
+    indices are *global* dataset indices, so buffered samples are refetched in O(1)
+    on resume, independent of epoch or permutation.
+
+    Note:
+        With ``save_by_idx=True``, ``dataset[idx]`` must be deterministic: resume
+        rebuilds the buffer by re-fetching saved indices, so the same index must
+        yield the same sample(s). A transform expanding one index into a ``list`` is
+        fine (``DynamicBatchingSizeDataset`` tracks the sub-index), as long as that
+        expansion is reproducible.
+
+    Attributes:
+        dataset: The underlying map-style dataset (must support ``len()`` and
+            integer indexing).
+        num_replicas: Number of data-parallel ranks.
+        rank: This process's data-parallel rank.
+        shuffle: Whether to shuffle indices with ``seed + epoch`` each epoch.
+        seed: Base random seed shared by all ranks.
+    """
+
+    def __init__(
+        self,
+        dataset: "Dataset",
+        num_replicas: int = 1,
+        rank: int = 0,
+        shuffle: bool = True,
+        seed: int = 0,
+    ) -> None:
+        if num_replicas <= 0:
+            raise ValueError(f"num_replicas must be positive, got {num_replicas}")
+        if rank < 0 or rank >= num_replicas:
+            raise ValueError(f"Invalid rank {rank}, rank should be in the interval [0, {num_replicas - 1}]")
+        self.dataset = dataset
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+        self._dataset_size = len(self.dataset)
+        # Set by DynamicBatchingSizeDataset.save_by_idx; when True, yield (sample, global_idx).
+        self.output_index_for_resume = False
+
+        self.num_samples = math.ceil(self._dataset_size / self.num_replicas)
+        self.total_size = self.num_samples * self.num_replicas
+
+        self._yielded = 0
+        # When resumed from a checkpoint, __iter__ keeps the restored _yielded instead of
+        # resetting it to 0, mirroring DynamicBatchingSizeDataset's resume handling.
+        self._just_resumed = False
+
+    def __len__(self) -> int:
+        """Number of samples assigned to this rank (across all of its workers)."""
+        return self.num_samples
+
+    def _rank_indices(self) -> torch.Tensor:
+        """Compute this rank's global indices, mirroring ``DistributedSampler.__iter__``."""
+        if self.shuffle:
+            g = torch.Generator()
+            g.manual_seed(self.seed + self.epoch)
+            indices = torch.randperm(self._dataset_size, generator=g)
+        else:
+            indices = torch.arange(self._dataset_size)
+
+        # Pad by wrapping around so every rank gets the same number of samples.
+        padding_size = self.total_size - len(indices)
+        if padding_size > 0:
+            if padding_size <= len(indices):
+                padding = indices[:padding_size]
+            else:
+                padding = indices.repeat(math.ceil(padding_size / len(indices)))[:padding_size]
+            indices = torch.cat((indices, padding))
+        assert len(indices) == self.total_size
+
+        return indices[self.rank : self.total_size : self.num_replicas]
+
+    def __iter__(self):
+        if not self._just_resumed:
+            self._yielded = 0
+        else:
+            self._just_resumed = False
+            if hasattr(self.dataset, "_just_resumed"):
+                self.dataset._just_resumed = False
+
+        return self._iter()
+
+    def _iter(self):
+        worker_info = get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        num_workers = worker_info.num_workers if worker_info is not None else 1
+        # Strided worker split keeps per-worker counts balanced (difference <= 1).
+        indices = self._rank_indices()[worker_id::num_workers].tolist()
+        if self._yielded > len(indices):
+            raise RuntimeError(
+                f"Restored yielded count {self._yielded} exceeds this worker's {len(indices)} assigned samples."
+            )
+
+        for idx in indices[self._yielded :]:
+            self._yielded += 1
+            sample = self.dataset[idx]
+            if self.output_index_for_resume:
+                yield sample, int(idx)
+            else:
+                yield sample
+
+    def get_item(self, idx: int):
+        """Refetch a sample by global dataset index (used by ``save_by_idx`` resume)."""
+        return self.dataset[idx]
+
+    def _sampler_fingerprint(self) -> Dict[str, Any]:
+        return {
+            "num_replicas": self.num_replicas,
+            "seed": self.seed,
+            "dataset_size": self._dataset_size,
+            "shuffle": self.shuffle,
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "yielded": self._yielded,
+            **self._sampler_fingerprint(),
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        missing_keys = self._sampler_fingerprint().keys() - state_dict.keys()
+        if missing_keys:
+            raise RuntimeError(
+                f"Cannot restore _MapStyleSamplerWrapper: checkpoint is missing sampler fingerprint fields "
+                f"{sorted(missing_keys)}."
+            )
+
+        mismatches = []
+        for key, current_value in self._sampler_fingerprint().items():
+            checkpoint_value = state_dict[key]
+            if checkpoint_value != current_value:
+                mismatches.append(f"{key}: checkpoint={checkpoint_value!r}, current={current_value!r}")
+        if mismatches:
+            raise RuntimeError(
+                f"Cannot restore _MapStyleSamplerWrapper with a different sampler setup: {'; '.join(mismatches)}"
+            )
+
+        self.epoch = state_dict["epoch"]
+        self._yielded = state_dict["yielded"]
+        self._just_resumed = True
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+        if hasattr(self.dataset, "set_epoch") and callable(self.dataset.set_epoch):
+            self.dataset.set_epoch(epoch)
 
 
 class DynamicBatchingSizeDataset(IterableDataset):
@@ -849,9 +1352,9 @@ class DynamicBatchingSizeDataset(IterableDataset):
         ready_for_micro_batch_threshold: int,
         dynamic_batching_collate_fn: Callable,
         save_by_idx: bool = True,
-        get_length_fn: Optional[Callable] = get_length_by_attention_mask_fn,
+        get_length_fn: Optional[Callable] = get_length_fn,
         physical_token_cap: Optional[int] = None,
-        get_physical_length_fn: Optional[Callable] = get_length_by_attention_mask_fn,
+        get_physical_length_fn: Optional[Callable] = get_length_fn,
         force_generate_long_sequence: bool = False,
     ) -> None:
         """Initialize the DynamicBatchingSizeDataset.
@@ -947,21 +1450,13 @@ class DynamicBatchingSizeDataset(IterableDataset):
             self.dataset.output_index_for_resume = value
 
     def __iter__(self):
-        """Iterate over the dataset and yield dynamically batched micro batches.
+        """
+        Iterate over the dataset and yield dynamically batched micro batches.
 
         Buffers samples from the underlying dataset and yields micro batches when
         the buffer contains enough samples and tokens. Each yielded batch is collated
         using the dynamic_batching_collate_fn.
-
-        Yields:
-            Collated micro batch when buffer conditions are met.
-
-        Raises:
-            Exception: Re-raises any exception other than StopIteration encountered
-                during iteration.
         """
-        self._data_iter = iter(self.dataset)
-
         if not self._just_resumed:
             # Clear buffer state on new iteration unless we just resumed from a checkpoint,
             # in which case we want to keep the buffer contents.
@@ -969,8 +1464,15 @@ class DynamicBatchingSizeDataset(IterableDataset):
             self._buffer_of_output_index = []
             self._buffer_token_count = 0
             self._buffer_physical_token_count = 0
+            if hasattr(self.dataset, "_just_resumed"):
+                self.dataset._just_resumed = False
         else:
             self._just_resumed = False
+
+        return self._iter()
+
+    def _iter(self):
+        self._data_iter = iter(self.dataset)
 
         while True:
             try:
@@ -1062,14 +1564,14 @@ class DynamicBatchingSizeDataset(IterableDataset):
             physical_length = item[2] if len(item) > 2 else length
 
             if length + seq_length > self.micro_batch_seq_length:
-                if seq_length > 0:
+                if micro_batch:
                     continue
                 elif not self.force_generate_long_sequence:
                     # Usually it is impossible to reach this branch because too long samples would not be added to the buffer if force_generate_long_sequence is False.
                     continue
 
             if self.physical_token_cap is not None and physical_length + physical_seq_length > self.physical_token_cap:
-                if seq_length > 0:
+                if micro_batch:
                     continue
                 logger.warning(
                     f"Sample physical length {physical_length} exceeds physical token cap {self.physical_token_cap}; emitting it alone."
@@ -1204,7 +1706,6 @@ class DynamicBatchingSizeDataset(IterableDataset):
         assert self._buffer_physical_token_count == sum(
             item[2] if len(item) > 2 else item[1] for item in self._buffer
         ), "buffer_physical_token_count does not match the sum of physical lengths in buffer"
-        del state_dict["buffer"]
 
         if "dynamic_batch_upstream_dataset_state" in state_dict:
             self.dataset.load_state_dict(state_dict["dynamic_batch_upstream_dataset_state"])
@@ -1224,31 +1725,135 @@ class DynamicBatchingSizeDataset(IterableDataset):
             self.dataset.set_epoch(epoch)
 
 
+# HuggingFace `load_dataset` loader names. `jsonl` is loaded as `json`.
+# Single source of truth: the supported-extension set derives from the loader map.
+_HF_LOADER_BY_EXT = {
+    "parquet": "parquet",
+    "jsonl": "json",
+    "json": "json",
+    "csv": "csv",
+    "arrow": "arrow",
+}
+_DATA_FILE_EXTENSIONS = tuple(_HF_LOADER_BY_EXT)
+
+# HuggingFace `datasets` metadata files that can sit next to the data shards. They carry a
+# supported extension (json), so a scan would otherwise collect them as data and trip the
+# mixed-types check. `metadata.jsonl` is the imagefolder-style manifest: its rows describe
+# the other files in the folder, so it is not a shard either -- list it in `train_path`
+# explicitly to train on it. `dataset_dict.json` stays out, because skipping it would load
+# every split's shards at once; the mixed-types check keeps rejecting such roots instead.
+_AUXILIARY_DATA_FILES = frozenset({"dataset_infos.json", "dataset_info.json", "state.json", "metadata.jsonl"})
+_AUXILIARY_DATA_SUFFIX = ", ".join(sorted(_AUXILIARY_DATA_FILES))
+
+
+def _local_data_extension(path: str) -> str:
+    return os.path.splitext(path)[-1][1:].lower()
+
+
+def _scan_data_files(names: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split sorted directory entry names into data files, auxiliary metadata, and ignored.
+
+    A "data" name carries a supported extension and is not one of the HuggingFace
+    metadata names, so the caller decides how to open it (local path or HDFS download).
+    """
+    data, auxiliary, ignored = [], [], []
+    for filename in names:
+        if filename in _AUXILIARY_DATA_FILES:
+            auxiliary.append(filename)
+        elif _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
+            ignored.append(filename)
+        else:
+            data.append(filename)
+    return data, auxiliary, ignored
+
+
+def _warn_skipped_files(root: str, ignored: list[str], auxiliary: list[str]) -> None:
+    """Warn once per rank about the files a scan skipped.
+
+    ``get_data_files`` runs on every rank before ``main_process_first()``, so these use
+    ``warning_rank0``: one line per category, at most 10 names shown.
+    """
+    if ignored:
+        shown = ", ".join(ignored[:10]) + (", ..." if len(ignored) > 10 else "")
+        logger.warning_rank0(
+            f"Ignored {len(ignored)} unsupported file(s) under {root} "
+            f"(supported: {', '.join(_DATA_FILE_EXTENSIONS)}): {shown}"
+        )
+    if auxiliary:
+        shown = ", ".join(sorted(auxiliary)[:10]) + (", ..." if len(auxiliary) > 10 else "")
+        logger.warning_rank0(f"Ignored {len(auxiliary)} HuggingFace metadata file(s) under {root}: {shown}")
+
+
+def _collect_local_data_files(root: str) -> tuple[list[str], list[str], list[str]]:
+    """Recursively collect data paths under ``root`` plus the skipped and auxiliary names."""
+    collected, ignored, auxiliary = [], [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        data, found_auxiliary, found_ignored = _scan_data_files(
+            [filename for filename in sorted(filenames) if not filename.startswith(".")]
+        )
+        collected.extend(os.path.join(dirpath, filename) for filename in data)
+        auxiliary.extend(found_auxiliary)
+        ignored.extend(found_ignored)
+    return collected, ignored, auxiliary
+
+
 def get_data_files(train_path):
     data_files = []
+    ignored_files, auxiliary_files = [], []
     data_paths = train_path.split(",")
     for data_path in data_paths:
         if data_path.startswith("hdfs://"):
             if not isdir(data_path):
                 raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
-            for filename in listdir(data_path):
-                from ..utils.helper import get_cache_dir
+            data, auxiliary, ignored = _scan_data_files(sorted(listdir(data_path)))
+            auxiliary_files.extend(auxiliary)
+            ignored_files.extend(ignored)
+            from ..utils.helper import get_cache_dir
 
-                data_files.append(hf_hub_download(data_path, os.path.split(filename)[-1], cache_dir=get_cache_dir()))
+            data_files.extend(hf_hub_download(data_path, filename, cache_dir=get_cache_dir()) for filename in data)
 
         elif os.path.isdir(data_path):
-            data_files.extend([os.path.join(data_path, fn) for fn in sorted(os.listdir(data_path))])
+            collected, ignored, auxiliary = _collect_local_data_files(data_path)
+            data_files.extend(collected)
+            ignored_files.extend(ignored)
+            auxiliary_files.extend(auxiliary)
         elif os.path.isfile(data_path):
+            if _local_data_extension(data_path) not in _DATA_FILE_EXTENSIONS:
+                # An explicitly listed path is a user assertion (usually a typo): fail
+                # loudly, naming the extension, instead of degrading to a warning.
+                raise ValueError(f"{_local_data_extension(data_path)} files are not supported.")
             data_files.append(data_path)
         else:
             raise FileNotFoundError(f"Dataset {data_path} not exists.")
-    file_extenstion = os.path.splitext(data_files[0])[-1][1:]
-    if file_extenstion not in ["parquet", "jsonl", "json", "csv", "arrow"]:
-        raise ValueError(f"{file_extenstion} files are not supported.")
 
-    file_extenstion = "json" if file_extenstion == "jsonl" else file_extenstion
-    return data_files, file_extenstion
+    _warn_skipped_files(train_path, ignored_files, auxiliary_files)
+    if not data_files:
+        raise FileNotFoundError(
+            f"No supported data files ({', '.join(_DATA_FILE_EXTENSIONS)}) found under {train_path}."
+            + (
+                f" Only HuggingFace metadata files were found ({_AUXILIARY_DATA_SUFFIX}); point train_path "
+                "at the directory that holds the shards."
+                if auxiliary_files
+                else ""
+            )
+        )
+
+    loader_names = {_HF_LOADER_BY_EXT.get(_local_data_extension(path)) for path in data_files}
+    if len(loader_names) != 1:
+        raise ValueError(f"Mixed data file types under {train_path}: {sorted(loader_names)}")
+
+    return data_files, loader_names.pop()
+
+
+def _shard_iterable(dataset, dataset_repeat: bool, seed: int, split_by_node: bool):
+    dp_rank, dp_size = 0, 1
+    if split_by_node:
+        parallel_state = get_parallel_state()
+        dp_rank = parallel_state.dp_rank
+        dp_size = parallel_state.dp_size
+    return ShardedIterableDataset(dataset, dp_rank=dp_rank, dp_size=dp_size, repeat=dataset_repeat, seed=seed)
 
 
 @DATASET_REGISTRY.register("mapping")
@@ -1256,6 +1861,7 @@ def build_mapping_dataset(
     train_path: str,
     transform: Optional[Callable] = None,
     namespace: Literal["train", "test"] = "train",
+    seed: int = 42,
     source_name: Optional[str] = None,
     **kwargs,
 ) -> "Dataset":
@@ -1265,6 +1871,7 @@ def build_mapping_dataset(
         train_path (str): data path
         transform (Optional[Callable]): transform function
         namespace (Literal["train", "test"]): dataset namespace
+        seed (int): random seed
         source_name (Optional[str]): source name
     Returns:
         Dataset: mapping dataset
@@ -1276,7 +1883,7 @@ def build_mapping_dataset(
 
     if transform:
         transform = partial(transform, source_name=source_name)
-    return MappingDataset(data=dataset, transform=transform)
+    return MappingDataset(data=dataset, transform=transform, seed=seed)
 
 
 @DATASET_REGISTRY.register("iterable")
@@ -1288,6 +1895,7 @@ def build_iterable_dataset(
     source_name: Optional[str] = None,
     split_by_node: bool = True,
     shuffle: bool = True,
+    dataset_repeat: bool = False,
     **kwargs,
 ) -> "IterableDataset":
     """
@@ -1298,6 +1906,9 @@ def build_iterable_dataset(
         namespace (Literal["train", "test"]): dataset namespace
         seed (int): random seed
         source_name (Optional[str]): source name
+        split_by_node (bool): shard the stream across DP ranks
+        shuffle (bool): shuffle examples with a streaming buffer
+        dataset_repeat (bool): if True, replay so training can reach max_steps; if False, one pass ends the epoch
     Returns:
         IterableDataset: iterative dataset
     """
@@ -1307,13 +1918,37 @@ def build_iterable_dataset(
     if shuffle:
         dataset = dataset.shuffle(seed=seed, buffer_size=10_000)
 
-    if split_by_node:
-        parallel_state = get_parallel_state()
-        dataset = split_dataset_by_node(dataset, parallel_state.dp_rank, parallel_state.dp_size)
+    if dataset_repeat or split_by_node:
+        dataset = _shard_iterable(dataset, bool(dataset_repeat), seed, split_by_node)
 
     if transform:
         transform = partial(transform, source_name=source_name)
     return IterativeDataset(dataset, transform=transform)
+
+
+def _interleave_multisource(
+    datasets: List["Dataset"],
+    weights: List[float],
+    seed: int,
+    source_names: List[str],
+):
+    """Interleave per-source datasets, enriching schema-mismatch errors with the source names and a hint."""
+    try:
+        return interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
+    except ValueError as e:
+        # "can't be aligned" is the private datasets 2.20-2.21 message from
+        # features._check_if_features_can_be_aligned (the version pyproject pins);
+        # a future bump would silently degrade this to the bare upstream error.
+        if "can't be aligned" not in str(e):
+            raise
+        raise ValueError(
+            f"Failed to interleave multisource datasets ({', '.join(map(str, source_names))}): {e}\n"
+            "Hint: `datasets.interleave_datasets` requires aligned schemas across sources. "
+            "Normalize every source to the same schema (e.g. make `images`/`videos`/`audios` columns "
+            "the same type -- path strings, embedded image entries, or binary columns, not a mix), or set "
+            "`data.multisource_datasets_type: veomni_weighted_multisource` with "
+            "`data.datasets_type: iterable`, which interleaves sources without schema alignment."
+        ) from e
 
 
 @DATASET_REGISTRY.register("interleave")
@@ -1323,6 +1958,7 @@ def build_interleave_dataset(
     namespace: Literal["train", "test"] = "train",
     transform: Optional[Callable] = None,
     seed: int = 42,
+    shuffle: bool = True,
     **kwargs,
 ):
     """
@@ -1333,6 +1969,7 @@ def build_interleave_dataset(
         namespace (Literal["train", "test"]): dataset namespace
         transform (Optional[Callable]): transform function
         seed (int): random seed
+        shuffle (bool): shuffle each iterable source with a streaming buffer
     Returns:
         InterleavedIterableDataset: interleaved iterable dataset
         or
@@ -1361,15 +1998,17 @@ def build_interleave_dataset(
             return dataset.map(trans_example)
 
         for idx, source in enumerate(sources):
-            dataset = build_iterable_dataset(source, namespace=namespace, seed=seed, split_by_node=False)
+            dataset = build_iterable_dataset(
+                source, namespace=namespace, seed=seed, split_by_node=False, shuffle=shuffle, dataset_repeat=False
+            )
             ds = dataset._data
             ds = add_ds_idx_to_iterable(ds, idx, source_names[idx])
             datasets.append(ds)
 
-        interleave_dataset = interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
-        # split dataset by node
-        parallel_state = get_parallel_state()
-        interleave_dataset = split_dataset_by_node(interleave_dataset, parallel_state.dp_rank, parallel_state.dp_size)
+        interleave_dataset = _interleave_multisource(datasets, weights, seed, source_names)
+        interleave_dataset = _shard_iterable(
+            interleave_dataset, bool(kwargs.get("dataset_repeat", False)), seed, split_by_node=True
+        )
 
         interleave_dataset = InterleavedIterableDataset(
             interleave_dataset,
@@ -1381,12 +2020,15 @@ def build_interleave_dataset(
         for idx, source in enumerate(sources):
             dataset = build_mapping_dataset(source, namespace=namespace)
             ds = dataset._data
-            ds = ds.add_column("ds_idx", [idx] * len(ds))
-            ds = ds.add_column("source_name", [source_names[idx]] * len(ds))
+            for col, values in (("ds_idx", [idx] * len(ds)), ("source_name", [source_names[idx]] * len(ds))):
+                if col in ds.column_names:
+                    ds = ds.remove_columns(col)
+                ds = ds.add_column(col, values)
             datasets.append(ds)
         interleave_dataset = InterleavedMappingDataset(
-            interleave_datasets(datasets=datasets, probabilities=weights, seed=seed),
+            _interleave_multisource(datasets, weights, seed, source_names),
             transform=transform,
+            seed=seed,
         )
     else:
         raise ValueError(f"Unsupported datasets_type: {datasets_type}")
@@ -1514,16 +2156,22 @@ def build_weighted_multisource_dataset(
     level = multisource_config.get("level", "sample")
     stopping_strategy = multisource_config.get("stopping_strategy", "first_exhausted")
     split_by_node = multisource_config.get("upstream_sharded", True)
+    if kwargs.get("dataset_repeat"):
+        logger.warning_rank0(
+            "`dataset_repeat=True` is ignored by `veomni_weighted_multisource`; "
+            "set `stopping_strategy: never_exhausted` in the multisource YAML instead."
+        )
 
     datasets = [
         build_iterable_dataset(
             train_path=source,
             seed=seed,
             transform=transform,
+            source_name=source_names[idx] if source_names is not None else None,
             split_by_node=split_by_node,
             shuffle=shuffle,
         )
-        for source in sources
+        for idx, source in enumerate(sources)
     ]
 
     return WeightedMultiSourceDataset(

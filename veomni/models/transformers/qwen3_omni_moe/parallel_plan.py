@@ -12,8 +12,8 @@ def get_parallel_plan():
     NOTE: Talker training is not supported yet. Only thinker EP is planned here.
     """
     ep_plan = {
-        "thinker.model.layers.*.mlp.experts.gate_up_proj": Shard(0),
-        "thinker.model.layers.*.mlp.experts.down_proj": Shard(0),
+        "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+        "thinker.model.language_model.layers.*.mlp.experts.down_proj": Shard(0),
     }
     parallel_plan = ParallelPlan(
         extra_parallel_plan={
@@ -21,3 +21,19 @@ def get_parallel_plan():
         }
     )
     return parallel_plan
+
+
+def get_thinker_parallel_plan():
+    ep_plan = {
+        "model.language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+        "model.language_model.layers.*.mlp.experts.down_proj": Shard(0),
+    }
+    return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
+
+
+def get_text_parallel_plan():
+    ep_plan = {
+        "layers.*.mlp.experts.gate_up_proj": Shard(0),
+        "layers.*.mlp.experts.down_proj": Shard(0),
+    }
+    return ParallelPlan(extra_parallel_plan={"ep": ep_plan})

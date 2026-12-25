@@ -7,7 +7,8 @@ from typing import Any
 
 import torch
 from torchvision.transforms import InterpolationMode, functional
-from transformers import PreTrainedModel
+
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 from .....utils import logging
 from .....utils.device import get_device_type
@@ -178,6 +179,10 @@ class LTXVideoConditionModel(PreTrainedModel):
     config_class = LTXVideoConditionModelConfig
     supports_gradient_checkpointing = False
 
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # Attention belongs to the delegated components, which validate their own backends.
+        return attn_implementation
+
     def __init__(self, config: LTXVideoConditionModelConfig, meta_init=False, **kwargs):
         super().__init__(config, **kwargs)
         self.config = config
@@ -208,7 +213,9 @@ class LTXVideoConditionModel(PreTrainedModel):
             f"VeOmni audio_connector_num_attention_heads: {_tc.get('audio_connector_num_attention_heads', 'NOT_SET')}"
         )
 
-        self.embeddings_processor = build_embeddings_processor(transformer_config, with_feature_extractor=False)
+        self.embeddings_processor = build_embeddings_processor(
+            transformer_config, with_feature_extractor=False, model_config=self.config
+        )
 
         load_device = torch.device("cpu") if self.meta_init else device
         _load_embeddings_processor_weights(self.embeddings_processor, base, device=load_device, dtype=torch.bfloat16)
@@ -473,7 +480,10 @@ class LTXVideoConditionModel(PreTrainedModel):
             packed_conditions["hidden_states"].append(noisy_latents)
             packed_conditions["timestep"].append(timestep)
             packed_conditions["encoder_hidden_states"].append(video_embeds)
-            packed_conditions["context_mask"].append(binary_mask)
+            # With learnable registers the connector fills every padded position, so the mask is
+            # all-valid by construction; passing none is exact and keeps DiT cross-attention unmasked.
+            registers = self.embeddings_processor.video_connector.num_learnable_registers
+            packed_conditions["context_mask"].append(None if registers else binary_mask)
             packed_conditions["training_target"].append(training_target)
             packed_conditions["latents"].append(latents_on_device.to(device=device))
             packed_conditions["video_loss_mask"].append(video_loss_mask)

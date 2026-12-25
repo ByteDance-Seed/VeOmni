@@ -18,18 +18,34 @@ from __future__ import annotations
 
 import os
 import tempfile
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec, from_parameter, runner_device_count
+from veomni.models.configuration_base import as_veomni_config
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
 
 
-_PATCHED_MODULE = "veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu"
+_CI_ACCELERATOR_2 = LaunchSpec(nproc=2, device="accelerator")
+
+
+_PATCHED_MODULE = "veomni.models.transformers.deepseek_v4.modeling_deepseek_v4"
+
+
+def _load_dsv4_toy_config(**ops_overrides):
+    from transformers import AutoConfig
+
+    from tests.models.compare import eager_ops_config
+
+    config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
+    ops = eager_ops_config()
+    for key, value in ops_overrides.items():
+        setattr(ops, key, value)
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
+    return config
 
 
 def _broadcast_module(module: torch.nn.Module) -> None:
@@ -66,20 +82,25 @@ def _run_deepseek_v4_attention_sp_fw_bw(
         world_size=world_size,
     )
 
-    from transformers import AutoConfig
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as dsv4
 
-    from veomni.distributed.parallel_state import init_parallel_state
-    from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_gpu as dsv4
+    sp_state = _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type=device_type, name="sp")
+    dp_state = _init_parallel_state(dp_size=world_size, ulysses_size=1, device_type=device_type, name="dp")
 
-    init_parallel_state(dp_size=1, ulysses_size=world_size, device_type=device_type)
-
-    config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
+    config = _load_dsv4_toy_config()
     torch.manual_seed(0)
     # Layer 0 is HCA (compressor). Layer type with sliding-only is unavailable on
     # the toy config, so disable the compressor when we want pure sliding MQA.
     layer = dsv4.DeepseekV4Attention(config, layer_idx=0).to(device=device_type, dtype=torch.float32)
     if not with_compressor:
         layer.compressor = None
+    with torch.no_grad():
+        torch.nn.init.zeros_(layer.sinks)
+        if layer.compressor is not None:
+            torch.nn.init.normal_(layer.compressor.position_bias, std=0.02)
+            if getattr(layer.compressor, "indexer", None) is not None:
+                torch.nn.init.normal_(layer.compressor.indexer.position_bias, std=0.02)
     _broadcast_module(layer)
     layer.train()
 
@@ -116,8 +137,7 @@ def _run_deepseek_v4_attention_sp_fw_bw(
     baseline_param_grads = None
     baseline_input_grad = None
     if rank == 0:
-        no_sp_state = SimpleNamespace(ulysses_enabled=False)
-        with patch(f"{_PATCHED_MODULE}.get_parallel_state", return_value=no_sp_state):
+        with use_parallel_state(dp_state):
             baseline_hidden = full_hidden.detach().clone().requires_grad_(True)
             baseline_out, _ = layer(
                 baseline_hidden,
@@ -138,16 +158,17 @@ def _run_deepseek_v4_attention_sp_fw_bw(
 
     dist.barrier()
 
-    sp_out_local, _ = layer(
-        local_hidden,
-        position_embeddings=local_position_embeddings,
-        position_ids=local_position_ids,
-        attention_mask=full_mask,
-    )
-    # Scale local loss by 1 so the full-sequence mean matches baseline.mean():
-    # sum_local / (B*S*H) * sp = mean over full when grads are all-reduced.
-    total_numel = float(bsz * seq_len * sp_out_local.shape[-1])
-    (sp_out_local.sum() / total_numel).backward()
+    with use_parallel_state(sp_state):
+        sp_out_local, _ = layer(
+            local_hidden,
+            position_embeddings=local_position_embeddings,
+            position_ids=local_position_ids,
+            attention_mask=full_mask,
+        )
+        # Scale local loss by 1 so the full-sequence mean matches baseline.mean():
+        # sum_local / (B*S*H) * sp = mean over full when grads are all-reduced.
+        total_numel = float(bsz * seq_len * sp_out_local.shape[-1])
+        (sp_out_local.sum() / total_numel).backward()
 
     for param in layer.parameters():
         if param.grad is not None:
@@ -191,9 +212,84 @@ def _run_deepseek_v4_attention_sp_fw_bw(
 
     dist.barrier()
     dist.destroy_process_group()
+    clear_parallel_state()
 
 
-@pytest.mark.skipif(get_torch_device().device_count() < 2, reason="needs >=2 devices")
+def _run_deepseek_v4_indexer_sp_equivalence(rank: int, world_size: int, init_file: str) -> None:
+    """Compare partitioned Ulysses TileLang indexer indices with the full-query result."""
+    device_type = get_device_type()
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_dist_comm_backend(),
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as dsv4
+    from veomni.models.transformers.deepseek_v4.packed_utils import build_packed_compression_metadata
+
+    sp_state = _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type=device_type, name="sp")
+    dp_state = _init_parallel_state(dp_size=world_size, ulysses_size=1, device_type=device_type, name="dp")
+
+    config = _load_dsv4_toy_config(dsa_indexer_implementation="tilelang")
+    torch.manual_seed(1)
+    indexer = dsv4.DeepseekV4CSACompressor(config).indexer.to(device=device_type, dtype=torch.bfloat16)
+    with torch.no_grad():
+        torch.nn.init.zeros_(indexer.position_bias)
+    _broadcast_module(indexer)
+
+    seq_len = 64
+    hidden_states = torch.randn(1, seq_len, config.hidden_size, device=device_type, dtype=torch.bfloat16)
+    q_residual = torch.randn(1, seq_len, config.q_lora_rank, device=device_type, dtype=torch.bfloat16)
+    dist.broadcast(hidden_states, src=0)
+    dist.broadcast(q_residual, src=0)
+
+    for packed in (False, True):
+        if packed:
+            position_ids = torch.cat((torch.arange(32), torch.arange(32))).to(device_type).unsqueeze(0)
+            sequence_slices = ((0, 32), (32, 64))
+            packed_metadata = build_packed_compression_metadata(
+                hidden_states,
+                position_ids,
+                sequence_slices,
+                tuple(config.compress_rates.values()),
+            )
+        else:
+            position_ids = torch.arange(seq_len, device=device_type).unsqueeze(0)
+            sequence_slices = None
+            packed_metadata = None
+
+        with use_parallel_state(dp_state):
+            expected = indexer(
+                hidden_states,
+                q_residual,
+                position_ids,
+                None,
+                0,
+                packed_sequence_slices=sequence_slices,
+                packed_compression_metadata=packed_metadata,
+            )
+        with use_parallel_state(sp_state):
+            actual = indexer(
+                hidden_states,
+                q_residual,
+                position_ids,
+                None,
+                0,
+                packed_sequence_slices=sequence_slices,
+                packed_compression_metadata=packed_metadata,
+            )
+        torch.testing.assert_close(actual.sort(dim=-1).values, expected.sort(dim=-1).values, rtol=0, atol=0)
+
+    dist.barrier()
+    dist.destroy_process_group()
+    clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=from_parameter("world_size", device="accelerator"))
+@pytest.mark.skipif(runner_device_count() < 2, reason="needs >=2 devices")
 @pytest.mark.parametrize("world_size", [2])
 @pytest.mark.parametrize("seq_len", [64])
 @pytest.mark.parametrize("with_compressor", [False, True])
@@ -210,7 +306,8 @@ def test_deepseek_v4_attention_ulysses_fw_bw_equivalence(world_size: int, seq_le
         )
 
 
-@pytest.mark.skipif(get_torch_device().device_count() < 4, reason="needs >=4 devices")
+@pytest.mark.launch_plan(provider=from_parameter("world_size", device="accelerator"))
+@pytest.mark.skipif(runner_device_count() < 4, reason="needs >=4 devices")
 @pytest.mark.parametrize("world_size", [4])
 @pytest.mark.parametrize("seq_len", [64])
 @pytest.mark.parametrize("with_compressor", [True])
@@ -223,6 +320,21 @@ def test_deepseek_v4_attention_ulysses_fw_bw_4gpu(world_size: int, seq_len: int,
         mp.spawn(
             _run_deepseek_v4_attention_sp_fw_bw,
             args=(world_size, init_file, seq_len, with_compressor),
+            nprocs=world_size,
+            join=True,
+        )
+
+
+@pytest.mark.launch_plan(provider=_CI_ACCELERATOR_2)
+@pytest.mark.skipif(runner_device_count() < 2, reason="needs >=2 devices")
+def test_deepseek_v4_indexer_ulysses_partition_matches_full_query():
+    """Ulysses query partitioning preserves packed and unpacked TileLang index selection."""
+    world_size = _CI_ACCELERATOR_2.nproc
+    with tempfile.TemporaryDirectory() as tmpdir:
+        init_file = os.path.join(tmpdir, "indexer")
+        mp.spawn(
+            _run_deepseek_v4_indexer_sp_equivalence,
+            args=(world_size, init_file),
             nprocs=world_size,
             join=True,
         )

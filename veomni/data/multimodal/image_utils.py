@@ -15,8 +15,9 @@
 
 import io
 import math
+import os
 from io import BytesIO
-from typing import ByteString, List, Union
+from typing import Any, ByteString, Dict, List, Union
 
 import numpy as np
 import requests
@@ -29,6 +30,7 @@ ImageInput = Union[
     np.ndarray,
     ByteString,
     str,
+    Dict[str, Any],
 ]
 
 
@@ -86,26 +88,70 @@ def smart_resize(
     return image
 
 
-def load_image_from_path(image: str, **kwargs):
+def load_image_from_path(image: str, mode: str = "RGB", **kwargs):
     if image.startswith("http://") or image.startswith("https://"):
-        response = requests.get(image, stream=True)
+        response = requests.get(image, timeout=(5, 30))
+        # ``raise_for_status`` surfaces a 404 / 5xx with the URL + status code
+        # instead of letting PIL raise a downstream ``UnidentifiedImageError``
+        # on the HTML error body, which obscures the real failure.
+        response.raise_for_status()
         image_obj = Image.open(BytesIO(response.content))
     else:
+        if not os.path.exists(image):
+            raise FileNotFoundError(f"Image path does not exist: {image}")
         image_obj = Image.open(image)
-    return image_obj.convert("RGB")
+    with image_obj:
+        return image_obj.convert(mode)
 
 
-def load_image_from_bytes(image: bytes, **kwargs):
-    return Image.open(BytesIO(image)).convert("RGB")
+def load_image_from_bytes(image: bytes, mode: str = "RGB", **kwargs):
+    with Image.open(BytesIO(image)) as decoded:
+        return decoded.convert(mode)
 
 
-def load_image(image: ImageInput, **kwargs):
+def load_image(image: ImageInput, mode: str = "RGB", **kwargs):
+    """Load an image into a ``PIL.Image.Image`` in the requested mode (default RGB).
+
+    Accepts ``str`` (path/URL), raw encoded ``bytes``/``bytearray``,
+    ``PIL.Image.Image``, or a ``datasets``-style dict: ``path`` first (falling
+    back to ``bytes`` when it is an unavailable basename), then ``bytes``, then
+    ``image`` for dicts holding only a decoded ``PIL.Image.Image``.
+    """
     if isinstance(image, str):
-        return load_image_from_path(image, **kwargs)
-    elif isinstance(image, bytes):
-        return load_image_from_bytes(image, **kwargs)
+        return load_image_from_path(image, mode=mode, **kwargs)
+    elif isinstance(image, (bytes, bytearray)):
+        return load_image_from_bytes(image, mode=mode, **kwargs)
+    elif isinstance(image, Image.Image):
+        return image.convert(mode)
+    elif isinstance(image, dict):
+        if isinstance(image.get("path"), str) and image["path"]:
+            try:
+                return load_image_from_path(image["path"], mode=mode, **kwargs)
+            except FileNotFoundError:
+                # `datasets` stores only a basename in "path" for embedded images.
+                if image.get("bytes") is None:
+                    raise
+        if image.get("bytes") is not None:
+            return load_image_from_bytes(image["bytes"], mode=mode, **kwargs)
+        if isinstance(image.get("image"), Image.Image):
+            return image["image"].convert(mode)
+        raise ValueError(f"Unsupported image dict, expected 'path'/'bytes'/'image' keys, got: {sorted(image.keys())}")
     else:
-        raise NotImplementedError
+        raise NotImplementedError(f"Unsupported image type: {type(image)}")
+
+
+def resize_and_center_crop(
+    image: Image.Image, height: int, width: int, *, max_resize_pixels: int | None = None
+) -> Image.Image:
+    """Resize to fill the crop while preserving aspect ratio and color mode."""
+    from torchvision.transforms import InterpolationMode, functional
+
+    scale = max(width / image.width, height / image.height)
+    size = (round(image.height * scale), round(image.width * scale))
+    if max_resize_pixels is not None and math.prod(size) > max_resize_pixels:
+        raise ValueError(f"Resize to {size} is too large for the requested {(height, width)} crop.")
+    image = functional.resize(image, size, interpolation=InterpolationMode.BILINEAR)
+    return functional.center_crop(image, (height, width))
 
 
 def fetch_images(images: List[ImageInput], **kwargs):
@@ -117,8 +163,11 @@ def fetch_images(images: List[ImageInput], **kwargs):
 
 
 def save_image_tensors_to_file(image_tensors: torch.Tensor, output_path: str):
-    image_tensors = image_tensors * 255.0
-    image_tensors = image_tensors.clamp(0, 255)
+    # `.round()` before `.to(torch.uint8)` is load-bearing — uint8 cast TRUNCATES
+    # toward zero (so 127.5 → 127, not 128).  Without the explicit round the
+    # saved PNG drifts ±1 LSB from the float pixel intensity, which fails
+    # bit-exact parity against numpy / PIL reference encoders downstream.
+    image_tensors = (image_tensors * 255.0).clamp(0, 255).round()
     image_tensors = image_tensors.cpu().to(torch.uint8).numpy()
     image = Image.fromarray(image_tensors)
     image.save(output_path)
