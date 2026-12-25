@@ -1,0 +1,75 @@
+# Qwen-Image 2.1 attention LoRA fine-tuning; Qwen3-VL and the RGBA VAE remain frozen.
+model:
+  model_path: /path/to/Qwen-Image-2.1/transformer
+  config_path: /path/to/Qwen-Image-2.1/transformer/config.json
+  condition_model_path: /path/to/Qwen-Image-2.1
+  condition_model_cfg:
+    height: 512
+    width: 512
+    enable_edit: false
+    text_encoder_attn_implementation: sdpa
+    text_encoder_dtype: bfloat16
+    vae_dtype: bfloat16
+  ops_implementation:
+    attn_implementation: veomni_sdpa
+    rotary_pos_emb_implementation: eager
+    rms_norm_implementation: eager
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+  lora_config:
+    rank: 32
+    alpha: 32
+    lora_modules: [to_q, to_k, to_v, to_out.0]
+  optimizer:
+    type: adamw
+    lr: 1.0e-4
+    lr_warmup_ratio: 0.0
+    lr_decay_style: constant
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+  accelerator:
+    ulysses_size: 1
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+
+data:
+  train_path: /path/to/train.jsonl
+  data_type: diffusion
+  source_name: Qwen-Image-2.1
+  data_transform: qwen_image21_online
+  datasets_type: mapping
+  text_keys: text
+  log_sample: false
+  dataloader:
+    type: native
+    num_workers: 0
+    drop_last: true
+  mm_configs:
+    data_dir: /path/to/images
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  dyn_bsz: false
+  seed: 42
+  num_train_epochs: 1
+  max_steps: 100
+
+  checkpoint:
+    output_dir: output/qwen_image21_lora
+    manager: dcp
+    save_epochs: 1
+    save_hf_weights: true
+  wandb:
+    enable: false
