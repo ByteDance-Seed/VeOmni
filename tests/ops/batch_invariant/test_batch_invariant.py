@@ -284,6 +284,15 @@ def test_real_handler_is_invariant_to_batch_partition(op_name):
     assert torch.equal(joint_gradient, torch.cat(partition_gradients))
 
 
+@pytest.mark.skipif(not (IS_CUDA_AVAILABLE and _TRITON_AVAILABLE), reason="mean_dim requires CUDA + Triton")
+@pytest.mark.parametrize("blocks", [(100.0,), (100.0, -100.0)])
+def test_mean_dim_avoids_fp16_block_overflow(blocks):
+    from veomni.ops.batch_invariant.triton import mean_dim
+
+    values = torch.tensor(blocks, device="cuda", dtype=torch.float16).repeat_interleave(1024)
+    torch.testing.assert_close(mean_dim(values, dim=0), values.mean(dim=0), rtol=0, atol=0)
+
+
 def test_mean_keep_fp32_until_divide_avoids_fp16_overflow():
     values = torch.ones(256, 256, dtype=torch.float16)
     overflowed = torch.sum(values, dim=(0, 1), dtype=torch.float32).to(torch.float16) / values.numel()

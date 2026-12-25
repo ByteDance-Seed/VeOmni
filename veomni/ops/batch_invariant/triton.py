@@ -335,8 +335,10 @@ def mean_kernel(
         # Calculate input indices
         input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
 
-        # Load and accumulate
         vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
+        # An FP16 block sum can overflow before it reaches the FP32 accumulator.
+        if vals.dtype == tl.float16:
+            vals = vals.to(tl.float32)
         acc += tl.sum(vals)
 
     # Compute mean and store
