@@ -326,12 +326,13 @@ def _environ_meter_callback(env_metrics=None, lr=None):
     """``EnvironMeterCallback`` reduced to what ``on_step_end`` reads."""
     callback = object.__new__(trace_callback_module.EnvironMeterCallback)
     callback.parallel_state = SimpleNamespace(fsdp_group=None)
-    callback.start_time = time.time()
+    callback.start_time = time.perf_counter()
     callback.lora_config = None
     callback.freeze_vit = None
+    lrs = lr if isinstance(lr, list) else ([lr] if lr is not None else None)
     callback.trainer = SimpleNamespace(
         environ_meter=SimpleNamespace(step=lambda delta_time, global_step, **kwargs: dict(env_metrics or {})),
-        model=SimpleNamespace(lr_scheduler=None if lr is None else SimpleNamespace(get_last_lr=lambda: [lr])),
+        model=SimpleNamespace(lr_scheduler=None if lrs is None else SimpleNamespace(get_last_lr=lambda: lrs)),
     )
     return callback
 

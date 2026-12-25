@@ -290,5 +290,15 @@
       "-x",
       "tests/optim/test_muon_unit.py"
     ]
+  },
+  {
+    "name": "rsi-sync-startup-unit",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/trainer/test_sync_and_startup.py"
+    ]
   }
 ]
