@@ -1,0 +1,9 @@
+# Qwen4 4-module training DAG (VLM SFT without MTP).
+#
+#   {qwen4_vision, qwen4_text_encoder.encode}
+#       -> qwen4_ple -> qwen4_llm -> qwen4_text_encoder.decode -> end
+- { from: qwen4_vision,              to: qwen4_ple }
+- { from: qwen4_text_encoder.encode, to: qwen4_ple }
+- { from: qwen4_ple,                 to: qwen4_llm }
+- { from: qwen4_llm,                 to: qwen4_text_encoder.decode }
+- { from: qwen4_text_encoder.decode, to: end }

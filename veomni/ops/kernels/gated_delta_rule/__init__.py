@@ -39,11 +39,15 @@ from ...registry import register_op
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
 from .causal_conv1d.standard import triton as conv_triton
+from .causal_conv1d_update.standard import eager as conv_update_eager
+from .causal_conv1d_update.standard import fla as conv_update_fla
 from .chunk_gated_delta_rule.standard import eager as chunk_eager
 from .chunk_gated_delta_rule.standard import fla as chunk_fla
 from .chunk_gated_delta_rule.standard import fla_npu as chunk_fla_npu
 from .chunk_gated_delta_rule.standard import flash_qla as chunk_flash_qla
 from .chunk_gated_delta_rule.standard import triton as chunk_triton
+from .recurrent_gated_delta_rule.standard import eager as recurrent_eager
+from .recurrent_gated_delta_rule.standard import fla as recurrent_fla
 from .rms_norm_gated.standard import eager as rms_eager
 from .rms_norm_gated.standard import fla as rms_fla
 from .rms_norm_gated.standard import torch_npu as rms_torch_npu
@@ -158,6 +162,44 @@ register_op(
 )
 
 register_op(
+    "causal_conv1d_update",
+    "standard",
+    "eager",
+    description="PyTorch cached depthwise causal convolution decode step",
+    wrapper=conv_update_eager.wrapper,
+)
+
+register_op(
+    "causal_conv1d_update",
+    "standard",
+    "fla",
+    description="flash-linear-attention cached depthwise causal convolution decode step",
+    wrapper=conv_update_fla.wrapper,
+    requirement=_GPU,
+    requires=("fla",),
+)
+
+register_op(
+    "causal_conv1d_update",
+    "standard",
+    "fla",
+    description="flash-linear-attention cached depthwise causal convolution decode step",
+    wrapper=conv_update_fla.wrapper,
+    requirement=MluKernelRequirement(),
+    requires=("fla",),
+)
+
+register_op(
+    "causal_conv1d_update",
+    "standard",
+    "fla",
+    description="flash-linear-attention cached depthwise causal convolution decode step",
+    wrapper=conv_update_fla.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("fla",),
+)
+
+register_op(
     "chunk_gated_delta_rule",
     "standard",
     "eager",
@@ -226,4 +268,42 @@ register_op(
     requirement=NpuKernelRequirement(),
     # AscendC runs GDN; input guarding and Q/K L2Norm still use Triton-Ascend.
     requires=("fla_npu", "triton"),
+)
+
+register_op(
+    "recurrent_gated_delta_rule",
+    "standard",
+    "eager",
+    description="PyTorch recurrent gated delta rule decode step",
+    wrapper=recurrent_eager.wrapper,
+)
+
+register_op(
+    "recurrent_gated_delta_rule",
+    "standard",
+    "fla",
+    description="flash-linear-attention fused recurrent gated delta rule decode step",
+    wrapper=recurrent_fla.wrapper,
+    requirement=_GPU,
+    requires=("fla",),
+)
+
+register_op(
+    "recurrent_gated_delta_rule",
+    "standard",
+    "fla",
+    description="flash-linear-attention fused recurrent gated delta rule decode step",
+    wrapper=recurrent_fla.wrapper,
+    requirement=MluKernelRequirement(),
+    requires=("fla",),
+)
+
+register_op(
+    "recurrent_gated_delta_rule",
+    "standard",
+    "fla",
+    description="flash-linear-attention fused recurrent gated delta rule decode step",
+    wrapper=recurrent_fla.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("fla",),
 )
