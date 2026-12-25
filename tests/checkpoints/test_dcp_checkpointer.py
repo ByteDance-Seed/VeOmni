@@ -2717,6 +2717,18 @@ class TestResumeDiscovery:
 
         assert self._validate(step) == (10 if accepted else None)
 
+    def test_a_complete_step_zero_is_returned_by_get_checkpoint_path(self, tmp_path):
+        """Step 0 is a real checkpoint; discovery must not treat it as "no checkpoint"."""
+        from veomni.checkpoint import layout
+        from veomni.utils.checkpoint_utils import get_checkpoint_path
+
+        output_dir = tmp_path / "run"
+        step = layout.step_dir(str(output_dir / "checkpoints"), 0)
+        self._write_dcp(step)
+        layout.write_manifest(step, global_step=0, world_size=1)
+
+        assert get_checkpoint_path(str(output_dir), True, "dcp") == step
+
     def test_a_pre_split_step_is_not_discovered(self, tmp_path):
         """A step written before the split has no manifest, and the marker that
         used to vouch for it is no longer consulted. Resume skips it rather than
