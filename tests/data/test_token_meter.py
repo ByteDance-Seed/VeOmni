@@ -26,8 +26,7 @@ def test_packed_lengths_keep_real_single_token_documents():
     meter = _meter(SimpleNamespace(sp_enabled=False, dp_group=None))
     meter._record_token_stats(batch)
     assert meter._batch_token_stats[0][3] == 4
-    # Existing dataloader accounting keeps its prior behavior.
-    assert helper._compute_seqlens(batch) == [3]
+    assert helper._compute_seqlens(batch) == [3, 1]
     batch["tail_padding_length"] = torch.tensor(1)
     meter = _meter(SimpleNamespace(sp_enabled=False, dp_group=None))
     meter._record_token_stats(batch)

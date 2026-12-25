@@ -566,9 +566,12 @@ class PostCollator(DataCollator):
 class SeqlensComputePostCollator(DataCollator):
     def __call__(self, micro_batch: Dict[str, torch.Tensor]):
         tail_padding_length = micro_batch.get("tail_padding_length")
+        # Collators only set ``tail_padding_length`` when they padded the tail, so a
+        # missing key means there is no padding. Passing ``None`` would fall back to
+        # the legacy heuristic and drop a real final 1-token segment.
         seq_lens = valid_seqlens_from_cu_seqlens(
             micro_batch["cu_seq_lens_q"],
-            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else None,
+            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else 0,
         ).tolist()
         return seq_lens
 
