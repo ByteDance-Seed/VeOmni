@@ -112,7 +112,7 @@ def is_torch_mlu_available() -> bool:
         try:
             import torch
 
-            return torch.mlu.is_available()
+            return hasattr(torch, "mlu") and torch.mlu.is_available()
         except importlib.metadata.PackageNotFoundError:
             return False
     else:
