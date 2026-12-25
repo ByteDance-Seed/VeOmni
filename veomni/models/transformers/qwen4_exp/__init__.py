@@ -12,17 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from veomni.models.registry import MODELING_REGISTRY
+from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
+
+
+@MODEL_CONFIG_REGISTRY.register("qwen4_moe")
+def register_qwen4_moe_config():
+    from .configuration_qwen4_moe import Qwen4MoeConfig
+
+    return Qwen4MoeConfig
 
 
 @MODELING_REGISTRY.register("qwen4_exp")
 def register_qwen4_exp_modeling(architecture: str):
     """Register the Qwen4-Exp VLM SFT implementation."""
-    from .checkpoint_tensor_converter import (
-        convert_qwen4_exp_fqn_to_index_mapping,
-        create_qwen4_exp_checkpoint_tensor_converter,
-    )
-
     if architecture != "Qwen4ExpForConditionalGeneration":
         raise NotImplementedError(
             "The initial Qwen4-Exp integration supports only Qwen4ExpForConditionalGeneration for VLM SFT."
@@ -30,18 +32,22 @@ def register_qwen4_exp_modeling(architecture: str):
 
     from .modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 
-    Qwen4ExpForConditionalGeneration._create_checkpoint_tensor_converter = staticmethod(
-        create_qwen4_exp_checkpoint_tensor_converter
-    )
-    Qwen4ExpForConditionalGeneration._convert_fqn_to_index_mapping = staticmethod(
-        convert_qwen4_exp_fqn_to_index_mapping
-    )
     return Qwen4ExpForConditionalGeneration
 
 
+@MODELING_REGISTRY.register("qwen4_moe")
+def register_qwen4_moe_modeling(architecture: str):
+    """Register the Qwen4 MoE conditional-generation checkpoint for SFT."""
+    if architecture != "Qwen4MoeForConditionalGeneration":
+        raise NotImplementedError("Qwen4 MoE SFT requires Qwen4MoeForConditionalGeneration.")
+
+    from .modeling_qwen4_exp import Qwen4MoeForConditionalGeneration
+
+    return Qwen4MoeForConditionalGeneration
+
+
 @MODELING_REGISTRY.register("qwen4_exp_text")
+@MODELING_REGISTRY.register("qwen4_moe_text")
 def register_qwen4_exp_text_modeling(architecture: str):
     """Reject the standalone text model, which is outside the initial VLM SFT scope."""
-    raise NotImplementedError(
-        "The initial Qwen4-Exp integration does not support standalone text architectures; use VLM SFT instead."
-    )
+    raise NotImplementedError("Qwen4-Exp and Qwen4 MoE require the conditional-generation checkpoint for VLM SFT.")

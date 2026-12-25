@@ -750,6 +750,16 @@ class TestQwen4ExpFlops:
         assert text_only < frozen_vlm < full_vlm
         assert frozen_vlm - text_only == pytest.approx((full_vlm - text_only) / 3)
 
+        # Increasing the final projection width by one isolates its work per merged token.
+        config = deepcopy(qwen4_exp_counter.config)
+        config.model_type = "qwen4_moe"
+        vision = config.vision_config
+        vision.out_hidden_size += 1
+        wider_vlm, _ = VeomniFlopsCounter(config).estimate_flops([12, 5], delta_time=2.0, images_seqlens=[8, 4])
+        merged_tokens = 12 // (vision.spatial_merge_size**2)
+        merged_dim = vision.hidden_size * vision.spatial_merge_size**2
+        assert wider_vlm - full_vlm == pytest.approx(6 * merged_tokens * merged_dim / 2.0 / 1e12)
+
 
 class TestQwen3Flops:
     pytestmark = pytest.mark.usefixtures("mock_device_flops")

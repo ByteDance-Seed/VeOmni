@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from transformers import PretrainedConfig
 
 from veomni.models.configuration_base import get_veomni_config_class
@@ -27,6 +30,19 @@ AUDIO_TOKEN_ID = 122
 VISION_START_TOKEN_ID = 123
 VISION_END_TOKEN_ID = 124
 AUDIO_START_TOKEN_ID = 125
+
+
+def tiny_qwen4_moe_config() -> PretrainedConfig:
+    """Keep the Qwen4-Exp toy dimensions while exercising the Qwen4 MoE schema."""
+    from veomni.models.transformers.qwen4_exp.configuration_qwen4_moe import Qwen4MoeConfig
+
+    config_path = Path(__file__).parents[1] / "toy_config/qwen4_exp_toy/config.json"
+    config = json.loads(config_path.read_text())
+    config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    config["model_type"] = "qwen4_moe"
+    config["text_config"]["model_type"] = "qwen4_moe_text"
+    config["vision_config"]["model_type"] = "qwen4_moe_vision"
+    return Qwen4MoeConfig.from_dict(config)
 
 
 def tiny_deepseek_v3_config(architecture: str = "DeepseekV3ForCausalLM") -> PretrainedConfig:
