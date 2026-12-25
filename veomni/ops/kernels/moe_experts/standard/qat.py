@@ -173,7 +173,7 @@ def all_gather_spec(owner, path: str, attr: str, op):
     * ``dtype="fp8"``: uses ``dtype="qat_fp32"`` (Order B: FP32 pass-through
       all-gather -> direct FP32 fake-quantization in forward).
     """
-    expert_dtype = getattr(owner, "expert_dtype", None) or op.kwargs.get("dtype") or "fp8"
+    expert_dtype = op.kwargs.get("dtype") or getattr(owner, "expert_dtype", None) or "fp8"
     if expert_dtype not in ("fp4", "fp8"):
         return None
 
@@ -207,5 +207,5 @@ def all_gather_spec(owner, path: str, attr: str, op):
         collect_targets=collect_targets,
         build_hook=build_qat_fp32_hook,
         key=("qat_moe", "qat_fp32"),
-        reject_unselected_aliases=False,
+        reject_unselected_aliases=True,
     )

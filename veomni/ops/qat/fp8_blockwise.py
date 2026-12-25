@@ -30,8 +30,10 @@ Every scale is derived from its own block's amax, and ``ue8m0`` rounds that
 scale up, so ``x / scale`` stays inside the representable FP8 range and no
 element sits in a saturated region whose gradient would have to be masked.
 
-Quantizing paths require BF16 operands on an NVIDIA SM90 or later GPU, an AMD
-gfx942/gfx950 GPU, or an Ascend NPU.
+Activation quantizing paths require BF16 operands; weight quantizing paths
+accept BF16 or FP32 operands (on NVIDIA SM90+ CUDA and AMD gfx942/gfx950; BF16
+on Ascend NPU) so QAT can quantize directly from FP32 master weights without a
+BF16 intermediate rounding step.
 """
 
 import torch

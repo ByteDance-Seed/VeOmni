@@ -184,21 +184,26 @@ FP4_E2M1_MAX = 6.0
 #: smaller neighbour on a tie.
 _FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
-#: Smallest block amax a scale is derived from, as in the reference, so an
-#: all-zero block gets a finite scale.
+#: Smallest block amax a scale is derived from, matching the TileLang QAT kernels.
 _MIN_AMAX = 1e-4
+_FP4_MIN_AMAX = 6.0 * (2.0**-126)
 
 
-def _ue8m0_scale_and_inv(amax: torch.Tensor, scale_divisor: float) -> tuple[torch.Tensor, torch.Tensor]:
+def _ue8m0_scale_and_inv(
+    amax: torch.Tensor,
+    scale_divisor: float,
+    *,
+    min_amax: float = _MIN_AMAX,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return exact power-of-two ``scale`` and ``1 / scale`` as IEEE-754 FP32 tensors.
 
     Computes ``ceil(log2(amax * float32(1 / scale_divisor)))`` via IEEE-754 bit
-    manipulation so export scales match :func:`veomni.ops.qat.quant.fast_round_scale`
+    manipulation so export scales match :func:`veomni.ops.qat.quant_cuda.fast_round_scale`
     bit-for-bit on both CUDA and Ascend NPU (using integer division/multiplication
     by ``2**23`` instead of tensor bit-shifts to stay on Ascend AI Core).
     """
     inv_div = torch.tensor(1.0 / scale_divisor, dtype=torch.float32, device=amax.device)
-    scaled = amax.float().clamp_min(_MIN_AMAX) * inv_div
+    scaled = amax.float().clamp_min(min_amax) * inv_div
     bits = scaled.contiguous().view(torch.int32)
     exp_bits = (bits // (1 << 23)) & 0xFF
     man_bits = bits & ((1 << 23) - 1)
@@ -274,7 +279,7 @@ def quant_fp4_blockwise(
         raise ValueError(f"weight {tuple(weight.shape)} does not split into blocks of {block} columns")
     div = resolve_fp4_scale_divisor(weight.dtype, scale_divisor)
     blocked = weight.float().unflatten(-1, (-1, block))
-    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), div)
+    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), div, min_amax=_FP4_MIN_AMAX)
     values = (blocked * inv_scale[..., None]).clamp(-FP4_E2M1_MAX, FP4_E2M1_MAX).flatten(1)
     abs_vals = values.abs()
     midpoints = torch.tensor(_FP4_MIDPOINTS, dtype=torch.float32, device=weight.device)

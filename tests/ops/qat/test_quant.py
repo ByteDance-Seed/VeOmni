@@ -429,7 +429,7 @@ def test_fp8_weight_quant_rejects_unsupported_inputs(fp8_quantizers):
 
     with pytest.raises(ValueError, match="2D weight"):
         fp8_weight_quant(torch.empty(2, 128, 128, device=DEVICE, dtype=torch.bfloat16))
-    with pytest.raises(TypeError, match="bfloat16 or float32"):
+    with pytest.raises(TypeError, match="bfloat16"):
         fp8_weight_quant(torch.empty(128, 128, device=DEVICE, dtype=torch.float16))
     with pytest.raises(ValueError, match="divisible by block_size"):
         fp8_weight_quant(torch.empty(128, 200, device=DEVICE, dtype=torch.bfloat16))

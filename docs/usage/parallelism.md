@@ -20,11 +20,13 @@ Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequ
 
 ### Low-Precision FSDP2 Parameter All-Gather (`low_precision_all_gather`)
 
-By default (`fsdp_config.low_precision_all_gather: []`), FSDP2 gathers parameters in `mixed_precision.param_dtype` (for example BF16). Opt in to quantized all-gather transports with `fsdp_config.low_precision_all_gather`, which accepts one or more of `fp8`, `mxfp8`, `auto` (enable every supported transport whose ops are bound on the model), or `none`/empty to disable:
+By default (`fsdp_config.low_precision_all_gather: []`), FSDP2 gathers parameters in `mixed_precision.param_dtype` (for example BF16). Opt in to quantized all-gather transports with `fsdp_config.low_precision_all_gather`, which accepts one or more of `fp8`, `mxfp8`, `mxfp4`, `qat_fp32`, `auto` (enable every supported transport whose ops are bound on the model), or `none`/empty to disable:
 
 - **`fp8` (dense torchao projections)**: enables [tensorwise FP8](low_precision_training.md#tensorwise-fp8-parameter-allgather) on `linear` and `gated_mlp`. A scalar MAX reduction across shards lets forward and input gradients share a single E4M3 layout.
 - **`fp8` (DeepGEMM routed experts)**: transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) across FSDP2 all-gathers as FP8 `uint8` views with separate block scales. Requires `fsdp_mode: fsdp2`, BF16 mixed precision, and no CPU offload, and is incompatible with `torch.compile` (modules without DeepGEMM experts skip registration).
 - **`mxfp8` (dense torchao projections)**: quantizes each rank's local master shard before the collective, so the same weights used by a `torchao` row with `dtype: mxfp8` arrive already in their E4M3/E8M0 block form instead of BF16. Forward and the input-gradient GEMM consume their own layout (rowwise and transposed, 2.0625 bytes per element before collective padding, against 2 for BF16), and the optimizer, DCP checkpoints and HF export keep operating on the ordinary master shards.
+- **`mxfp4` (QAT MXFP4 routed experts)**: quantizes each rank's local FP32 master expert shard directly to packed MXFP4 (`1x32`) + UE8M0 scales before the collective (4x smaller than BF16, zero BF16 intermediate rounding) and dequantizes losslessly to BF16 (`PreQuantizedQatWeight`) for the Triton grouped GEMM. Requires `fsdp_config.expert_fsdp_shard_dim: 0` and no TP.
+- **`qat_fp32` (QAT dense FP8 projections and FP8 experts)**: transports QAT weights in raw FP32 (wrapped in BF16-facing `FP32QatWeight` so FSDP2 `foreach_reduce` keeps uniform gradient dtypes across mixed QAT/BF16 blocks) so QAT quantizers read untruncated FP32 master weights directly. Requires no TP.
 
 `low_precision_all_gather` requires eager native FSDP2 (`fsdp_size > 1`), BF16 mixed precision, accelerator-resident parameters, and no `torch.compile` or partial resharding.
 

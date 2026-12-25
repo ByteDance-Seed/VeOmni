@@ -44,10 +44,9 @@ class custom_save_on_cpu(saved_tensors_hooks):
         def pack_to_cpu(tensor: torch.Tensor) -> Tuple[OffloadPolicy, torch.device, torch.Tensor]:
             # FSDP frees and repopulates these payload/scale buffers on reshard
             # and unshard. Keep their identity instead of offloading a second copy.
-            if (
-                isinstance(tensor, (FP8ExpertWeight, MXFP8GatheredWeight, PreQuantizedQatWeight, FP32QatWeight))
-                or is_tensorwise_fp8_weight(tensor)
-            ):
+            if isinstance(
+                tensor, (FP8ExpertWeight, MXFP8GatheredWeight, PreQuantizedQatWeight, FP32QatWeight)
+            ) or is_tensorwise_fp8_weight(tensor):
                 return (OffloadPolicy.IGNORE, tensor.device, tensor)
             tensor_num_bytes = tensor.element_size() * tensor.nelement()
             # heuristic to skip nn.Linear.weight
