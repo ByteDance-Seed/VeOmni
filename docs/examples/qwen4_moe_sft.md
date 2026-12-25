@@ -13,7 +13,8 @@ Put one conversation in each JSONL record under `messages`, or set
 has a role and content. Text-only examples are truncated from the left.
 The first retained token is excluded from the loss because its preceding
 context was removed. For images, include an `images` list in the
-same order as the user message's `<image>` markers. The transform masks image
+same order as the user message's `<image>` markers, including markers
+in list text parts. The transform masks image
 tokens from the loss and rejects a mismatch in counts. Shorten an image
 conversation or reduce image resolution if it exceeds the token budget
 after expansion. The examples do not load video or audio.
@@ -45,7 +46,7 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen4_moe/qwen4_moe_coco_sft
 Router replay and PLE freezing are independent. For rollout routing replay
 (R3), the rollout engine must return the selected expert IDs for each token
 and MoE layer. The trainer supplies those IDs through the
-[router replay hook](../../veomni/utils/moe_router_replay.py) during actor
+router replay hook in `veomni.utils.moe_router_replay` during actor
 recomputation. Without an active replay hook the router selects its own experts.
 
 For a single unpadded text sequence without sequence parallelism, set

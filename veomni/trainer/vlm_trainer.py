@@ -79,7 +79,7 @@ class VLMTrainingArguments(TrainingArguments):
         default=False,
         metadata={
             "help": (
-                "Freeze Qwen4-Exp PLE n-gram embedding tables. The forward lookup still "
+                "Freeze Qwen4-Exp or Qwen4 MoE PLE n-gram embedding tables. The forward lookup still "
                 "reads them, but they are excluded from the optimizer and Adam states."
             )
         },

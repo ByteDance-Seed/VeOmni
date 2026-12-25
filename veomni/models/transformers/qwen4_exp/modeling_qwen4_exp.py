@@ -3750,12 +3750,9 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
     # 1. Bind instance-local CE and load-balancing VeomniOps used by VLM SFT.
     # ================================================================
     def __init__(self, config):
-        head_dtype = getattr(config, "head_dtype", None)
-        if head_dtype not in (None, "float32"):
-            raise ValueError(f"Unsupported head_dtype={head_dtype!r}. Expected None or 'float32'.")
         super().__init__(config)
         self.model = Qwen4ExpModel(config)
-        head_cls = _Float32LMHead if head_dtype == "float32" else nn.Linear
+        head_cls = _Float32LMHead if getattr(config, "head_dtype", None) == "float32" else nn.Linear
         self.lm_head = head_cls(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         impl = config.ops_config.cross_entropy_loss_implementation
         self.veomni_ce = VeomniOp("cross_entropy_loss", "standard", impl)
@@ -4154,6 +4151,9 @@ class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
     config_class = Qwen4MoeConfig
 
     def __init__(self, config):
+        head_dtype = getattr(config, "head_dtype", None)
+        if head_dtype not in (None, "float32"):
+            raise ValueError(f"Unsupported head_dtype={head_dtype!r}. Expected None or 'float32'.")
         super().__init__(config)
         if config.text_config.split_ngram_parts == 1:
             # Some training checkpoints store PLE as one matrix. Resolve the key

@@ -125,7 +125,9 @@ def test_qwen4_template_masks_the_first_token_of_a_truncated_reply():
     assert encoded["labels"] == [IGNORE_INDEX, 2]
 
 
-@pytest.mark.parametrize("content", ["Before <image> after", [{"type": "image"}]])
+@pytest.mark.parametrize(
+    "content", ["Before <image> after", ["<image>"], [{"type": "text", "text": "<image>"}], [{"type": "image"}]]
+)
 def test_qwen4_template_requires_an_image_for_each_marker(content):
     template = build_chat_template("qwen4", TinyQwen4Tokenizer())
     with pytest.raises(ValueError, match="matching images"):
@@ -178,7 +180,7 @@ def test_qwen4_moe_packs_coco_images_and_text_with_aligned_targets(tmp_path):
     (text_example,) = transform(
         {"messages": [{"role": "user", "content": "Text"}, {"role": "assistant", "content": "Reply"}]}
     )
-    messages = [{"role": "user", "content": "Before <image> after"}, {"role": "assistant", "content": "Reply"}]
+    messages = [{"role": "user", "content": ["Before <image> after"]}, {"role": "assistant", "content": "Reply"}]
     (image_example,) = transform({"images": [Image.new("RGB", (32, 16))], "messages": messages})
     assert image_example["input_ids"].tolist() == [1, 7, 122, 0, 0, 123, 8, 9, 2]
     assert image_example["image_mask"].nonzero().flatten().tolist() == [3, 4]

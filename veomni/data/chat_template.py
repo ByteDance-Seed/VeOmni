@@ -208,6 +208,19 @@ class Qwen4Template(ChatTemplate):
             raise ValueError("The qwen4 chat template requires the official Qwen4 tokenizer.")
         self.encoder = encoder_class(self.tokenizer)
 
+    @staticmethod
+    def _split_image_markers(content):
+        for part in content:
+            text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else part
+            if not isinstance(text, str) or "<image>" not in text:
+                yield part
+                continue
+            for index, segment in enumerate(text.split("<image>")):
+                if index:
+                    yield {"type": "image"}
+                if segment:
+                    yield {"type": "text", "text": segment}
+
     def encode_messages(
         self,
         messages: Sequence[Dict[str, Any]],
@@ -222,15 +235,12 @@ class Qwen4Template(ChatTemplate):
         normalized_messages = []
         for message in messages:
             content = message.get("content")
-            if message["role"] == "user" and isinstance(content, str) and "<image>" in content:
-                parts = []
-                for index, text in enumerate(content.split("<image>")):
-                    if index:
-                        parts.append({"type": "image"})
-                    if text:
-                        parts.append({"type": "text", "text": text})
-                content = parts
-                message = {**message, "content": content}
+            if message["role"] == "user":
+                if isinstance(content, str) and "<image>" in content:
+                    content = [content]
+                if isinstance(content, list):
+                    content = list(self._split_image_markers(content))
+                    message = {**message, "content": content}
             if isinstance(content, list) and any(
                 not isinstance(part, str) and (not isinstance(part, dict) or part.get("type") not in supported_parts)
                 for part in content
