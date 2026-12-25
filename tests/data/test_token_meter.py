@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.utils import helper
+from veomni.utils import dist_utils, helper
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -81,6 +81,7 @@ def _sp_worker(rank, rendezvous, missing):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         if missing:
@@ -123,6 +124,7 @@ def _real_collator_sp_worker(rank, rendezvous):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         assert metrics["token_accounting/physical_window_tokens"] == 16
@@ -168,6 +170,7 @@ def _actual_mesh_worker(rank, rendezvous, use_cp):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         names = ("physical_window_tokens", "aligned_compute_tokens", "source_input_tokens", "loss_tokens")
