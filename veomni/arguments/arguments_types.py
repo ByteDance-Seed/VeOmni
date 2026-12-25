@@ -2472,6 +2472,13 @@ class ModelArguments(BaseModelArguments):
     )
     accelerator: AcceleratorConfig = field(default_factory=AcceleratorConfig)
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
+    fsdp_turbo: Dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Native FSDPTurbo quantization.quantization_plan and memory settings. Only memory.recompute=true "
+            "replaces native gradient checkpointing and selective recomputation."
+        },
+    )
 
     def __post_init__(self):
         if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type in (

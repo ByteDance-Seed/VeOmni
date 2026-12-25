@@ -58,6 +58,11 @@ train:
 - **`data` (`DataArguments`, plus subclasses `VLMMDataArguments` in `veomni/trainer/vlm_trainer.py` and `DiTDataArguments` in `veomni/trainer/dit_trainer.py`)**: `train_path`, `eval_path`, `data_type`, `source_name`, `max_seq_len`, `dyn_bsz_buffer_size`, `dataloader` (`num_workers`, `prefetch_factor`), and dataset transforms; `VLMMDataArguments` and `DiTDataArguments` additionally define `mm_configs` (rejected on base text `DataArguments`). SeedOmni jobs use standalone `OmniDataArguments` (`veomni/arguments/omni_arguments_types.py`: `train_path`, `data_type: seedomni | seedomni_cached`, `source_name`, `max_seq_len`, `dataloader`, `mm_configs`; no `eval_path`).
 - **`train` (`TrainingArguments`)**: `global_batch_size`, `micro_batch_size`, `num_train_epochs`, `max_steps`, `dyn_bsz`, `dyn_bsz_count_mode`, `enable_full_determinism`, `seed`, `checkpoint` (`CheckpointConfig`), `profile` (`ProfileConfig`), `wandb` (`WandbConfig`), and `eval` settings.
 
+### Optional FSDPTurbo features
+
+Set `model.fsdp_turbo` to a mapping with FSDPTurbo's `quantization` or `memory` section, or both.
+An empty or omitted mapping keeps the default trainer. See [FSDPTurbo low precision and SwapCore](../key_features/fsdp_turbo.md) for dependencies and examples.
+
 ### Single-rank runs
 
 `fsdp_mode: fsdp2` with `init_device: meta` needs more than one rank: FSDP2 is applied only when `world_size > 1`, and nothing else materializes a meta-initialized model. A single-process run (`NPROC_PER_NODE=1`) therefore sets a configuration that works without the wrapper:

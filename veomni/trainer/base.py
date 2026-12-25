@@ -35,6 +35,7 @@ from abc import ABC
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import wraps
 from typing import Any, Callable, Dict, List
 
 import torch
@@ -220,6 +221,41 @@ def mean_aux_metrics(total_aux_metrics: Dict[str, float], num_micro_steps: int) 
     if not total_aux_metrics:
         return {}
     return {key: value / num_micro_steps for key, value in total_aux_metrics.items()}
+
+
+def create_base_trainer(args: VeOmniArguments) -> "BaseTrainer":
+    """Select the shared job infrastructure. Composed trainers drive setup themselves."""
+    if getattr(args.model, "fsdp_turbo", None):
+        from .turbo_trainer import TurboBaseTrainer
+
+        return TurboBaseTrainer(args)
+    base = BaseTrainer.__new__(BaseTrainer)
+    base.args = args
+    return base
+
+
+def _close_after_failure(base: "BaseTrainer | None") -> None:
+    # A failed rank must not enter the distributed teardown barrier.
+    close = getattr(base, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            logger.exception("Failed to release local trainer resources")
+
+
+def close_on_failure(method):
+    """Release local resources if task initialization or training fails."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            _close_after_failure(vars(self).get("base"))
+            raise
+
+    return wrapped
 
 
 class BaseTrainer(Stateful, ABC):
@@ -410,7 +446,9 @@ class BaseTrainer(Stateful, ABC):
         dist.destroy_process_group()
         clear_parallel_state()
 
-    def _build_model_runtime(self, model_name: str = "base") -> VeOmniModelRuntime:
+    def _build_model_runtime(
+        self, model_name: str = "base", *, runtime_cls: type[VeOmniModelRuntime] = VeOmniModelRuntime
+    ) -> VeOmniModelRuntime:
         """Build this job's model under ``model_name``'s ParallelState.
 
         Defaults to ``"base"`` — the single-model name. A trainer that holds
@@ -422,7 +460,7 @@ class BaseTrainer(Stateful, ABC):
         overrides that step on a runtime subclass returned from here, rather
         than resequencing the build from the trainer.
         """
-        return VeOmniModelRuntime(
+        return runtime_cls(
             self.args.model,
             model_name=model_name,
             train=self.args.train,
