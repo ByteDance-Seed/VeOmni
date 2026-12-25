@@ -97,9 +97,9 @@ def _dsv4_rotary_kernel():
         CONJUGATE: tl.constexpr,
     ):
         """Apply DeepSeek-V4 RoPE to the rotary slice of each head."""
-        pid_m = tl.program_id(axis=0)
-        pid_batch = tl.program_id(axis=1)
-        pid_head = tl.program_id(axis=2)
+        pid_m = tl.program_id(axis=0).to(tl.int64)
+        pid_batch = tl.program_id(axis=1).to(tl.int64)
+        pid_head = tl.program_id(axis=2).to(tl.int64)
 
         X = X + pid_batch * stride_x_batch + pid_head * stride_x_nheads
         OUT = OUT + pid_batch * stride_out_batch + pid_head * stride_out_nheads
