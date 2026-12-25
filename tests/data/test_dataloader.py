@@ -299,3 +299,128 @@ def test_build_dataloader_rejects_invalid_physical_overflow_ratio(monkeypatch, d
             prefetch_factor=None,
             seed=0,
         )
+
+
+def test_build_dataloader_moves_pin_memory_to_dyn_bsz_wrapper(monkeypatch, dummy_dataset_ci):
+    import veomni.data.data_loader as m_dl
+    import veomni.data.dataset as m_ds
+
+    ps = _fake_ps(sp_size=1)
+    monkeypatch.setattr(m_dl, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(m_ds, "get_parallel_state", lambda: ps)
+
+    dataset = build_dataset(
+        dataset_name="iterable",
+        train_path=dummy_dataset_ci.save_path,
+        transform=partial(process_dummy_example, max_seq_len=16),
+        seed=0,
+    )
+    dl_pinned = build_dataloader(
+        "native",
+        dataset=dataset,
+        micro_batch_size=2,
+        global_batch_size=4,
+        dataloader_batch_size=1,
+        max_seq_len=16,
+        train_steps=1,
+        num_workers=0,
+        dyn_bsz=True,
+        dyn_bsz_runtime="main",
+        dyn_bsz_buffer_size=1,
+        drop_last=True,
+        prefetch_factor=None,
+        pin_memory=True,
+        seed=0,
+    )
+    assert isinstance(dl_pinned, DynamicBatchSizeDataLoader)
+    assert dl_pinned.pin_memory is True
+    assert dl_pinned._dataloader.pin_memory is False
+
+    dl_unpinned = build_dataloader(
+        "native",
+        dataset=dataset,
+        micro_batch_size=2,
+        global_batch_size=4,
+        dataloader_batch_size=1,
+        max_seq_len=16,
+        train_steps=1,
+        num_workers=0,
+        dyn_bsz=True,
+        dyn_bsz_runtime="main",
+        dyn_bsz_buffer_size=1,
+        drop_last=True,
+        prefetch_factor=None,
+        pin_memory=False,
+        seed=0,
+    )
+    assert isinstance(dl_unpinned, DynamicBatchSizeDataLoader)
+    assert dl_unpinned.pin_memory is False
+    assert dl_unpinned._dataloader.pin_memory is False
+
+
+def test_dynamic_batch_size_dataloader_pins_collated_batch_and_falls_back(monkeypatch):
+    import torch
+    import veomni.data.dynamic_batching as m_db
+
+    pin_calls = []
+
+    def _fake_pin(self):
+        pin_calls.append(self.shape)
+        return self
+
+    monkeypatch.setattr(m_db, "get_device_type", lambda: "accelerator")
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _fake_pin)
+
+    strategy = TextBatchingStrategy(token_micro_bsz=4, buffer_size=1)
+    sample = {"input_ids": torch.tensor([1, 2, 3, 4]), "attention_mask": torch.ones(4, dtype=torch.long), "meta": ("keep", [torch.tensor([5, 6])])}
+
+    def _collate(items):
+        return {"input_ids": torch.stack([x["input_ids"] for x in items]), "nested": items[0]["meta"]}
+
+    dl = DynamicBatchSizeDataLoader(
+        [sample],
+        batching_strategy=strategy,
+        collate_fn=_collate,
+        num_micro_batch=1,
+        length=1,
+        pin_memory=True,
+    )
+    batch = next(iter(dl))
+    assert len(batch) == 1
+    assert torch.Size([1, 4]) in pin_calls
+    assert torch.Size([2]) in pin_calls
+
+    def _failing_pin(self):
+        raise RuntimeError("pin failed")
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _failing_pin)
+    strategy2 = TextBatchingStrategy(token_micro_bsz=4, buffer_size=1)
+    dl2 = DynamicBatchSizeDataLoader(
+        [sample],
+        batching_strategy=strategy2,
+        collate_fn=_collate,
+        num_micro_batch=1,
+        length=1,
+        pin_memory=True,
+    )
+    batch2 = next(iter(dl2))
+    assert len(batch2) == 1
+    assert dl2.pin_memory is False
+
+
+def test_background_prefetcher_sets_worker_device(monkeypatch):
+    import veomni.trainer.base as m_base
+
+    set_calls = []
+    monkeypatch.setattr(m_base, "get_device_type", lambda: "accelerator")
+    monkeypatch.setattr(m_base, "get_device_id", lambda: 3)
+    monkeypatch.setattr(m_base, "set_device", lambda dev_id: set_calls.append(dev_id))
+
+    prefetcher = m_base.BackgroundPrefetcher([{"x": 1}, {"x": 2}], maxsize=2)
+    try:
+        items = list(prefetcher)
+    finally:
+        prefetcher.stop()
+
+    assert items == [{"x": 1}, {"x": 2}]
+    assert set_calls == [3]

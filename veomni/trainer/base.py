@@ -64,9 +64,11 @@ from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.device import (
+    get_device_id,
     get_device_type,
     get_dist_comm_backend,
     get_torch_device,
+    set_device,
     is_nccl_backend,
     synchronize,
 )
@@ -103,11 +105,14 @@ class BackgroundPrefetcher:
         self.stop_event = threading.Event()
         self.original_state_dict = getattr(dataloader, "state_dict", None)
         self.current_state = None
+        self._device_id = get_device_id() if get_device_type() != "cpu" else None
         self.thread = threading.Thread(target=self._worker)
         self.thread.daemon = True
         self.thread.start()
 
     def _worker(self):
+        if self._device_id is not None and get_device_type() != "cpu":
+            set_device(self._device_id)
         try:
             while not self.stop_event.is_set():
                 try:
