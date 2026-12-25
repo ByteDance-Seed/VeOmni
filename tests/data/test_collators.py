@@ -495,4 +495,128 @@ def test_attention_mask_is_all_ones_only_reports_checked_masks(attention_mask, e
     assert batch["attention_mask_is_all_ones"] is expected
 
 
+@pytest.mark.parametrize(
+    ("budget", "count_mode", "ratio", "pad_to_length"),
+    [
+        (0, "total", 1.5, 0),
+        (6, "total", 1.5, 6),
+        (8, "total", 1.5, 8),
+        (4, "effective", 1.5, 6),
+        (5, "effective", 1.25, 7),
+    ],
+)
+def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(
+    monkeypatch, budget, count_mode, ratio, pad_to_length
+):
+    """Non-SP pad_to_length batches must yield identical split logits and RL loss as unpadded batches."""
+    import veomni.data.data_collator as m
+    import veomni.trainer.base_rl_trainer as rl_m
+    import veomni.utils.loss_utils as loss_m
+    from veomni.utils.loss_utils import count_loss_token
+
+    ps = types.SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, fsdp_size=1)
+    monkeypatch.setattr(m, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(rl_m, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(loss_m, "get_parallel_state", lambda: ps)
+
+    # The last sample is a real one-token sequence, including when the pack fits exactly.
+    samples = [
+        {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone()}
+        for ids in (torch.tensor([1, 2, 3]), torch.tensor([4, 5]), torch.tensor([6]))
+    ]
+    # Three supervised tokens fit the effective budget even when the six input tokens exceed it.
+    for sample in samples:
+        sample["labels"][0] = IGNORE_INDEX
+
+    trainer = rl_m.BaseRLTrainer.__new__(rl_m.BaseRLTrainer)
+    train = types.SimpleNamespace(
+        pad_to_length=budget, dyn_bsz_count_mode=count_mode, dyn_bsz_physical_overflow_ratio=ratio
+    )
+    trainer.args = types.SimpleNamespace(train=train)
+    trainer.device = torch.device("cpu")
+    trainer.LOG_SAMPLE = False
+    trainer._build_preforward_postforward()
+    assert trainer.pre_forward.pad_to_length == pad_to_length
+
+    if count_mode == "effective":
+        ids = torch.arange(pad_to_length + 1)
+        oversized = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone()}
+        assert torch.equal(trainer.preforward([oversized])["input_ids"][0], ids)
+        with pytest.raises(AssertionError, match="pad_to_length"):
+            trainer.preforward([oversized, samples[0]])
+
+    batch = trainer.preforward(samples)
+    assert batch["input_ids"].shape[-1] == (pad_to_length or 6)
+    torch.manual_seed(0)
+    valid_logits = torch.randn(6, 8)
+    pad_size = max(0, pad_to_length - len(valid_logits))
+    padded_logits = torch.nn.functional.pad(valid_logits, (0, 0, 0, pad_size), value=100.0)
+
+    post_out = trainer.post_forward(types.SimpleNamespace(logits=padded_logits), batch)
+    assert [len(chunk) for chunk in post_out.logits] == [3, 2, 1]
+    assert torch.equal(torch.cat(post_out.logits), valid_logits)
+
+    token_len = count_loss_token(batch)
+    trainer.micro_batch_token_len = token_len
+    trainer.micro_batches_token_len = token_len
+    trainer.global_micro_batches_token_len = {k: float(v.item()) for k, v in token_len.items()}
+
+    loss, loss_dict, _ = trainer.postforward(types.SimpleNamespace(logits=padded_logits), batch)
+    expected_targets = torch.tensor([2, 3, IGNORE_INDEX, 5, IGNORE_INDEX, IGNORE_INDEX], dtype=torch.long)
+    expected_loss = torch.nn.functional.cross_entropy(
+        valid_logits.float(), expected_targets, ignore_index=IGNORE_INDEX
+    )
+    torch.testing.assert_close(loss, expected_loss)
+    torch.testing.assert_close(loss_dict["foundation_loss"], expected_loss)
+
+    # An unexpected length mismatch must still raise rather than silently truncating.
+    bad_logits = torch.zeros(padded_logits.shape[0] + 1, 8)
+    with pytest.raises(RuntimeError):
+        trainer.post_forward(types.SimpleNamespace(logits=bad_logits), batch)
+
+    if pad_size:
+        # Reading the tensor scalar would fail on meta. The host length must take precedence.
+        batch["tail_padding_length"] = torch.empty((), dtype=torch.int32, device="meta")
+        host_out = trainer.post_forward(types.SimpleNamespace(logits=padded_logits), batch)
+        assert [len(chunk) for chunk in host_out.logits] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("masked_tail", [0, 1])
+def test_rl_warmup_respects_fixed_padding(masked_tail):
+    from torch.utils.data.datapipes.iter import IterableWrapper
+
+    from veomni.arguments import DataArguments, DataloaderConfig, ModelArguments, TrainingArguments, VeOmniArguments
+    from veomni.trainer.base_rl_trainer import BaseRLTrainer
+
+    trainer = BaseRLTrainer.__new__(BaseRLTrainer)
+    trainer.args = VeOmniArguments(
+        model=ModelArguments(model_path="weights"),
+        data=DataArguments(
+            train_path="dummy",
+            max_seq_len=128,
+            dyn_bsz_buffer_size=3,
+            dataloader=DataloaderConfig(num_workers=0, pin_memory=False),
+        ),
+        train=TrainingArguments(pad_to_length=True, bsz_warmup_ratio=0.1, bsz_warmup_init_mbtoken=200),
+    )
+    trainer.args.compute_train_steps()
+    trainer.device = torch.device("cpu")
+    trainer.LOG_SAMPLE = False
+    ids = torch.arange(64 + masked_tail)
+    sample = {
+        "input_ids": ids,
+        "attention_mask": (ids < 64).long(),
+        "labels": ids.masked_fill(ids >= 64, IGNORE_INDEX),
+    }
+    trainer.train_dataset = IterableWrapper([[sample]] * 3)
+    trainer._build_dataloader()
+    trainer._build_preforward_postforward()
+
+    # All three samples fit the initial warmup budget, but only two fit the target of 128 counted tokens.
+    first_pack = next(iter(trainer.train_dataloader))[0]
+    assert len(first_pack) == 2
+    # Masked tokens still occupy space in the packed tensor.
+    assert torch.equal(trainer.preforward(first_pack)["input_ids"][0], ids.repeat(2))
+
+
 # TODO: add omni data ci test
