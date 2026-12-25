@@ -31,6 +31,7 @@ class _Meta:
     empty: bool
     unsqueeze_dim: int
     table_gradients: bool
+    conjugate: bool = False
 
 
 def _rotate_half(x: Tensor) -> Tensor:
@@ -45,18 +46,28 @@ def _collapse_table_gradient(grad: Tensor, expanded: Tensor, table: Tensor, unsq
     return grad.unflatten(-1, (table.shape[-1], 2)).sum(-1).to(table.dtype)
 
 
-def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> tuple[Tensor, SavedState]:
+def forward(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    unsqueeze_dim: int = 1,
+    inplace: bool = False,
+    conjugate: bool = False,
+) -> tuple[Tensor, SavedState]:
     """Rotate the trailing interleaved slice of ``x``.
 
     ``cos`` / ``sin`` are half-width and broadcast with ``repeat_interleave``.
     The leading ``nope`` channels pass through. ``x`` is saved only when
     ``cos`` or ``sin`` needs a gradient.
     """
+    del inplace
     if x.numel() == 0:
-        return x, SavedState((cos, sin), _Meta(True, unsqueeze_dim, False))
+        return x, SavedState((cos, sin), _Meta(True, unsqueeze_dim, False, conjugate))
 
+    sin_eff = -sin if conjugate else sin
     cos_u = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin_u = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
+    sin_u = sin_eff.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
     rope_dim = cos_u.shape[-1]
     nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
     rotated = ((rope.float() * cos_u) + (_rotate_half(rope).float() * sin_u)).to(x.dtype)
@@ -64,7 +75,7 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     tensors = (x, cos, sin) if table_gradients else (cos, sin)
     return torch.cat((nope, rotated), dim=-1), SavedState(
         tensors,
-        _Meta(False, unsqueeze_dim, table_gradients),
+        _Meta(False, unsqueeze_dim, table_gradients, conjugate),
     )
 
 
@@ -79,8 +90,9 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
         x, cos, sin = saved.tensors
     else:
         cos, sin = saved.tensors
+    sin_eff = -sin if meta.conjugate else sin
     cos_u = cos.repeat_interleave(2, dim=-1).unsqueeze(meta.unsqueeze_dim)
-    sin_u = sin.repeat_interleave(2, dim=-1).unsqueeze(meta.unsqueeze_dim)
+    sin_u = sin_eff.repeat_interleave(2, dim=-1).unsqueeze(meta.unsqueeze_dim)
     rope_dim = cos_u.shape[-1]
     nope_grad, rope_grad = grad_output[..., :-rope_dim], grad_output[..., -rope_dim:]
     compute_dtype = torch.promote_types(torch.float32, torch.promote_types(cos.dtype, sin.dtype))
@@ -102,4 +114,6 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
         if sin.requires_grad
         else None
     )
+    if grad_sin is not None and meta.conjugate:
+        grad_sin = -grad_sin
     return grad_x, grad_cos, grad_sin

@@ -144,6 +144,29 @@ def test_cann_rope_compact_tables():
         assert torch.equal(bwd.args[2], -fwd.args[2])
 
 
+def test_cann_rope_accepts_inplace_and_conjugate():
+    """CANN RoPE honors the shared ``inplace`` and ``conjugate`` contract of ``rope/deepseek_v4``."""
+    x = torch.randn(2, 8, 16, 64, dtype=torch.bfloat16)
+    cos, sin = torch.randn(2, 1, 16, 16, dtype=x.dtype)
+    with (
+        patch.object(dsv4_rope_cann, "_ops") as vendor,
+        patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
+        patch.object(dsv4_rope_cann, "_is_supported_soc", return_value=True),
+    ):
+        _, saved = dsv4_rope_cann.forward(x, cos, sin, unsqueeze_dim=1, inplace=True, conjugate=True)
+        dsv4_rope_cann.backward(x, saved)
+        fwd, bwd = vendor.return_value.inplace_partial_rotary_mul.call_args_list
+        assert torch.equal(fwd.args[2][0, :, 0, ::2], -sin[0].float())
+        assert torch.equal(bwd.args[2], -fwd.args[2])
+
+    # Unsupported dtype falls back to eager while preserving conjugate semantics.
+    x_fp32 = torch.randn(2, 8, 16, 64, dtype=torch.float32)
+    cos_fp32, sin_fp32 = torch.randn(2, 1, 16, 16, dtype=torch.float32)
+    out_cann, _ = dsv4_rope_cann.forward(x_fp32, cos_fp32, sin_fp32, unsqueeze_dim=1, inplace=True, conjugate=True)
+    out_eager, _ = dsv4_rope_eager.forward(x_fp32, cos_fp32, sin_fp32, unsqueeze_dim=1, conjugate=True)
+    torch.testing.assert_close(out_cann, out_eager)
+
+
 @pytest.fixture
 def cann_910c():
     if (

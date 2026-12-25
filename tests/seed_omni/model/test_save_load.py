@@ -791,6 +791,27 @@ def test_from_pretrained_keeps_a_scenario_the_caller_selected(tmp_path):
     assert config.generation_graph["initial"] == "understand"
 
 
+def test_from_pretrained_clears_stale_stored_graph_type_on_custom_graph_override(tmp_path):
+    """A caller overriding graph maps with custom scenario names should not inherit a stale stored type."""
+    _write_omni_checkpoint(tmp_path)
+    custom_train = [{"from": FAKE_B, "to": "end"}]
+    custom_gen = {"custom": _minimal_generation_graph(module=FAKE_B)}
+
+    config = OmniConfig.from_pretrained(
+        tmp_path,
+        training_graphs={"custom_train": custom_train},
+        generation_graphs=custom_gen,
+    )
+
+    assert config.train_type == "custom_train"
+    assert config.training_graph == custom_train
+    assert config.infer_type == "custom"
+    assert config.generation_graphs == custom_gen
+
+    with pytest.raises(KeyError, match="Unknown infer_type 'missing'"):
+        OmniConfig.from_pretrained(tmp_path, generation_graphs=custom_gen, infer_type="missing")
+
+
 def test_from_config_forwards_load_kwargs_to_unweighted_modules(tmp_path):
     """Building without weights must honour the load options ``__init__`` sees.
 

@@ -66,4 +66,17 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
     return grad_x.to(x.dtype), grad_weight.to(weight.dtype)
 
 
-forward, backward = apply_group_size_weighted(forward, backward)
+_grouped_forward, backward = apply_group_size_weighted(forward, backward)
+
+
+def forward(
+    x: Tensor,
+    weight: Tensor,
+    *,
+    eps: float,
+    group_size: int | None = None,
+    fuse_fp8_quant: bool = False,
+) -> tuple[Tensor, SavedState]:
+    """Weighted DeepSeek-V4 RMSNorm; ignores the ``fuse_fp8_quant`` inference hint."""
+    del fuse_fp8_quant
+    return _grouped_forward(x, weight, eps=eps, group_size=group_size)

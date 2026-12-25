@@ -11,6 +11,8 @@ model:
   model_config:
     modules: configs/seed_omni/DeepSeek/deepseek_v41_flash/bf16/modules_train.yaml
     train_graph: configs/seed_omni/DeepSeek/deepseek_v41_flash/graph_train.yaml
+    infer_graph:
+      vision_understanding: configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/graph_infer.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
 

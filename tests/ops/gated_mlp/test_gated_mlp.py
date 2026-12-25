@@ -1540,3 +1540,153 @@ def test_the_routed_expert_row_has_the_same_activation_restriction():
     from veomni.ops.kernels.linear.standard import deepgemm as linear_deepgemm
 
     assert "activation" not in inspect.signature(linear_deepgemm.wrapper).parameters
+
+
+@_cpu
+def test_gated_mlp_deepinfer_and_non_deepinfer_fail_fast_contracts():
+    """``gated_mlp/standard/deepinfer`` requires quantized FP8 projections; other rows refuse them."""
+    from torch import nn
+
+    from veomni.ops.kernels.gated_mlp._module import QUANTIZING_IMPLS, render
+    from veomni.ops.kernels.gated_mlp.standard import deepinfer as gated_deepinfer
+
+    plain_mlp = _mlp_of(
+        nn.Linear(64, 32, bias=False, dtype=torch.bfloat16),
+        nn.Linear(64, 32, bias=False, dtype=torch.bfloat16),
+        nn.Linear(32, 64, bias=False, dtype=torch.bfloat16),
+    )
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        gated_deepinfer.wrapper(plain_mlp, x)
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        gated_deepinfer.wrapper(plain_mlp, x, dtype="fp4")
+    with pytest.raises(ValueError, match="only block_size=32"):
+        gated_deepinfer.wrapper(plain_mlp, x, block_size=128)
+
+    def _quant_linear(in_f: int, out_f: int) -> nn.Linear:
+        proj = nn.Linear(in_f, out_f, bias=False)
+        proj.weight = nn.Parameter(torch.empty(out_f, in_f, dtype=torch.float8_e4m3fn), requires_grad=False)
+        proj.weight_scale = nn.Parameter(
+            torch.empty(out_f // 32, in_f // 32, dtype=torch.float8_e8m0fnu), requires_grad=False
+        )
+        return proj
+
+    quant_mlp = _mlp_of(_quant_linear(64, 32), _quant_linear(64, 32), _quant_linear(32, 64))
+    with pytest.raises(RuntimeError, match="inference-only"):
+        gated_deepinfer.wrapper(quant_mlp, x.detach().clone().requires_grad_(True))
+    quant_mlp.down_proj.bias = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16), requires_grad=True)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        gated_deepinfer.wrapper(quant_mlp, x)
+    quant_mlp.down_proj.bias = None
+    for impl in ("eager", "liger_kernel", *sorted(QUANTIZING_IMPLS)):
+        with pytest.raises(ValueError, match="gated_mlp_implementation='deepinfer'"):
+            render(quant_mlp, impl=impl, activation="silu")
+
+
+@_cpu
+def test_gated_mlp_deepinfer_inference_mode_does_not_poison_paired_cache():
+    """``get_cat_weight_and_scale`` stays version-tracked under ``inference_mode``."""
+    from veomni.ops.kernels.linear.shared import deepinfer as linear_deepinfer
+
+    def _quant_linear(in_f: int, out_f: int) -> nn.Linear:
+        proj = nn.Linear(in_f, out_f, bias=False)
+        proj.weight = nn.Parameter(torch.zeros(out_f, in_f, dtype=torch.float8_e4m3fn), requires_grad=False)
+        proj.weight_scale = nn.Parameter(
+            torch.ones(out_f // 32, in_f // 32, dtype=torch.float8_e8m0fnu), requires_grad=False
+        )
+        return proj
+
+    gate = _quant_linear(64, 32)
+    up = _quant_linear(64, 32)
+
+    with torch.inference_mode():
+        w_cat, s_cat = linear_deepinfer.get_cat_weight_and_scale(gate, up)
+        assert not w_cat.is_inference()
+        assert not s_cat.is_inference()
+
+    # Subsequent no_grad call reuses the cached tensors cleanly.
+    with torch.no_grad():
+        w_cat2, s_cat2 = linear_deepinfer.get_cat_weight_and_scale(gate, up)
+        assert w_cat2 is w_cat and s_cat2 is s_cat
+
+    # Direct inference-tensor weights/scales also stay version-tracked without raising.
+    with torch.inference_mode():
+        gate_inf = nn.Linear(64, 32, bias=False)
+        up_inf = nn.Linear(64, 32, bias=False)
+        gate_inf.weight = nn.Parameter(torch.zeros(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+        up_inf.weight = nn.Parameter(torch.zeros(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+        gate_inf.weight_scale = nn.Parameter(torch.ones(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+        up_inf.weight_scale = nn.Parameter(torch.ones(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+        assert gate_inf.weight.is_inference() and gate_inf.weight_scale.is_inference()
+        w_inf, s_inf = linear_deepinfer.get_cat_weight_and_scale(gate_inf, up_inf)
+        assert not w_inf.is_inference()
+        assert not s_inf.is_inference()
+
+
+def test_gated_mlp_deepinfer_sm100_packed_sfb_inference_mode():
+    """Real SM100 ``get_sm100_packed_sfb`` stays version-tracked under ``inference_mode``."""
+    from veomni.ops.kernels.linear.shared import deepinfer as linear_deepinfer
+    from veomni.utils.device import get_device_type, get_gpu_compute_capability
+
+    if (
+        not IS_CUDA_AVAILABLE
+        or torch.version.hip is not None
+        or get_gpu_compute_capability() != 100
+        or not is_package_available("deep_gemm")
+    ):
+        pytest.skip("SM100 CUDA + deep_gemm required")
+
+    device = torch.device(get_device_type())
+    w = torch.zeros(128, 128, dtype=torch.float8_e4m3fn, device=device)
+    s = torch.ones(4, 4, dtype=torch.float8_e8m0fnu, device=device)
+
+    with torch.inference_mode():
+        sfb1 = linear_deepinfer.get_sm100_packed_sfb(w, s)
+        assert not sfb1.is_inference()
+
+    with torch.no_grad():
+        sfb2 = linear_deepinfer.get_sm100_packed_sfb(w, s)
+        assert sfb2 is sfb1
+
+    with torch.inference_mode():
+        inf_w = torch.zeros(128, 128, dtype=torch.float8_e4m3fn, device=device)
+        inf_s = torch.ones(4, 4, dtype=torch.float8_e8m0fnu, device=device)
+        assert inf_s.is_inference()
+        sfb_inf = linear_deepinfer.get_sm100_packed_sfb(inf_w, inf_s)
+        assert not sfb_inf.is_inference()
+
+
+def test_gated_mlp_plain_linear_subclass_preserves_non_eager_projection_op():
+    """Opt-in ``_veomni_plain_linear`` subclasses bypass ``forward`` only when ``veomni_linear.impl == 'eager'``."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.ops.kernels.gated_mlp._module import plain_projections, render
+
+    class _DelegatingLinear(nn.Linear):
+        _veomni_plain_linear = True
+
+        def __init__(self, in_f: int, out_f: int, impl: str):
+            super().__init__(in_f, out_f, bias=False)
+            self.veomni_linear = SimpleNamespace(impl=impl)
+
+    class _TinyMLP(nn.Module):
+        def __init__(self, impl: str):
+            super().__init__()
+            self.gate_proj = _DelegatingLinear(8, 16, impl)
+            self.up_proj = _DelegatingLinear(8, 16, impl)
+            self.down_proj = _DelegatingLinear(16, 8, impl)
+
+    eager_mlp = _TinyMLP("eager")
+    assert plain_projections(eager_mlp) is True
+    rendered_eager = render(eager_mlp, impl="eager", activation="gelu_pytorch_tanh")
+    assert rendered_eager.weights is not None and rendered_eager.projections is None
+
+    qat_mlp = _TinyMLP("qat")
+    assert plain_projections(qat_mlp) is False
+    rendered_qat = render(qat_mlp, impl="eager", activation="gelu_pytorch_tanh")
+    assert rendered_qat.weights is None and rendered_qat.projections is not None
+    rendered_liger = render(qat_mlp, impl="liger_kernel", activation="silu")
+    assert rendered_liger.weights is None and rendered_liger.projections is not None

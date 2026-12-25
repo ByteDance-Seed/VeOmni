@@ -1833,7 +1833,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
-            "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
+            "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | "
+            "'deepinfer' (pre-quantized FP4 inference, SM90+) | 'fused_npu' (NPU) | "
             "'fused_hyper_megamoe' (NPU, EP > 1, megamoe extra) | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
@@ -1867,7 +1868,7 @@ class OpsImplementationConfig:
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
-            "SiLU only, SM90/SM100) | 'eager'. "
+            "SiLU only, SM90/SM100) | 'deepinfer' (pre-quantized FP8 inference, SM90+) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
@@ -1878,7 +1879,8 @@ class OpsImplementationConfig:
             "SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
             "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
-            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
+            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'deepinfer' (pre-quantized FP8 inference, "
+            "SM90+) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
         },
@@ -1994,23 +1996,29 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
+    dsa_indexer_implementation: (
+        Optional[Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
+    ) = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer "
+            "(requires cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
             "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
-            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm; 'deepinfer' is the "
+            "inference-only Triton DeepSeek-V4.1 indexer."
         },
     )
-    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
+    dsa_attention_implementation: (
+        Optional[Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
+    ) = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
             "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
-            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm; 'deepinfer' is the inference-only Triton sparse MQA "
+            "kernel."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
@@ -2039,16 +2047,18 @@ class OpsImplementationConfig:
             "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "deepinfer"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
             "DeepSeek V4/V4.1 TileKernels forward/backward path on NVIDIA SM90+ and Ascend NPU; "
             "'triton' enables DeepSeek V4 forward/backward kernels on AMD ROCm and does not support "
-            "V4.1 staggered mHC; 'cann' enables the Ascend CANN fused pre/post path "
-            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 "
-            "staggered mHC it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
-            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre transform); "
+            "V4.1 staggered mHC; 'cann' enables the Ascend CANN fused pre/post path with a PyTorch "
+            "final-head collapse (requires NPU BF16 and cann_ops_transformer); on V4.1 staggered mHC "
+            "it fuses the pre-mix collapse into mhc_pre_sinkhorn(pre_mix=...) (requires a "
+            "cann_ops_transformer build with the pre_mix kernel; older builds keep the eager pre "
+            "transform); 'deepinfer' enables DeepSeek-V4.1 inference-only Triton kernels ('pre', "
+            "'collapse', 'post'; no DeepSeek-V4 'head' impl); "
             "'eager' uses PyTorch."
         },
     )
@@ -2164,6 +2174,8 @@ class OpsImplementationConfig:
         "gated_mlp_implementation",
         "linear_implementation",
         "kv_round_implementation",
+        "dsa_indexer_implementation",
+        "dsa_attention_implementation",
     )
 
     def _normalize_selections(self) -> None:

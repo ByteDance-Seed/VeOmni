@@ -28,6 +28,7 @@ the ``glm`` ``cann`` attention row calls the Ascend CANN sparse FlashMLA. The
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .attention.deepseek_v4 import cann as dsv4_attn_cann
+from .attention.deepseek_v4 import deepinfer as dsv4_attn_deepinfer
 from .attention.deepseek_v4 import eager as dsv4_attn_eager
 from .attention.deepseek_v4 import tilelang as dsv4_attn_tilelang
 from .attention.deepseek_v4 import triton as dsv4_attn_triton
@@ -39,6 +40,7 @@ from .indexer.deepseek_v4 import eager as dsv4_indexer_eager
 from .indexer.deepseek_v4 import tilelang as dsv4_indexer_tilelang
 from .indexer.deepseek_v4 import triton as dsv4_indexer_triton
 from .indexer.deepseek_v41 import cann as dsv41_indexer_cann
+from .indexer.deepseek_v41 import deepinfer as dsv41_indexer_deepinfer
 from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
 from .indexer.deepseek_v41 import tilelang as dsv41_indexer_tilelang
 from .indexer.glm import cudnn as glm_indexer_cudnn
@@ -47,6 +49,7 @@ from .indexer.glm5_next import cann as glm5_indexer_cann
 from .indexer.glm5_next import eager as glm5_indexer_eager
 
 
+_GPU = GpuKernelRequirement()
 _TILELANG = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 _ROCM = GpuKernelRequirement(platforms=(ROCM_GPU,))
 _GLM_FUSED = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
@@ -87,6 +90,16 @@ register_op(
     wrapper=dsv4_attn_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_attention",
+    "deepseek_v4",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4 sparse MQA attention with zero-copy ori_kv/cmp_kv",
+    wrapper=dsv4_attn_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
 )
 
 register_op(
@@ -181,6 +194,16 @@ register_op(
     wrapper=dsv41_indexer_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4.1 two-stage sparse-attention indexer",
+    wrapper=dsv41_indexer_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
 )
 
 register_op(
