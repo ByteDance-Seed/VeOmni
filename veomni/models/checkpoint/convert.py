@@ -483,6 +483,7 @@ def export_weights(
     *,
     skip_frozen_ple: bool = False,
     num_experts: Optional[int] = None,
+    skip_names: Optional[set[str]] = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """
     Export master weights from fully_sharded model, fused MoE weights are split into per-expert weights.
@@ -493,6 +494,8 @@ def export_weights(
             ``DTensor`` shards. Disabled by default so checkpoint exports remain complete.
         num_experts: Optional global expert count. When supplied, validate expert stacks
             and skip EP reconstruction for stacks that are already global.
+        skip_names: Optional set of exact ``state_dict()`` parameter/buffer names to omit
+            before unsharding ``DTensor`` shards (e.g. frozen DeepSeek-V4.1 Engram tables).
 
     Returns:
         A generator of tuples of the form (name, tensor).
@@ -507,19 +510,20 @@ def export_weights(
         if skip_frozen_ple
         else set()
     )
+    if skip_names:
+        frozen_ple_names = frozen_ple_names | set(skip_names)
     converter = get_checkpoint_tensor_converter(model)
     crop_fn = getattr(converter, "crop_hf_export_tensor", None) if converter is not None else None
 
-    device = None
+    device = _get_export_device()
+
     for name, param in params.items():
         if name in frozen_ple_names:
             continue
-        # With ``CPUOffloadPolicy`` the sharded DTensor local shard lives on CPU, so an
-        # unstaged ``full_tensor()`` all-gathers over gloo and hands CPU tensors to the
-        # consumers (EP broadcast, quantization kernels), which require device tensors.
+        # With ``CPUOffloadPolicy`` or manual param offload the local shard lives on CPU, so
+        # stage each tensor onto the accelerator one at a time before all-gathering / exporting
+        # (consumers such as EP broadcast, quantization kernels, and IPC expect device tensors).
         if isinstance(param, DTensor):
-            if device is None:
-                device = _get_export_device()
             orig_dtype = param.dtype
             if orig_dtype == getattr(torch, "float8_e8m0fnu", None):
                 local = param.to_local().to(device, non_blocking=True).view(torch.uint8)
@@ -538,7 +542,7 @@ def export_weights(
             else:
                 unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
         else:
-            unsharded_tensor = param
+            unsharded_tensor = param.to(device, non_blocking=True)
 
         is_expert_layer = "mlp.experts." in name
         is_proj = any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
@@ -555,8 +559,6 @@ def export_weights(
 
         if needs_ep_gather:
             ep_rank, ep_size = ps.ep_rank, ps.ep_size
-            if device is None:
-                device = _get_export_device()
             unsharded_tensor = unsharded_tensor.to(device, non_blocking=True).contiguous()
             buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
             for src_ep_rank in range(ep_size):
@@ -566,7 +568,7 @@ def export_weights(
                 )
                 torch.distributed.broadcast(bcast_tensor, group_src=src_ep_rank, group=ps.ep_group)
                 yield from split_moe_params(name, tensor, ep_rank=src_ep_rank)
-
+            del buffer
         else:
             if is_expert_layer:
                 yield from split_moe_params(name, unsharded_tensor, ep_rank=0)
@@ -574,3 +576,4 @@ def export_weights(
                 if callable(crop_fn):
                     unsharded_tensor = crop_fn(name, unsharded_tensor)
                 yield name, unsharded_tensor
+        del unsharded_tensor
