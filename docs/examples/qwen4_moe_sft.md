@@ -19,11 +19,12 @@ tokens from the loss and rejects a mismatch in counts. Shorten an image
 conversation or reduce image resolution if it exceeds the token budget
 after expansion. The examples do not load video or audio.
 
-The official encoder defaults to high reasoning effort and preserves prior
-reasoning. It adds a system instruction and supervises the closing `</think>`
-token even on plain replies. Left truncation can remove the instruction.
-For non-reasoning SFT such as COCO, set the following under `data.mm_configs`,
-keeping any existing image settings:
+Both presets, including COCO, retain the official encoder defaults to match
+the checkpoint's chat template. The encoder uses high reasoning effort,
+preserves prior reasoning, adds a system instruction and supervises the closing
+`</think>` token even on plain replies. Left truncation can remove the instruction.
+For non-reasoning SFT, add the following under `data.mm_configs` before running
+the example, keeping any existing image settings:
 
 ```yaml
 template_kwargs:
@@ -51,7 +52,8 @@ recomputation. Without an active replay hook the router selects its own experts.
 
 For a single unpadded text sequence without sequence parallelism, set
 `use_cache=False` and omit `position_ids` and `attention_mask` to use sequential positions.
-Pass explicit `position_ids` for packed inputs. With Ulysses or context
+Pack multiple sequences into a single row and pass explicit `position_ids`.
+The model requires a packed batch size of one. With Ulysses or context
 parallelism, the collator must also supply `cu_seq_lens_q`, the cumulative
 sequence lengths before splitting the batch across ranks. For two packed
 sequences of lengths 3 and 5, each rank receives `[0, 3, 8]`.

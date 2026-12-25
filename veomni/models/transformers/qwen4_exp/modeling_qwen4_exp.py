@@ -3620,7 +3620,8 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                     or lm_kwargs.get("cu_seq_lens_q") is not None
                 ):
                     raise ValueError(
-                        "Pass explicit position_ids for masked, packed, cached or batched Qwen4 inputs. "
+                        "Pack multiple Qwen4 sequences into one row (batch_size=1). "
+                        "Pass explicit position_ids for masked, packed or cached inputs. "
                         "To infer positions for a single text sequence, set use_cache=False."
                     )
                 position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)

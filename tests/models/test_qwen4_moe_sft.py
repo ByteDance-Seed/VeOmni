@@ -117,6 +117,36 @@ def test_qwen4_moe_sft_keeps_qwen4_exp_packing_and_gradients(tmp_path):
     assert model._create_checkpoint_tensor_converter(model).should_skip_without_loading("mtp.layers.0.weight")
 
 
+def test_qwen4_moe_fp32_head_matches_loss_and_log_probs_under_autocast(tmp_path):
+    tiny_qwen4_moe_config().save_pretrained(tmp_path)
+    model = build_foundation_model(
+        str(tmp_path),
+        torch_dtype="float32",
+        init_device="cpu",
+        ops_implementation=make_eager_ops_config(),
+        config_kwargs={"head_dtype": "float32"},
+    ).eval()
+    model.config.text_config.use_cache = True
+    ids = torch.tensor([[1, 7, 8, 9]])
+    with pytest.raises(ValueError, match="use_cache=False"):
+        model(input_ids=ids)
+
+    head = model.lm_head.bfloat16()
+    hidden = torch.randn(4, head.in_features, dtype=torch.bfloat16)
+    inputs = dict(input_ids=ids, position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = head(hidden)
+        scores = model(**inputs).logits
+        ce = model(**inputs, labels=ids).loss
+        log_probs = model(**inputs, labels=ids, return_log_probs=True).fused_linear_aux.log_probs
+        implicit = model(input_ids=ids, labels=ids, return_log_probs=True, use_cache=False)
+    torch.testing.assert_close(logits, torch.nn.functional.linear(hidden.float(), head.weight.float()))
+    torch.testing.assert_close(implicit.fused_linear_aux.log_probs, log_probs)
+    expected = scores[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+    torch.testing.assert_close(ce, -expected.mean())
+    torch.testing.assert_close(log_probs[:, :-1], expected)
+
+
 def test_qwen4_template_masks_the_first_token_of_a_truncated_reply():
     template = build_chat_template("qwen4", TinyQwen4Tokenizer())
     messages = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Reply"}]
