@@ -290,5 +290,17 @@
       "-x",
       "tests/optim/test_muon_unit.py"
     ]
+  },
+  {
+    "name": "rsi-telemetry-unit",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_comm_audit.py",
+      "tests/utils/test_moe_monitor.py",
+      "tests/utils/test_helper.py::test_device_peak_is_paired_before_max_and_shares_compile_reduction"
+    ]
   }
 ]

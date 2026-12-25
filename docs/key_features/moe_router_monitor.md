@@ -60,16 +60,15 @@ For E experts, let `C[l,e]` be the count and
 `D[l,e] = E * P[l,e] - 1`. The three metrics are the maximum, minimum and mean
 absolute value of each row of D.
 
-Uniform routing with observations gives zero for all three. Once the monitor
-has allocated counters from at least one router observation, a registered layer
-without observations has a zero row, producing `max_vio=-1`, `min_vio=-1` and
-`avg_vio=1`. This means **no observations**, not balanced routing or measured load.
-
-Before any router has recorded data, the counter dictionary is empty:
-`_stack_and_reduce()` returns an empty matrix and `compute_metrics()` returns
-`{}`. No heatmap or violation metrics are published, and the caption range does
-not advance. Once counters exist, resets zero them without removing them; a
-later window with no new observations can therefore still produce zero rows.
+Uniform routing with observations gives zero for all three. An unattached
+monitor (one with no registered router groups) takes the empty-return path:
+`get_load_matrix()` returns an empty matrix, `compute_metrics()` returns `{}`,
+and the caption range does not advance. Once `attach_moe_router_monitor()` has
+attached routers, zero-filled `[layers, experts]` tables are pre-allocated on
+each group, so even before the first forward (or after a reset with no new
+observations) an attached layer with zero selections has a zero row producing
+`max_vio=-1`, `min_vio=-1`, and `avg_vio=1`, and `compute_metrics()` advances
+the window. This means **no observations**, not balanced routing or measured load.
 
 ### Aggregation across parallel ranks
 
@@ -86,32 +85,31 @@ communication scope.
 
 ### Monitor integration and counting scope
 
-`MoERouterMonitorCallback` creates the monitor when the interval is positive and
-the model exposes a positive `num_experts` in the top-level configuration or
-in `text_config`. At training start it attaches
-supported routers and registers their order; if none are recognized, it warns and
-disables monitoring. Most supported routers expose selected indices through a
-hook. DeepSeek-V3 and VeOmni's Qwen3.5-MoE record the final selections in
-their MoE blocks, so Qwen3.5-MoE counts the experts selected after router
-replay. The upstream Hugging Face Qwen3.5 router still uses the hook.
-CUDA tensors use fixed-size `scatter_add_` to avoid a host readback for the
-histogram size. Other devices accumulate counts with `torch.bincount`.
+`MoERouterMonitorCallback` creates the monitor when `moe_load_balance_monitor_interval > 0`
+on both `BaseTrainer` (standard text/VLM/DiT/RL recipes) and `OmniTrainer` (SeedOmni
+multi-module graphs). At training start it discovers supported routers across the model
+(or across each `OmniModuleRuntime` tower) and attaches forward hooks; if none are
+recognized, it warns and disables monitoring. Most supported routers expose selected
+indices through a forward hook. VeOmni's Qwen3.5-MoE registers its router class via
+`register_external_record_router` and records the final selections in its MoE block, so
+Qwen3.5-MoE counts the experts selected after router replay (the upstream Hugging Face
+Qwen3.5 router still uses the forward hook).
 
-The unit being counted is an observed expert selection, not a deduplicated
-supervised token. Gradient-checkpoint recomputation may also pass through the
-monitor, so counts are not a census of unique training samples or tokens.
+Supported routers expose selected top-k indices directly in their forward output, and
+the custom op `veomni::record_moe_expert_counts` (`scatter_add_` into a static
+`[layers, experts]` `int64` table) accumulates counts on-device without graph breaks.
+Inside the custom op, checking `torch._C._current_graph_task_id() != -1` returns
+immediately whenever an autograd backward graph task is active, so eager
+activation-checkpoint recomputation is not double-counted.
 
 ## Configuration and usage
 
-`OmniTrainer` (including SeedOmni runs) does not support this monitor: its
-argument validation rejects a positive `moe_load_balance_monitor_interval`.
-Use this feature with a supported MoE recipe on the standard trainer.
-
-Merge this fragment into an existing supported MoE recipe:
+Merge this fragment into an existing supported MoE or SeedOmni MoE recipe:
 
 ```yaml
 train:
   moe_load_balance_monitor_interval: 100
+  moe_monitor_log_per_layer: false
   wandb:
     enable: true
     project: veomni-router-monitor
@@ -119,26 +117,34 @@ train:
 ```
 
 This is a **configuration fragment**, not a complete model/data configuration.
-Use the recipe's existing launch command after merging. W&B must be configured
-for your intended online or offline mode before training.
+Use the recipe's existing launch command after merging. Rank 0 populates scalar
+`moe/*` health metrics on `trainer.step_env_metrics` and logs a summary line
+even when `train.wandb.enable=false`; W&B is only required for heatmap rendering
+and upload.
 
 | Field | Default | Behavior |
 | --- | --- | --- |
-| `train.moe_load_balance_monitor_interval` | `0` | Disabled at zero; negative values are silently ignored and also disable monitoring. Use a positive integer N to report every N optimizer steps. |
-| `train.wandb.enable` | `false` | Required for the standard callback to publish scalars and images. Monitoring itself can be enabled without W&B. |
+| `train.moe_load_balance_monitor_interval` | `0` | Disabled at zero or negative values. Use a positive integer N to report every N optimizer steps. |
+| `train.moe_monitor_log_per_layer` | `false` | Emit per-layer `moe/{max,min,avg}_vio/layer_<i>` keys into `step_env_metrics` (W&B always receives per-layer series when enabled). |
+| `train.wandb.enable` | `false` | Publishes scalars and heatmap images to W&B on rank 0. |
 
 Run through at least one reporting boundary. Confirm startup reports attached
-router modules and inspect these W&B keys:
+router modules and inspect these keys (in single-group models they use `moe/...`;
+in multi-group / multi-tower runs such as `llm` + `mtp`, per-group heatmaps and
+per-layer series are prefixed as `moe/<group>/...` while combined aggregates stay
+under `moe/...`):
 
-* `moe/expert_load_heatmap`: expert columns, registered-router layer rows;
-* `moe/{max,min,avg}_vio/layer_<i>`: per-layer metrics;
-* `moe/{max,min,avg}_vio/{max,avg}`: across-layer aggregates.
+* `moe/expert_load_heatmap` (or `moe/<group>/expert_load_heatmap` for multi-group runs): expert columns, registered-router layer rows (W&B image);
+* `moe/{max,min,avg}_vio/layer_<i>` (or `moe/<group>/{max,min,avg}_vio/layer_<i>`): per-layer metrics;
+* `moe/{max,min,avg}_vio/{max,avg}` (plus `moe/<group>/...` for multi-group runs): across-layer aggregates;
+* `moe/{neff2_mean,neff2_min,neff2_ratio_mean,dead_experts_avg,dead_experts_max,healthy_experts_avg,normal_experts_avg}`: effective expert count and health-band summaries (plus `ep_load_max_over_mean` under EP and `bias*_spread_max` / `bias*_absmean` / `bias*_delta_absmean` on biased gates).
 
-Only global rank 0 formats and publishes metrics. Every rank reduces its
-logical router counts and participates in the formatter status reduction before
-resetting the interval. The callback enables physical EP discovery and metrics
-only when `train.moe_ep_load_balance.enabled` is set. Direct users of
-`MoERouterMonitor` must pass `collect_ep_balance=True` on every rank in the
-monitor group to collect physical metrics.
+All ranks execute the collective count reduction and reset at each reporting boundary,
+while `MoERouterMonitorCallback` passes `format_only_on` and `render_heatmap` so only
+rank 0 transfers the packed summary to host or renders the matplotlib heatmap.
+The callback enables physical EP balance telemetry only when
+`train.moe_ep_load_balance.enabled` is set; direct users of `MoERouterMonitor` must
+pass `collect_ep_balance=True` on every rank in the monitor group to collect physical
+metrics.
 In particular, `moe/min_vio/max` is the maximum of the per-layer minimum values;
 it is not the most negative deficit across all layers.
