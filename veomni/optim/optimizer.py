@@ -15,13 +15,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._tensor import DTensor, Shard
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    _get_fqns,
     get_optimizer_state_dict,
     set_optimizer_state_dict,
 )
@@ -37,6 +40,10 @@ from .muon import DistributedMuon, infer_head_block_counts, split_muon_adamw_par
 
 if TYPE_CHECKING:
     from ..arguments import OptimizerConfig
+
+
+_EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+_EP_SHARED_STEP_SUFFIX = ".__ep_step_shared"
 
 
 def _collect_ep_replicated_lora_param_ids(model: "nn.Module") -> set[int]:
@@ -317,23 +324,204 @@ class MultiOptimizer(Optimizer, Stateful):
 
         return merged
 
+    def _param_fqns(self) -> Dict[torch.nn.Parameter, List[str]]:
+        return {param: sorted(_get_fqns(self.model, fqn)) for fqn, param in self.model.named_parameters()}
+
+    def state_dict_for_load(self) -> Dict[str, Any]:
+        """Dense flattened template for a DCP load.
+
+        PyTorch's ``get_optimizer_state_dict`` initializes a fresh sub-optimizer
+        by stepping zero gradients, which leaves synthetic AdamW state at
+        ``step=1``.  Requested placeholders that are absent from the checkpoint
+        must instead stay at step 0, so the first resumed step matches an
+        uninterrupted first step.
+        """
+        empty_names = {name for name in self.key_names if not self.optimizers_dict.get(name).state}
+        sd = self.state_dict()
+        if empty_names:
+            param_fqns = self._param_fqns()
+            for name in empty_names:
+                opt = self.optimizers_dict.get(name)
+                for param_group in opt.param_groups:
+                    for param in param_group["params"]:
+                        for fqn in param_fqns[param]:
+                            step_key = f"state.{fqn}.step"
+                            if step_key in sd:
+                                step = sd[step_key]
+                                sd[step_key] = torch.zeros_like(step) if torch.is_tensor(step) else 0
+        fqn2spec_info = getattr(self.model, "_fqn2spec_info", None) or {}
+        for key in list(sd.keys()):
+            if not (key.startswith("state.") and key.endswith(".step")):
+                continue
+            step = sd[key]
+            fqn = key[len("state.") : -len(".step")]
+            spec_info = fqn2spec_info.get(fqn)
+            if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
+                # Integer steps (e.g. Adafactor) are saved as float32 metadata;
+                # tensors keep their own dtype. Sentinels let old checkpoints
+                # without this metadata keep the loaded scalar step.
+                dtype = step.dtype if torch.is_tensor(step) else torch.float32
+                device = step.device if torch.is_tensor(step) else torch.device("cpu")
+                sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = torch.full((1,), -1, dtype=dtype, device=device)
+                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = torch.full((), -1, dtype=dtype, device=device)
+        return sd
+
+    def _dense_state_template(self, opt) -> Dict[str, Any]:
+        """Build a dense flattened template without mutating the live optimizer."""
+        saved_attrs = {}
+        for attr in (
+            "state",
+            "_host_states",
+            "_device_states",
+            "_device_shells",
+            "_swap_in_events",
+            "_pending_free",
+        ):
+            if hasattr(opt, attr):
+                saved_attrs[attr] = getattr(opt, attr)
+        saved_grads = {p: p.grad for group in opt.param_groups for p in group["params"]}
+        saved_lrs = [(group, "lr" in group, group.get("lr")) for group in opt.param_groups]
+        try:
+            opt.state = defaultdict(dict)
+            for attr in ("_host_states", "_device_states", "_device_shells", "_swap_in_events"):
+                if attr in saved_attrs:
+                    setattr(opt, attr, {})
+            if "_pending_free" in saved_attrs:
+                opt._pending_free = []
+            for p in saved_grads:
+                p.grad = None
+            return get_optimizer_state_dict(
+                self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True)
+            )
+        finally:
+            for attr, value in saved_attrs.items():
+                setattr(opt, attr, value)
+            for p, grad in saved_grads.items():
+                p.grad = grad
+            # PyTorch's _init_optim_state zeroes each LR until step() returns;
+            # restore them even when step() raised partway through.
+            for group, has_lr, lr in saved_lrs:
+                if has_lr:
+                    group["lr"] = lr
+                else:
+                    group.pop("lr", None)
+
+    def _complete_extra_parallel_state(
+        self,
+        opt,
+        sd: Dict[str, Any],
+        param_fqns: Dict[torch.nn.Parameter, List[str]],
+        fqn2spec_info: Dict[str, Any],
+        parallel_state,
+    ) -> Dict[str, Any]:
+        """Fill zero chunks for ExtraParallel shards whose local optimizer has no state."""
+        if parallel_state is None or not dist.is_initialized():
+            return sd
+        para_names = set()
+        for param_group in opt.param_groups:
+            for param in param_group["params"]:
+                for fqn in param_fqns[param]:
+                    spec_info = fqn2spec_info.get(fqn)
+                    if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
+                        para_names.add(spec_info.para_name)
+        if len(para_names) != 1:
+            return sd
+        para_name = next(iter(para_names))
+        get_group = getattr(parallel_state, "extra_parallel_flat_group", None)
+        if get_group is None:
+            return sd
+        group = get_group(para_name)
+        if group is None or dist.get_world_size(group) <= 1:
+            return sd
+
+        local_keys = {key for key in sd if key.startswith("state.")}
+        local_steps = {}
+        for key in local_keys:
+            if not key.endswith(".step"):
+                continue
+            value = sd[key]
+            local_steps[key] = float(value.detach().item()) if isinstance(value, torch.Tensor) else float(value)
+        gathered = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, (local_keys, local_steps), group=group)
+        all_keys = [item[0] for item in gathered]
+        all_steps = [item[1] for item in gathered]
+        global_keys = set().union(*all_keys)
+        missing = global_keys - local_keys
+        template = None
+        if missing:
+            template = self._dense_state_template(opt)
+            for key in sorted(missing):
+                value = template.get(key)
+                # Replicated scalars (e.g. AdamW's ``step``) need no per-rank shard;
+                # only tensor moments are sharded and need a zero chunk.
+                if isinstance(value, torch.Tensor) and value.ndim > 0:
+                    sd[key] = torch.zeros_like(value)
+
+        # Keep each EP shard's step counter in checkpoint-only metadata: shared
+        # counters use a replicated scalar (shape independent of EP size, so
+        # resharding an equal-counter checkpoint keeps working), while diverging
+        # counters use a sharded 1-element tensor per rank.
+        for key in sorted(global_keys):
+            if not (key.startswith("state.") and key.endswith(".step")):
+                continue
+            fqn = key[len("state.") : -len(".step")]
+            values = [steps.get(key) for steps in all_steps]
+            if all(value is not None for value in values) and len(set(values)) == 1:
+                local_step = sd.get(key)
+                if isinstance(local_step, torch.Tensor):
+                    shared_step = local_step.detach().reshape(()).clone()
+                else:
+                    shared_step = torch.tensor(values[0], dtype=torch.float32)
+                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = shared_step
+                continue
+            local_step = sd.get(key)
+            if isinstance(local_step, torch.Tensor):
+                step_tensor = local_step.detach().reshape(1).clone()
+            elif local_step is not None:
+                step_tensor = torch.tensor([local_step], dtype=torch.float32)
+            else:
+                template_value = template.get(key) if template is not None else None
+                dtype = template_value.dtype if isinstance(template_value, torch.Tensor) else torch.float32
+                step_tensor = torch.zeros(1, dtype=dtype)
+            sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = step_tensor
+        return sd
+
     def _sparse_state_dict(
         self,
+        parallel_state=None,
     ) -> Dict[str, Any]:
         """Return a flattened optimizer state dict without materializing state.
 
-        Unlike ``state_dict()``, this skips sub-optimizers whose ``.state`` is
-        still empty.  PyTorch's ``get_optimizer_state_dict`` would otherwise
-        call ``_init_optim_state`` and synthesize default state for every
-        parameter owned by that sub-optimizer (e.g. an unused MoE expert on
-        this rank), bloating the checkpoint.
+        Unlike ``state_dict()``, this skips the moments of sub-optimizers whose
+        ``.state`` is still empty.  PyTorch's ``get_optimizer_state_dict`` would
+        otherwise call ``_init_optim_state`` and synthesize default state for
+        every parameter owned by that sub-optimizer (e.g. an unused MoE expert
+        on this rank), bloating the checkpoint.  Their param-group metadata is
+        still emitted so a resumed run restores the scheduled learning rate
+        before their first gradient arrives.
         """
         merged: Dict[str, Any] = {}
+        param_fqns: Optional[Dict[torch.nn.Parameter, List[str]]] = None
+        fqn2spec_info = getattr(self.model, "_fqn2spec_info", None) or {}
         for name in self.key_names:
             opt = self.optimizers_dict.get(name)
             if not opt.state:
-                continue
-            sd = get_optimizer_state_dict(self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True))
+                if param_fqns is None:
+                    param_fqns = self._param_fqns()
+                sd: Dict[str, Any] = {}
+                for param_group in opt.param_groups:
+                    group_fields = {k: v for k, v in param_group.items() if k != "params"}
+                    for param in param_group["params"]:
+                        for fqn in param_fqns[param]:
+                            for key, value in group_fields.items():
+                                sd[f"param_groups.{fqn}.{key}"] = value
+            else:
+                sd = get_optimizer_state_dict(
+                    self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True)
+                )
+            if param_fqns is None:
+                param_fqns = self._param_fqns()
+            sd = self._complete_extra_parallel_state(opt, sd, param_fqns, fqn2spec_info, parallel_state)
             overlap = set(merged.keys()) & set(sd.keys())
             if overlap:
                 raise KeyError(

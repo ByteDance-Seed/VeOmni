@@ -35,9 +35,137 @@ from veomni.utils.checkpoint_utils import should_skip_hf_weight_load
 
 
 _CI_CPU_PROMOTION = LaunchSpec(nproc=4, device="cpu")
+_CI_CPU_2 = LaunchSpec(nproc=2, device="cpu")
 
 
 _CI_ACCELERATOR_2 = LaunchSpec(nproc=2, device="accelerator")
+
+
+def _extra_parallel_sparse_dcp_worker(rank: int, world_size: int, tmp_path: Path, endpoint):
+    """Two EP shards where only one shard has optimizer state for a parameter."""
+    from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard
+
+    import veomni.checkpoint.dcp_checkpointer as checkpointer
+    from veomni.checkpoint.dcp_checkpointer import OptimizerState
+    from veomni.distributed.parallel_plan import SpecInfo
+    from veomni.optim.optimizer import MultiOptimizer
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    original_validate = checkpointer._validate_extra_parallel_meshes
+    checkpointer._validate_extra_parallel_meshes = lambda parallel_state: None
+    try:
+        full_mesh = init_device_mesh("cpu", (1, world_size), mesh_dim_names=("ep_fsdp", "ep"))
+        parallel_state = SimpleNamespace(
+            dp_mode="fsdp2",
+            extra_parallel_names=("ep",),
+            extra_parallel_fsdp_device_mesh={"ep": full_mesh},
+            extra_parallel_flat_group=lambda name: dist.group.WORLD,
+            dp_size=world_size,
+            dp_group=dist.group.WORLD,
+        )
+
+        def build():
+            model = nn.Module()
+            model.experts = nn.Parameter(torch.full((2, 4), 0.5))
+            model.unused = nn.Parameter(torch.full((2, 4), 0.25))
+            model._fqn2spec_info = {
+                "experts": SpecInfo(para_name="ep", placement=Shard(0), fqn="experts", para_fsdp_mesh=full_mesh),
+                "unused": SpecInfo(para_name="ep", placement=Shard(0), fqn="unused", para_fsdp_mesh=full_mesh),
+            }
+            optimizer = MultiOptimizer(
+                model,
+                {"ep": torch.optim.AdamW(model.parameters(), lr=0.1)},
+                ["ep"],
+            )
+            return model, optimizer
+
+        source_model, source_optimizer = build()
+        if rank == 0:
+            source_model.experts.grad = torch.ones_like(source_model.experts)
+            source_optimizer.step()
+        source_local_opt = source_optimizer.optimizers_dict["ep"]
+        if rank == 1:
+            assert not source_local_opt.state
+
+        saved = OptimizerState(source_model, source_optimizer, parallel_state=parallel_state).state_dict()
+        assert "state.experts.exp_avg" in saved
+        assert not any(key.startswith("state.unused.") for key in saved)
+        if rank == 1:
+            # Checkpoint-only zero chunk for the shard that never stepped; the
+            # live optimizer must stay stateless.
+            assert torch.count_nonzero(saved["state.experts.exp_avg"].to_local()).item() == 0
+            assert not source_local_opt.state
+
+        checkpoint_dir = tmp_path / "ckpt"
+        dcp.save(
+            {"optimizer": OptimizerState(source_model, source_optimizer, parallel_state=parallel_state)},
+            checkpoint_id=str(checkpoint_dir),
+        )
+        dist.barrier()
+
+        target_model, target_optimizer = build()
+        dcp.load(
+            {"optimizer": OptimizerState(target_model, target_optimizer, parallel_state=parallel_state, load=True)},
+            checkpoint_id=str(checkpoint_dir),
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        target_local_opt = target_optimizer.optimizers_dict["ep"]
+        target_state = target_local_opt.state[target_model.experts]
+        if rank == 0:
+            expected = source_local_opt.state[source_model.experts]["exp_avg"].detach()
+            torch.testing.assert_close(target_state["exp_avg"], expected, atol=0.0, rtol=0.0)
+            assert float(target_state["step"]) == 1.0
+        else:
+            torch.testing.assert_close(target_state["exp_avg"], torch.zeros(2, 4), atol=0.0, rtol=0.0)
+            assert float(target_state["step"]) == 0.0
+            # The untouched shard's first resumed update matches an
+            # uninterrupted first AdamW step from the same weights.
+            initial = torch.full((2, 4), 0.5)
+            grad = torch.ones_like(initial)
+            target_model.experts.data.copy_(initial)
+            target_model.experts.grad = grad.clone()
+            target_local_opt.step()
+
+            baseline_param = nn.Parameter(initial.clone())
+            baseline_optimizer = torch.optim.AdamW([baseline_param], lr=0.1)
+            baseline_param.grad = grad.clone()
+            baseline_optimizer.step()
+            torch.testing.assert_close(target_model.experts.detach(), baseline_param.detach(), atol=0.0, rtol=0.0)
+
+        # Equal step counters use a replicated scalar metadata key, independent of
+        # EP mesh size, so a checkpoint remains reshard-compatible.
+        equal_model, equal_optimizer = build()
+        equal_model.experts.grad = torch.ones_like(equal_model.experts)
+        equal_optimizer.step()
+        equal_sd = OptimizerState(equal_model, equal_optimizer, parallel_state=parallel_state).state_dict()
+        shared_key = "state.experts.__ep_step_shared"
+        assert shared_key in equal_sd
+        assert "state.experts.__ep_step" not in equal_sd
+        assert torch.is_tensor(equal_sd[shared_key]) and equal_sd[shared_key].ndim == 0
+
+        equal_dir = tmp_path / "equal_ckpt"
+        dcp.save(
+            {"optimizer": OptimizerState(equal_model, equal_optimizer, parallel_state=parallel_state)},
+            checkpoint_id=str(equal_dir),
+        )
+        dist.barrier()
+        equal_target_model, equal_target_optimizer = build()
+        dcp.load(
+            {
+                "optimizer": OptimizerState(
+                    equal_target_model, equal_target_optimizer, parallel_state=parallel_state, load=True
+                )
+            },
+            checkpoint_id=str(equal_dir),
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        equal_target_state = equal_target_optimizer.optimizers_dict["ep"].state[equal_target_model.experts]
+        assert float(equal_target_state["step"]) == 1.0
+    finally:
+        checkpointer._validate_extra_parallel_meshes = original_validate
+        dist.destroy_process_group()
 
 
 def _fsdp2_multi_optimizer_worker(rank: int, world_size: int, tmp_path: Path, endpoint):
@@ -214,6 +342,134 @@ class TestMultiOptimizerState:
         spawn_with_rendezvous(
             _fsdp2_multi_optimizer_worker, args=(_CI_ACCELERATOR_2.nproc, tmp_path), nprocs=_CI_ACCELERATOR_2.nproc
         )
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_extra_parallel_aware_state_dict_keeps_sparse_save(self, monkeypatch, tmp_path):
+        """An ExtraParallel-aware save must not materialize synthetic state for unstepped sub-optimizers."""
+        from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+
+        import veomni.checkpoint.dcp_checkpointer as checkpointer
+        from veomni.checkpoint.dcp_checkpointer import OptimizerState
+        from veomni.optim.optimizer import MultiOptimizer
+
+        model = nn.Linear(4, 4)
+        optimizer = MultiOptimizer(
+            model,
+            {
+                "adamw_w": torch.optim.AdamW([model.weight], lr=1e-3),
+                "adamw_b": torch.optim.AdamW([model.bias], lr=1e-3),
+            },
+            ["adamw_w", "adamw_b"],
+        )
+        # Only bias gets a gradient; the adamw_w sub-optimizer remains empty.
+        model.bias.grad = torch.randn_like(model.bias)
+        optimizer.step()
+        # The LR scheduler advances the unstepped sub-optimizer's learning rate too.
+        optimizer.optimizers_dict["adamw_w"].param_groups[0]["lr"] = 0.123
+        model._fqn2spec_info = {}
+        monkeypatch.setattr(checkpointer, "_validate_extra_parallel_meshes", lambda parallel_state: None)
+        parallel_state = SimpleNamespace(dp_mode="fsdp2")
+
+        saved = OptimizerState(model, optimizer, parallel_state=parallel_state).state_dict()
+
+        assert "state.bias.exp_avg" in saved
+        assert not any(k.startswith("state.weight.") for k in saved)
+        assert saved["param_groups.weight.lr"] == 0.123
+        assert saved["param_groups.bias.lr"] == 1e-3
+        assert not optimizer.optimizers_dict["adamw_w"].state
+
+        dcp.save(
+            {"optimizer": OptimizerState(model, optimizer, parallel_state=parallel_state)},
+            checkpoint_id=tmp_path,
+        )
+        fresh_model = nn.Linear(4, 4)
+        fresh_model._fqn2spec_info = {}
+        fresh_optimizer = MultiOptimizer(
+            fresh_model,
+            {
+                "adamw_w": torch.optim.AdamW([fresh_model.weight], lr=0.0),
+                "adamw_b": torch.optim.AdamW([fresh_model.bias], lr=0.0),
+            },
+            ["adamw_w", "adamw_b"],
+        )
+        dcp.load(
+            {"optimizer": OptimizerState(fresh_model, fresh_optimizer, parallel_state=parallel_state, load=True)},
+            checkpoint_id=tmp_path,
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        assert fresh_optimizer.optimizers_dict["adamw_w"].param_groups[0]["lr"] == 0.123
+        assert fresh_optimizer.optimizers_dict["adamw_b"].param_groups[0]["lr"] == 1e-3
+        weight_state = fresh_optimizer.optimizers_dict["adamw_w"].state[fresh_model.weight]
+        assert float(weight_state["step"]) == 0.0
+
+        # The first real weight gradient after resume must match an
+        # uninterrupted first step, not advance a synthetic placeholder to step 2.
+        initial_weight = torch.full_like(fresh_model.weight, 0.25)
+        weight_grad = torch.randn_like(fresh_model.weight)
+        fresh_model.weight.data.copy_(initial_weight)
+        fresh_model.weight.grad = weight_grad.clone()
+        fresh_optimizer.optimizers_dict["adamw_w"].step()
+        resumed_weight = fresh_model.weight.detach().clone()
+
+        baseline_model = nn.Linear(4, 4)
+        baseline_optimizer = torch.optim.AdamW([baseline_model.weight], lr=0.123)
+        baseline_model.weight.data.copy_(initial_weight)
+        baseline_model.weight.grad = weight_grad.clone()
+        baseline_optimizer.step()
+        torch.testing.assert_close(resumed_weight, baseline_model.weight.detach(), atol=0.0, rtol=0.0)
+
+        dense = OptimizerState(model, optimizer, parallel_state=parallel_state, load=True).state_dict()
+        assert "state.weight.exp_avg" in dense
+
+    @pytest.mark.launch_plan(provider=_CI_CPU_2)
+    def test_extra_parallel_sparse_save_fills_missing_shard_chunks(self, tmp_path):
+        spawn_with_rendezvous(_extra_parallel_sparse_dcp_worker, args=(2, tmp_path), nprocs=2)
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_load_template_emits_step_metadata_for_integer_steps(self, monkeypatch):
+        from torch.distributed.tensor import Shard
+
+        from veomni.distributed.parallel_plan import SpecInfo
+        from veomni.optim.optimizer import MultiOptimizer
+
+        class _IntStepOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr):
+                super().__init__(params, {"lr": lr})
+
+            def step(self, closure=None):
+                for group in self.param_groups:
+                    for param in group["params"]:
+                        state = self.state[param]
+                        state["step"] = int(state.get("step", 0)) + 1
+
+        model = nn.Linear(2, 2, bias=False)
+        model._fqn2spec_info = {
+            "weight": SpecInfo(para_name="ep", placement=Shard(0), fqn="weight", para_fsdp_mesh=SimpleNamespace())
+        }
+        optimizer = MultiOptimizer(model, {"ep": _IntStepOptimizer(model.parameters(), lr=0.1)}, ["ep"])
+        sd = optimizer.state_dict_for_load()
+        local_key = "state.weight.__ep_step"
+        shared_key = "state.weight.__ep_step_shared"
+        assert local_key in sd and shared_key in sd
+        assert sd[local_key].shape == (1,) and sd[local_key].dtype == torch.float32
+        assert sd[shared_key].shape == () and sd[shared_key].dtype == torch.float32
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_dense_state_template_restores_lr_when_initialization_fails(self, monkeypatch):
+        from veomni.optim.optimizer import MultiOptimizer
+
+        class _ExplodingOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr):
+                super().__init__(params, {"lr": lr})
+
+            def step(self, closure=None):
+                raise RuntimeError("boom")
+
+        model = nn.Linear(2, 2)
+        optimizer = MultiOptimizer(model, {"opt": _ExplodingOptimizer(model.parameters(), lr=0.05)}, ["opt"])
+        with pytest.raises(RuntimeError, match="boom"):
+            optimizer._dense_state_template(optimizer.optimizers_dict["opt"])
+        assert optimizer.optimizers_dict["opt"].param_groups[0]["lr"] == 0.05
 
     def test_multi_optimizer_sparse_state_excludes_synthetic(self, tmp_path):
         """A fresh sub-optimizer must not have synthetic state materialized in the checkpoint."""
