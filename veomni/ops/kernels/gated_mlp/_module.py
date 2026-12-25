@@ -77,6 +77,7 @@ ROW_ACTIVATIONS: dict[str, frozenset[str] | None] = {
     # directions, so it cannot evaluate another activation.
     "deepgemm": frozenset({"silu", "swish"}),
     "liger_kernel": frozenset({"silu"}),
+    "tilelang": frozenset({"silu", "swish"}),
 }
 
 

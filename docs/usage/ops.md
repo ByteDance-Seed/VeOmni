@@ -12,7 +12,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
 | Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_hyper_megamoe`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -56,9 +56,44 @@ needs a `cann_ops_transformer` build with the pre-mix kernel (validated on CANN
 9.3.0-beta.2); older builds such as the CANN 9.2.1 image keep the eager pre
 transform while `mhc_post` still runs on CANN.
 
+## Hyper MegaMoE
+
+When using PyTorch 2.10.0, use `torch-npu==2.10.0.post7` for MegaMoE.
+
+Install [HyperMulticore](https://pypi.org/project/hyper-multicore/) with the
+optional `megamoe` extra. The wheels require Linux with glibc 2.34 or newer.
+On x86_64, run the following from the VeOmni repository. On aarch64,
+replace `--extra npu` with `--extra npu_aarch64`.
+
+```bash
+uv sync --extra npu --extra megamoe --no-install-package torch-npu
+uv pip install --python .venv/bin/python --no-deps torch-npu==2.10.0.post7
+source .venv/bin/activate
+```
+
+For an existing pip environment, run
+`python -m pip install hyper-multicore==0.5.0`.
+
+Activate CANN and the kernels in the training shell before importing PyTorch.
+
+```bash
+source /path/to/cann/set_env.sh
+source "$(command -v hyper_multicore_set_env.bash)"
+```
+
+For expert parallel training (EP > 1), select MegaMoE in the training YAML.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: fused_hyper_megamoe
+```
+
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no clamping.
+
 ## Quantization-Aware Training & Low-Precision Kernels
 
-- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` is NVIDIA SM90+ only). Example (`configs/text/deepseek_v4_qat.yaml`):
+- **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Ascend NPU, or Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` uses TileLang on NVIDIA SM90+ and Ascend NPU). Example (`configs/text/deepseek_v4_qat.yaml`):
   ```yaml
   model:
     ops_implementation:
