@@ -184,20 +184,30 @@ FP4_E2M1_MAX = 6.0
 #: smaller neighbour on a tie.
 _FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
-#: Smallest block amax a scale is derived from, as in the reference, so an
-#: all-zero block gets a finite scale.
+#: Smallest block amax a scale is derived from, matching the TileLang QAT kernels.
 _MIN_AMAX = 1e-4
+_FP4_MIN_AMAX = 6.0 * (2.0**-126)
 
 
-def _ue8m0_scale_and_inv(amax: torch.Tensor, element_max: float) -> tuple[torch.Tensor, torch.Tensor]:
+def _ue8m0_scale_and_inv(
+    amax: torch.Tensor,
+    scale_divisor: float,
+    *,
+    min_amax: float = _MIN_AMAX,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return exact power-of-two ``scale`` and ``1 / scale`` as IEEE-754 FP32 tensors.
 
-    Constructing both powers of two from integer exponent bits (via multiplication
-    rather than tensor ``<< 23`` to stay on Ascend AI Core) avoids approximate
-    floating-point division error on Ascend NPU when scaling values that fall on
-    FP8/FP4 rounding midpoints.
+    Computes ``ceil(log2(amax * float32(1 / scale_divisor)))`` via IEEE-754 bit
+    manipulation so export scales match :func:`veomni.ops.qat.quant_cuda.fast_round_scale`
+    bit-for-bit on both CUDA and Ascend NPU (using integer division/multiplication
+    by ``2**23`` instead of tensor bit-shifts to stay on Ascend AI Core).
     """
-    exp = torch.ceil(torch.log2(amax.clamp_min(_MIN_AMAX) / element_max)).to(torch.int32)
+    inv_div = torch.tensor(1.0 / scale_divisor, dtype=torch.float32, device=amax.device)
+    scaled = amax.float().clamp_min(min_amax) * inv_div
+    bits = scaled.contiguous().view(torch.int32)
+    exp_bits = (bits // (1 << 23)) & 0xFF
+    man_bits = bits & ((1 << 23) - 1)
+    exp = exp_bits - 127 + (man_bits != 0).to(torch.int32)
     scale = ((exp + 127).clamp(0, 254) * (1 << 23)).view(torch.float32)
     inv_scale = ((127 - exp).clamp(1, 254) * (1 << 23)).view(torch.float32)
     return scale, inv_scale
@@ -235,29 +245,42 @@ def _encode_fp8_e4m3(values: torch.Tensor) -> torch.Tensor:
 def quant_fp8_blockwise(
     weight: torch.Tensor,
     block: tuple[int, int] = (32, 32),
+    *,
+    scale_divisor: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[out, in]`` -> fp8 e4m3 weight and its ``[out/bo, in/bi]`` ue8m0 block scale."""
+    from .....ops.qat.scale import resolve_fp8_scale_divisor
+
     if weight.ndim != 2:
         raise ValueError(f"expected a 2-D weight, got {tuple(weight.shape)}")
     out_block, in_block = block
     if weight.size(0) % out_block or weight.size(1) % in_block:
         raise ValueError(f"weight {tuple(weight.shape)} is not an integer number of {block} blocks")
+    div = resolve_fp8_scale_divisor(weight.dtype, "ue8m0", scale_divisor)
     blocked = weight.float().unflatten(0, (-1, out_block)).unflatten(-1, (-1, in_block))
-    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=(1, 3)), FP8_E4M3_MAX)
+    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=(1, 3)), div)
     values = (blocked * inv_scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
     quantized = _encode_fp8_e4m3(values.flatten(2, 3).flatten(0, 1))
     return quantized, _encode_ue8m0(scale)
 
 
-def quant_fp4_blockwise(weight: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+def quant_fp4_blockwise(
+    weight: torch.Tensor,
+    block: int = 32,
+    *,
+    scale_divisor: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``[out, in]`` -> packed e2m1 ``[out, in/2]`` int8 and its ``[out, in/block]`` ue8m0 scale."""
+    from .....ops.qat.scale import resolve_fp4_scale_divisor
+
     if weight.ndim != 2:
         raise ValueError(f"expected a 2-D weight, got {tuple(weight.shape)}")
     if weight.size(1) % block or block % 2:
         raise ValueError(f"weight {tuple(weight.shape)} does not split into blocks of {block} columns")
+    div = resolve_fp4_scale_divisor(weight.dtype, scale_divisor)
     blocked = weight.float().unflatten(-1, (-1, block))
-    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), FP4_E2M1_MAX)
-    values = (blocked * inv_scale[..., None]).flatten(1)
+    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), div, min_amax=_FP4_MIN_AMAX)
+    values = (blocked * inv_scale[..., None]).clamp(-FP4_E2M1_MAX, FP4_E2M1_MAX).flatten(1)
     abs_vals = values.abs()
     midpoints = torch.tensor(_FP4_MIDPOINTS, dtype=torch.float32, device=weight.device)
     codes = torch.bucketize(abs_vals, midpoints).to(torch.uint8)
@@ -703,8 +726,6 @@ def _quantize_expert_slab_local(
             torch.empty((0, out_dim, in_dim), dtype=torch.float8_e4m3fn, device=local.device),
             torch.empty((0, out_dim // block, in_dim // block), dtype=SCALE_DTYPE, device=local.device),
         )
-    if local.dtype == torch.float32:
-        local = local.to(torch.bfloat16)
     if expert_dtype == "fp4":
         packed_2d, scale_2d = quant_fp4_blockwise(local.reshape(-1, in_dim), block)
         return (
@@ -885,8 +906,6 @@ def _export_split_llm_weights(
             full = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
             if should_quantize is not None and not should_quantize(key):
                 continue
-            if full.dtype == torch.float32:
-                full = full.to(torch.bfloat16)
             weight, scale = quant_fp8_blockwise(full, (QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE))
             yield key, weight
             yield s_key, scale

@@ -180,6 +180,12 @@ def test_low_precision_all_gather_validation_and_normalization():
     assert FSDPConfig().low_precision_all_gather == []
     assert FSDPConfig(low_precision_all_gather="fp8").low_precision_all_gather == ["fp8"]
     assert FSDPConfig(low_precision_all_gather="mxfp8").low_precision_all_gather == ["mxfp8"]
+    assert FSDPConfig(low_precision_all_gather="mxfp4").low_precision_all_gather == ["mxfp4"]
+    assert FSDPConfig(low_precision_all_gather="qat_fp32").low_precision_all_gather == ["qat_fp32"]
+    assert FSDPConfig(low_precision_all_gather=["qat_fp32", "mxfp4", "mxfp4"]).low_precision_all_gather == [
+        "mxfp4",
+        "qat_fp32",
+    ]
     assert FSDPConfig(low_precision_all_gather=["mxfp8", "fp8", "mxfp8"]).low_precision_all_gather == [
         "fp8",
         "mxfp8",

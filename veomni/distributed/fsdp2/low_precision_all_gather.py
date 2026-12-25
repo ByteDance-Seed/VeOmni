@@ -3,8 +3,8 @@
 
 """Native FSDP2 low-precision parameter all-gather driven by ``OpEntry.all_gather``."""
 
+import weakref
 from collections.abc import Mapping, Sequence
-from types import MethodType
 
 import torch
 import torch.distributed as dist
@@ -17,7 +17,159 @@ from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 from ...ops.registry import AllGatherSpec, VeomniOp
 from ...ops.torchao import MXFP8_BLOCK_SIZE, _require_mxfp8_runtime
 from ...utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
-from .low_precision_weight import MXFP8AllGather
+from .low_precision_weight import FP32QatWeight, MXFP8AllGather, PreQuantizedQatWeight
+
+
+class _MXFP4ExpertAllGather:
+    """FSDP2 all-gather hook that quantizes FP32 expert shards directly to MXFP4 (1x32).
+
+    Runs Order A (local FP32 -> packed MXFP4 + UE8M0 scale -> FSDP2 all-gather ->
+    lossless BF16 dequantization wrapped in :class:`PreQuantizedQatWeight`),
+    eliminating BF16 intermediate rounding before quantization while reducing
+    expert all-gather traffic by 4x vs BF16 (8x vs FP32).
+    """
+
+    def __init__(self, shape: tuple[int, ...], shard_dim: int, scale_divisor: float):
+        self.shape = tuple(shape)
+        self.shard_dim = shard_dim
+        self.scale_divisor = float(scale_divisor)
+
+    def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
+        from ...ops.qat import FP4_BLOCK_SIZE, fp4_act_quant
+
+        qdata, scale = fp4_act_quant(
+            local,
+            block_size=FP4_BLOCK_SIZE,
+            dequant=False,
+            scale_divisor=self.scale_divisor,
+        )
+        scale_u8 = scale.view(torch.uint8)
+        if mesh.size() > 1:
+            gathered = scale_u8.new_empty((mesh.size(), *scale_u8.shape))
+            work = dist.all_gather_into_tensor(
+                gathered.flatten(),
+                scale_u8.flatten(),
+                group=mesh.get_group(),
+                async_op=True,
+            )
+            return (qdata.view(torch.uint8),), (gathered, scale_u8, work)
+        return (qdata.view(torch.uint8),), (None, scale_u8, None)
+
+    def post(self, local, outputs, metadata, param_dtype, *, out=None):
+        from ...ops.qat import FP4_BLOCK_SIZE, fp4_dequant_weight
+
+        gathered, local_scale, work = metadata
+        if work is not None:
+            work.wait()
+            stream = get_torch_device().current_stream(gathered.device)
+            gathered.record_stream(stream)
+            local_scale.record_stream(stream)
+            scale_u8 = torch.cat(gathered.unbind(0), dim=self.shard_dim)
+        else:
+            scale_u8 = local_scale
+
+        packed_shape = (*self.shape[:-1], self.shape[-1] // 2)
+        scale_shape = (*self.shape[:-1], self.shape[-1] // FP4_BLOCK_SIZE)
+        qdata = outputs[0].view(torch.uint8).view(packed_shape)
+        scale = scale_u8.view(scale_shape)
+
+        if out is not None:
+            target = out.to_local() if isinstance(out, DTensor) else out
+            fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE, out=target.data_tensor)
+            return None
+
+        w_bf16 = fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE)
+        return PreQuantizedQatWeight(w_bf16, fmt="mxfp4"), (w_bf16,)
+
+
+def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
+    """Validate one FSDP2-managed 3D QAT MXFP4 expert weight and build its hook."""
+    from ...ops.qat import FP4_BLOCK_SIZE
+    from ...ops.qat._hardware import require_tilelang_sm90
+    from ...ops.qat.scale import resolve_fp4_scale_divisor
+
+    if param.is_dtensor:
+        raise ValueError(
+            f"MXFP4 expert all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
+    local = param._sharded_local_tensor
+    shape, dim, world = tuple(param._orig_size), param.fsdp_placement.dim, param.shard_mesh_from_root.size()
+    if dim != 0:
+        raise ValueError(
+            f"MXFP4 expert all-gather requires dim-0 expert sharding (set expert_fsdp_shard_dim=0), "
+            f"got Shard({dim}) on {fqn}."
+        )
+    if (
+        not IS_CUDA_AVAILABLE
+        or local.device.type != get_device_type()
+        or torch.version.hip is not None
+        or local.dtype not in (torch.float32, torch.bfloat16)
+        or not local.is_contiguous()
+        or min(local.shape) == 0
+        or len(shape) != 3
+        or shape[0] % world
+        or local.shape[-1] % FP4_BLOCK_SIZE
+    ):
+        raise ValueError(
+            f"MXFP4 expert all-gather needs contiguous CUDA FP32/BF16 3D weights with even dim-0 shards "
+            f"and input width divisible by {FP4_BLOCK_SIZE}: {fqn}, {tuple(local.shape)}."
+        )
+    require_tilelang_sm90()
+    return _MXFP4ExpertAllGather(shape, dim, scale_divisor=resolve_fp4_scale_divisor(local.dtype))
+
+
+class _QatFP32AllGather:
+    """FSDP2 all-gather hook that transports QAT weights in FP32 without BF16 casting.
+
+    Used for dense QAT projections (128x128 MXFP8 tiles that can span FSDP
+    shards) and FP8 QAT experts so the QAT quantizer in forward sees raw FP32
+    master weights while non-QAT modules stay on BF16 mixed precision.
+    """
+
+    def __init__(self, shape: tuple[int, ...], padded_size: tuple[int, ...], shard_dim: int):
+        self.shape = tuple(shape)
+        self.padded_size = tuple(padded_size)
+        self.shard_dim = shard_dim
+
+    def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
+        if tuple(local.shape) != self.padded_size:
+            padded = local.new_zeros(self.padded_size)
+            if local.numel() > 0:
+                padded.narrow(self.shard_dim, 0, local.size(self.shard_dim)).copy_(local)
+            return (padded,), None
+        return (local,), None
+
+    def post(self, local, outputs, metadata, param_dtype, *, out=None):
+        src = outputs[0]
+        if self.shard_dim == 0 and src.shape[0] != self.shape[0]:
+            src = src.narrow(0, 0, self.shape[0])
+        src = src.view(self.shape)
+        if out is not None:
+            target = out.to_local() if isinstance(out, DTensor) else out
+            if target.fp32_data.data_ptr() != src.data_ptr():
+                target.fp32_data.copy_(src)
+            return None
+        return FP32QatWeight(src), ()
+
+
+def build_qat_fp32_hook(param, fqn: str) -> _QatFP32AllGather:
+    """Validate one FSDP2-managed QAT parameter and build its FP32 pass-through hook."""
+    if param.is_dtensor:
+        raise ValueError(
+            f"QAT FP32 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
+    local = param._sharded_local_tensor
+    shape = tuple(param._orig_size)
+    padded_size = tuple(param.padded_sharded_param_size)
+    dim = param.fsdp_placement.dim
+    if local.is_meta or local.dtype != torch.float32 or not local.is_contiguous():
+        raise ValueError(
+            f"QAT FP32 all-gather requires materialized contiguous FP32 master shards: "
+            f"{fqn}, dtype={local.dtype}, shape={tuple(local.shape)}."
+        )
+    if dim != 0 and tuple(local.shape) != padded_size:
+        raise ValueError(f"QAT FP32 all-gather with Shard({dim}) requires even shards: {fqn}.")
+    return _QatFP32AllGather(shape, padded_size, dim)
 
 
 class _ExpertAllGather:
@@ -287,6 +439,25 @@ def validate_low_precision_all_gather_after_shard(model: nn.Module, shared_alias
             raise ValueError(f"Shared low-precision weights must belong to the same FSDP unit: {first_name}, {alias}.")
 
 
+def _bind_local_all_gather_hooks(local: torch.Tensor, hook) -> None:
+    """Attach FSDP2 all-gather hooks on ``local`` without a strong reference cycle.
+
+    Using ``MethodType(hook.pre, local)`` creates a ``local -> __dict__ -> bound_method -> local``
+    reference cycle, keeping old GPU sharded weights alive across ``model.cpu()`` until a cyclic
+    GC pass runs. Storing a ``weakref.ref(local)`` lets CPython drop GPU storage immediately.
+    """
+    local_ref = weakref.ref(local)
+
+    def _pre(mesh, outer_size, outer_stride, module, mp_policy):
+        return hook.pre(local_ref(), mesh, outer_size, outer_stride, module, mp_policy)
+
+    def _post(outputs, metadata, param_dtype, *, out=None):
+        return hook.post(local_ref(), outputs, metadata, param_dtype, out=out)
+
+    local.fsdp_pre_all_gather = _pre
+    local.fsdp_post_all_gather = _post
+
+
 def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | None = None) -> dict[str, int]:
     """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
     selected, _ = _collect_selected_params(model, modes)
@@ -318,17 +489,44 @@ def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | N
             if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
                 raise ValueError(f"An FSDP all-gather hook is already installed on {fqn}.")
             hook = spec.build_hook(param, fqn)
-            pending.append((local, hook, spec.dtype))
+            pending.append((param, local, hook, spec.dtype))
 
     if len(pending) != len(selected):
         raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
     counts: dict[str, int] = {}
     # Validate all parameters before installing any hooks.
-    for local, hook, dtype in pending:
-        local.fsdp_pre_all_gather = MethodType(hook.pre, local)
-        local.fsdp_post_all_gather = MethodType(hook.post, local)
+    for param, local, hook, dtype in pending:
+        param._veomni_lp_ag_hook = hook
+        _bind_local_all_gather_hooks(local, hook)
         counts[dtype] = counts.get(dtype, 0) + 1
     return counts
+
+
+def reattach_low_precision_all_gather(model: nn.Module) -> int:
+    """Re-bind saved FSDP2 all-gather hooks onto replacement ``_sharded_local_tensor`` objects.
+
+    Operations such as ``model.cpu()`` / ``model.to(device)`` (used during RL
+    offload/reload) replace each sharded DTensor's ``_local_tensor`` with a new
+    ``torch.Tensor`` instance while keeping the owning ``FSDPParam`` intact.
+    Calling this helper after moving a model back to its accelerator restores
+    all registered hooks idempotently.
+    """
+    reattached = 0
+    for module in model.modules():
+        if not isinstance(module, FSDPModule):
+            continue
+        group = module._get_fsdp_state()._fsdp_param_group
+        if group is None:
+            continue
+        for param in group.fsdp_params:
+            hook = getattr(param, "_veomni_lp_ag_hook", None)
+            if hook is None:
+                continue
+            local = param._sharded_local_tensor
+            if not hasattr(local, "fsdp_pre_all_gather") or not hasattr(local, "fsdp_post_all_gather"):
+                _bind_local_all_gather_hooks(local, hook)
+                reattached += 1
+    return reattached
 
 
 def has_mxfp8_all_gather_targets(model: nn.Module) -> bool:

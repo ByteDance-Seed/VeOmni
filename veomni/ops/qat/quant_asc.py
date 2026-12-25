@@ -589,12 +589,17 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 weight quantization on Ascend NPU."""
     if x.dim() != 2:
         raise ValueError(f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}")
     if x.dtype != torch.bfloat16:
-        raise TypeError(f"fp8_weight_quant expects a bfloat16 weight, got {x.dtype}")
+        raise TypeError(f"fp8_weight_quant expects a bfloat16 weight on Ascend NPU, got {x.dtype}")
+    if scale_divisor is not None and float(scale_divisor) != _FP8_MAX:
+        raise NotImplementedError(
+            f"Ascend NPU fp8_weight_quant does not yet support custom scale_divisor={scale_divisor!r}"
+        )
     validate_fp8_scale_pairing(scale_fmt, scale_dtype)
     rows, cols = x.shape
     if rows % block_size or cols % block_size:
@@ -624,8 +629,15 @@ def fp4_act_quant(
     x: torch.Tensor,
     block_size: int = 32,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise MXFP4 E2M1 quantization on Ascend NPU."""
+    if x.dtype != torch.bfloat16:
+        raise TypeError(f"fp4_act_quant expects a bfloat16 tensor on Ascend NPU, got {x.dtype}")
+    if scale_divisor is not None and float(scale_divisor) != _FP4_MAX:
+        raise NotImplementedError(
+            f"Ascend NPU fp4_act_quant does not yet support custom scale_divisor={scale_divisor!r}"
+        )
     cols = x.size(-1)
     assert cols % block_size == 0 and block_size % 2 == 0
     z = x.contiguous()

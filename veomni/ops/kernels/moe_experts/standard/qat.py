@@ -25,6 +25,10 @@ from __future__ import annotations
 
 from torch import Tensor
 
+from .....distributed.fsdp2.low_precision_weight import (
+    is_prequantized_qat_weight,
+    unwrap_prequantized_qat_weight,
+)
 from ....activation import supported_activations, supports
 from ....qat import FP4_BLOCK_SIZE, fp4_fake_quant_weight, fp8_fake_quant_act, fp8_fake_quant_stacked_weight
 from . import npu as standard_npu
@@ -74,6 +78,14 @@ def quantize_expert_operands(
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
             return weight
+        if is_prequantized_qat_weight(weight):
+            expected_fmt = "mxfp4" if dtype == "fp4" else "mxfp8"
+            if not is_prequantized_qat_weight(weight, fmt=expected_fmt):
+                raise ValueError(
+                    f"moe_experts/standard/qat received pre-quantized weight of format {weight.fmt!r}, "
+                    f"expected {expected_fmt!r} for dtype={dtype!r}."
+                )
+            return unwrap_prequantized_qat_weight(weight)
         if dtype == "fp4":
             # FP4 group width is fixed by the checkpoint's scale layout, which is
             # one scale per 32 input channels; ``block_size`` is the FP8 tile.
@@ -149,4 +161,51 @@ def wrapper(
         swiglu_limit=swiglu_limit,
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
+    )
+
+
+def all_gather_spec(owner, path: str, attr: str, op):
+    """Declare FSDP2 parameter all-gather for QAT routed experts.
+
+    * ``dtype="fp4"`` (resolved from ``op.kwargs`` or ``owner.expert_dtype``):
+      uses ``dtype="mxfp4"`` (Order A: local FP32 -> packed MXFP4 + UE8M0 scale
+      -> FSDP2 all-gather -> lossless BF16 dequantization).
+    * ``dtype="fp8"``: uses ``dtype="qat_fp32"`` (Order B: FP32 pass-through
+      all-gather -> direct FP32 fake-quantization in forward).
+    """
+    expert_dtype = op.kwargs.get("dtype") or getattr(owner, "expert_dtype", None) or "fp8"
+    if expert_dtype not in ("fp4", "fp8"):
+        return None
+
+    from .....distributed.fsdp2.low_precision_all_gather import (
+        build_mxfp4_qat_expert_hook,
+        build_qat_fp32_hook,
+    )
+    from ....registry import AllGatherSpec
+
+    def collect_targets():
+        prefix = f"{path}." if path else ""
+        params = [
+            (f"{prefix}{name}", param)
+            for name, param in owner.named_parameters(recurse=False)
+            if param.ndim == 3 and param.is_floating_point()
+        ]
+        if not params:
+            raise ValueError(f"QAT expert all-gather found no 3D floating expert weights at {path}.")
+        return tuple(params)
+
+    if expert_dtype == "fp4":
+        return AllGatherSpec(
+            dtype="mxfp4",
+            collect_targets=collect_targets,
+            build_hook=build_mxfp4_qat_expert_hook,
+            key=("qat_moe", "mxfp4"),
+            reject_unselected_aliases=True,
+        )
+    return AllGatherSpec(
+        dtype="qat_fp32",
+        collect_targets=collect_targets,
+        build_hook=build_qat_fp32_hook,
+        key=("qat_moe", "qat_fp32"),
+        reject_unselected_aliases=True,
     )

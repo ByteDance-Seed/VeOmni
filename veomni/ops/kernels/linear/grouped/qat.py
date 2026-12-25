@@ -39,7 +39,11 @@ def wrapper(
     weight tiles together, as :mod:`linear.standard.qat` documents.
     """
     if x.numel() == 0:
-        return grouped_eager.wrapper(x, weight, bias, n_groups=n_groups, block_size=block_size)
+        from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight_to_dtype
+
+        return grouped_eager.wrapper(
+            x, unwrap_fp32_qat_weight_to_dtype(weight, x.dtype), bias, n_groups=n_groups, block_size=block_size
+        )
     x_q = fp8_fake_quant_act(x, block_size=block_size)
     w_q = fp8_fake_quant_weight(weight, block_size=block_size)
     return grouped_eager.wrapper(x_q, w_q, bias, n_groups=n_groups, block_size=block_size)
@@ -58,7 +62,14 @@ def module_wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_si
     return wrapper(
         x,
         weight,
-        bias if bias is not None else weight.new_empty(0),
+        bias if bias is not None else weight.new_empty(0, dtype=x.dtype),
         n_groups=linear.n_groups,
         block_size=block_size,
     )
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``linear/grouped/qat``."""
+    from ..standard.qat import all_gather_spec as _standard_all_gather_spec
+
+    return _standard_all_gather_spec(owner, path, attr, op, allow_linear_subclass=True)
