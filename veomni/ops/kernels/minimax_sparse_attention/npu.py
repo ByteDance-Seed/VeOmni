@@ -19,6 +19,20 @@ import torch
 from ._common import _run_padded_attention
 
 
+def _prepare_bnsd_inputs(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, keep: torch.Tensor):
+    """Pack KV groups into the batch so BNSD can broadcast one mask over each group's query heads."""
+    num_groups = key.size(1)
+    blocked = ~keep
+    if 1 < num_groups < query.size(1):
+        # Each KV group owns a contiguous run of query heads. Flatten in (batch, group) order.
+        batch = query.size(0) * num_groups
+        query = query.reshape(batch, query.size(1) // num_groups, *query.shape[2:])
+        key = key.reshape(batch, 1, *key.shape[2:])
+        value = value.reshape(batch, 1, *value.shape[2:])
+        blocked = blocked.reshape(batch, 1, *blocked.shape[2:])
+    return query.contiguous(), key.contiguous(), value.contiguous(), blocked.contiguous()
+
+
 def _npu_fusion_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -30,23 +44,21 @@ def _npu_fusion_attention(
 ) -> torch.Tensor:
     import torch_npu
 
-    # BNSD masks can broadcast a single head or specify all query heads.
-    blocked = ~keep
-    if 1 < keep.size(1) < query.size(1):
-        blocked = blocked.repeat_interleave(query.size(1) // keep.size(1), dim=1)
+    batch, heads = query.shape[:2]
+    query, key, value, blocked = _prepare_bnsd_inputs(query, key, value, keep)
     output = torch_npu.npu_fusion_attention(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
+        query,
+        key,
+        value,
         head_num=query.shape[1],
         input_layout="BNSD",
-        atten_mask=blocked.contiguous(),
+        atten_mask=blocked,
         sparse_mode=1,
         inner_precise=2,
         scale=scale,
         keep_prob=1.0 - dropout_p,
     )[0]
-    return output.transpose(1, 2).contiguous()
+    return output.reshape(batch, heads, *output.shape[2:]).transpose(1, 2).contiguous()
 
 
 def minimax_sparse_attention_npu(
