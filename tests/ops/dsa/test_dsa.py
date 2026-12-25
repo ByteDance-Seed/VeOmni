@@ -1587,6 +1587,46 @@ def test_select_candidate_blocks_npu_finite_sentinel_and_tail_pad_match_referenc
     assert torch.equal(npu_sel[ref_reach], ref_sel[ref_reach])
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("return_block_mask", [False, True])
+@pytest.mark.parametrize("use_npu", [False, True])
+def test_select_candidate_blocks_does_not_pin_masked_previous_doc_block(monkeypatch, return_block_mask, use_npu):
+    """Packed doc 1 query with empty compressed range [4, 4) must not pin doc 0's final block."""
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import helper as v41_helper
+
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: use_npu)
+    scores = torch.full((1, 4, 8), -torch.inf)
+    scores[0, 0, 0:2] = torch.tensor([1.0, 2.0])
+    scores[0, 1, 0:4] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    # query 2: first token of packed doc 1, compressed range [4, 4) -> all -inf
+    scores[0, 3, 4:6] = torch.tensor([0.5, 1.5])
+    range_starts = torch.tensor([0, 0, 4, 4])
+    range_ends = torch.tensor([2, 4, 4, 6])
+
+    keep = v41_helper.select_candidate_blocks(
+        scores, range_ends, topk_blocks=1, block_size=4, return_block_mask=return_block_mask
+    )
+    assert not keep[0, 2].any()
+    if return_block_mask:
+        assert keep[0, 3].tolist() == [False, True]
+    else:
+        assert keep[0, 3].tolist() == [False, False, False, False, True, True, True, True]
+
+    _, _, _, emitted = v41_helper.select_topk_from_scores(
+        scores,
+        range_starts,
+        range_ends,
+        topk=2,
+        candidate_block_size=4,
+        candidate_topk_blocks=1,
+        is_candidate_source=True,
+        inplace_mask=False,
+    )
+    assert emitted is not None
+    assert emitted[0, 2].tolist() == [False, False]
+    assert emitted[0, 3].tolist() == [False, True]
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU DSA device smoke test requires Ascend NPU")
 def test_dsa_deepseek_v41_npu_device_smoke():
