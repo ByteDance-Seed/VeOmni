@@ -69,9 +69,9 @@ def _bmm_kernel(
     offs_n = tl.where(mask_n, offs_n, 0)
     offs_m = tl.max_contiguous(tl.multiple_of(offs_m, BLOCK_SIZE_M), BLOCK_SIZE_M)
     offs_n = tl.max_contiguous(tl.multiple_of(offs_n, BLOCK_SIZE_N), BLOCK_SIZE_N)
-    a_batch_ptr = a_ptr + pid_b * stride_ab
-    b_batch_ptr = b_ptr + pid_b * stride_bb
-    c_batch_ptr = c_ptr + pid_b * stride_cb
+    a_batch_ptr = a_ptr + (pid_b.to(tl.int64) if A_LARGE else pid_b) * stride_ab
+    b_batch_ptr = b_ptr + (pid_b.to(tl.int64) if B_LARGE else pid_b) * stride_bb
+    c_batch_ptr = c_ptr + (pid_b.to(tl.int64) if C_LARGE else pid_b) * stride_cb
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
     offs_k_mask = tl.arange(0, BLOCK_SIZE_K)
