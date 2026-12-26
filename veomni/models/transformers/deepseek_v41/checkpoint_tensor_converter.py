@@ -293,6 +293,10 @@ class _DeepseekV41CompositeInnerConverter:
 class DeepseekV41ReleaseSourceConverter:
     """Streaming release-to-module converter supporting both dense and EP/EMB-sharded load."""
 
+    # HF saves keep native normalized FQNs (including frozen Engram tables);
+    # export_weights() targets rollout engines in DeepSeek-V4.1 release layout.
+    use_export_weights_for_hf_save = False
+
     def __init__(
         self,
         config,
@@ -515,7 +519,14 @@ class DeepseekV41ReleaseSourceConverter:
         reverse_dense_map: dict[str, str] = {
             target: released for released, target in self._exact_map.items() if not released.endswith(".scale")
         }
+        reverse_ngram_scale_map: dict[str, tuple[str, str]] = {
+            hf_layout.module_scale_name(target): (released, hf_layout.released_scale_name(released))
+            for released, target in self._exact_map.items()
+            if not released.endswith(".scale") and target.startswith(self._ngram_prefix)
+        }
         reverse_expert_prefixes = tuple((dst, src) for src, dst in self._expert_prefixes)
+        ngram_keep: dict[str, bool] = {}
+        pending_ngram_scales: dict[str, tuple[str, torch.Tensor]] = {}
 
         for name, param in _export_weights(model, skip_names=skip_names or None):
             # 1. Vision tower keys (BF16, unquantized)
@@ -528,10 +539,27 @@ class DeepseekV41ReleaseSourceConverter:
                 yield origin, param
                 continue
 
-            # 2. Dense LLM & per-layer Engram connection keys
+            # Stored quantized Engram n-gram table scales (paired with their base weight).
+            ngram_scale_entry = reverse_ngram_scale_map.get(name)
+            if ngram_scale_entry is not None:
+                base_origin, scale_origin = ngram_scale_entry
+                if base_origin in ngram_keep:
+                    if ngram_keep.pop(base_origin):
+                        yield scale_origin, param
+                else:
+                    pending_ngram_scales[base_origin] = (scale_origin, param)
+                continue
+
+            # 2. Dense LLM & per-layer Engram connection keys (plus n-gram table weights when not skipped)
             origin = reverse_dense_map.get(name)
             if origin is not None:
-                if should_quantize is not None and not should_quantize(origin):
+                keep = should_quantize is None or should_quantize(origin)
+                pending_scale: tuple[str, torch.Tensor] | None = None
+                if name.startswith(self._ngram_prefix):
+                    pending_scale = pending_ngram_scales.pop(origin, None)
+                    if pending_scale is None:
+                        ngram_keep[origin] = keep
+                if not keep:
                     continue
                 if has_quant and origin.endswith(_RELEASE_FP8_DENSE_SUFFIXES):
                     scale_name = hf_layout.released_scale_name(origin)
@@ -547,6 +575,8 @@ class DeepseekV41ReleaseSourceConverter:
                     if param.dtype == torch.float32 and not origin.endswith(_RELEASE_FP32_SUFFIXES):
                         param = param.to(torch.bfloat16)
                     yield origin, param
+                    if pending_scale is not None:
+                        yield pending_scale
                 continue
 
             # 3. Routed MoE expert keys (already split per-expert by _export_weights)
@@ -586,6 +616,10 @@ class DeepseekV41ReleaseSourceConverter:
                 continue
 
             logger.warning_rank0(f"Skipping DeepSeek-V4.1 exported tensor with no release mapping: {name}")
+
+        for base_origin, (scale_origin, scale_param) in pending_ngram_scales.items():
+            if should_quantize is None or should_quantize(base_origin):
+                yield scale_origin, scale_param
 
 
 def create_deepseek_v41_checkpoint_tensor_converter(model) -> DeepseekV41ReleaseSourceConverter:
