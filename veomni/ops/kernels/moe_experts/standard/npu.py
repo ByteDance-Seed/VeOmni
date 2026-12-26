@@ -24,8 +24,12 @@ from torch import Tensor
 
 from .....distributed.moe import cumsum_to_counts, dispatch_to_ep_class
 from .....distributed.parallel_state import get_parallel_state
-from ..shared.activation import is_silu
+from .....utils import logging
+from ..shared.activation import is_silu, is_tanh_gelu
 from ..shared.swiglu import swiglu_oai
+
+
+logger = logging.get_logger(__name__)
 
 
 class GmmFunction(torch.autograd.Function):
@@ -145,6 +149,50 @@ def _swiglu(x: torch.Tensor, swiglu_limit: float | None, swiglu_alpha: float | N
     return _clamped_swiglu(x, swiglu_limit)
 
 
+def _supports_gated_activation(
+    activation: str,
+    swiglu_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+) -> bool:
+    """Return whether the grouped-GEMM path computes this gated activation.
+
+    SiLU keeps its clamped and SwiGLU-OAI options. Tanh GELU is supported without
+    those SiLU-only options; other activations, including exact-erf ``gelu``, stay
+    on the eager row. The wrapper uses this predicate for its fallback policy while
+    ``_gated_activation`` uses it to reject direct calls the fused kernel cannot
+    honor, so an unsupported option is never silently ignored.
+    """
+    return is_silu(activation) or (is_tanh_gelu(activation) and swiglu_limit is None and swiglu_alpha is None)
+
+
+def _gated_activation(
+    x: torch.Tensor,
+    activation: str = "silu",
+    swiglu_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+) -> torch.Tensor:
+    """Apply the configured gated activation between the two grouped GEMMs.
+
+    SiLU keeps the existing ``npu_swiglu`` / clamped / SwiGLU-OAI paths. Tanh GELU
+    uses ``torch_npu.npu_gelu(approximate="tanh") * up``, which is bit-exact with
+    PyTorch tanh-GELU; ``npu_fast_gelu`` is a different approximation and is not
+    used. Unsupported activations or SiLU-only options raise consistently on any
+    device and point callers back to ``moe_implementation='eager'``.
+    """
+    if is_silu(activation):
+        return _swiglu(x, swiglu_limit, swiglu_alpha)
+    if not _supports_gated_activation(activation, swiglu_limit, swiglu_alpha):
+        raise ValueError(
+            "Unsupported gated activation/options for the NPU fused MoE row: "
+            f"activation={activation!r}, swiglu_limit={swiglu_limit!r}, swiglu_alpha={swiglu_alpha!r}; "
+            "use moe_implementation='eager'."
+        )
+    import torch_npu
+
+    gate, up = x.chunk(2, dim=-1)
+    return torch_npu.npu_gelu(gate, approximate="tanh") * up
+
+
 def _npu_fused_moe_forward(
     num_experts: int,
     routing_weights: torch.Tensor,
@@ -156,6 +204,7 @@ def _npu_fused_moe_forward(
     fc1_1_2_weight: torch.Tensor | None = None,
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
+    activation: str = "silu",
 ) -> torch.Tensor:
     """NPU single-device fused MoE forward pass (non-EP).
 
@@ -172,7 +221,7 @@ def _npu_fused_moe_forward(
 
     fc1_weight = _fc1_weight(fc1_1_weight, fc1_2_weight, fc1_1_2_weight).transpose(1, 2)
     intermediate_hidden_states = npu_group_gemm(permuted_hidden_states, fc1_weight, tokens_per_expert)
-    intermediate_activations = _swiglu(intermediate_hidden_states, swiglu_limit, swiglu_alpha)
+    intermediate_activations = _gated_activation(intermediate_hidden_states, activation, swiglu_limit, swiglu_alpha)
     output = npu_group_gemm(intermediate_activations, fc2_weight.transpose(1, 2), tokens_per_expert)
     # NPU unpermute applies routing after fc2. Equivalent for a biasless down
     # projection; bf16 rounding can differ from the pre-fc2 fused order.
@@ -180,7 +229,15 @@ def _npu_fused_moe_forward(
     return hidden_states
 
 
-def _npu_expert_math(permute_tokens, cumsum, fc1_weight, fc2_weight, swiglu_limit=None, swiglu_alpha=None):
+def _npu_expert_math(
+    permute_tokens,
+    cumsum,
+    fc1_weight,
+    fc2_weight,
+    swiglu_limit=None,
+    swiglu_alpha=None,
+    activation="silu",
+):
     """Two Ascend grouped GEMMs with the gated activation between them.
 
     Takes the shape ``dispatch_to_ep_class`` provides, so the all-to-all plumbing is
@@ -194,7 +251,7 @@ def _npu_expert_math(permute_tokens, cumsum, fc1_weight, fc2_weight, swiglu_limi
     """
     counts = cumsum_to_counts(cumsum)
     intermediate = npu_group_gemm(permute_tokens, fc1_weight, counts)
-    activated = _swiglu(intermediate, swiglu_limit, swiglu_alpha)
+    activated = _gated_activation(intermediate, activation, swiglu_limit, swiglu_alpha)
     return npu_group_gemm(activated, fc2_weight, counts)
 
 
@@ -244,6 +301,7 @@ def npu_ep_fused_moe_forward(
     ep_group: dist.ProcessGroup | None = None,
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
+    activation: str = "silu",
     *,
     load_balancer=None,
 ) -> torch.Tensor:
@@ -253,7 +311,7 @@ def npu_ep_fused_moe_forward(
     plumbing is shared with every other fused row; only the per-rank math is Ascend's.
     """
     if load_balancer is not None:
-        if swiglu_alpha is not None:
+        if not is_silu(activation) or swiglu_alpha is not None:
             raise ValueError("Qwen3.5 EP load balancing requires standard SwiGLU.")
         from .....distributed.moe.moe_layer import dispatch_to_ep_with_replicas
 
@@ -284,6 +342,7 @@ def npu_ep_fused_moe_forward(
         fc2_weight.transpose(1, 2),
         swiglu_limit,
         swiglu_alpha,
+        activation,
         token_permute_impl="torch_npu",
     )
 
@@ -300,6 +359,7 @@ def npu_fused_moe_forward(
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,  # intentionally unused; see the del below
     swiglu_alpha: float | None = None,
+    activation: str = "silu",
     *,
     load_balancer=None,
 ):
@@ -325,6 +385,7 @@ def npu_fused_moe_forward(
             ep_group=get_parallel_state().ep_group,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
+            activation=activation,
             load_balancer=load_balancer,
         )
     else:
@@ -341,6 +402,7 @@ def npu_fused_moe_forward(
             fc1_1_2_weight,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
+            activation=activation,
         )
     return final_hidden_states
 
@@ -363,14 +425,18 @@ def wrapper(
     load_balancer=None,
 ) -> Tensor:
     """Call the NPU fused MoE path. Empty weights are ``None``."""
-    if not is_silu(activation):
-        if load_balancer is not None:
-            raise ValueError("NPU EP load balancing requires SiLU routed experts.")
-        # This kernel computes SiLU inside the grouped GEMM, so another activation has
-        # no seam here. The ``eager`` row runs the reference expert loop, which also
-        # owns the expert-parallel dispatch those sharded weights need.
+    if load_balancer is not None and not is_silu(activation):
+        raise ValueError("NPU EP load balancing requires SiLU routed experts.")
+    supported = _supports_gated_activation(activation, swiglu_limit)
+    if hidden_states.device.type != "npu" or not supported:
+        # The grouped path is NPU-only and computes SiLU (with its options) or tanh
+        # GELU without them. The eager row runs the reference expert loop for CPU
+        # tensors and unsupported activations/options, and owns the expert-parallel
+        # dispatch those sharded weights need.
         from . import eager as _eager
 
+        if hidden_states.device.type == "npu":
+            logger.warning_once(f"moe_experts/standard/fused_npu falls back to eager for activation={activation!r}")
         return _eager.wrapper(
             hidden_states,
             routing_weights,
@@ -399,5 +465,6 @@ def wrapper(
         fc1_1_2_weight if fc1_1_2_weight.numel() else None,
         swiglu_limit=swiglu_limit,
         assume_distinct_experts=assume_distinct_experts,
+        activation=activation,
         load_balancer=load_balancer,
     )

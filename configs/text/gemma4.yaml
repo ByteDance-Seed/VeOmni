@@ -15,18 +15,15 @@ model:
     # at construction if this is left at a fused-linear-only backend.
     cross_entropy_loss_implementation: eager
     # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
-    # rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
-    # normalizes in fp32, while the mixed-precision policy casts the affine
-    # weight to bf16, and `aclnnRmsNorm` has no fp32-activation + bf16-gamma
-    # overload -- the first layernorm dies with 161002. The eager row keeps both
-    # sides in fp32 and is the only row validated on this checkpoint geometry;
-    # pin it until the fused row selects a supported dtype pair.
+    # now casts the affine weight to fp32, so it supports the mixed-precision
+    # pair FSDP2 hands it (fp32 activation x bf16 weight) without the old 161002
+    # failure. This recipe still pins eager while enabling the fused row for
+    # Gemma 4 remains a separate rollout/parity decision; the value is unchanged.
     rms_norm_implementation: eager
     # moe_implementation is intentionally unset; it resolves to `fused_npu` on
-    # Ascend, but that row delegates the whole non-SiLU path to the eager expert
-    # loop (`moe_experts/standard/npu.py`). Gemma 4's `gelu_pytorch_tanh`
-    # experts therefore run as the reference eager loop today -- no grouped-GEMM
-    # is exercised. A fused GELU expert row is the follow-up work item.
+    # Ascend. For Gemma 4's `gelu_pytorch_tanh` experts, the NPU row now runs
+    # grouped GEMM + tanh-GELU; SiLU and other activations keep their existing
+    # behavior. The multimodal recipe pins eager explicitly.
     # Attention is pinned to the pure-PyTorch eager row so this config runs
     # unchanged on CUDA and on Ascend. The released checkpoint carries two
     # attention geometries: 25 sliding layers with `head_dim` 256, and 5 full

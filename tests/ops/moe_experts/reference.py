@@ -30,7 +30,14 @@ def _standard_expert_loop(
     num_experts: int,
     swiglu_limit: float | None,
     route_before_fc2: bool,
+    activation: str = "silu",
 ) -> Tensor:
+    if activation in ("silu", "swish"):
+        act = F.silu
+    elif activation == "gelu_pytorch_tanh":
+        act = lambda gate: F.gelu(gate, approximate="tanh")  # noqa: E731
+    else:
+        raise ValueError(f"unsupported reference activation {activation!r}")
     output = torch.zeros_like(hidden)
     expert_mask = F.one_hot(selected, num_classes=num_experts).permute(2, 1, 0)
     expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
@@ -43,7 +50,7 @@ def _standard_expert_loop(
         if swiglu_limit is not None:
             gate = gate.clamp(max=swiglu_limit)
             up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
-        intermediate = F.silu(gate) * up
+        intermediate = act(gate) * up
         routing_scale = routing[token_idx, top_k_pos, None]
         if route_before_fc2:
             expert_output = F.linear(intermediate * routing_scale, fc2[idx])
@@ -63,6 +70,7 @@ def standard_fused_reference(
     *,
     num_experts: int,
     swiglu_limit: float | None = None,
+    activation: str = "silu",
 ) -> Tensor:
     """Evaluate standard MoE with pre-fc2 routing-weight order.
 
@@ -80,6 +88,7 @@ def standard_fused_reference(
         num_experts=num_experts,
         swiglu_limit=swiglu_limit,
         route_before_fc2=True,
+        activation=activation,
     )
 
 
@@ -93,6 +102,7 @@ def standard_ep_reference(
     *,
     num_experts: int,
     swiglu_limit: float | None = None,
+    activation: str = "silu",
 ) -> Tensor:
     """Evaluate standard MoE with github/main EP combine order.
 
@@ -109,4 +119,5 @@ def standard_ep_reference(
         num_experts=num_experts,
         swiglu_limit=swiglu_limit,
         route_before_fc2=False,
+        activation=activation,
     )
