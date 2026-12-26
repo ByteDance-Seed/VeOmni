@@ -126,3 +126,58 @@ def test_dpo_main_collator_sp_enabled(monkeypatch):
 
     batch = m.MainCollator()([_make_flat_dpo_sample([1, 2, 3, 4], [5, 6, 7, 8])])
     assert batch["input_ids"].view(-1).shape[0] == 4  # 8 tokens / sp_size=2
+
+
+def test_dpo_uneven_micro_batches_weight_each_pair_equally():
+    from contextlib import nullcontext
+
+    from transformers.utils import ModelOutput
+
+    from veomni.arguments import DataArguments, DataloaderConfig, ModelArguments, TrainingArguments
+    from veomni.data.data_collator import MainCollator, MakeMicroBatchCollator, PostCollator
+    from veomni.distributed.parallel_state import get_parallel_state
+    from veomni.trainer.base import BaseTrainer, TrainerState
+    from veomni.trainer.text_dpo_trainer import TextDPOTrainer, VeOmniDPOArguments
+
+    class Bigram(torch.nn.Module):
+        def __init__(self, bias):
+            super().__init__()
+            self.parallel_state = get_parallel_state()
+            self.weight = torch.nn.Parameter(torch.tensor([[bias, 0.0, 0.0]] * 3))
+
+        def forward(self, input_ids, **kwargs):
+            logp = self.weight[input_ids].log_softmax(-1)
+            scores = logp.gather(-1, input_ids.roll(-1, -1).unsqueeze(-1)).squeeze(-1)
+            return ModelOutput(fused_linear_aux=ModelOutput(log_probs=scores))
+
+        def clip_grad_norm(self):
+            return torch.nn.utils.clip_grad_norm_(self.parameters(), 1.0)
+
+    trainer = TextDPOTrainer.__new__(TextDPOTrainer)
+    trainer.base = base = BaseTrainer.__new__(BaseTrainer)
+    base.args = VeOmniDPOArguments(
+        model=ModelArguments(model_path="unused"),
+        data=DataArguments(train_path="unused", data_type="dpo", dataloader=DataloaderConfig(drop_last=False)),
+        train=TrainingArguments(global_batch_size=4, micro_batch_size=2, dyn_bsz=False, sync_each_train_step=False),
+    )
+    base.state, base.device, base._callbacks = TrainerState(), torch.device("cpu"), []
+    base.model_fwd_context = base.model_bwd_context = nullcontext()
+    trainer.post_forward = PostCollator()
+    trainer.reference_model = Bigram(0.0)
+    trainer.policy_model = policy = Bigram(1.0)
+    policy.args = base.args.model
+    policy.optimizer = torch.optim.SGD(policy.parameters(), lr=1.0)
+    policy.lr_scheduler = torch.optim.lr_scheduler.StepLR(policy.optimizer, step_size=1)
+    metrics = {}
+    trainer.on_step_end = lambda **kwargs: metrics.update(kwargs["loss_dict"])
+
+    # Each context has its own parameter. Only the last pair prefers token 0.
+    samples = [(_make_flat_dpo_sample([i, y], [i, 1 - y]),) for i, y in enumerate([1, 1, 0])]
+    batches = MakeMicroBatchCollator(2, MainCollator())(samples)
+    trainer.train_step(iter([batches]))
+
+    # Match one pair mean, retaining the gradient scale of two accumulated micro batches.
+    margins = torch.tensor([-1.0, -1.0, 1.0]) * base.args.dpo_config.beta
+    expected = 1.0 + 2 * margins * torch.sigmoid(-margins) / 3
+    torch.testing.assert_close(policy.weight[:, 0], expected)
+    assert metrics["reward_accuracy"] == pytest.approx(1 / 3)
