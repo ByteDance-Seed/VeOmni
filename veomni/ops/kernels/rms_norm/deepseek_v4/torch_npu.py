@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
 
 from ....registry import SavedState
@@ -27,11 +28,12 @@ from . import eager as _eager
 
 @dataclass(frozen=True)
 class _Meta:
-    """Whether the eager path ran, plus ``eps`` for that fallback."""
+    """Eager-fallback state and the dtype the fused kernel ran in."""
 
     empty: bool
     eps: float
     use_eager: bool = False
+    work_dtype: torch.dtype | None = None
 
 
 def _eager_fallback(x: Tensor, weight: Tensor, eps: float) -> tuple[Tensor, SavedState]:
@@ -42,24 +44,41 @@ def _eager_fallback(x: Tensor, weight: Tensor, eps: float) -> tuple[Tensor, Save
     return output, SavedState(saved.tensors, _Meta(eager_meta.empty, eps, use_eager=True))
 
 
+def _work_dtype(x: Tensor, weight: Tensor) -> torch.dtype:
+    """Return a dtype ``aclnnRmsNorm`` accepts without changing eager math.
+
+    Same-dtype inputs keep their native fused path. Mixed inputs run in fp32,
+    matching the eager row's ``x.float()`` and ``weight.float()`` contract;
+    casting fp32 weights down to an activation dtype would lose that contract.
+    """
+    if x.dtype == weight.dtype:
+        return x.dtype
+    return torch.float32
+
+
 def forward(x: Tensor, weight: Tensor, *, eps: float) -> tuple[Tensor, SavedState]:
     """NPU fused affine RMSNorm (offset 0).
 
     Empty ``x``, and tensors that are not on NPU, fall back to the eager
-    pair. The row is chosen from the host, so a CPU activation on an NPU
-    machine must not enter ``npu_rms_norm``. Otherwise saves ``(x, weight, rstd)``.
+    pair. Mixed ``x``/``weight`` dtypes run in fp32, matching the eager
+    row's fp32 affine contract; the output is cast back to ``x.dtype``.
+    The row is chosen from the host, so a CPU activation on an NPU machine
+    must not enter ``npu_rms_norm``. Otherwise saves ``(x, weight, rstd)``.
     """
     if x.numel() == 0 or x.device.type != "npu":
         return _eager_fallback(x, weight, eps)
 
     import torch_npu
 
-    output, rstd = torch_npu.npu_rms_norm(x, weight, eps)
-    return output, SavedState((x, weight, rstd), _Meta(False, eps))
+    work_dtype = _work_dtype(x, weight)
+    x_work = x if x.dtype == work_dtype else x.to(work_dtype)
+    weight_work = weight if weight.dtype == work_dtype else weight.to(work_dtype)
+    output, rstd = torch_npu.npu_rms_norm(x_work, weight_work, eps)
+    return output.to(x.dtype), SavedState((x, weight, rstd), _Meta(False, eps, work_dtype=work_dtype))
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
-    """Return ``(grad_x, grad_weight)``. Empty inputs reuse the eager backward."""
+    """Return ``(grad_x, grad_weight)`` in the original input dtypes."""
     meta = saved.metadata
     assert isinstance(meta, _Meta)
     x, weight, *optional_rstd = saved.tensors
@@ -68,8 +87,18 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
 
     import torch_npu
 
+    assert meta.work_dtype is not None
+    x_work = x if x.dtype == meta.work_dtype else x.to(meta.work_dtype)
+    weight_work = weight if weight.dtype == meta.work_dtype else weight.to(meta.work_dtype)
+    grad_work = grad_output if grad_output.dtype == meta.work_dtype else grad_output.to(meta.work_dtype)
     (rstd,) = optional_rstd
-    return torch_npu.npu_rms_norm_backward(grad_output.contiguous(), x, weight, rstd)
+    grad_x, grad_weight = torch_npu.npu_rms_norm_backward(
+        grad_work.contiguous(),
+        x_work,
+        weight_work,
+        rstd,
+    )
+    return grad_x.to(x.dtype), grad_weight.to(weight.dtype)
 
 
 forward, backward = apply_group_size_fallback_weighted(forward, backward, _eager.forward, _eager.backward)
