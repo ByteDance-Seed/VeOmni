@@ -41,7 +41,7 @@ from tests.ops.tol import (
     EAGER_GRAD_RTOL,
     EAGER_RTOL,
 )
-from tests.ops.utils import make_grad_leaf
+from tests.ops.utils import make_grad_leaf, require_triton_ascend
 from veomni.ops import resolve_op
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss as chunk_loss_impl
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import npu
@@ -1044,6 +1044,7 @@ def test_hidden_state_implementations_require_weight(impl: str, device: str):
 @pytest.mark.parametrize("all_ignored", [False, True])
 def test_npu_cce_sparse_labels_and_partial_vocab_tile(all_ignored):
     """Exercise ignored labels, a target in the partial tile and a nonlocal denominator."""
+    require_triton_ascend()
     torch.manual_seed(371)
     hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=True)
     # The fourth full tile reuses the first buffer before the final partial tile.

@@ -4,9 +4,16 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.ops.utils import require_triton_ascend
 from veomni.ops import OP_REGISTRY, VeomniOp
 from veomni.ops.kernels.hc_inject import eager, triton_forward
 from veomni.utils.device import IS_NPU_AVAILABLE
+
+
+def _require_hc_triton() -> None:
+    if not IS_NPU_AVAILABLE or not torch.npu.is_available():
+        pytest.skip("Ascend device unavailable")
+    require_triton_ascend()
 
 
 def reference(residual, hidden, weights):
@@ -67,8 +74,7 @@ def test_contract_rejects_incompatible_inputs(error):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("hidden,groups,rows,strided", [(13, 2, 3, False), (2560, 4, 7, False), (13, 4, 3, True)])
 def test_triton_forward_backward(dtype, hidden, groups, rows, strided):
-    if not IS_NPU_AVAILABLE or not torch.npu.is_available():
-        pytest.skip("Ascend device unavailable")
+    _require_hc_triton()
     args = operands("npu", dtype, hidden, groups, rows, strided)
     actual = VeomniOp("hc_inject", "standard", "triton")(*args)
     expected = reference(*args)
@@ -87,8 +93,7 @@ def test_triton_forward_backward(dtype, hidden, groups, rows, strided):
 
 @pytest.mark.parametrize("needs", [(True, False, False), (False, True, False), (False, False, True)])
 def test_triton_partial_gradients(needs):
-    if not IS_NPU_AVAILABLE or not torch.npu.is_available():
-        pytest.skip("Ascend device unavailable")
+    _require_hc_triton()
     args = [arg.requires_grad_(need) for arg, need in zip(operands("npu"), needs)]
     actual, expected = VeomniOp("hc_inject", "standard", "triton")(*args), reference(*args)
     selected = [arg for arg in args if arg.requires_grad]
@@ -114,8 +119,7 @@ def test_eager_preserves_mixed_dtype_promotion():
 
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_triton_saved_tensor_hooks_and_recompute(checkpointed):
-    if not IS_NPU_AVAILABLE or not torch.npu.is_available():
-        pytest.skip("Ascend device unavailable")
+    _require_hc_triton()
     from torch.utils.checkpoint import checkpoint
 
     args = operands("npu", torch.bfloat16, hidden=2560, groups=4, rows=2)
@@ -172,7 +176,8 @@ def test_triton_device_and_shape_selection(monkeypatch, name, a3):
 def test_a3_row_and_column_tails(dtype, hidden, groups, needs):
     from veomni.ops.kernels.hc_inject import _is_a3
 
-    if not IS_NPU_AVAILABLE or not _is_a3(torch.device("npu")):
+    _require_hc_triton()
+    if not _is_a3(torch.device("npu")):
         pytest.skip("requires Ascend A3")
     args = [
         t[0].detach().requires_grad_(need)

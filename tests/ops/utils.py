@@ -79,6 +79,16 @@ def require_nvidia_cuda(*packages: str, min_cc: int | None = None, max_cc: int |
         pytest.skip(f"test requires SM{max_cc} or earlier")
 
 
+def require_triton_ascend() -> None:
+    """Skip tests that need Triton built with the Ascend backend."""
+    try:
+        from triton._C import libtriton
+    except (ImportError, RuntimeError) as error:
+        pytest.skip(f"Triton Ascend is unavailable: {error}")
+    if not hasattr(libtriton, "ascend"):
+        pytest.skip("Triton was built without the Ascend backend")
+
+
 def tensor_error_stats(actual: Tensor, expected: Tensor) -> dict[str, float]:
     """Return max absolute and relative error of ``actual`` versus ``expected``."""
     actual_f = actual.float()

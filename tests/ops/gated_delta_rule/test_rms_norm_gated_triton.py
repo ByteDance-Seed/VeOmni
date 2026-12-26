@@ -1,12 +1,11 @@
 """Numerical and selection contracts for Ascend fused GDN normalization."""
 
-import importlib.util
-
 import pytest
 import torch
 import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.ops.utils import require_triton_ascend
 from veomni.ops import resolve_op
 from veomni.ops.kernels.gated_delta_rule.rms_norm_gated.standard import triton as fused
 from veomni.utils.device import IS_NPU_AVAILABLE
@@ -45,12 +44,7 @@ def test_gated_triton_unavailable_is_explicit(monkeypatch):
 )
 def test_gated_triton_forward_backward(activation, dtype, width, fp32_weight, noncontiguous):
     """Compare all differentiable inputs with an independent eager reference."""
-    if importlib.util.find_spec("triton") is None:
-        pytest.skip("requires triton-ascend")
-    from triton._C import libtriton
-
-    if not hasattr(libtriton, "ascend"):
-        pytest.skip("requires Triton Ascend backend")
+    require_triton_ascend()
     torch.manual_seed(17)
     device = "npu:0"
     shape = (2, 17, width)
@@ -85,7 +79,7 @@ def test_gated_triton_forward_backward(activation, dtype, width, fp32_weight, no
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
 def test_gated_triton_empty_and_invalid_width():
     """Empty batches preserve zero gradients; unsupported widths are explicit."""
-    pytest.importorskip("triton")
+    require_triton_ascend()
     x = torch.empty(0, 128, device="npu:0", requires_grad=True)
     g = torch.empty_like(x, requires_grad=True)
     w = torch.ones(128, device="npu:0", requires_grad=True)
@@ -102,7 +96,7 @@ def test_gated_triton_empty_and_invalid_width():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_gated_triton_low_precision_weight_reduction(dtype):
     """Accumulate weight gradients in FP32 before the final low-precision store."""
-    pytest.importorskip("triton")
+    require_triton_ascend()
     torch.manual_seed(23)
     x = torch.randn(4097, 128, device="npu:0", dtype=dtype)
     g = torch.randn_like(x)

@@ -61,7 +61,6 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         EVEN_N: tl.constexpr,
         IS_SILU: tl.constexpr,
-        CONTIGUOUS_PARTITION: tl.constexpr,
         STORE_RSTD: tl.constexpr,
         PREFETCH_LOADS: tl.constexpr,
     ):
@@ -78,19 +77,13 @@ if triton is not None:
                 other=0.0,
             ).to(tl.float32)
 
-        if CONTIGUOUS_PARTITION:
-            num_row_blocks = (num_rows + BLOCK_M - 1) // BLOCK_M
-            blocks_per_program = (num_row_blocks + num_programs - 1) // num_programs
-            rows_per_program = blocks_per_program * BLOCK_M
-            row_start = pid * rows_per_program
-            row_end = tl.minimum(row_start + rows_per_program, num_rows)
-            row_step = BLOCK_M
-        else:
-            row_start = pid * BLOCK_M
-            row_end = num_rows
-            row_step = num_programs * BLOCK_M
+        num_row_blocks = (num_rows + BLOCK_M - 1) // BLOCK_M
+        blocks_per_program = (num_row_blocks + num_programs - 1) // num_programs
+        rows_per_program = blocks_per_program * BLOCK_M
+        row_start = pid * rows_per_program
+        row_end = tl.minimum(row_start + rows_per_program, num_rows)
 
-        for row0 in range(row_start, row_end, row_step):
+        for row0 in range(row_start, row_end, BLOCK_M):
             rows = row0 + tl.arange(0, BLOCK_M)
             row_mask = rows < num_rows
             if EVEN_N:
@@ -144,7 +137,6 @@ if triton is not None:
         EVEN_N: tl.constexpr,
         IS_SILU: tl.constexpr,
         COMPUTE_DWEIGHT: tl.constexpr,
-        CONTIGUOUS_PARTITION: tl.constexpr,
         PREFETCH_LOADS: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -161,19 +153,13 @@ if triton is not None:
             ).to(tl.float32)
         dweight = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-        if CONTIGUOUS_PARTITION:
-            num_row_blocks = (num_rows + BLOCK_M - 1) // BLOCK_M
-            blocks_per_program = (num_row_blocks + num_programs - 1) // num_programs
-            rows_per_program = blocks_per_program * BLOCK_M
-            row_start = pid * rows_per_program
-            row_end = tl.minimum(row_start + rows_per_program, num_rows)
-            row_step = BLOCK_M
-        else:
-            row_start = pid * BLOCK_M
-            row_end = num_rows
-            row_step = num_programs * BLOCK_M
+        num_row_blocks = (num_rows + BLOCK_M - 1) // BLOCK_M
+        blocks_per_program = (num_row_blocks + num_programs - 1) // num_programs
+        rows_per_program = blocks_per_program * BLOCK_M
+        row_start = pid * rows_per_program
+        row_end = tl.minimum(row_start + rows_per_program, num_rows)
 
-        for row0 in range(row_start, row_end, row_step):
+        for row0 in range(row_start, row_end, BLOCK_M):
             rows = row0 + tl.arange(0, BLOCK_M)
             row_mask = rows < num_rows
             if EVEN_N:
@@ -261,8 +247,6 @@ def _fast_forward_available(
     gate: torch.Tensor,
     weight: torch.Tensor,
 ) -> bool:
-    if triton is None:
-        return False
     if hidden_states.device.type not in ("npu", "privateuseone"):
         return False
     if hidden_states.shape != gate.shape or hidden_states.ndim == 0:
@@ -306,12 +290,9 @@ def _launch_forward(
     activation: str,
     block_rows: int,
     program_limit: int,
-    contiguous_partition: bool,
     save_rstd: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    x = hidden_states.contiguous()
-    g = gate.contiguous()
-    w = weight if weight.is_contiguous() else weight.contiguous()
+    x, g, w = hidden_states, gate, weight
     dim = x.shape[-1]
     num_rows = x.numel() // dim
     y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -341,7 +322,6 @@ def _launch_forward(
         BLOCK_M=effective_rows,
         EVEN_N=block_n == dim,
         IS_SILU=activation == "silu",
-        CONTIGUOUS_PARTITION=contiguous_partition,
         STORE_RSTD=save_rstd,
         PREFETCH_LOADS=prefetch_loads,
         **_launch_options(block_n),
@@ -385,7 +365,7 @@ def forward(x, gate, weight, bias=None, *, eps=1e-6, activation="silu", grad_ena
 
     x, gate, weight = x.contiguous(), gate.contiguous(), weight.contiguous()
     enabled = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
-    y, rstd = _launch_forward(x, gate, weight, eps, activation, 32, 40, True, save_rstd=enabled and any(needs))
+    y, rstd = _launch_forward(x, gate, weight, eps, activation, 32, 40, save_rstd=enabled and any(needs))
     if rstd is None:
         return y, SavedState(())
     return y, SavedState((x, gate, weight, rstd), (activation, needs))
@@ -452,7 +432,6 @@ def backward(grad_output: torch.Tensor, saved: SavedState):
         EVEN_N=block_n == dim,
         IS_SILU=activation == "silu",
         COMPUTE_DWEIGHT=compute_dweight,
-        CONTIGUOUS_PARTITION=True,
         PREFETCH_LOADS=prefetch_loads,
         **_launch_options(block_n),
     )

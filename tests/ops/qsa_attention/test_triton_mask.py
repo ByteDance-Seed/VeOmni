@@ -20,6 +20,7 @@ import torch
 import yaml
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.ops.utils import require_triton_ascend
 from veomni.arguments import OpsImplementationConfig
 from veomni.arguments.parser import _instantiate_recursive
 from veomni.ops import VeomniOp
@@ -109,8 +110,7 @@ def test_noncontiguous_rows_use_native_mask():
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_native_triton_qsa_mask_and_gradients(monkeypatch, dtype):
     """Check packed offsets, batch strides, padding, duplicate slots and backward dispatch."""
-    if not hasattr(pytest.importorskip("triton._C").libtriton, "ascend"):
-        pytest.skip("requires Triton-Ascend")
+    require_triton_ascend()
 
     torch.manual_seed(71)
     indices = torch.randint(128, 256, (2, 80, 16), dtype=dtype)

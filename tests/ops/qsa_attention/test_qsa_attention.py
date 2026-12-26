@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.ops.utils import require_triton_ascend
 from veomni.models.configuration_base import as_veomni_config
 from veomni.ops import resolve_op
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
@@ -478,7 +479,7 @@ def test_torch_npu_pruned_gqa_output_gradients_and_saved_tensors(monkeypatch):
         return tensor
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
-        result = npu_qsa._CompactFusedAttention.apply(q, k, v, indices, 0.31, 128)
+        result = npu_qsa._CompactFusedAttention.apply(q, k, v, indices, 0.31, 128, False)
     candidate = torch.autograd.grad(result, (q, k, v), grad)
     assert calls == [128, 128, 1]  # Backward does not replay forward or gather KV.
     assert not any(dtype == torch.bool for dtype, _ in saved)
@@ -554,7 +555,7 @@ def test_torch_npu_masked_rows_are_constant_zero_even_with_backend_residue(monke
     k = torch.randn(2, 2, 128, 8, requires_grad=True)
     v = torch.randn_like(k, requires_grad=True)
     indices = torch.tensor([[[0, 2], [-1, -1], [-1, -1], [-1, -1]]] * 2)
-    output = npu_qsa._CompactFusedAttention.apply(q, k, v, indices, 0.31, 2)
+    output = npu_qsa._CompactFusedAttention.apply(q, k, v, indices, 0.31, 2, False)
     # Only masked rows contribute to this objective. Every gradient is zero.
     grad = torch.ones_like(output)
     grad[:, :, 0] = 0
@@ -644,7 +645,7 @@ def test_torch_npu_native_int8_mask_and_fused_gqa_backward():
     scale = 64**-0.5
     reference, _, _ = _npu_reference_forward(*reference_inputs, blocked, scale)
     expected_grads = torch.autograd.grad(reference, reference_inputs, grad.float())
-    actual = npu_qsa._CompactFusedAttention.apply(*native_inputs, native_indices, scale, 64)
+    actual = npu_qsa._CompactFusedAttention.apply(*native_inputs, native_indices, scale, 64, False)
     actual_grads = torch.autograd.grad(actual, native_inputs, grad.to("npu"))
     torch.testing.assert_close(actual.float().cpu(), reference, rtol=0.03, atol=0.02)
     for candidate, expected in zip(actual_grads, expected_grads, strict=True):
@@ -669,7 +670,7 @@ def test_equal_length_packed_qsa_matches_segmented_gqa(monkeypatch):
     indices = torch.where(indices < 0, -1, indices + offsets).reshape(1, 12, 2)
     inputs = (query, key, value)
     grad = torch.randn(1, 12, 4, 8, dtype=torch.double)
-    expected = backend._CompactFusedAttention.apply(*inputs, indices, 0.31, 4).transpose(1, 2)
+    expected = backend._CompactFusedAttention.apply(*inputs, indices, 0.31, 4, False).transpose(1, 2)
     actual = backend._equal_length_attention(*inputs, indices, 4, 0.31, False)
     torch.testing.assert_close(actual, expected)
     for a, b in zip(
@@ -685,6 +686,7 @@ def test_equal_length_packed_qsa_matches_segmented_gqa(monkeypatch):
 def test_npu_equal_length_packed_qsa_with_triton_mask():
     """Compare three packed GQA samples against a single FP32 masked reference."""
     _require_npu()
+    require_triton_ascend()
     from veomni.ops.kernels.qsa_attention.standard import torch_npu as backend
 
     torch.manual_seed(713)

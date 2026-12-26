@@ -46,7 +46,7 @@ from tests.ops.tol import (
     GDN_NPU_ATOL,
     GDN_NPU_RTOL,
 )
-from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves
+from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves, require_triton_ascend
 from tests.tools.gdn_reference import torch_gdn_reference
 from veomni.ops import resolve_op
 from veomni.ops.registry import OpEntry
@@ -68,15 +68,12 @@ def _stub_npu_input_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, _TRITON_UTILS_MODULE, triton_utils)
 
 
-def _require_npu_gdr_dependencies() -> None:
-    """Skip native Triton cases when the optional Ascend runtime is absent."""
-    try:
-        from triton._C import libtriton
-
-        if not hasattr(libtriton, "ascend"):
-            raise ImportError("Triton was built without the Ascend backend")
-    except (ImportError, RuntimeError) as error:
-        pytest.skip(f"Optional NPU GDN runtime is unavailable: {error}")
+def _require_npu_conv_dependencies(implementation: str) -> None:
+    """Require only the runtime used by the selected convolution."""
+    if implementation == "ascendc":
+        _require_fla_npu()
+    elif implementation == "triton":
+        require_triton_ascend()
 
 
 def test_rms_norm_gated_eager_matches_hf():
@@ -209,7 +206,7 @@ def test_rms_norm_gated_npu_matches_eager(shape):
 def test_rms_norm_gated_npu_bf16_weight_gradient(activation, implementation):
     """The gate gradient must reach the RMSNorm weight reduction before BF16 rounding."""
     if implementation == "triton":
-        _require_npu_gdr_dependencies()
+        require_triton_ascend()
     generator = torch.Generator().manual_seed(0)
     shape = (130 * 32, 128)
     x = torch.randn(shape, generator=generator).bfloat16()
@@ -367,10 +364,7 @@ def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
 @pytest.mark.parametrize("layout", ("dense", "device_only", "host_lengths"))
 @pytest.mark.parametrize("implementation", ("triton", "ascendc"))
 def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monkeypatch, implementation):
-    if implementation == "ascendc":
-        _require_fla_npu()
-    else:
-        _require_npu_gdr_dependencies()
+    _require_npu_conv_dependencies(implementation)
     packed = layout != "dense"
     lengths = (61, 67) if layout == "host_lengths" else None
     if implementation == "triton" and lengths is not None:
@@ -419,7 +413,7 @@ def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monke
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 def test_causal_conv1d_npu_accepts_cpu_cu_seqlens():
     """NPU fusion attention leaves ``cu_seqlens`` on CPU; the Triton adapter moves it."""
-    _require_npu_gdr_dependencies()
+    require_triton_ascend()
     fn = resolve_op("causal_conv1d", "standard", "triton").wrapper
     batch, seq, dim, kernel = 1, 64, 256, 4
     x = torch.randn(batch, seq, dim, device="npu", dtype=torch.bfloat16, requires_grad=True)
@@ -440,7 +434,7 @@ def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
     The registry wrapper always passes ``initial_state=None``. This case calls the
     vendored impl, which still accepts ``initial_state`` and expects ``weight`` as ``[W, D]``.
     """
-    _require_npu_gdr_dependencies()
+    require_triton_ascend()
     from veomni.ops.kernels.gated_delta_rule.vendor.triton.convolution import (
         causal_conv1d_bwd_impl,
         causal_conv1d_fwd_impl,
@@ -743,7 +737,7 @@ def test_chunk_gated_delta_rule_fla_matches_eager(device):
 )
 def test_chunk_gated_delta_rule_npu_matches_eager_forward_and_backward(impl, seq, dim, repeats, packed):
     """Cover Triton small heads, packed inputs, and repeated backwards."""
-    _require_npu_gdr_dependencies()
+    require_triton_ascend()
     eager = resolve_op("chunk_gated_delta_rule", "standard", "eager").wrapper
     other = resolve_op("chunk_gated_delta_rule", "standard", impl).wrapper
     torch.manual_seed(19)
@@ -784,7 +778,7 @@ def test_chunk_gated_delta_rule_npu_matches_eager_forward_and_backward(impl, seq
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="chunk_gated_delta_rule npu needs torch_npu")
 def test_chunk_gated_delta_rule_npu_accepts_cpu_cu_seqlens():
     """The Triton chunk adapter must accept a CPU ``cu_seqlens`` without a pointer error."""
-    _require_npu_gdr_dependencies()
+    require_triton_ascend()
     fn = resolve_op("chunk_gated_delta_rule", "standard", "triton").wrapper
     batch, seq, heads, dim = 1, 64, 2, 64
     query = torch.randn(batch, seq, heads, dim, device="npu", dtype=torch.bfloat16, requires_grad=True)
@@ -1178,10 +1172,7 @@ def test_fla_npu_as_int_list_accepts_inference_tensors():
 def test_head_first_packed_gradient(implementation):
     from veomni.ops.kernels.gated_delta_rule import split_conv_qkv
 
-    if implementation == "ascendc":
-        _require_fla_npu()
-    else:
-        _require_npu_gdr_dependencies()
+    _require_npu_conv_dependencies(implementation)
     conv = resolve_op("causal_conv1d", "standard", implementation).wrapper
     torch.manual_seed(371)
     x = torch.randn(1, 128, 640, dtype=torch.bfloat16, device="npu", requires_grad=True)

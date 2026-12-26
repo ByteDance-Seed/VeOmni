@@ -12,7 +12,7 @@ from ...registry import register_op
 from .ascendc import ASCENDC_MODULE, qhc_ascendc
 
 
-def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, *, allow_fp32_norm=False):
+def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size):
     if groups <= 0 or hidden_size <= 0 or x.ndim < 2 or x.shape[-1] != groups * hidden_size:
         raise ValueError("QHC requires rank >= 2 and last dimension groups * hidden_size")
     width = groups * hidden_size
@@ -22,9 +22,7 @@ def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, 
         raise ValueError("Invalid QHC up-projection shape")
     if injection_weight is not None and injection_weight.shape != (groups, width):
         raise ValueError("Invalid QHC injection-projection shape")
-    if norm_weight.device != x.device or (
-        norm_weight.dtype != x.dtype and not (allow_fp32_norm and norm_weight.dtype == torch.float32)
-    ):
+    if norm_weight.device != x.device or norm_weight.dtype not in (x.dtype, torch.float32):
         raise ValueError("QHC norm weight must match the input device and dtype, except for FP32 gamma on AscendC")
     for weight in (down_weight, up_weight, injection_weight):
         if weight is not None and (weight.device != x.device or weight.dtype != x.dtype):
@@ -64,7 +62,7 @@ def _ascendc_from_module(module: torch.nn.Module, x: torch.Tensor):
 
 def ascendc_wrapper(x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps):
     """Use the CANN fused QHC forward and first-order backward kernels."""
-    _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, allow_fp32_norm=True)
+    _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size)
     if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type):
         raise ValueError("Fused QHC requires inputs/weights already in the autocast target dtype; use eager otherwise")
 
