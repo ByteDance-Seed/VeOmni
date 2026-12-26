@@ -22,19 +22,7 @@ from typing import List, Tuple, Union
 
 import torch
 
-
-class RotaryTables:
-    """Fixed FP32 tables kept outside FSDP's activation-input dtype traversal.
-
-    This plain leaf object is created per forward and shared with checkpoint
-    recomputation. A tuple/dataclass would expose the tables to FSDP's first-pass
-    BF16 cast, changing their values relative to the recomputed forward.
-    """
-
-    __slots__ = ("values",)
-
-    def __init__(self, cos: torch.Tensor, sin: torch.Tensor):
-        self.values = (cos.float(), sin.float())
+from veomni.ops.kernels.rope.tables import RotaryTables
 
 
 def _to_tuple(x, dim=2):
