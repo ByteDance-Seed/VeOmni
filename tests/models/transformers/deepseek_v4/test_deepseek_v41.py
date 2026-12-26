@@ -210,3 +210,52 @@ def test_deepseek_v41_release_source_converter_keys_and_passthrough():
     assert bare_conv.module_key("lm_head.weight") is None
     assert bare_conv.module_key("model.embed_tokens.weight") == "embed_tokens.weight"
     assert bare_conv.module_key("layers.0.self_attn.q_a_proj.weight") == "layers.0.self_attn.q_a_proj.weight"
+
+
+def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
+    cfg = _tiny_v41_config(enable_vision=False, enable_engram=True)
+    cfg.text_config.engram_layer_ids = [0]
+    cfg.text_config.engram_head_dim = 32
+    cfg.text_config.engram_n_heads = 1
+    cfg.ngram_config.layer_ids = [0]
+    cfg.ngram_config.vocab_size = 64
+    cfg.ngram_config.hash_vocab_size = 8
+    cfg.ngram_config.compressed_vocab_size = 64
+    cfg.ngram_config.head_dim = 32
+    cfg.ngram_config.n_heads = 1
+    cfg.ngram_config.max_ngram_size = 2
+    cfg.ngram_config.num_embeddings = [16]
+    cfg.ngram_config.weight_quantization = {
+        "quant_method": "fp8",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+    }
+
+    model = DeepseekV41ForCausalLM(cfg)
+    conv = create_deepseek_v41_checkpoint_tensor_converter(model)
+
+    # HF saves must keep native normalized FQNs rather than invoking rollout-only export_weights.
+    assert conv.use_export_weights_for_hf_save is False
+
+    # Default rollout export skips frozen Engram tables and their scales.
+    skipped_keys = {k for k, _ in conv.export_weights(model)}
+    assert "layers.0.engram.embed.weight" not in skipped_keys
+    assert "layers.0.engram.embed.scale" not in skipped_keys
+
+    # With skip_frozen_engram=False, quantized Engram weight and weight_scale export together.
+    exported = dict(conv.export_weights(model, skip_frozen_engram=False))
+    assert "layers.0.engram.embed.weight" in exported
+    assert "layers.0.engram.embed.scale" in exported
+    assert exported["layers.0.engram.embed.weight"].dtype == model.model.ngram.tables[0].weight.dtype
+    assert exported["layers.0.engram.embed.scale"].dtype == model.model.ngram.tables[0].weight_scale.dtype
+
+    # should_quantize filters the n-gram weight and its scale together without dropping one half.
+    filtered = dict(
+        conv.export_weights(
+            model,
+            skip_frozen_engram=False,
+            should_quantize=lambda name: name != "layers.0.engram.embed.weight",
+        )
+    )
+    assert "layers.0.engram.embed.weight" not in filtered
+    assert "layers.0.engram.embed.scale" not in filtered

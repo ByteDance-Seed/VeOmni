@@ -447,6 +447,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
         self.post_init()
 
+    def get_decoder(self) -> DeepseekV41Model:
+        return self.model
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
