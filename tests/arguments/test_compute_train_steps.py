@@ -19,20 +19,11 @@ from __future__ import annotations
 import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, VeOmniArguments
+from veomni.arguments import VeOmniArguments
+from veomni.arguments.parser import _instantiate_recursive
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-
-
-def _fixed_batch_args(*, drop_last: bool) -> VeOmniArguments:
-    args = VeOmniArguments(
-        model=ModelArguments(model_path="unused"),
-        data=DataArguments(train_path="unused"),
-        train=TrainingArguments(micro_batch_size=4, global_batch_size=4, dyn_bsz=False),
-    )
-    args.data.dataloader.drop_last = drop_last
-    return args
 
 
 @pytest.mark.parametrize(
@@ -43,13 +34,22 @@ def _fixed_batch_args(*, drop_last: bool) -> VeOmniArguments:
         (4, False, 1),
         (7, False, 2),
         (4.5, False, 2),
+        (3.5, False, 1),
         (3, True, 0),
         (4, True, 1),
         (7, True, 1),
         (4.5, True, 1),
+        (3.5, True, 1),
     ],
 )
 def test_mapping_dataset_train_steps_follow_drop_last(dataset_length, drop_last, expected_steps):
-    args = _fixed_batch_args(drop_last=drop_last)
+    args = _instantiate_recursive(
+        VeOmniArguments,
+        {
+            "model": {"model_path": "unused"},
+            "data": {"train_path": "unused", "dataloader": {"drop_last": drop_last}},
+            "train": {"micro_batch_size": 4, "global_batch_size": 4, "dyn_bsz": False},
+        },
+    )
     args.compute_train_steps(dataset_length)
     assert args.train_steps == expected_steps
