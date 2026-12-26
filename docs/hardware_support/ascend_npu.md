@@ -93,11 +93,11 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 
 Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It sets the following three options.
 
-- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
-  `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
-  normalizes in fp32 while the mixed-precision policy casts the affine weight to bf16, and
-  `aclnnRmsNorm` has no fp32-activation + bf16-gamma overload, so the first layer norm fails with
-  `161002`. The eager row keeps both sides in fp32.
+- **`rms_norm_implementation: eager`** — kept pinned in this recipe. The fused
+  `rms_norm/deepseek_v4` row resolves to `torch_npu` and now casts the affine weight to fp32,
+  supporting the FSDP2 mixed-precision pair (`fp32` activation × `bf16` weight) that previously
+  failed with `161002`; the eager row remains the default here until the fused row is enabled
+  by a separate rollout/parity decision.
 - **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
   the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
   accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
@@ -122,21 +122,23 @@ Text-only parallelism:
 Keep `ulysses_size: 1` with the default eager attention. Eager SP2 matched SP1 masks and
 logits on a tiny packed FP32 fixture. Long-context SP remains unverified.
 
-The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
-activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates
-to eager and no grouped GEMM is exercised. The unsharded loop reads the expert counts
-once per nonempty layer. Sharded experts reuse the host offsets from all-to-all dispatch.
-FSDP2 can cast routing weights to BF16 at the sharded expert boundary. EP combine also
-accumulates weighted contributions in FP32, while the local loop rounds each contribution
-to the hidden dtype before adding it.
+The routed experts use the fused NPU row when `moe_implementation` is unset (it resolves to
+`fused_npu`): Gemma 4's `gelu_pytorch_tanh` activation now runs grouped GEMM +
+`npu_gelu(approximate="tanh")` in both non-EP and EP expert paths. Unsupported GELU combinations
+(for example with `swiglu_limit`) and non-SiLU behavior keep their existing fallbacks/paths.
+The multimodal recipe below pins `moe_implementation: eager`, so enabling fused MoE/RMSNorm rows
+for multimodal training is an explicit opt-in; fixed-weight multimodal gradient parity for the
+fused rows is not yet established and requires a separate parity decision.
 
 #### Image and video SFT
 
 Use [the multimodal recipe](../../configs/multimodal/gemma4.yaml) with a local Gemma 4
 26B-A4B model and its processor. The vision path requires `ulysses_size: 1`. Use eager
 attention for bidirectional visual blocks on sliding layers. The text-only FlashAttention
-and SP2 results above do not apply here. Keep eager RMSNorm and cross entropy. This
-recipe does not support audio or per-layer embeddings.
+and SP2 results above do not apply here. This recipe pins eager MoE, RMSNorm, attention, and
+cross entropy; the fused rows are opt-in for multimodal experiments, where fixed-weight
+gradient parity is not yet established. This recipe does not support audio or per-layer
+embeddings.
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/gemma4.yaml \
