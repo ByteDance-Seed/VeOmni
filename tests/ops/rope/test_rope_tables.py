@@ -16,34 +16,70 @@
 
 from __future__ import annotations
 
-import functools
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops import resolve_op
 from veomni.ops.kernels.rope.tables import RotaryTables
 
 
-def _fsdp2_cast_helpers():
-    state = pytest.importorskip("torch.distributed.fsdp._fully_shard._fsdp_state")
-    return state._apply_to_tensors, state._cast_fp_tensor
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def test_fsdp2_cast_forward_inputs_keeps_wrapped_tables_fp32():
-    """The tree walk FSDP2 runs in ``_pre_forward`` must not see the tables."""
-    apply_to_tensors, cast_fp_tensor = _fsdp2_cast_helpers()
-    cos = torch.randn(5, 8, dtype=torch.float32)
-    sin = torch.randn(5, 8, dtype=torch.float32)
-    cast = functools.partial(cast_fp_tensor, torch.bfloat16)
+@pytest.fixture
+def gloo_mesh():
+    if not dist.is_gloo_available():
+        pytest.skip("CPU FSDP2 requires Gloo")
+    if dist.is_initialized():
+        if dist.get_world_size() != 1 or dist.get_backend() != "gloo":
+            pytest.skip("An incompatible process group is already active")
+        yield dist.init_device_mesh("cpu", (1,))
+        return
 
-    (plain_cos, plain_sin), tables = apply_to_tensors(cast, ((cos, sin), RotaryTables(cos, sin)))
+    with TemporaryDirectory(dir=".") as tmp:
+        # A relative path keeps the Windows FileStore independent of the checkout's encoding.
+        store = dist.FileStore(f"{Path(tmp).name}/rdzv", 1)
+        dist.init_process_group("gloo", store=store, rank=0, world_size=1)
+        try:
+            yield dist.init_device_mesh("cpu", (1,))
+        finally:
+            dist.destroy_process_group()
 
-    assert plain_cos.dtype == torch.bfloat16, "plain tuples are cast by FSDP2"
-    assert plain_sin.dtype == torch.bfloat16
-    assert tables.values[0].dtype == torch.float32
-    assert tables.values[1].dtype == torch.float32
-    torch.testing.assert_close(tables.values[0], cos)
-    torch.testing.assert_close(tables.values[1], sin)
+
+@torch.no_grad()
+def test_fsdp2_preserves_wrapped_tables_and_fp32_rotation(gloo_mesh):
+    rope = resolve_op("rope", "full", "eager").wrapper
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.query = torch.nn.Parameter(torch.ones(1, 1, 4))
+
+        def forward(self, tables):
+            cos, sin = tables
+            q = self.query.float()
+            rotated, _ = rope(q, q, cos, sin)
+            return (cos.dtype, sin.dtype), rotated
+
+    angles = torch.tensor([[0.1, 0.2, 0.1, 0.2]])
+    cos, sin = angles.cos(), angles.sin()
+    block = Block()
+    _, reference = block((cos, sin))
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, cast_forward_inputs=True)
+    fully_shard(block, mesh=gloo_mesh, mp_policy=policy)
+
+    plain_dtypes, plain = block((cos, sin))
+    wrapped_dtypes, wrapped = block(RotaryTables(cos, sin))
+    assert plain_dtypes == (torch.bfloat16, torch.bfloat16)
+    assert wrapped_dtypes == (torch.float32, torch.float32)
+    assert not torch.equal(plain, reference)
+    torch.testing.assert_close(wrapped, reference, rtol=0, atol=0)
 
 
 def test_unpacking_and_indexing_match_a_two_element_sequence():
@@ -77,24 +113,6 @@ def test_inverse_sin_is_opt_in():
     assert RotaryTables(cos, sin).inverse_sin is None
     tables = RotaryTables(cos, sin, with_inverse_sin=True)
     torch.testing.assert_close(tables.inverse_sin, -sin.float())
-
-
-def test_rotation_matches_fp32_reference_after_fsdp2_cast():
-    """A cast tuple loses precision; the wrapped tables reproduce FP32 exactly."""
-    apply_to_tensors, cast_fp_tensor = _fsdp2_cast_helpers()
-    cast = functools.partial(cast_fp_tensor, torch.bfloat16)
-    cos = torch.randn(4, 8, dtype=torch.float32)
-    sin = torch.randn(4, 8, dtype=torch.float32)
-    q = torch.randn(4, 8, dtype=torch.float32)
-    reference = q * cos + q * sin
-
-    (cast_cos, cast_sin), tables = apply_to_tensors(cast, ((cos, sin), RotaryTables(cos, sin)))
-    cast_output = (q * cast_cos.float() + q * cast_sin.float()).float()
-    wrapped_cos, wrapped_sin = tables
-    wrapped_output = q * wrapped_cos + q * wrapped_sin
-
-    assert not torch.equal(cast_output, reference), "BF16 tables should change the result"
-    assert torch.equal(wrapped_output, reference)
 
 
 def test_torch_compile_fullgraph_unpacks_tables():
