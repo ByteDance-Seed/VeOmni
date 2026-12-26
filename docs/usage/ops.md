@@ -2,6 +2,10 @@
 
 VeOmni selects tensor-level kernel implementations through `OpsImplementationConfig` (`model.ops_implementation.*` in YAML) defined in `veomni/arguments/arguments_types.py`. Modeling classes construct instance-local `VeomniOp` handles (`veomni/ops/registry.py`) from `self.config.ops_config`; explicit selections fail clearly rather than falling back silently to `eager`.
 
+On Ascend, `rms_norm_implementation: torch_npu` also accelerates grouped offset RMSNorm
+for Qwen4-Exp PLE. BF16 and FP32 inputs use FP32 normalization per group and a separate
+scale per channel. Empty tensors and other dtypes use the eager grouped implementation.
+
 ## Quick Reference
 
 | Op | Config field (`model.ops_implementation.*`) | Common values | Default |
@@ -13,15 +17,17 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
 | Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
 | MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_hyper_megamoe`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
-| Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
+| Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss`, `cce` (Ascend) | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
-| Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `fla` (GPU) |
-| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
+| Qwen4-Exp HC injection | `hc_inject_implementation` | `eager`, `triton` (Ascend) | `eager` |
+| Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, [`triton`](gdn_gated_rmsnorm_triton.md) (Ascend) | `fla` (GPU) |
+| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `ascendc` (Ascend) | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DSA (DeepSeek-V4 / GLM-5.3) & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
 | DeepSeek-V4.1 KV compressor | `compressor_implementation` | `eager`, `cann` (Ascend NPU; training needs CANN 9.3.0-beta.2 or newer, the 9.2.1 kernel rejects `grad_enabled=true`; no context parallelism) | `eager` |
+| Qwen4-Exp QHC | `qhc_implementation` | `eager`, `ascendc` | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -29,6 +35,93 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 > **Non-EP `fused_triton` weighted gather**: On NVIDIA CUDA, non-EP `fused_triton` (plus `swiglu_oai`, `qat`, `moe_experts_lora` `fused_triton`, and `gpt_oss` `fused_quack`) fuses post-FC2 routing-weight scaling into the top-k gather/scatter kernels. ROCm and MLU retain the unfused `moe_gather`/`moe_scatter` fallback (no non-NVIDIA Triton CI coverage). Direct callers of these MoE entry points must pass `routing_weights` as a 2-D `[B*S, topk]` tensor matching `selected_experts.shape` rather than a flat 1-D tensor.
 >
 > **DeepSeek-V4 / V4.1 CANN RoPE (`rotary_pos_emb_implementation: cann`)**: Requires the optional `cann_ops_transformer` package, which is not covered by default CI. Explicit selection requires Ascend 910C (A3) and fails at resolution on other devices, including 910B and 950PR/DT. Select `eager` on those devices. Inputs and both tables must share a device. On 910C this dispatches to `cann_ops_transformer.ops.inplace_partial_rotary_mul` for non-empty 4-D `bfloat16`/`float16` NPU inputs with 3-D non-trainable `cos`/`sin` (`cos.shape == sin.shape`, batch size `1` or matching `x.shape[0]`, `cos.shape[1] == x.shape[seq_dim]`), `unsqueeze_dim in (-3, -2, 1, 2)`, even `head_dim <= 1024`, and `0 < 2 * cos.shape[-1] <= head_dim`; other inputs fall back to `eager`. For the CANN fast path, fixed tables use FP16, BF16 or FP32. The decoder shares half-width FP32 cosine, sine and negated sine across layers per rotary schedule and forward pass. Only kernel calls expand the coefficients. V4 and V4.1 keep the shared tables in FP32 during training and evaluation across all RoPE backends, including during FSDP2 input casting and checkpoint recomputation. Direct callers must keep table values and dtypes identical across checkpoint passes, including on eager fallback. Only the CANN fast path restores first-pass precision in backward if FSDP2 casts the tables. This cannot correct downstream operations recomputed with different inputs.
+
+## Cut cross-entropy on Ascend
+
+Set `cross_entropy_loss_implementation: cce` to project supervised rows in vocabulary
+tiles of 8192 columns. This path requires Triton on Ascend, BF16 hidden states, a
+nonempty BF16 LM head weight of shape `[vocab, hidden]`, and one int64 label per
+token. It skips ignored labels and uses `num_items_in_batch` when supplied.
+Use the default `chunk_loss` for other input dtypes.
+
+## Qwen4-Exp GDN convolution on Ascend
+
+Set `model.ops_implementation.causal_conv1d_implementation: ascendc` to use
+the `fla_npu` AscendC convolution with channels divisible by 128 and SiLU or
+no activation. Packed inputs use a single flattened batch. With 128-wide
+heads and `chunk_gated_delta_rule_implementation: fla_npu`, Qwen4-Exp can
+feed the convolution output to GDN in head-first layout. All convolution
+implementations support the same optional `head_first=True` call argument for
+128-wide heads. It returns contiguous `[B, D // 128, S, 128]` instead of the
+default `[B, S, D]`. The model selects it automatically for the packed
+AscendC and FLA NPU combination, which avoids a layout conversion. Select
+`rms_norm_gated_implementation: triton` independently for the fused gate.
+
+## Qwen4-Exp gated residual mixing
+
+Select one implementation with `model.ops_implementation.qhc_implementation`.
+The default `eager` keeps the original module calls, including adapters.
+
+For BF16 or FP16 training on Ascend, load the matching CANN environment
+and set `model.ops_implementation.qhc_implementation` to `ascendc`.
+This uses TextGatedResidual and TextGatedResidualGrad for the forward pass
+and first-order gradients. It requires plain bias-free linear projections
+with the same dtype as the input.
+
+The registry looks for `cann_ops_transformer.ops.mhc.text_gated_residual`
+first, then the corresponding `cann_ops_transformer_custom` module. Both
+require matching forward and gradient ACLNN kernels. A toolkit with only
+the older `ops.attention` API cannot run this backend.
+
+Pass the raw normalization weight in the input dtype or FP32. The adapter
+converts it to FP32 and CANN applies the unit offset. The final mixer
+omits the gate projection. Residual injection after each sublayer still
+uses `hc_inject_implementation` independently. Unsupported installations
+raise an error. Select `eager` to run without the CANN kernels.
+
+## Qwen4-Exp QSA mask on Ascend
+
+To fuse mask index preparation in the `torch_npu` attention backend, replace
+the scalar `qsa_attention_implementation: torch_npu` with the mapping below.
+
+```yaml
+model:
+  ops_implementation:
+    qsa_attention_implementation:
+      name: torch_npu
+      kwargs:
+        use_triton_mask: true
+```
+
+All QSA attention implementations accept optional `packed_seq_lens` metadata.
+With sequence parallelism off and no cache, the Ascend backend can batch
+equal-length segments. Eager and TileLang use the compact selection directly.
+
+An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
+Set it to `false` to force the native mask. With the scalar form or the
+option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
+The default is off. Enabling it requires Triton-Ascend. Indices with
+noncontiguous rows use the native path. The backward pass reuses the forward
+choice. This setting works independently of `qsa_indexer_implementation`.
+
+## Qwen4-Exp residual injection
+
+Set `--model.ops_implementation.hc_inject_implementation triton` to fuse
+broadcast multiplication and residual addition after both attention and MLP.
+This selection is independent of the input mixer. The default `eager` keeps
+the original PyTorch expression.
+
+The Ascend Triton kernel supports first-order gradients. All inputs must
+have the same dtype. The row-wise kernel supports BF16 or FP32 with hidden
+size up to 4096. On Ascend A3, BF16 and FP16 inputs with up to 16 streams
+automatically use the tiled kernel, which also handles wider inputs.
+Unsupported inputs raise an error.
+
+For four streams of width 2560, A3 processes four rows and 512 columns per
+forward tile. The backward kernel processes two rows at a time and writes
+the gate gradients directly. If the hidden dimension spans several backward
+tiles, a separate reduction sums FP32 partials. Both paths round products
+before addition and avoid materializing the expanded update.
 
 ## DeepSeek-V4 Lightning Indexer Training
 

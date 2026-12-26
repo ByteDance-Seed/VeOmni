@@ -283,6 +283,8 @@ def production_method(name, class_name=None, extra_namespace=None):
         "local_packed_boundary_indices": packed_ple.local_packed_boundary_indices,
         "correct_packed_ple_convolution": packed_ple.correct_packed_ple_convolution,
     }
+    if class_name == "Qwen4ExpTextModel" and name == "forward":
+        namespace["_qwen4_exp_packed_seq_lens"] = production_method("_qwen4_exp_packed_seq_lens")
     namespace.update(extra_namespace or {})
     exec("from __future__ import annotations\n" + source, namespace)
     return namespace[name]
@@ -537,6 +539,9 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
             captured["attention_cu_seq_lens_q"] = kwargs.get("cu_seq_lens_q")
             return hidden_states, None
 
+    def inject(residual, hidden, weights):
+        return residual + (hidden.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+
     method = production_method("qwen4_exp_text_decoder_layer_forward_patched")
     cu_seq_lens_q = torch.tensor([0, 4], dtype=torch.int32)
     hidden_states = torch.zeros(1, 4, 8)
@@ -544,6 +549,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
         SimpleNamespace(
             ple=Ple(),
             layer_type="full_attention",
+            veomni_hc_inject=inject,
             attn_hyper_connection=HyperConnection(),
             self_attn=Attention(),
             mlp_hyper_connection=HyperConnection(),

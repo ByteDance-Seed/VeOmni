@@ -111,7 +111,10 @@ atomic scatter, at the cost of sorting and a partial-gradient workspace.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
-replay.
+replay. The optional `use_triton_mask` row kwarg fuses slot preparation for
+contiguous rows on Ascend and reinterprets contiguous 0/1 bytes as booleans.
+It overrides `VEOMNI_QSA_TRITON_MASK` per handle. See the
+[QSA mask configuration](../../docs/usage/ops.md#qwen4-exp-qsa-mask-on-ascend).
 
 `qsa_indexer` is the block top-k in front of that selection. It receives
 ReLU block scores and a visibility mask. Projections, RoPE, packed metadata,
@@ -369,6 +372,14 @@ requirement, and optional-package requirements. When adding model-specific
 argument policy, test it in `tests/models` rather than duplicating it in
 the raw-kernel suite.
 
+### Qwen4-Exp residual injection
+
+`hc_inject/standard` provides an eager reference and an opt-in Ascend Triton
+implementation. The fused forward writes the updated residual directly.
+Backward reuses the upstream residual gradient and computes the requested
+hidden and gate gradients together without cross-program atomics.
+See [HC injection selection](../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ### GDN projection exchange
 
 Qwen4-Exp, Qwen3.5 and Qwen3.5-MoE automatically coalesce same-dtype Q/K/V,
@@ -379,3 +390,20 @@ The packed width retains the key/value head ratio. Peer packets are padded to
 same permutation without rescaling. Output exchange, recurrence and packed
 boundaries are unchanged, and existing head-divisibility requirements remain.
 No `OpsImplementationConfig` flag is needed for this layout optimization.
+
+### Opt-in Ascend GDN gated RMSNorm fusion
+
+Set `model.ops_implementation.rms_norm_gated_implementation: triton` to fuse
+RMSNorm, affine scaling, and the SiLU/sigmoid gate, including backward.
+This does not change GroupRMSNorm or other GDN backend selections. Existing
+configuration defaults are unchanged. Requires `triton-ascend`, NPU tensors,
+a last dimension from 1 to 4096, and FP16/BF16/FP32 inputs with same-dtype or
+FP32 weights. Unsupported inputs fail explicitly. See
+`docs/usage/gdn_gated_rmsnorm_triton.md` for usage and verification.
+
+### Qwen4-Exp gated residual mixing
+
+`qhc/standard` registers `eager` and `ascendc`. The default `eager` path
+preserves the original module calls. On Ascend, `ascendc` uses CANN
+TextGatedResidual and TextGatedResidualGrad for BF16 and FP16.
+See [QHC selection](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).

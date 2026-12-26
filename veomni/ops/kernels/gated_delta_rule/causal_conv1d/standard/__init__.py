@@ -13,3 +13,12 @@
 # limitations under the License.
 
 """standard causal_conv1d implementations."""
+
+from torch import Tensor
+
+
+def head_first_output(output: Tensor) -> Tensor:
+    """Return contiguous [B, H, S, 128] from a sequence-first [B, S, D] result."""
+    if output.shape[-1] % 128:
+        raise ValueError("head_first requires a channel count divisible by 128")
+    return output.unflatten(-1, (-1, 128)).transpose(1, 2).contiguous()

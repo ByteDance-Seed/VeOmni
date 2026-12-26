@@ -19,6 +19,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from ...optional import optional_tensor
+from . import head_first_output
 
 
 def wrapper(
@@ -30,9 +31,11 @@ def wrapper(
     activation: str | None = "silu",
     seq_idx: Tensor | None = None,
     backend: str | None = None,
+    packed_seq_lens: tuple[int, ...] | None = None,
+    head_first: bool = False,
 ) -> Tensor:
     """FLA Triton causal conv1d. Returns ``y`` only. Lazy-imports ``fla``."""
-    del seq_idx
+    del seq_idx, packed_seq_lens
     from fla.modules.convolution import causal_conv1d
 
     cu_opt = optional_tensor(cu_seqlens)
@@ -47,4 +50,4 @@ def wrapper(
         cu_seqlens=cu_opt,
         backend=backend or "triton",
     )
-    return output
+    return head_first_output(output) if head_first else output

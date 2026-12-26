@@ -87,6 +87,17 @@ Known limitations:
   semantics are validated without materializing the 95 GiB table. A real
   multi-node load-and-train smoke run remains the final deployment gate.
 
+## Packed causal convolution on Ascend
+
+With `model.ops_implementation.causal_conv1d_implementation: triton`, GatedDeltaNet
+automatically reuses the collator's host slices to build chunk indices. The
+existing device `cu_seq_lens_q` stays in place. No extra flag is required.
+Forward, backward and checkpoint recomputation reuse the indices. A 16-entry
+cache distinguishes devices, index dtypes, segment lengths and chunk sizes.
+Direct model calls without host slices can still derive lengths from
+`cu_seq_lens_q`. The Triton operator keeps its original index builder for
+device-only calls without host lengths.
+
 ## Compact QSA indexing on Ascend
 
 The indexer uses INT8 for NPU visibility gathers (the resulting mask is still
@@ -102,6 +113,13 @@ QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
 
+## Residual injection on Ascend
+
+`model.ops_implementation.hc_inject_implementation` controls the residual
+update after each attention and MLP sublayer, independently of the input
+mixer. Choose `eager` (default) or `triton` for fused multiplication and
+addition on Ascend. See [supported shapes and dtypes](../../../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ## Two-device pipeline regression
 
 Run the daily toy regression with:
@@ -114,3 +132,16 @@ On a host with at least two CUDA or NPU devices, the test uses VLM dummy data,
 `ple_size=2`, `ep_size=2`, and `ulysses_size=2` to cover FSDP2 streaming load
 and a fused-MoE forward/backward training smoke with finite loss and gradient
 norm. It does not load the released 95 GiB PLE table.
+
+## Gated residual mixing on Ascend
+
+`model.ops_implementation.qhc_implementation` selects the input mixer for
+attention, the MLP and the final stream reduction. `eager` preserves the
+original module calls. Both implementations preserve the parameter names
+and checkpoint shapes. `ascendc` uses CANN's fused QHC forward and
+backward as in [MindSpeed-MM !3488](https://gitcode.com/Ascend/MindSpeed-MM/commit/6edd472e5d35b4d196f3ff8f44a731e26f03a462).
+The CANN extension handles training caches and skips them under `torch.no_grad()`.
+
+See [configuration and requirements](../../../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).
+The QHC implementation is adapted from [MindSpeed-MM !3372](https://gitcode.com/Ascend/MindSpeed-MM/pull/3372),
+commit `ae0baa568494c24281ae3204efe06c54d4f079ed`.

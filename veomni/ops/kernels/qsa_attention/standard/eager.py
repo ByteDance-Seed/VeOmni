@@ -39,6 +39,7 @@ def wrapper(
     scaling: float,
     dropout: float = 0.0,
     attention_mask: Tensor | None = None,
+    packed_seq_lens: tuple[int, ...] | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Expand the compact selection to a dense mask and run quadratic GQA.
 
@@ -51,6 +52,7 @@ def wrapper(
     not a memory-efficient sparse backend. Rows that select nothing produce a
     zero output instead of a uniform average over masked slots.
     """
+    del packed_seq_lens  # The compact selection already encodes segment boundaries.
     kv_len = key.shape[2]
     query_heads = query.shape[1]
     selected_token_mask = torch.zeros(

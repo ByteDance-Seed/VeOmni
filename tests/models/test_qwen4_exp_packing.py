@@ -8,11 +8,14 @@ GDN, and PLE packing live on the text stack inside the registered
 
 import importlib
 
+import pytest
 import torch
 from transformers import Qwen4ExpConfig
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
+from veomni.utils.seqlen_pos_transform_utils import packed_sequence_slices_from_cu_seqlens
 
 
 def _load_text_model_class():
@@ -34,7 +37,24 @@ def _forward_varlen(model, input_ids: torch.Tensor, packed_seq_lens: tuple[int, 
         attention_mask=None,
         use_cache=False,
         cu_seq_lens_q=cu_seq_lens_q,
+        packed_sequence_slices=packed_sequence_slices_from_cu_seqlens(cu_seq_lens_q),
     ).last_hidden_state
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_packed_seq_lens_use_host_slices_without_reading_device_values():
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import _qwen4_exp_packed_seq_lens
+
+    # Meta tensors have shape but no values. A device-to-host read would fail.
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+    assert _qwen4_exp_packed_seq_lens(cu, ((0, 5), (5, 12)), 1, 12) == (5, 7)
+    assert _qwen4_exp_packed_seq_lens(torch.tensor([0, 5, 12]), None, 1, 12) == (5, 7)
+    with pytest.raises(ValueError, match="number of segments"):
+        _qwen4_exp_packed_seq_lens(cu, ((0, 12),), 1, 12)
+    with pytest.raises(ValueError, match="contiguous"):
+        _qwen4_exp_packed_seq_lens(cu, ((0, 5), (6, 13)), 1, 12)
+    with pytest.raises(ValueError, match="complete sequence"):
+        _qwen4_exp_packed_seq_lens(cu, ((0, 5), (5, 11)), 1, 12)
 
 
 def test_qwen4_exp_packed_matches_separate_outputs_and_gradients():

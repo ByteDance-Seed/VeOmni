@@ -41,7 +41,7 @@ from tests.ops.tol import (
     EAGER_GRAD_RTOL,
     EAGER_RTOL,
 )
-from tests.ops.utils import make_grad_leaf
+from tests.ops.utils import make_grad_leaf, require_triton_ascend
 from veomni.ops import resolve_op
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss as chunk_loss_impl
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import npu
@@ -1037,3 +1037,30 @@ def test_hidden_state_implementations_require_weight(impl: str, device: str):
             torch.zeros(4, dtype=torch.long, device=device),
             _empty_weight(device),
         )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_npu_cce_sparse_labels_and_partial_vocab_tile(all_ignored):
+    """Exercise ignored labels, a target in the partial tile and a nonlocal denominator."""
+    require_triton_ascend()
+    torch.manual_seed(371)
+    hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=True)
+    # The fourth full tile reuses the first buffer before the final partial tile.
+    tile = 8192
+    vocab = 4 * tile + 256
+    weight = (torch.randn(vocab, 128, dtype=torch.bfloat16, device="npu") * 0.04).requires_grad_()
+    labels = torch.randint(vocab, (73,), device="npu")
+    labels[:10:2] = torch.tensor([tile - 1, tile, 2 * tile, 3 * tile, vocab - 1], device="npu")
+    labels[1::2] = -100
+    if all_ignored:
+        labels.fill_(-100)
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    loss = impl(hidden, labels, weight, num_items_in_batch=43)
+    ref = F.cross_entropy((hidden @ weight.t()).float(), labels, ignore_index=-100, reduction="sum") / 43
+    torch.testing.assert_close(loss, ref, atol=0.002, rtol=0.002)
+    actual = torch.autograd.grad(loss, (hidden, weight))
+    expected = torch.autograd.grad(ref, (hidden, weight))
+    for grad, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(grad.float(), reference.float(), atol=0.0015, rtol=0.03)

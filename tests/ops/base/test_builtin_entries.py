@@ -29,10 +29,17 @@ from veomni.ops.platform import (
     RocmGpuPlatform,
     XpuKernelRequirement,
 )
+from veomni.utils.import_utils import is_package_available
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
+
+_QHC_BUILTIN = "cann_ops_transformer.ops.mhc.text_gated_residual"
+_QHC_CUSTOM = "cann_ops_transformer_custom.ops.mhc.text_gated_residual"
+_QHC_DEP = (
+    _QHC_CUSTOM if is_package_available(_QHC_CUSTOM) and not is_package_available(_QHC_BUILTIN) else _QHC_BUILTIN
+)
 
 _ANY = None
 _GPU = ("gpu", (("nvidia", None, None), ("rocm", None, None)))
@@ -149,11 +156,13 @@ _BUILTIN_ENTRIES = (
     ("rms_norm_gated", "standard", "fla", "mlu", _MLU, ("fla",)),
     ("rms_norm_gated", "standard", "fla", "npu", _NPU, ("fla",)),
     ("rms_norm_gated", "standard", "torch_npu", "npu", _NPU, ()),
+    ("rms_norm_gated", "standard", "triton", "npu", _NPU, ("triton",)),
     ("causal_conv1d", "standard", "eager", "any", _ANY, ()),
     ("causal_conv1d", "standard", "fla", "cuda", _GPU, ("fla",)),
     ("causal_conv1d", "standard", "fla", "mlu", _MLU, ("fla",)),
     ("causal_conv1d", "standard", "fla", "npu", _NPU, ("fla",)),
     ("causal_conv1d", "standard", "triton", "npu", _NPU, ("triton",)),
+    ("causal_conv1d", "standard", "ascendc", "npu", _NPU, ("fla_npu",)),
     ("chunk_gated_delta_rule", "standard", "eager", "any", _ANY, ()),
     ("chunk_gated_delta_rule", "standard", "fla", "cuda", _GPU, ("fla",)),
     ("chunk_gated_delta_rule", "standard", "fla", "mlu", _MLU, ("fla",)),
@@ -170,6 +179,8 @@ _BUILTIN_ENTRIES = (
     ("chunk_gated_delta_rule", "standard", "fla_npu", "npu", _NPU, ("fla_npu", "triton")),
     ("load_balancing_loss", "standard", "eager", "any", _ANY, ()),
     ("load_balancing_loss", "standard", "triton", "cuda", _GPU, ("triton",)),
+    ("hc_inject", "standard", "eager", "any", _ANY, ()),
+    ("hc_inject", "standard", "triton", "npu", _NPU, ("triton",)),
     ("chunk_kda", "kimi_k3", "eager", "any", _ANY, ()),
     ("chunk_kda", "kimi_k3", "fla", "cuda", _GPU, ("fla",)),
     ("chunk_kda", "kimi_k3", "ascendc", "npu", _NPU, ("fla_npu", "triton_ascend_kernels")),
@@ -178,6 +189,7 @@ _BUILTIN_ENTRIES = (
     ("cross_entropy_loss", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("cross_entropy_loss", "standard", "chunk_loss", "any", _ANY, ()),
     ("cross_entropy_loss", "standard", "chunk_loss", "npu", _NPU, ()),
+    ("cross_entropy_loss", "standard", "cce", "npu", _NPU, ("triton",)),
     ("cross_entropy_loss", "weighted", "eager", "any", _ANY, ()),
     ("cross_entropy_loss", "weighted", "chunk_loss", "any", _ANY, ()),
     ("token_logprobs", "standard", "eager", "any", _ANY, ()),
@@ -206,6 +218,8 @@ _BUILTIN_ENTRIES = (
     ("engram", "gate", "tilelang", "npu", _NPU, ("tile_kernels",)),
     ("moe_router", "deepseek_v41", "eager", "any", _ANY, ()),
     ("moe_router", "deepseek_v41", "tilelang", "npu", _NPU, ("tile_kernels",)),
+    ("qhc", "standard", "eager", "any", _ANY, ()),
+    ("qhc", "standard", "ascendc", "npu", _NPU, (_QHC_DEP,)),
     ("qsa_attention", "standard", "eager", "any", _ANY, ()),
     ("qsa_attention", "standard", "tilelang", "cuda", _GPU_NVIDIA, ("tilelang",)),
     ("qsa_attention", "standard", "torch_npu", "npu", _NPU, ()),

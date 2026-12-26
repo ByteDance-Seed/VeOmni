@@ -1690,7 +1690,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "linear_implementation": frozenset({"qat"}),
     "kv_round_implementation": frozenset({"none", "triton"}),
     "load_balancing_loss_implementation": frozenset(),
-    "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
+    "cross_entropy_loss_implementation": frozenset({"chunk_loss", "cce"}),
     "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "qat"}),
     "engram_implementation": frozenset({"tilelang"}),
     "moe_router_implementation": frozenset({"tilelang"}),
@@ -1847,7 +1847,16 @@ class OpsImplementationConfig:
             "requires VeOmni-patched modeling that passes hidden_states=/weights= to "
             "self.loss_function; unpatched HF models raise) | 'chunk_loss' (chunked "
             "F.linear+CE, hardware-agnostic) | 'eager' (PyTorch F.cross_entropy). "
+            "'cce' streams vocabulary tiles on Ascend for BF16 linear cross entropy. "
             "Unset: 'liger_kernel' on GPU/MLU, 'chunk_loss' on NPU."
+        },
+    )
+    hc_inject_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp residual injection after attention and MLP. 'eager' uses broadcast multiplication "
+            "and addition. 'triton' combines both operations on Ascend for BF16 and FP32, "
+            "and supports FP16 on A3 with up to 16 streams."
         },
     )
     rms_norm_implementation: Optional[str] = field(
@@ -1915,7 +1924,8 @@ class OpsImplementationConfig:
             "'fla' (default) uses fla.modules.FusedRMSNormGated (requires flash-linear-attention, GPU, MLU, or NPU). "
             "'eager' uses the HuggingFace Qwen3_5RMSNormGated. "
             "'torch_npu' uses npu_rms_norm, fuses a SiLU gate with npu_swiglu (Qwen3.5), "
-            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type)."
+            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type). "
+            "'triton' opts into fused forward/backward on Ascend (requires triton-ascend)."
         },
     )
     causal_conv1d_implementation: str = field(
@@ -1926,6 +1936,7 @@ class OpsImplementationConfig:
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "
             "'triton' uses the vendored Triton-Ascend kernel (requires triton-ascend, NPU). "
+            "'ascendc' uses fla_npu convolution with 128-wide heads on NPU. "
             "Only affects varlen (dyn_bsz) training; a non-eager value on hardware without a "
             "matching backend raises when the model resolves its kernel."
         },
@@ -1973,7 +1984,14 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
-    qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
+    qhc_implementation: Literal["eager", "ascendc"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp gated residual mixing. 'eager' preserves module calls. "
+            "'ascendc' uses CANN TextGatedResidual and TextGatedResidualGrad for BF16/FP16."
+        },
+    )
+    qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp QSA sparse attention. 'eager' expands the compact global token "
@@ -1981,6 +1999,8 @@ class OpsImplementationConfig:
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
+            "The torch_npu mapping accepts kwargs.use_triton_mask (boolean) to override "
+            "VEOMNI_QSA_TRITON_MASK for this model. It requires triton-ascend when enabled. "
             "Both fused backends cover training forward/backward only, no KV cache, and raise on an "
             "attention mask. Nonzero attention dropout falls back to eager with a warning."
         },
@@ -2167,7 +2187,13 @@ class OpsImplementationConfig:
     )
 
     def _normalize_selections(self) -> None:
-        """Convert mapping-form per-site op fields into ``OpsSelection``."""
+        """Convert mapping-form op fields into ``OpsSelection``."""
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, dict):
+            if qsa.keys() - {"name", "kwargs", "overrides"} or not isinstance(qsa.get("kwargs", {}), dict):
+                raise ValueError("Set the QSA mask flag under qsa_attention_implementation.kwargs.use_triton_mask.")
+            self.qsa_attention_implementation = OpsSelection.from_config_value(qsa)
+
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)
             if isinstance(value, dict):
@@ -2278,7 +2304,23 @@ class OpsImplementationConfig:
                 return seen
             return [value]
 
-        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+        if self.qhc_implementation not in ("eager", "ascendc"):
+            raise ValueError("qhc_implementation must be 'eager' or 'ascendc'.")
+
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, OpsSelection):
+            if qsa.name != "torch_npu" or qsa.overrides:
+                raise ValueError("QSA attention mappings require name='torch_npu' and do not support site overrides.")
+            if qsa.kwargs.keys() - {"use_triton_mask"} or not isinstance(
+                qsa.kwargs.get("use_triton_mask", False), bool
+            ):
+                raise ValueError("qsa_attention_implementation.kwargs only accepts a boolean use_triton_mask.")
+
+        for field_name in (
+            "dllm_hole_attention_implementation",
+            "hc_inject_implementation",
+            "wide_varlen_attention_implementation",
+        ):
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")

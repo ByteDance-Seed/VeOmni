@@ -24,6 +24,7 @@ get_started/installation/install_ascend_arm.md
 
 usage/arguments.md
 usage/ops.md
+usage/gdn_gated_rmsnorm_triton.md
 usage/parallelism.md
 usage/checkpoint.md
 usage/trainer.md

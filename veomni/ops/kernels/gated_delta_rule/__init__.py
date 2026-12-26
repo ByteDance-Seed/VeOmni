@@ -23,7 +23,8 @@ through ``output_gate_type``. Functional extra is *weight*. FLA's unused norm
 bias is accepted.
 ``causal_conv1d`` is depthwise causal conv on ``[B, S, D]``. ``None`` or empty
 bias / ``cu_seqlens`` are unused. FLA ``seq_idx`` / ``backend`` are accepted.
-Eager has no varlen path.
+All rows accept ``head_first=True`` for contiguous [B, D // 128, S, 128]
+output. Eager has no varlen path.
 ``chunk_gated_delta_rule`` takes FLA ``[B, T, H, D]``. ``None`` or empty
 ``initial_state`` / ``cu_seqlens`` are unused. NPU varlen tables are accepted.
 Eager has no varlen path.
@@ -36,6 +37,7 @@ from ...platform import (
     NvidiaGpuPlatform,
 )
 from ...registry import register_op
+from .causal_conv1d.standard import ascendc as conv_ascendc
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
 from .causal_conv1d.standard import triton as conv_triton
@@ -49,6 +51,18 @@ from .rms_norm_gated.standard import fla as rms_fla
 from .rms_norm_gated.standard import torch_npu as rms_torch_npu
 
 
+def _rms_triton_forward(x, gate, weight, bias=None, *, eps=1e-6, activation="silu", grad_enabled=None):
+    from .rms_norm_gated.standard.triton import forward
+
+    return forward(x, gate, weight, bias, eps=eps, activation=activation, grad_enabled=grad_enabled)
+
+
+def _rms_triton_backward(grad_output, saved):
+    from .rms_norm_gated.standard.triton import backward
+
+    return backward(grad_output, saved)
+
+
 _GPU = GpuKernelRequirement()
 _FLASH_QLA_GPU = GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=100),))
 
@@ -59,6 +73,30 @@ _FLASH_QLA_GPU = GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=90, ma
 #: This is a backend fact, not model policy: models opt in individually, and a
 #: model may keep the expanded layout for a grouped-capable row.
 GROUPED_VALUE_HEAD_IMPLS = frozenset({"flash_qla", "fla_npu"})
+
+
+def supports_grouped_value_heads(delta_rule, ratio: int) -> bool:
+    """Return whether the kernel can consume grouped Q/K without expanding to value heads."""
+    return delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS and (delta_rule.impl != "fla_npu" or ratio <= 4)
+
+
+def use_head_first_conv(conv, delta_rule, key_dim: int, value_dim: int) -> bool:
+    """Select the layout only when the producer and consumer avoid reorders."""
+    return conv.impl == "ascendc" and delta_rule.impl == "fla_npu" and key_dim == value_dim == 128
+
+
+def split_conv_qkv(output, key_heads: int, value_heads: int, key_dim: int, value_dim: int):
+    """Unpack either convolution layout to [B, S, H, D] without copying head-first output."""
+    if output.ndim == 4:
+        q, k, v = output.split((key_heads, key_heads, value_heads), dim=1)
+        return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    width = key_heads * key_dim
+    q, k, v = output.split((width, width, value_heads * value_dim), dim=-1)
+    return (
+        q.unflatten(-1, (key_heads, key_dim)).contiguous(),
+        k.unflatten(-1, (key_heads, key_dim)).contiguous(),
+        v.unflatten(-1, (value_heads, value_dim)).contiguous(),
+    )
 
 
 register_op(
@@ -109,6 +147,17 @@ register_op(
 )
 
 register_op(
+    "rms_norm_gated",
+    "standard",
+    "triton",
+    description="Ascend Triton fused RMSNorm, affine scale, and SiLU/sigmoid gate",
+    forward=_rms_triton_forward,
+    backward=_rms_triton_backward,
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
+)
+
+register_op(
     "causal_conv1d",
     "standard",
     "eager",
@@ -144,6 +193,17 @@ register_op(
     wrapper=conv_fla.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("fla",),
+)
+
+register_op(
+    "causal_conv1d",
+    "standard",
+    "ascendc",
+    conv_ascendc.forward,
+    conv_ascendc.backward,
+    description="AscendC causal convolution with fixed and packed sequences",
+    requirement=NpuKernelRequirement(),
+    requires=("fla_npu",),
 )
 
 register_op(
