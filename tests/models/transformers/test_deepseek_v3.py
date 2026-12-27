@@ -107,3 +107,53 @@ def test_deepseek_v3_registry_installs_checkpoint_hooks():
         model_cls = get_model_class(_tiny_config(architecture))
         assert callable(model_cls._create_checkpoint_tensor_converter)
         assert callable(model_cls._convert_fqn_to_index_mapping)
+
+
+def test_deepseek_v3_triton_bmm_large_batch_pointer_no_int32_overflow():
+    """_bmm_kernel casts pid_b to int64 when A_LARGE=True to avoid int32 batch-offset wrap."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("triton")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 9 * 1024**3:
+        pytest.skip("requires at least 9 GiB free CUDA memory")
+
+    from veomni.models.transformers.deepseek_v3.triton_bmm import _bmm_kernel
+
+    half = 1 << 31
+    stride_ab = 1 << 30
+    a_buf = torch.zeros((1 << 32) + 16, dtype=torch.bfloat16, device="cuda")
+    a_buf[0] = 7.0  # int32-wrapped target for pid_b=2 from base offset 2**31
+    a_buf[1 << 32] = 9.0  # true int64 target: 2**31 + 2 * 2**30 = 2**32
+    a_view = a_buf[half:]
+
+    b = torch.zeros((3, 16, 16), dtype=torch.bfloat16, device="cuda")
+    b[:, 0, 0] = 1.0
+    c = torch.zeros((3, 16, 16), dtype=torch.bfloat16, device="cuda")
+
+    _bmm_kernel[(3, 1)](
+        a_view,
+        b,
+        c,
+        3,
+        16,
+        16,
+        16,
+        stride_ab,
+        0,
+        1,
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        BLOCK_SIZE_M=16,
+        BLOCK_SIZE_N=16,
+        BLOCK_SIZE_K=16,
+        A_LARGE=True,
+        B_LARGE=False,
+        C_LARGE=False,
+    )
+    torch.cuda.synchronize()
+    assert c[2, 0, 0].item() == 9.0
