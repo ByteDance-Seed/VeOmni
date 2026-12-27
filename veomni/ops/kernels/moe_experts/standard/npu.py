@@ -427,6 +427,8 @@ def wrapper(
     """Call the NPU fused MoE path. Empty weights are ``None``."""
     if load_balancer is not None and not is_silu(activation):
         raise ValueError("NPU EP load balancing requires SiLU routed experts.")
+    if load_balancer is not None and hidden_states.device.type != "npu":
+        raise ValueError("NPU EP load balancing requires SiLU routed experts on NPU tensors.")
     supported = _supports_gated_activation(activation, swiglu_limit)
     if hidden_states.device.type != "npu" or not supported:
         # The grouped path is NPU-only and computes SiLU (with its options) or tanh
