@@ -237,6 +237,7 @@ class ModelCheckpointManager:
             save_to_lowest_rank=self.config.dcp_save_to_lowest_rank,
             stage_dir=self.config.stage_dir,
             save_timeout_seconds=self.config.save_timeout_seconds,
+            writer_thread_count=self.config.dcp_writer_thread_count,
             **self._checkpointer_kwargs(),
         )
         helper.empty_cache()

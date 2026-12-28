@@ -806,6 +806,7 @@ class DistributedCheckpointer(CheckpointerBase):
         parallel_state=None,
         stage_dir: Optional[str] = None,
         save_timeout_seconds: Optional[int] = None,
+        writer_thread_count: Optional[int] = None,
     ) -> None:
         """
         save training state to distributed checkpoint
@@ -871,6 +872,8 @@ class DistributedCheckpointer(CheckpointerBase):
         # straight to the slow destination staging was meant to avoid.
         if stage_dir and save_async:
             raise ValueError("stage_dir cannot be combined with save_async")
+        if writer_thread_count is not None and (type(writer_thread_count) is not int or writer_thread_count < 1):
+            raise ValueError(f"writer_thread_count must be a positive integer, got {writer_thread_count!r}")
 
         # ``is not None`` rather than truthiness: step 0 is a step like any other, and
         # folding it onto ``path`` would write it over the run's own directory.
@@ -914,7 +917,10 @@ class DistributedCheckpointer(CheckpointerBase):
                 save_state={
                     "model": ModelState(state["model"], trainable_only=trainable_only, parallel_state=parallel_state)
                 },
-                storage_writer=cls._create_storage_writer(os.path.join(write_root, WEIGHTS_DIRNAME)),
+                storage_writer=cls._create_storage_writer(
+                    os.path.join(write_root, WEIGHTS_DIRNAME),
+                    thread_count=writer_thread_count,
+                ),
                 save_async=save_async,
                 save_to_lowest_rank=save_to_lowest_rank,
                 slot=WEIGHTS_DIRNAME,
@@ -931,7 +937,10 @@ class DistributedCheckpointer(CheckpointerBase):
                             load=False,
                         )
                     },
-                    storage_writer=cls._create_storage_writer(os.path.join(write_root, OPTIMIZER_DIRNAME)),
+                    storage_writer=cls._create_storage_writer(
+                        os.path.join(write_root, OPTIMIZER_DIRNAME),
+                        thread_count=writer_thread_count,
+                    ),
                     save_async=save_async,
                     save_to_lowest_rank=save_to_lowest_rank,
                     slot=OPTIMIZER_DIRNAME,
@@ -1266,11 +1275,21 @@ class DistributedCheckpointer(CheckpointerBase):
         return FileSystemReader(checkpoint_dir)
 
     @classmethod
-    def _create_storage_writer(cls, checkpoint_dir: str) -> FileSystemWriter:
+    def _create_storage_writer(
+        cls,
+        checkpoint_dir: str,
+        thread_count: Optional[int] = None,
+    ) -> FileSystemWriter:
         """Create storage writer for DCP."""
+        if thread_count is None:
+            resolved_threads = 16
+        elif type(thread_count) is not int or thread_count < 1:
+            raise ValueError(f"thread_count must be a positive integer, got {thread_count!r}")
+        else:
+            resolved_threads = thread_count
         return FileSystemWriter(
             checkpoint_dir,
-            thread_count=16,
+            thread_count=resolved_threads,
             single_file_per_rank=True,
             sync_files=False,
         )

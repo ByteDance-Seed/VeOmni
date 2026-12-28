@@ -65,6 +65,7 @@ class CheckpointerBase(ABC):
         parallel_state=None,
         stage_dir: Optional[str] = None,
         save_timeout_seconds: Optional[int] = None,
+        writer_thread_count: Optional[int] = None,
     ):
         """Persist training state to ``path``.
 
