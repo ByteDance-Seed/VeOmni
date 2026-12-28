@@ -880,8 +880,6 @@ class DeepseekV4CheckpointTensorConverter:
             fp4_quantize = "ffn.experts." in origin and expert_dtype == "fp4"
             from veomni.models.transformers.deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
 
-            if param.dtype not in (torch.float32, torch.bfloat16):
-                param = param.to(torch.bfloat16)
             if fp4_quantize:
                 weight, scale = fp4_act_quant(param, block_size=32)
                 weight = weight.view(torch.int8)

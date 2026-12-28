@@ -516,11 +516,6 @@ class DeepseekV41ReleaseSourceConverter:
         if has_quant:
             from ..deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
 
-            def _to_quant_input(t: torch.Tensor) -> torch.Tensor:
-                if t.dtype not in (torch.float32, torch.bfloat16):
-                    return t.to(torch.bfloat16)
-                return t
-
         reverse_dense_map: dict[str, str] = {
             target: released for released, target in self._exact_map.items() if not released.endswith(".scale")
         }
@@ -569,7 +564,7 @@ class DeepseekV41ReleaseSourceConverter:
                 if has_quant and origin.endswith(_RELEASE_FP8_DENSE_SUFFIXES):
                     scale_name = hf_layout.released_scale_name(origin)
                     weight, scale = fp8_weight_quant(
-                        _to_quant_input(param),
+                        param,
                         block_size=fp8_block_size,
                         scale_fmt=scale_fmt,
                         scale_dtype=torch.float8_e8m0fnu,
@@ -600,14 +595,14 @@ class DeepseekV41ReleaseSourceConverter:
                     continue
                 if has_quant and expert_dtype == "fp4":
                     scale_name = hf_layout.released_scale_name(expert_origin)
-                    weight, scale = fp4_act_quant(_to_quant_input(param), block_size=32)
+                    weight, scale = fp4_act_quant(param, block_size=32)
                     weight = weight.view(torch.int8)
                     yield expert_origin, weight
                     yield scale_name, scale
                 elif has_quant:
                     scale_name = hf_layout.released_scale_name(expert_origin)
                     weight, scale = fp8_weight_quant(
-                        _to_quant_input(param),
+                        param,
                         block_size=fp8_block_size,
                         scale_fmt=scale_fmt,
                         scale_dtype=torch.float8_e8m0fnu,
