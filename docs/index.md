@@ -138,6 +138,8 @@ seed_omni/models/diffusion_gemma.md
 :maxdepth: 1
 :caption: Design Notes
 
+design/qwen38_ple_fileback_state.md
+design/qwen4_gdn_fp32_precision.md
 design/rank_local_adamw_checkpoint_adapter.md
 design/selective_expert_cpu_offload.md
 ```

@@ -7,7 +7,8 @@ Ulysses/CP, expert routing, and global gradient clipping unchanged. The generic
 
 ## Recipe
 
-- FP32 master weights and FP32 optimizer states; BF16 model compute copies.
+- FP32 master weights and FP32 optimizer states; ordinary model compute
+  copies may be BF16. Qwen4 GDN `A_log` and `dt_bias` remain FP32.
 - Muon: Nesterov momentum 0.95, eight explicitly pinned Polar Express iterations,
   Frobenius normalization epsilon `1e-14`, update scale `0.2*sqrt(max(rows, cols))`.
   Autocast and Ascend HF32 are disabled during NS. CUDA TF32 must already be
@@ -65,9 +66,10 @@ gradients are counted only once by the ExtraParallel grad clipper. Independent
 expert adapters follow the expert sharding plan. The synchronization and model
 compute still use their configured gradient and compute dtypes; FP32 optimizer
 state does not turn BF16 forward/backward into FP32 computation.
-Training DCP preserves the FP32 optimizer state. The distributed HF adapter
-export retains the existing behavior of casting FP32 adapter weights to BF16;
-it is an inference artifact, not a full-precision optimizer checkpoint.
+Training DCP preserves the FP32 optimizer state. Distributed HF adapter export
+casts ordinary FP32 adapter tensors to BF16, while a trainable Qwen4 GDN
+`dt_bias` (for example with `bias: all`) remains FP32. The adapter is an
+inference artifact, not a full-precision optimizer checkpoint.
 
 The schedule is generated from the Polar Express authors' implementation with
 `l=1e-3, num_iters=8, degree=5, safety_factor_eps=1e-2, cushion=0.02` and pinned in
@@ -91,9 +93,12 @@ On CUDA, matmul must already use IEEE FP32 (`highest`, TF32 disabled); each
 rank rejects an unsafe local policy before any optimizer child updates. The
 runtime must configure the same precision policy and step hooks on all ranks;
 the step does not run a collective to detect inconsistent configurations.
-If a rank's local check fails, peers may already have updated parameters or
-file-backed optimizer state. Stop the failed job on all ranks and resume from a
-completed checkpoint in fresh processes; do not save or reuse its live state.
+The file-backed PLE profile includes a local check failure in its existing WORLD
+preflight, before any rank updates optimizer state, without another collective.
+Other profiles do not provide that cross-rank guarantee: if one rank's local
+check fails, peers may already have updated parameters. Stop the failed job on
+all ranks and resume from a completed checkpoint in fresh processes; do not
+save or reuse its live state.
 The optimizer does not change process-wide CUDA precision flags. The framework
 factory checks that its distributed CUDA training group covers the full world
 and uses `TP=PP=1`. Custom `MultiOptimizer` callers must enable

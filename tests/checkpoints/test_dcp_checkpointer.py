@@ -1444,7 +1444,7 @@ class TestWaitForPendingSave:
         for slot in ("ckpt", "optimizer"):
             DistributedCheckpointer.execute_save(
                 save_state={},
-                storage_writer=MagicMock(),
+                storage_writer=MagicMock(spec=dcp.FileSystemWriter),
                 save_async=True,
                 slot=slot,
             )
@@ -1472,7 +1472,11 @@ class TestWaitForPendingSave:
         DistributedCheckpointer._async_process_groups = {}
         try:
             DistributedCheckpointer.execute_save(
-                save_state={}, storage_writer=MagicMock(), save_async=True, slot="ckpt", timeout_seconds=1800
+                save_state={},
+                storage_writer=MagicMock(spec=dcp.FileSystemWriter),
+                save_async=True,
+                slot="ckpt",
+                timeout_seconds=1800,
             )
             assert mock_dist.new_group.call_args.kwargs == {"backend": "gloo", "timeout": timedelta(seconds=1800)}
         finally:
@@ -2615,7 +2619,9 @@ class TestStageDirValidation:
             patch("veomni.checkpoint.dcp_checkpointer.dist.get_rank", return_value=1),
             patch("veomni.checkpoint.dcp_checkpointer._checkpoint_optimizer_policy", return_value=(None, False)),
             patch("veomni.checkpoint.dcp_checkpointer._reject_unproven_extra_parallel_optimizer"),
-            patch("veomni.utils.dist_utils.any_rank_failed", return_value=True),
+            patch("veomni.checkpoint.dcp_checkpointer.any_rank_failed", return_value=False),
+            # The file-backed preflight succeeds, then marker removal fails on the owning rank.
+            patch("veomni.utils.dist_utils.any_rank_failed", side_effect=[False, True, True]),
             patch.object(DistributedCheckpointer, "execute_save") as execute_save,
         ):
             with pytest.raises(RuntimeError, match="removing the old DCP markers"):

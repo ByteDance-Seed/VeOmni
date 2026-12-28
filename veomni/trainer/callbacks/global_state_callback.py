@@ -332,6 +332,11 @@ class GlobalStateCallback(Callback):
         raise_if_any_rank_failed(generation_error, "preparing trainer checkpoint state")
         if generations:
             extra_payload["_veomni_optimizer_generations"] = generations
+            loader_payload["_veomni_cursor_binding"] = {
+                "global_step": state.global_step,
+                "rank": self.rank,
+                "optimizer_generations": generations,
+            }
         write_error: Optional[Exception] = None
         try:
             for path, blob in (
@@ -470,7 +475,14 @@ class GlobalStateCallback(Callback):
             ):
                 error = RuntimeError("Cannot reuse a checkpoint without the device RNG state")
             elif self.trainer.train_dataloader is not None and (
-                not isinstance(cursor, dict) or (restored_step > 0 and not cursor)
+                not isinstance(cursor, dict)
+                or (restored_step > 0 and not cursor)
+                or global_state.get("_veomni_cursor_binding")
+                != {
+                    "global_step": restored_step,
+                    "rank": self.rank,
+                    "optimizer_generations": generations,
+                }
             ):
                 error = RuntimeError("Cannot reuse a checkpoint without a proven data cursor")
             raise_if_any_rank_failed(error, "checking restored checkpoint RNG and cursor")

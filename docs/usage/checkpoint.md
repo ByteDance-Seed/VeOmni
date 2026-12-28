@@ -57,9 +57,10 @@ weights-only run rather than silently assuming identical update behavior.
 For supported nonempty model storage, this includes distinct tensor views that
 share an allocation. It does not prove aliasing through independently imported
 shared mappings, empty allocations or external accelerator storage. Recognized
-file-backed model storage is rejected. Lazy conjugate/negative views and some
-externally mapped storage cannot be reliably identified and must not be used
-for model aliases. Quantized, non-strided and meta model tensors are unsupported.
+file-backed model storage and externally mapped storage are not detected
+reliably and must not be used for model aliases. Lazy conjugate/negative model
+views are unsupported and must not be used. Quantized, non-strided and meta
+model tensors are rejected.
 File-backed optimizer moments are separate and are not restricted here.
 
 For a `MultiOptimizer`, a completed checkpoint is not overwritten in place:

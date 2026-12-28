@@ -405,11 +405,9 @@ class EnergonDataset(IterativeDataset):
     def load_state_dict(self, state_dict):
         """Load the state of the dataset from checkpointing."""
         if hasattr(self._data, "restore_state"):
-            # Use Megatron-Energon's native restore_state method
-            try:
-                self._data.restore_state(state_dict["dataset"])
-            except Exception as e:
-                logger.warning(f"Failed to restore state using restore_state: {e}")
+            # Use Megatron-Energon's native restore_state method; let failures
+            # propagate so exact-resume callers cannot proceed with a stale cursor.
+            self._data.restore_state(state_dict["dataset"])
         elif hasattr(self._data, "load_state_dict"):
             # Fallback to load_state_dict if available
             self._data.load_state_dict(state_dict["dataset"])
