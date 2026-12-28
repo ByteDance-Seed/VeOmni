@@ -96,7 +96,7 @@ Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It
 - **`rms_norm_implementation: eager`** — kept pinned in this recipe. The fused
   `rms_norm/deepseek_v4` row resolves to `torch_npu` and now casts the affine weight to fp32,
   supporting the FSDP2 mixed-precision pair (`fp32` activation × `bf16` weight) that previously
-  failed with `161002`. To opt into A2 on Gemma 4, leave `rms_norm_implementation` unset
+  failed with `161002`. To opt into the fused RMSNorm row on Gemma 4, leave `rms_norm_implementation` unset
   (`null`) rather than setting `torch_npu`: weighted norms (`deepseek_v4`) resolve to
   `torch_npu` on Ascend while weightless `gemma4` norms (`v_norm`, router norm, embedding
   pre-projection norm) resolve to `eager`; explicit `torch_npu` raises `KeyError` because

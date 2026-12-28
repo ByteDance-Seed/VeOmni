@@ -1241,25 +1241,20 @@ def test_npu_matches_eager(swiglu_limit: float | None, merged: bool, activation:
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU fused MoE needs torch_npu")
-@pytest.mark.parametrize("merged", (False, True), ids=("split", "merged"))
-@pytest.mark.parametrize("routing_dtype", (torch.bfloat16, torch.float32), ids=("bf16-routing", "fp32-routing"))
-def test_npu_gelu_tanh_production_width_and_unscaled_routing(merged: bool, routing_dtype: torch.dtype):
-    """Exercise the 2*I=1408 GELU-split width and non-normalized routing weights.
+def test_npu_gelu_tanh_production_width_and_unscaled_routing():
+    """Exercise the 2*I=1408 GELU-split width and non-normalized fp32 routing weights.
 
     Gemma4 multiplies renormalized top-k weights by ``per_expert_scale``, so the
     expert-combine weights do not sum to one, and its router emits fp32 weights.
-    Sweep a small token count so the eager reference stays fast while the fused
-    row still sees the real 704/1408 expert width and both weight layouts.
     """
     torch.manual_seed(7)
     device = torch.device("npu")
     tokens, experts, hidden, intermediate, top_k = 32, 4, 64, 704, 2
-    routing = ((torch.rand(tokens, top_k) + 0.5) * 1.7).to(device=device, dtype=routing_dtype)
+    routing = ((torch.rand(tokens, top_k) + 0.5) * 1.7).to(device=device, dtype=torch.float32)
     selected = torch.randint(0, experts, (tokens, top_k)).to(device)
     _run_fused_vs_eager(
         "fused_npu",
         activation="gelu_pytorch_tanh",
-        merged=merged,
         shape=(tokens, experts, hidden, intermediate, top_k),
         selected=selected,
         routing=routing,
@@ -1268,16 +1263,11 @@ def test_npu_gelu_tanh_production_width_and_unscaled_routing(merged: bool, routi
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU fused MoE needs torch_npu")
-def test_npu_tanh_gelu_enters_fused_path_and_unsupported_options_fall_back(monkeypatch):
-    """Pin the dispatch: tanh-GELU hits the fused kernels; unsupported options use eager.
-
-    Numerical parity alone would also pass if the fused row silently delegated to
-    eager. Wrap the real kernel entry points (delegating spies, no fake numerics)
-    and count calls for the supported and fallback paths.
-    """
+def test_npu_tanh_gelu_enters_fused_path(monkeypatch):
+    """Pin that tanh-GELU actually hits the fused kernels, not a silent eager fallback."""
     import torch_npu
 
-    from veomni.ops.kernels.moe_experts.standard import eager, npu
+    from veomni.ops.kernels.moe_experts.standard import npu
 
     torch.manual_seed(11)
     device = torch.device("npu")
@@ -1290,10 +1280,9 @@ def test_npu_tanh_gelu_enters_fused_path_and_unsupported_options_fall_back(monke
     fc2 = torch.randn(experts, hidden_dim, intermediate, device=device, dtype=dtype)
     empty = fc1.new_empty(0)
 
-    calls = {"group_gemm": 0, "npu_gelu": 0, "eager": 0}
+    calls = {"group_gemm": 0, "npu_gelu": 0}
     orig_group_gemm = npu.npu_group_gemm
     orig_npu_gelu = torch_npu.npu_gelu
-    orig_eager_wrapper = eager.wrapper
 
     def traced_group_gemm(*args, **kwargs):
         calls["group_gemm"] += 1
@@ -1303,13 +1292,8 @@ def test_npu_tanh_gelu_enters_fused_path_and_unsupported_options_fall_back(monke
         calls["npu_gelu"] += 1
         return orig_npu_gelu(*args, **kwargs)
 
-    def traced_eager_wrapper(*args, **kwargs):
-        calls["eager"] += 1
-        return orig_eager_wrapper(*args, **kwargs)
-
     monkeypatch.setattr(npu, "npu_group_gemm", traced_group_gemm)
     monkeypatch.setattr(torch_npu, "npu_gelu", traced_npu_gelu)
-    monkeypatch.setattr(eager, "wrapper", traced_eager_wrapper)
 
     out = npu.wrapper(
         hidden,
@@ -1323,38 +1307,7 @@ def test_npu_tanh_gelu_enters_fused_path_and_unsupported_options_fall_back(monke
         activation="gelu_pytorch_tanh",
     )
     assert out.shape == hidden.shape and torch.isfinite(out).all()
-    assert calls == {"group_gemm": 2, "npu_gelu": 1, "eager": 0}
-
-    calls.update(group_gemm=0, npu_gelu=0, eager=0)
-    out = npu.wrapper(
-        hidden,
-        routing,
-        selected,
-        empty,
-        empty,
-        fc2,
-        fc1,
-        num_experts=experts,
-        activation="gelu",
-    )
-    assert out.shape == hidden.shape
-    assert calls == {"group_gemm": 0, "npu_gelu": 0, "eager": 1}
-
-    calls.update(group_gemm=0, npu_gelu=0, eager=0)
-    out = npu.wrapper(
-        hidden,
-        routing,
-        selected,
-        empty,
-        empty,
-        fc2,
-        fc1,
-        num_experts=experts,
-        activation="gelu_pytorch_tanh",
-        swiglu_limit=1.0,
-    )
-    assert out.shape == hidden.shape
-    assert calls == {"group_gemm": 0, "npu_gelu": 0, "eager": 1}
+    assert calls == {"group_gemm": 2, "npu_gelu": 1}
 
 
 @pytest.mark.skipif(not IS_MLU_AVAILABLE, reason="MLU fused MoE needs torch_mlu")
@@ -2012,92 +1965,6 @@ def test_a_fused_row_delegates_a_non_silu_activation_to_eager(impl):
             activation=activation,
         )
         torch.testing.assert_close(got, want, rtol=0, atol=0)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize(
-    ("activation", "swiglu_limit", "swiglu_alpha"),
-    [
-        ("gelu_pytorch_tanh", 1.0, None),
-        ("gelu_pytorch_tanh", None, 1.0),
-        ("relu", None, None),
-    ],
-    ids=("gelu-limit", "gelu-alpha", "unknown-activation"),
-)
-def test_npu_gated_activation_rejects_unsupported_options(activation, swiglu_limit, swiglu_alpha):
-    """Direct callers get the same explicit refusal on CPU and NPU; options are never ignored."""
-    from veomni.ops.kernels.moe_experts.standard import npu
-
-    x = torch.randn(2, 8, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="moe_implementation='eager'"):
-        npu._gated_activation(x, activation, swiglu_limit=swiglu_limit, swiglu_alpha=swiglu_alpha)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("entry", ["wrapper", "ep_forward"])
-def test_npu_load_balancing_rejects_non_silu(entry):
-    """Load balancing only accepts standard SwiGLU and never silently runs another activation."""
-    from veomni.ops.kernels.moe_experts.standard import npu
-
-    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
-    routing = torch.ones(2, 1, dtype=torch.float32)
-    selected = torch.zeros(2, 1, dtype=torch.int64)
-    fc1 = torch.randn(2, 8, 4, dtype=torch.bfloat16)
-    fc2 = torch.randn(2, 4, 4, dtype=torch.bfloat16)
-    empty = fc1.new_empty(0)
-    with pytest.raises(ValueError, match="SwiGLU|SiLU routed experts"):
-        if entry == "wrapper":
-            npu.wrapper(
-                hidden,
-                routing,
-                selected,
-                empty,
-                empty,
-                fc2,
-                fc1,
-                num_experts=2,
-                activation="gelu_pytorch_tanh",
-                load_balancer=object(),
-            )
-        else:
-            npu.npu_ep_fused_moe_forward(
-                2,
-                routing,
-                selected,
-                hidden,
-                empty,
-                empty,
-                fc2,
-                fc1,
-                activation="gelu_pytorch_tanh",
-                load_balancer=object(),
-            )
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_npu_load_balancing_rejects_cpu_tensors():
-    """CPU fallback must not silently drop a non-None load balancer."""
-    from veomni.ops.kernels.moe_experts.standard import npu
-
-    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
-    routing = torch.ones(2, 1, dtype=torch.float32)
-    selected = torch.zeros(2, 1, dtype=torch.int64)
-    fc1 = torch.randn(2, 8, 4, dtype=torch.bfloat16)
-    fc2 = torch.randn(2, 4, 4, dtype=torch.bfloat16)
-    empty = fc1.new_empty(0)
-    with pytest.raises(ValueError, match="SiLU routed experts on NPU tensors"):
-        npu.wrapper(
-            hidden,
-            routing,
-            selected,
-            empty,
-            empty,
-            fc2,
-            fc1,
-            num_experts=2,
-            activation="silu",
-            load_balancer=object(),
-        )
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

@@ -17,7 +17,7 @@ model:
     # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
     # now casts the affine weight to fp32, so it supports the mixed-precision
     # pair FSDP2 hands it (fp32 activation x bf16 weight) without the old 161002
-    # failure. To opt into A2 on Gemma 4, leave `rms_norm_implementation` unset
+    # failure. To opt into the fused RMSNorm row on Gemma 4, leave `rms_norm_implementation` unset
     # (`null`) so weighted `deepseek_v4` resolves to `torch_npu` while weightless
     # `gemma4` keeps `eager`; setting `torch_npu` explicitly raises because
     # `rms_norm/gemma4` only registers eager. This recipe still pins eager until
