@@ -300,8 +300,7 @@ shard and avoids quantizing the gathered weight on each rank.
 Requires eager native FSDP2 with BF16 mixed precision (including
 `CPUOffloadPolicy`). Pre-quantized MXFP8 transport requires even dim-0 sharding
 with both local dimensions divisible by 32 (otherwise falling back automatically
-to FP32 pass-through `qat_fp32`). All aliases of a shared projection weight
-must belong to the same FSDP unit and use MXFP8 with the same emulation setting.
+to FP32 pass-through `qat_fp32`).
 Unselected tied embeddings and heads keep their ordinary FSDP behavior.
 Partial resharding and model compilation are unsupported with this option.
 Per-site MXFP8 selections still apply.

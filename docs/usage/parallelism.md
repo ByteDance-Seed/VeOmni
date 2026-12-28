@@ -30,7 +30,7 @@ Under eager native FSDP2 with BF16 mixed precision, VeOmni automatically enables
 
 Automatic low-precision all-gather activates under eager native FSDP2 with BF16 mixed precision (including `CPUOffloadPolicy`) and skips cleanly when `mixed_precision.enable: false` (e.g., inference or frozen DPO reference), under DDP, or when `torch.compile` is enabled.
 
-Both dense torchao pre-quantized transports require even dim-0 sharding (falling back to `qat_fp32` otherwise): for `fp8`, both **global** weight dimensions must be divisible by 16; for `mxfp8`, both **local** shard dimensions must be divisible by 32. All aliases of a shared projection weight must land in the same FSDP unit and use the same transport. See [low-precision training](low_precision_training.md#automatic-fsdp2-allgather) for the op selection it pairs with.
+Both dense torchao pre-quantized transports require even dim-0 sharding (falling back to `qat_fp32` otherwise): for `fp8`, both **global** weight dimensions must be divisible by 16; for `mxfp8`, both **local** shard dimensions must be divisible by 32. See [low-precision training](low_precision_training.md#automatic-fsdp2-allgather) for the op selection it pairs with.
 
 ## Memory, Compile & Adapter Features
 
