@@ -414,7 +414,11 @@ def _check_lifecycle(mesh, dtype):
                 block.proj.weight[width // 2 :].mul_(8)
     state_dict = {k: v.detach().clone() for k, v in base.state_dict().items()}
     gathered, opt_gathered = build_model(state_dict, gather=True)
-    ordinary, opt_ordinary = build_model(state_dict, gather=False)
+    # Reference runs directly on unsharded FP32 master weights (matching FP32-direct quantization
+    # without BF16 weight truncation) and reduces BF16 parameter gradients in FP32 like FSDP2.
+    ref = nn.Sequential(_Block(), _Block())
+    ref.load_state_dict(state_dict)
+    opt_ref = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
 
     for step in range(2):
         gen = torch.Generator().manual_seed(900 + step)
@@ -430,18 +434,23 @@ def _check_lifecycle(mesh, dtype):
                 assert all(t.untyped_storage().nbytes() == 0 for t in payload)
         loss_g.backward()
 
-        loss_o = ordinary(x).float().square().mean()
-        loss_o.backward()
+        loss_r = ref(x).float().square().mean()
+        loss_r.backward()
+        for pr in ref.parameters():
+            grad = pr.grad.to(torch.bfloat16).float()
+            if mesh.size() > 1:
+                dist.all_reduce(grad, group=mesh.get_group(), op=dist.ReduceOp.AVG)
+            pr.grad = grad
 
-        torch.testing.assert_close(loss_g, loss_o, rtol=0, atol=0)
-        for (_, pg), (_, po) in zip(gathered.named_parameters(), ordinary.named_parameters(), strict=True):
-            torch.testing.assert_close(pg.grad.to_local(), po.grad.to_local(), rtol=0, atol=0)
+        torch.testing.assert_close(loss_g, loss_r, rtol=0, atol=0)
+        for (_, pg), (_, pr) in zip(gathered.named_parameters(), ref.named_parameters(), strict=True):
+            torch.testing.assert_close(pg.grad.full_tensor(), pr.grad, rtol=0, atol=0)
         opt_gathered.step()
-        opt_ordinary.step()
+        opt_ref.step()
         opt_gathered.zero_grad(set_to_none=True)
-        opt_ordinary.zero_grad(set_to_none=True)
-        for (_, pg), (_, po) in zip(gathered.named_parameters(), ordinary.named_parameters(), strict=True):
-            torch.testing.assert_close(pg.to_local(), po.to_local(), rtol=0, atol=0)
+        opt_ref.zero_grad(set_to_none=True)
+        for (_, pg), (_, pr) in zip(gathered.named_parameters(), ref.named_parameters(), strict=True):
+            torch.testing.assert_close(pg.full_tensor(), pr.data, rtol=0, atol=0)
 
 
 def _fake_fsdp_param(*, dtensor=False, local_shape=(64, 96), orig_shape=(128, 96), world=2, **overrides):

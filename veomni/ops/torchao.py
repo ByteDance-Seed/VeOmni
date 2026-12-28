@@ -245,21 +245,17 @@ def torchao_fp8_linear(
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
     if x.numel() == 0:
-        from torchao.float8.float8_training_tensor import Float8TrainingTensor
-
-        if isinstance(weight, Float8TrainingTensor):
-            if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
-                raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
-            if bias is not None and bias.shape != (weight.shape[0],):
-                raise ValueError(f"Expected bias of shape ({weight.shape[0]},), got {tuple(bias.shape)}.")
-            # Nothing runs on this path to reject the mismatch, as the GEMM path below does.
-            if weight.device != x.device or (bias is not None and bias.device != x.device):
-                raise ValueError("torchao float8 linear operands must be on the same device.")
-            # Same autocast precision as the GEMM path below.
-            if torch.is_autocast_enabled(x.device.type):
-                x = x.to(torch.get_autocast_dtype(x.device.type))
-            return _EmptyFP8LinearFunction.apply(x, weight, bias)
-        return F.linear(x, weight, bias)
+        if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
+            raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
+        if bias is not None and bias.shape != (weight.shape[0],):
+            raise ValueError(f"Expected bias of shape ({weight.shape[0]},), got {tuple(bias.shape)}.")
+        # Nothing runs on this path to reject the mismatch, as the GEMM path below does.
+        if weight.device != x.device or (bias is not None and bias.device != x.device):
+            raise ValueError("torchao float8 linear operands must be on the same device.")
+        # Same autocast precision as the GEMM path below.
+        if torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
+        return _EmptyFP8LinearFunction.apply(x, weight, bias)
 
     from torchao.float8.float8_linear import matmul_with_hp_or_float8_args
 
