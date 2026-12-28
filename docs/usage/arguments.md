@@ -107,4 +107,11 @@ For complete general field lists and defaults, inspect `veomni/arguments/argumen
 
 - `train.checkpoint.extra_parallel_canonical_layout` opts into the [canonical EP/PLE checkpoint layout](checkpoint.md#versioned-extraparallel-layout).
 
+`dpo_config.explicit_segment_provenance` (default `true`) requires built-in DPO
+segment metadata to distinguish one-token segments from padding. See the
+[DPO guide](../examples/qwen3_dpo.md#experimental-explicit-segment-provenance)
+for supported inputs, rank agreement, and checkpoint restrictions.
+
+- `dpo_config.audited_unpadded_tokenizer_sha256` can name an explicitly audited fast tokenizer. For the audit and replay contract, see the [DPO producer guide](dpo_producer_contract.md).
+
 - Standard AdamW state offload keeps moment and update precision tied to the parameter dtype. Use an explicit FP32-master optimizer when FP32 state is required.

@@ -145,7 +145,8 @@ use the same settings. SeedOmni `ModuleRuntime` rejects the opt-in when enabled
 in its resolved per-module accelerator configuration, regardless of `fsdp_scope`.
 Composed Omni wraps and custom model parallelization also reject the opt-in. MoE
 LoRA expert wrappers reject the opt-in because
-their separate kernel is not covered. DPO reference-model isolation and resume
+their separate kernel is not covered. DPO keeps the option on the policy and
+disables this weight-gradient-only option on its frozen reference model. Resume
 configuration checks are not wired by this option yet. Keep the setting fixed
 across checkpoint save and resume when comparing training trajectories.
 

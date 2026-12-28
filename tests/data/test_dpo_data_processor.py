@@ -138,7 +138,7 @@ def test_dpo_rejects_weighted_input_without_silently_dropping_it(key):
         )
 
 
-@pytest.mark.parametrize("key", ["loss_weight", "loss_weights"])
+@pytest.mark.parametrize("key", ["loss_weights"])
 def test_dpo_rejects_template_produced_weights(key):
     class WeightedTemplate(_FakeChatTemplate):
         def encode_messages(self, messages, max_seq_len=None):
@@ -148,3 +148,56 @@ def test_dpo_rejects_template_produced_weights(key):
 
     with pytest.raises(ValueError, match="does not support token loss_weights"):
         process_dpo_example({"chosen": [1, 2], "rejected": [3, 4]}, chat_template=WeightedTemplate())
+
+
+@pytest.mark.parametrize("key", ["loss_weight", "loss_weights"])
+def test_dpo_provenance_render_rejects_template_produced_weights(key):
+    from veomni.data.data_transform import _dpo_conversation_encodings
+
+    class WeightedTemplate(_FakeChatTemplate):
+        def encode_messages(self, messages, max_seq_len=None):
+            return {key: [0.5]}
+
+    chosen = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    rejected = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "b"}]
+    with pytest.raises(ValueError, match="DPO does not support token loss_weights"):
+        _dpo_conversation_encodings(WeightedTemplate(), chosen, rejected, 32)
+
+
+def test_dpo_chatml_shared_history_normalizes_whitespace_with_unequal_final_answers():
+    from veomni.data.chat_template import ChatmlTemplate
+    from veomni.data.data_transform import _dpo_conversation_encodings
+
+    class _CharTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [ord(ch) for ch in text]
+
+    template = ChatmlTemplate(_CharTokenizer())
+    chosen = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "short"},
+    ]
+    rejected = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "old answer "},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "much longer rejected completion"},
+    ]
+    chosen_enc, rejected_enc = _dpo_conversation_encodings(template, chosen, rejected, 512)
+    shared_prefix_len = len(
+        template.encode_messages(
+            [
+                {"role": "user", "content": "first", "loss_mask": 0},
+                {"role": "assistant", "content": "old answer", "loss_mask": 0},
+                {"role": "user", "content": "second", "loss_mask": 0},
+            ],
+            max_seq_len=512,
+        )["input_ids"]
+    )
+    assert chosen_enc["labels"][:shared_prefix_len].eq(IGNORE_INDEX).all()
+    assert rejected_enc["labels"][:shared_prefix_len].eq(IGNORE_INDEX).all()
+    assert chosen_enc["labels"][shared_prefix_len:].ne(IGNORE_INDEX).all()
+    assert rejected_enc["labels"][shared_prefix_len:].ne(IGNORE_INDEX).all()
+    assert chosen_enc["input_ids"].numel() != rejected_enc["input_ids"].numel()

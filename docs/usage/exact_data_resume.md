@@ -26,7 +26,7 @@ Each custom source used in a `WeightedMultiSourceDataset` needs these members:
 
 `WeightedMultiSourceDataset` gathers source identities during initialization,
 validates each source in
-[`validate_exact_resume_state`](../../veomni/data/dataset.py#L1359), and calls
+[`validate_exact_resume_state`](../../veomni/data/dataset.py#L1348), and calls
 [`reset_for_epoch`](../../veomni/data/dataset.py#L1125) when entering a
 persistent-worker epoch. The implementation
 currently declares persistent-worker **cold** resume only for its built-in
@@ -92,7 +92,7 @@ non-strict loader resumed at an epoch boundary. It primes the supported native
 loaders described above before restoring the CPU RNG, and other loaders after
 restoring it. A custom stateful loader that
 already creates a restored iterator in `load_state_dict` can set
-[`_veomni_resume_iterator_prepared = True`](../../veomni/trainer/callbacks/global_state_callback.py#L1043)
+[`_veomni_resume_iterator_prepared = True`](../../veomni/trainer/callbacks/global_state_callback.py#L1333)
 **after** installing its restored
 queue. The callback then skips that extra priming call. The subsequent training
 loop's first `iter(loader)` must return that same prepared iterator without

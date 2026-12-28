@@ -27,6 +27,7 @@ usage/ops.md
 usage/parallelism.md
 usage/checkpoint.md
 usage/checkpoint_scheduler_recipes.md
+usage/dpo_producer_contract.md
 usage/exact_data_resume.md
 usage/trainer.md
 usage/adding_models.md

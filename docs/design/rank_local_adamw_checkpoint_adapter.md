@@ -122,17 +122,17 @@ is not an acceptance test.
 
 An optimizer that owns file-backed state may provide the zero-argument
 `checkpoint_abort_file_backed_state()` hook.
-[`ModelCheckpointManager.load()`](../../veomni/models/checkpoint/manager.py#L356)
-fences the optimizer and calls the hook on the optimizer and on each
-`MultiOptimizer` leaf that defines it if checkpoint loading, trainer step or
-scheduler restoration, generation validation, or the final distributed barrier
-fails. These failures may occur before, during, or after optimizer state
-restoration, so the hook must tolerate uninitialized, partially restored, and
-fully restored state. The hook owns its optimizer's cleanup or invalidation: it
-should make any partially restored file-backed state unusable until the
-optimizer is rebuilt or explicitly recovered. It must not perform collectives
-and should be safe to call more than once. The manager ignores ordinary cleanup
-exceptions so the original failure is propagated; it does not report the
-checkpoint as successfully loaded. Optimizers without file-backed state need
-no hook. Failures before checkpoint loading starts remain the responsibility of
-their original owners.
+[`ModelCheckpointManager.load()`](../../veomni/models/checkpoint/manager.py#L312)
+fences the optimizer and [calls the hook](../../veomni/models/checkpoint/manager.py#L369)
+on the optimizer and on each `MultiOptimizer` leaf that defines it if checkpoint
+loading, trainer step or scheduler restoration, generation validation, or the
+final distributed barrier fails. These failures may occur before, during, or
+after optimizer state restoration, so the hook must tolerate uninitialized,
+partially restored, and fully restored state. The hook owns its optimizer's
+cleanup or invalidation: it should make any partially restored file-backed state
+unusable until the optimizer is rebuilt or explicitly recovered. It must not
+perform collectives and should be safe to call more than once. The manager
+ignores ordinary cleanup exceptions so the original failure is propagated; it
+does not report the checkpoint as successfully loaded. Optimizers without
+file-backed state need no hook. Failures before checkpoint loading starts remain
+the responsibility of their original owners.

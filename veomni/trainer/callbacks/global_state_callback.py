@@ -36,10 +36,12 @@ export and the tokenizer/config sidecars are scheduled by
 On-disk contract: ``docs/usage/checkpoint.md``.
 """
 
+import copy
 import hashlib
 import json
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -62,6 +64,19 @@ logger = helper.create_logger(__name__)
 
 # Keys of ``state_dict`` that belong to ``loader/`` rather than ``extra_state/``.
 _LOADER_KEYS = ("train_dataloader",)
+
+
+def _agree_dpo_output_checkpoint(value, group=None):
+    if not dist.is_initialized():
+        return value
+    device = "cpu" if dist.get_backend(group) == "gloo" else get_device_type()
+    low = torch.tensor([int(value)], dtype=torch.int32, device=device)
+    high = low.clone()
+    dist.all_reduce(low, op=dist.ReduceOp.MIN, group=group)
+    dist.all_reduce(high, op=dist.ReduceOp.MAX, group=group)
+    if not torch.equal(low, high):
+        raise RuntimeError("DPO ranks disagree on whether the output checkpoint is the loaded checkpoint")
+    return value
 
 
 def _contains_retired_streaming_cursor(cursor):
@@ -297,7 +312,12 @@ class GlobalStateCallback(Callback):
         self._epoch_start_global_step = state.global_step
 
     def on_epoch_end(self, state: TrainerState, **kwargs) -> None:
-        if state.global_step <= self._epoch_start_global_step:
+        is_dpo = callable(getattr(type(self.trainer), "validate_dpo_provenance_checkpoint", None))
+        last_saved_step = getattr(self, "_last_saved_step", -1)
+        dpo_pending_epoch = is_dpo and getattr(self.trainer, "_dpo_pending_epoch_end", None) is not None
+        dpo_saved_this_step = is_dpo and state.global_step == last_saved_step
+        epoch_start_step = getattr(self, "_epoch_start_global_step", -1)
+        if state.global_step <= epoch_start_step and not (dpo_pending_epoch or dpo_saved_this_step):
             logger.info_rank0(
                 f"Skipping trainer state save at epoch_end (epoch {state.epoch}: no training "
                 f"step ran, global_step still {state.global_step})."
@@ -305,9 +325,11 @@ class GlobalStateCallback(Callback):
             return
         dcp_due = self.dcp_every_n_epochs and (state.epoch + 1) % self.dcp_every_n_epochs == 0
         hf_due = self.save_hf_weights and self.hf_every_n_epochs and (state.epoch + 1) % self.hf_every_n_epochs == 0
-        if dcp_due or hf_due:
-            if state.global_step != self._last_saved_step:
-                self.save_global_state(state, require_optimizer_checkpoint=bool(dcp_due))
+        if dcp_due or hf_due or dpo_saved_this_step:
+            if state.global_step != last_saved_step or dpo_saved_this_step:
+                self.save_global_state(
+                    state, require_optimizer_checkpoint=bool(dcp_due), refresh_epoch_state=dpo_saved_this_step
+                )
             else:
                 logger.info_rank0(
                     f"Skipping duplicate trainer state save at epoch_end (global_step {state.global_step} "
@@ -332,7 +354,20 @@ class GlobalStateCallback(Callback):
         loader = self.trainer.train_dataloader
         if _has_exact_sft_dynamic_resume(self.trainer):
             loader._strict_resume_contract = True
-        if hasattr(self.trainer, "data_iterator") and hasattr(self.trainer.data_iterator, "state_dict"):
+        is_dpo = callable(getattr(type(self.trainer), "validate_dpo_provenance_checkpoint", None))
+        pending_cursor = getattr(self.trainer, "_dpo_pending_loader_state", None) if is_dpo else None
+        pending_epoch = getattr(self.trainer, "_dpo_pending_epoch_end", None) if is_dpo else None
+        if pending_epoch is not None and pending_cursor is not None:
+            # The old cursor still describes the buffered tail of this epoch.
+            # Reading the fresh next-epoch loader here may start workers and
+            # prefetch using the old sampler epoch before set_epoch runs.
+            train_dataloader_state = pending_cursor
+        elif is_dpo and getattr(self, "_dpo_finished_cursor", None) is not None:
+            # A completed run exported into a different output directory has
+            # no new iterator. Keep the saved cursor rather than initializing
+            # a fresh loader and overwriting the final recovery position.
+            train_dataloader_state = self._dpo_finished_cursor
+        elif hasattr(self.trainer, "data_iterator") and hasattr(self.trainer.data_iterator, "state_dict"):
             train_dataloader_state = self.trainer.data_iterator.state_dict()
         elif self.trainer.train_dataloader is not None:
             train_dataloader_state = self.trainer.train_dataloader.state_dict()
@@ -361,6 +396,16 @@ class GlobalStateCallback(Callback):
             "torch_rng_state": torch.get_rng_state(),
             "device_rng_state": get_device_rng_state(),
         }
+        dpo_protocol = getattr(type(self.trainer), "dpo_provenance_checkpoint_state", None)
+        if callable(dpo_protocol):
+            dpo_protocol_state = dpo_protocol(self.trainer)
+            if dpo_protocol_state is not None:
+                result["dpo_provenance_protocol"] = dpo_protocol_state
+                result["dpo_position"] = {
+                    "epoch": state.epoch,
+                    "step_in_epoch": self.trainer._dpo_epoch_step,
+                    "epoch_complete": self.trainer._dpo_epoch_complete,
+                }
         offline_runtime = _offline_condition_runtime(self.trainer)
         if offline_runtime is not None:
             result["_veomni_offline_condition"] = offline_runtime.offline_condition_state()
@@ -370,7 +415,9 @@ class GlobalStateCallback(Callback):
             )
         return result
 
-    def save_global_state(self, state: TrainerState, *, require_optimizer_checkpoint: bool = False) -> None:
+    def save_global_state(
+        self, state: TrainerState, *, require_optimizer_checkpoint: bool = False, refresh_epoch_state: bool = False
+    ) -> None:
         """Clear the step's manifest, write this rank's cursor files, write it back.
 
         Nothing here waits on the DCP. The cursor does not depend on those
@@ -385,22 +432,6 @@ class GlobalStateCallback(Callback):
         """
         args: "VeOmniArguments" = self.trainer.args
         step_root = layout.step_dir(args.train.checkpoint.save_path, state.global_step)
-
-        # A restarted run reaching this step again overwrites the cursor files, so
-        # the manifest an earlier attempt left has to go before the first of them
-        # lands -- otherwise a rewrite that dies half-way leaves a step that still
-        # reads as complete. Only this file: DCP's markers belong to
-        # ``DistributedCheckpointer``, which drops them when it rewrites a module.
-        # Rank 0 owns it, so rank 0 clears it, and every rank waits for that
-        # before writing anything of its own.
-        remove_error: Optional[Exception] = None
-        if self.rank == 0:
-            try:
-                layout.remove_manifest(step_root)
-            except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
-                logger.error(f"[RANK {self.rank}] failed to remove the manifest under {step_root}", exc_info=True)
-                remove_error = e
-        raise_if_any_rank_failed(remove_error, "removing the stale checkpoint manifest")
 
         def _abort_offline_shards() -> None:
             writer = getattr(self.trainer, "offline_cache_writer", None)
@@ -418,6 +449,7 @@ class GlobalStateCallback(Callback):
                 raise TypeError("Trainer checkpoint state must be a dictionary")
         except BaseException as exc:  # noqa: BLE001 - synchronize a rank-local cursor failure
             state_error = exc
+        trainer_generation = None
         try:
             raise_if_any_rank_failed(state_error, "collecting trainer checkpoint state")
             assert payload is not None
@@ -439,11 +471,44 @@ class GlobalStateCallback(Callback):
                 extra_payload["_veomni_optimizer_generations"] = generations
             else:
                 extra_payload.pop("_veomni_optimizer_generations", None)
+            state_root = step_root
+            if refresh_epoch_state:
+                # Publish the new cursor pair only after every rank has staged it.
+                # A failed refresh leaves the step-end manifest and files readable.
+                generation = [uuid.uuid4().hex if self.rank == 0 else None]
+                if dist.is_initialized():
+                    dist.broadcast_object_list(generation, src=0)
+                trainer_generation = generation[0]
+                state_root = layout.trainer_generation_root(step_root, trainer_generation)
+            else:
+                # A restarted run reaching this step again overwrites the cursor files, so
+                # the manifest an earlier attempt left has to go before the first of them
+                # lands -- otherwise a rewrite that dies half-way leaves a step that still
+                # reads as complete. Only this file: DCP's markers belong to
+                # ``DistributedCheckpointer``, which drops them when it rewrites a module.
+                remove_error: Optional[Exception] = None
+                if self.rank == 0:
+                    try:
+                        layout.remove_manifest(step_root)
+                    except Exception as e:  # noqa: BLE001 - every rank must leave before sidecar writes
+                        logger.error(
+                            f"[RANK {self.rank}] failed to remove the manifest under {step_root}", exc_info=True
+                        )
+                        remove_error = e
+                raise_if_any_rank_failed(remove_error, "removing the stale checkpoint manifest")
+
+            if generations or refresh_epoch_state:
+                loader_payload["_veomni_trainer_cursor_identity"] = {
+                    "step": state.global_step,
+                    "rank": self.rank,
+                    "optimizer_generations": generations,
+                    "trainer_generation": trainer_generation,
+                }
             write_error: Optional[Exception] = None
             try:
                 for path, blob in (
-                    (layout.loader_path(step_root, self.rank), loader_payload),
-                    (layout.extra_state_path(step_root, self.rank), extra_payload),
+                    (layout.loader_path(state_root, self.rank), loader_payload),
+                    (layout.extra_state_path(state_root, self.rank), extra_payload),
                 ):
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     torch.save(blob, path)
@@ -481,6 +546,7 @@ class GlobalStateCallback(Callback):
                     global_step=state.global_step,
                     world_size=args.train.world_size,
                     model_state=bool(getattr(self.trainer, "saves_model_state", True)),
+                    **({"trainer_generation": trainer_generation} if trainer_generation is not None else {}),
                 )
             except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
                 logger.error(f"[RANK {self.rank}] failed to write the manifest under {step_root}", exc_info=True)
@@ -497,14 +563,31 @@ class GlobalStateCallback(Callback):
         resume. A missing ``loader/`` leaves the cursor absent; exact SFT resume
         rejects it.
         """
-        extra_path = layout.extra_state_path(load_path, self.rank)
+        manifest = layout.read_manifest(load_path)
+        generation = manifest.get("trainer_generation") if manifest is not None else None
+        state_root = load_path if generation is None else layout.trainer_generation_root(load_path, generation)
+        extra_path = layout.extra_state_path(state_root, self.rank)
         if not os.path.exists(extra_path):
             return None
         merged = torch.load(extra_path, map_location="cpu", weights_only=False)
 
-        loader_file = layout.loader_path(load_path, self.rank)
+        loader_file = layout.loader_path(state_root, self.rank)
         if os.path.exists(loader_file):
-            merged.update(torch.load(loader_file, map_location="cpu", weights_only=False))
+            loader_state = torch.load(loader_file, map_location="cpu", weights_only=False)
+            optimizer_generations = merged.get("_veomni_optimizer_generations", {})
+            cursor_identity = loader_state.pop("_veomni_trainer_cursor_identity", None)
+            if (generation is not None or optimizer_generations) and cursor_identity != {
+                "step": merged.get("global_step"),
+                "rank": self.rank,
+                "optimizer_generations": optimizer_generations,
+                "trainer_generation": generation,
+            }:
+                raise ValueError("Trainer checkpoint loader cursor identity differs from its checkpoint generation")
+            if any(key not in _LOADER_KEYS for key in loader_state):
+                raise ValueError("Trainer checkpoint loader sidecar contains unexpected fields")
+            merged.update(loader_state)
+        if generation is not None:
+            merged["_veomni_trainer_generation"] = generation
         else:
             logger.warning(f"No dataloader cursor at {loader_file}; exact data continuation is unavailable.")
         return merged
@@ -590,8 +673,10 @@ class GlobalStateCallback(Callback):
         # before that reduction, so a rank that raised cannot strand its peers.
         read_error: Optional[Exception] = None
         current_state = None
+        dpo_sampler = None
         try:
             current_state = self._read_current(load_path)
+            loaded_state = current_state
             if isinstance(current_state, Mapping):
                 cursor = current_state.get("train_dataloader")
                 if "_veomni_external_data" in current_state or _contains_retired_streaming_cursor(cursor):
@@ -599,6 +684,136 @@ class GlobalStateCallback(Callback):
                         "External data checkpoint cannot be resumed by the native loader; "
                         "start a weights-only run or use a separately verified migration"
                     )
+            validator = getattr(type(self.trainer), "validate_dpo_provenance_checkpoint", None)
+            if callable(validator):
+                validator(
+                    self.trainer, loaded_state.get("dpo_provenance_protocol") if loaded_state is not None else None
+                )
+                if (
+                    loaded_state is None
+                    or not isinstance(loaded_state.get("train_dataloader"), dict)
+                    or not loaded_state["train_dataloader"]
+                ):
+                    raise ValueError(
+                        "DPO checkpoint recovery requires the rank-local dataloader cursor; "
+                        "start from weights only or restore the complete trainer state"
+                    )
+                if type(loaded_state.get("global_step")) is not int or loaded_state["global_step"] < 0:
+                    raise ValueError("DPO checkpoint recovery requires a valid nonnegative global_step")
+                rng = loaded_state.get("torch_rng_state")
+                if not isinstance(rng, torch.Tensor):
+                    raise ValueError("DPO exact recovery requires the saved CPU RNG state")
+                try:
+                    torch.Generator(device="cpu").set_state(rng)
+                except (RuntimeError, TypeError) as exc:
+                    raise ValueError("DPO checkpoint has invalid CPU RNG state") from exc
+                device_rng = loaded_state.get("device_rng_state")
+                if get_device_type() == "cpu" and device_rng is not None:
+                    if not isinstance(device_rng, torch.Tensor) or not torch.equal(device_rng, rng):
+                        raise ValueError("DPO checkpoint has conflicting CPU and device RNG states")
+                if get_device_type() != "cpu" and (
+                    device_rng is None or not callable(getattr(get_torch_device(), "set_rng_state", None))
+                ):
+                    raise ValueError("DPO exact recovery requires a restorable accelerator RNG state")
+                position = loaded_state.get("dpo_position")
+                if (
+                    type(position) is not dict
+                    or set(position) != {"epoch", "step_in_epoch", "epoch_complete"}
+                    or type(position["epoch"]) is not int
+                    or not 0 <= position["epoch"] < args.train.num_train_epochs
+                    or type(position["step_in_epoch"]) is not int
+                    or not 0 <= position["step_in_epoch"] <= args.train_steps
+                    or type(position["epoch_complete"]) is not bool
+                    or position["step_in_epoch"] > loaded_state["global_step"]
+                ):
+                    raise ValueError("DPO checkpoint recovery requires a valid epoch position")
+                from ...data.dynamic_batching import (
+                    DynamicBatchSizeDataLoader,
+                    _check_dpo_cursor_fields,
+                    _check_dpo_cursor_strategy,
+                )
+
+                if self.trainer.train_dataloader is None:
+                    raise ValueError("DPO checkpoint recovery requires an initialized dataloader")
+                if isinstance(self.trainer.train_dataloader, DynamicBatchSizeDataLoader):
+                    if type(self.trainer.train_dataloader) is not DynamicBatchSizeDataLoader:
+                        raise ValueError("DPO exact recovery does not support a custom dynamic loader")
+                    cursor = loaded_state["train_dataloader"]
+                    if "_veomni_resume_phase" not in cursor:
+                        raise ValueError("DPO dynamic loader cursor predates the exact-resume phase protocol")
+                    if (
+                        type(cursor.get("num_micro_batch")) is not int
+                        or cursor["num_micro_batch"] != self.trainer.train_dataloader.num_micro_batch
+                    ):
+                        raise ValueError("DPO dynamic loader microbatch geometry differs from the checkpoint")
+                    if type(cursor.get("step")) is not int or cursor["step"] != position["step_in_epoch"]:
+                        raise ValueError("DPO dynamic loader cursor step differs from the checkpoint position")
+                    _check_dpo_cursor_fields(cursor)
+                    _check_dpo_cursor_strategy(cursor, self.trainer.train_dataloader.batching_strategy)
+                    if self.trainer.train_dataloader._strict_resume_contract:
+                        self.trainer.train_dataloader.validate_resume_state(cursor)
+                    if position["step_in_epoch"] > 0 and cursor.get("_veomni_resume_phase") == "running":
+                        raise ValueError("DPO cursor was not captured at a completed training step")
+                    if not position["epoch_complete"] and cursor.get("_veomni_resume_phase") == "done":
+                        raise ValueError("DPO cursor cannot be exhausted before its epoch is complete")
+                    if (
+                        loaded_state["global_step"] > 0
+                        and position["step_in_epoch"] == 0
+                        and not position["epoch_complete"]
+                    ):
+                        raise ValueError("DPO cursor at an unconsumed epoch start is not an exact resume point")
+
+                # A restored worker iterator must be created with the saved
+                # epoch, not the sampler's freshly constructed epoch zero.
+                # Only the native, standard sampler has an idempotent epoch
+                # setter that we can safely invoke before loading its cursor.
+                loader = self.trainer.train_dataloader
+                from torchdata.stateful_dataloader.sampler import BatchSampler, StatefulDistributedSampler
+
+                from ...data.data_loader import DistributedDataloader
+                from ...data.dataset import MappingDataset
+
+                if isinstance(loader, DynamicBatchSizeDataLoader) != args.train.dyn_bsz:
+                    raise ValueError("DPO dataloader batching mode differs from its saved recovery configuration")
+                inner = loader._dataloader if isinstance(loader, DynamicBatchSizeDataLoader) else loader
+                sampler = getattr(inner, "sampler", None)
+                if (
+                    type(inner) is DistributedDataloader
+                    and type(inner.dataset) is MappingDataset
+                    and type(sampler) is StatefulDistributedSampler
+                ):
+                    loader_config = args.data.dataloader
+                    parallel = self.trainer.policy_model.parallel_state
+                    if (
+                        inner.num_workers != loader_config.num_workers
+                        or inner.persistent_workers != (loader_config.persistent_workers and inner.num_workers > 0)
+                        or inner.in_order != loader_config.in_order
+                        or (inner.num_workers > 0 and inner.in_order is not True)
+                        or inner.batch_size != args.train.dataloader_batch_size
+                        or inner.drop_last != loader_config.drop_last
+                        or inner.generator is not None
+                        or inner.snapshot_every_n_steps != 1
+                        or type(inner.batch_sampler) is not BatchSampler
+                        or inner.batch_sampler.sampler is not inner.sampler
+                        or inner.batch_sampler.batch_size != inner.batch_size
+                        or inner.batch_sampler.drop_last != inner.drop_last
+                        or (
+                            isinstance(loader, DynamicBatchSizeDataLoader)
+                            and loader._drop_last != loader_config.drop_last
+                        )
+                        or sampler.shuffle != loader_config.shuffle
+                        or sampler.drop_last is not False
+                        or sampler.seed != args.train.seed
+                        or inner.dataset.seed != args.train.seed
+                        or sampler.dataset is not inner.dataset
+                        or sampler.num_replicas != parallel.dp_size
+                        or sampler.rank != parallel.dp_rank
+                    ):
+                        raise ValueError("DPO native dataloader runtime differs from its saved recovery configuration")
+                    if isinstance(loader, DynamicBatchSizeDataLoader):
+                        dpo_sampler = sampler
+                else:
+                    raise ValueError("DPO exact recovery requires the native dataloader and stateful sampler")
         except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
             logger.error(f"[RANK {self.rank}] failed to read trainer state under {load_path}", exc_info=True)
             read_error = e
@@ -618,9 +833,9 @@ class GlobalStateCallback(Callback):
             return None
 
         global_state = current_state
-        # This cursor format cannot be resumed after the one-shot drain path
-        # was removed. Check it before *any* rank enters loader restoration;
-        # custom loaders may perform their own collectives during restore.
+        dpo_recovery = callable(getattr(type(self.trainer), "validate_dpo_provenance_checkpoint", None))
+        # Reject an incompatible legacy cursor on every rank before any
+        # loader or DPO position restoration can perform its own collectives.
         cursor = None
         global_step = None
         cursor_error = None
@@ -655,8 +870,7 @@ class GlobalStateCallback(Callback):
                     validate_writer(writer_state)
             saved_sft_context = "_veomni_dynamic_context" in global_state
             saved_geometry = isinstance(cursor, dict) and "_veomni_resume_geometry" in cursor
-            is_dpo = getattr(self.trainer, "_dpo_resume_proven", False) is True
-            if not strict_sft and (saved_sft_context or (saved_geometry and not is_dpo)):
+            if not strict_sft and (saved_sft_context or (saved_geometry and not dpo_recovery)):
                 raise ValueError(
                     "Cannot restore a strict dynamic SFT cursor into a different data path; "
                     "use a verified migration or start a new weights-only run"
@@ -666,8 +880,7 @@ class GlobalStateCallback(Callback):
                     raise ValueError("Trainer and optimizer checkpoint steps differ")
                 if global_state.get("_veomni_optimizer_generations") != generations:
                     raise ValueError("Trainer cursor and optimizer checkpoint generations differ")
-                dpo_proven = getattr(self.trainer, "_dpo_resume_proven", False) is True
-                if loader is not None and not strict_sft and not dpo_proven:
+                if loader is not None and not strict_sft and not dpo_recovery:
                     logger.warning_rank0(
                         "Resuming the existing loader cursor without a verified exact data-resume contract; "
                         "the optimizer state is validated, but the subsequent data sequence may differ."
@@ -824,6 +1037,7 @@ class GlobalStateCallback(Callback):
                     prepared_sft_buffer = loader.prepare_sft_next_epoch_buffer(cursor)
             elif (
                 type(loader) is DynamicBatchSizeDataLoader
+                and not dpo_recovery
                 and cursor is not None
                 and global_step > 0
                 and args.train_steps > 0
@@ -841,7 +1055,12 @@ class GlobalStateCallback(Callback):
             from ...data.data_loader import DistributedDataloader
 
             raw_loader = loader._dataloader if type(loader) is DynamicBatchSizeDataLoader else loader
-            if type(raw_loader) is DistributedDataloader and global_step > 0 and cursor is not None:
+            if (
+                not dpo_recovery
+                and type(raw_loader) is DistributedDataloader
+                and global_step > 0
+                and cursor is not None
+            ):
                 from torch.utils.data.distributed import DistributedSampler
                 from torchdata.stateful_dataloader.sampler import BatchSampler, StatefulDistributedSampler
 
@@ -879,6 +1098,8 @@ class GlobalStateCallback(Callback):
                 raise ValueError("multi-source trainer checkpoint is missing its data cursor")
             weighted_replay = weighted_loader and cursor is not None
             if weighted_replay:
+                if dpo_recovery:
+                    raise ValueError("DPO recovery does not support replayable multi-source streams")
                 replay_timeout = raw_loader.resume_replay_timeout_seconds
                 replay_workers = raw_loader.num_workers
                 if not strict_sft:
@@ -913,8 +1134,46 @@ class GlobalStateCallback(Callback):
             replay_contract={"weighted": global_weighted_replay},
         )
 
+        if dpo_recovery and dist.is_initialized():
+            steps = [None] * dist.get_world_size()
+            position = global_state["dpo_position"]
+            local_position = (
+                global_state["global_step"],
+                position["epoch"],
+                position["step_in_epoch"],
+                position["epoch_complete"],
+                global_state.get("_veomni_trainer_generation"),
+            )
+            dist.all_gather_object(steps, local_position)
+            if len(set(steps)) != 1:
+                raise ValueError(f"DPO checkpoint position differs across ranks: {steps}")
+        if dpo_recovery:
+            epoch_error = None
+            try:
+                position = global_state["dpo_position"]
+                same_epoch = not position["epoch_complete"] and position["step_in_epoch"] != args.train_steps
+                if same_epoch and dpo_sampler is not None:
+                    dpo_sampler.set_epoch(position["epoch"])
+            except BaseException as exc:
+                epoch_error = exc
+            raise_if_any_rank_failed(epoch_error, "preparing the DPO sampler epoch", group=default_group)
+
+        same_output_checkpoint = False
+        if dpo_recovery:
+            path_error = None
+            try:
+                save_path = getattr(args.train.checkpoint, "save_path", None)
+                save_step_path = layout.step_dir(save_path, global_step) if save_path else None
+                same_output_checkpoint = bool(
+                    save_step_path and layout.same_checkpoint_path(save_step_path, load_path)
+                )
+            except BaseException as exc:
+                path_error = exc
+            raise_if_any_rank_failed(path_error, "checking DPO output checkpoint path", group=default_group)
+            same_output_checkpoint = _agree_dpo_output_checkpoint(same_output_checkpoint, group=default_group)
+
         def restore_local(action, description, group=default_group):
-            if not (coordinated_resume or global_weighted_replay):
+            if not (coordinated_resume or dpo_recovery or global_weighted_replay):
                 action()
                 return
             error = None
@@ -927,9 +1186,23 @@ class GlobalStateCallback(Callback):
         def restore_position():
             self.trainer.state.global_step = global_step
             self._restore_position(global_state)
+            if dpo_recovery:
+                position = global_state["dpo_position"]
+                self.trainer.state.epoch = position["epoch"]
+                self.trainer._dpo_epoch_step = position["step_in_epoch"]
+                self.trainer._dpo_epoch_complete = position["epoch_complete"]
+                self.trainer._dpo_pending_loader_state = (
+                    cursor if getattr(self.trainer, "_dpo_pending_epoch_end", None) is not None else None
+                )
+                self._dpo_finished_cursor = cursor if self.trainer.start_epoch >= args.train.num_train_epochs else None
+                self._last_saved_step = global_step if same_output_checkpoint else -1
 
         restore_local(restore_position, "restoring trainer position")
-
+        dpo_new_epoch = dpo_recovery and self.trainer.start_epoch != global_state["dpo_position"]["epoch"]
+        if dpo_recovery:
+            self.trainer._dpo_restore_fixed_iterator_rng = bool(
+                not dpo_new_epoch and not isinstance(self.trainer.train_dataloader, DynamicBatchSizeDataLoader)
+            )
         channel_loss_state = global_state.get("channel_loss_callback")
         channel_loss_callback = getattr(self.trainer, "channel_loss_callback", None)
         restore_local(
@@ -938,7 +1211,6 @@ class GlobalStateCallback(Callback):
             else None,
             "restoring channel-loss state",
         )
-
         offline_cache_writer_state = global_state.get("offline_cache_writer")
         offline_cache_writer = getattr(self.trainer, "offline_cache_writer", None)
         restore_local(
@@ -975,13 +1247,18 @@ class GlobalStateCallback(Callback):
 
         def restore_loader():
             loader = self.trainer.train_dataloader
-            if loader is None or cursor is None:
+            if dpo_new_epoch and isinstance(loader, DynamicBatchSizeDataLoader):
+                loader.load_next_epoch_buffer(cursor)
+                return
+            if dpo_new_epoch or loader is None or cursor is None:
                 return
             if strict_sft and type(loader) is DynamicBatchSizeDataLoader:
                 loader._strict_resume_contract = True
-            if self.trainer.start_step:
+            if not dpo_recovery and self.trainer.start_step:
                 from torch.utils.data.distributed import DistributedSampler
                 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
+
+                from ...data.data_loader import DistributedDataloader
 
                 if (
                     type(loader) is DynamicBatchSizeDataLoader
@@ -995,19 +1272,31 @@ class GlobalStateCallback(Callback):
             if sft_next_epoch:
                 loader.load_sft_next_epoch_buffer(prepared_sft_buffer)
                 if weighted_replay and raw_loader.persistent_workers:
+                    # An uninterrupted persistent loader reuses its workers at
+                    # the next epoch and does not draw a new base seed. Prime
+                    # replacement workers before restoring the trainer RNG.
                     loader.set_epoch(self.trainer.start_epoch)
                     raw_loader.prime_persistent_epoch_for_resume()
             else:
-                prepare_epoch = getattr(loader, "prepare_resume_epoch", None)
-                if self.trainer.start_step != 0 and callable(prepare_epoch):
-                    prepare_epoch(self.trainer.start_epoch)
-                loader.load_state_dict(cursor)
-                if supports_native_iterator_rebuild(loader) and (
+
+                def prepare_resume_epoch():
+                    prepare = getattr(loader, "prepare_resume_epoch", None)
+                    if self.trainer.start_step != 0 and callable(prepare):
+                        prepare(self.trainer.start_epoch)
+
+                prepare_resume_epoch()
+                needs_copy = dpo_recovery and not isinstance(loader, DynamicBatchSizeDataLoader)
+                loader.load_state_dict(copy.deepcopy(cursor) if needs_copy else cursor)
+                if dpo_recovery:
+                    # Validate deferred source errors without consuming a training sample.
+                    iter(loader)
+                    prepare_resume_epoch()
+                    loader.load_state_dict(cursor)
+                elif supports_native_iterator_rebuild(loader) and (
                     self.trainer.start_step != 0 or (global_step == 0 and bool(cursor))
                 ):
-                    # Recreating a StatefulDataLoader iterator draws a base
-                    # seed.  Rebuild it before restoring the checkpoint RNG,
-                    # then let the training loop consume that same iterator.
+                    # The training loop must reuse the iterator rebuilt before
+                    # restoring the checkpoint's CPU RNG.
                     loader.prime_restored_iterator()
 
         replay_group = None
@@ -1034,6 +1323,7 @@ class GlobalStateCallback(Callback):
             supported_native = supports_native_iterator_rebuild(loader)
             if (
                 strict_sft
+                or dpo_recovery
                 or self.trainer.start_step != 0
                 or sft_next_epoch
                 or loader is None
@@ -1063,7 +1353,8 @@ class GlobalStateCallback(Callback):
                     if hasattr(loader.batch_sampler, "next_yielded"):
                         loader.batch_sampler.next_yielded = 0
 
-        restore_local(lambda: prime_epoch_loader(native=True), "initializing the native data iterator")
+        if not dpo_recovery:
+            restore_local(lambda: prime_epoch_loader(native=True), "initializing the native data iterator")
 
         def restore_rng():
             rng_state = global_state.get("torch_rng_state")
@@ -1214,6 +1505,17 @@ class GlobalStateCallback(Callback):
 
     def _restore_position(self, global_state: Dict[str, Any]) -> None:
         args: "VeOmniArguments" = self.trainer.args
+        if callable(getattr(type(self.trainer), "validate_dpo_provenance_checkpoint", None)):
+            position = global_state["dpo_position"]
+            epoch, step = position["epoch"], position["step_in_epoch"]
+            self.trainer._dpo_pending_epoch_end = None
+            if step == args.train_steps and not position["epoch_complete"]:
+                self.trainer._dpo_pending_epoch_end = (epoch, step)
+            if position["epoch_complete"] or step == args.train_steps:
+                epoch, step = epoch + 1, 0
+            self.trainer.start_epoch = epoch
+            self.trainer.start_step = step
+            return
         global_step = global_state["global_step"]
         self.trainer.start_epoch = global_step // args.train_steps
         self.trainer.start_step = global_step % args.train_steps

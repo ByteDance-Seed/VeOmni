@@ -477,11 +477,13 @@ class BaseTrainer(Stateful, ABC):
             seq_classification=seq_classification,
         )
 
-    def _build_dataloader(self):
+    def _build_dataloader(self, *, dpo_no_synthetic_padding: bool = False):
         args: VeOmniArguments = self.args
         dataloader_kwargs = asdict(args.data.dataloader)
         dataloader_type = dataloader_kwargs.pop("type")
         dataloader_kwargs.pop("use_background_prefetcher", None)
+        if dpo_no_synthetic_padding and dataloader_type == "native":
+            dataloader_kwargs["_dpo_no_synthetic_padding"] = True
         if dataloader_type == "native":
             dataloader_kwargs["resume_replay_timeout_seconds"] = args.data.resume_replay_timeout_seconds
         self.train_dataloader = build_dataloader(
@@ -620,8 +622,32 @@ class BaseTrainer(Stateful, ABC):
             callback.on_epoch_end(self.state)
 
     def on_step_begin(self, micro_batches=None, **kwargs):
-        for callback in self._callbacks:
+        callbacks = self._callbacks
+        channel = getattr(self, "channel_loss_callback", None)
+        meter = getattr(self, "environ_meter_callback", None)
+        reordered = (
+            channel is not None
+            and meter is not None
+            and channel in callbacks
+            and meter in callbacks
+            and callbacks.index(channel) > callbacks.index(meter)
+        )
+        if reordered:
+            # The meter consumes multisource metadata. Capture it first, while
+            # retaining the original callback order for step-end reporting.
+            callbacks = list(callbacks)
+            callbacks.remove(channel)
+            callbacks.insert(callbacks.index(meter), channel)
+        channel_elapsed = 0.0
+        for callback in callbacks:
+            started = time.perf_counter() if reordered and callback is channel else None
             callback.on_step_begin(self.state, micro_batches=micro_batches, **kwargs)
+            if started is not None:
+                channel_elapsed = time.perf_counter() - started
+            elif reordered and callback is meter and getattr(meter, "_step_timing_used_preflight", False) is not True:
+                # Keep the meter's previous timing contract: include channel
+                # capture, but exclude the meter's own metadata accounting.
+                meter.start_time -= channel_elapsed
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None, aux_metrics=None):
         for callback in self._callbacks:

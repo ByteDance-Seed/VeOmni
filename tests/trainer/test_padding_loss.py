@@ -369,26 +369,78 @@ def test_distributed_dynamic_tail_is_explicitly_rejected(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("trainer_name", ["dpo", "omni"])
-def test_composed_trainers_reject_padding_before_updating(trainer_name):
-    from veomni.trainer.omni.omni_trainer import OmniTrainer
-    from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+def _dpo_dynamic_tail_builder_worker(rank, endpoint):
+    from datetime import timedelta
+    from unittest.mock import patch
 
-    trainer_type = TextDPOTrainer if trainer_name == "dpo" else OmniTrainer
-    trainer = object.__new__(trainer_type)
+    import torch.distributed as dist
+
+    from veomni.data import data_loader as loaders
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        state = SimpleNamespace(dp_size=2, dp_rank=rank, sp_size=1, sp_enabled=False)
+        kwargs = dict(
+            dataset=[{"labels": torch.tensor([1])}, {"labels": torch.tensor([2])}],
+            micro_batch_size=1,
+            global_batch_size=2,
+            dataloader_batch_size=1,
+            max_seq_len=8,
+            train_steps=1,
+            dyn_bsz=True,
+            dyn_bsz_runtime="main",
+            drop_last=False,
+            num_workers=0,
+            prefetch_factor=None,
+            pin_memory=False,
+            collate_fn=lambda batch: batch,
+        )
+        with patch.object(loaders, "get_parallel_state", return_value=state):
+            with pytest.raises(ValueError, match="requires drop_last=True"):
+                loaders.build_native_dataloader(**kwargs)
+            loader = loaders.build_native_dataloader(**kwargs, _dpo_no_synthetic_padding=True)
+        assert loader._dpo_disallow_implicit_restart is True
+        completed = torch.tensor(1)
+        dist.all_reduce(completed)
+        assert completed.item() == 2
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_dpo_dynamic_tail_builder_retains_no_synthetic_padding_policy():
+    from tests.tools.launch_utils import spawn_with_rendezvous
+
+    spawn_with_rendezvous(_dpo_dynamic_tail_builder_worker, nprocs=2)
+
+
+@pytest.mark.parametrize("trainer_name", ["dpo", "omni"])
+def test_composed_trainers_reject_padding_before_updating(trainer_name, monkeypatch):
+    from veomni.trainer.omni.omni_trainer import OmniTrainer
+
     if trainer_name == "dpo":
-        trainer.base = SimpleNamespace()
-    trainer.state = SimpleNamespace(global_step=3)
-    with pytest.raises(ValueError, match="does not support padded micro-batches"):
-        trainer.train_step(iter([[{"padding_flag": True}]]))
-    assert trainer.state.global_step == 3
-    with pytest.raises(ValueError, match="does not support padded micro-batches"):
-        trainer.forward_backward_step({"padding_flag": True})
-    if trainer_name == "omni":
+        from tests.trainer.test_dpo_pair_mean import _build_trainer, _microbatch
+
+        state = SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0)
+        trainer, _ = _build_trainer(state, distributed=False, monkeypatch=monkeypatch)
+        batch = _microbatch([1])
+        batch["padding_flag"] = True
+        with pytest.raises(RuntimeError, match="padding"):
+            trainer.train_step(iter([[batch]]))
+        assert trainer.state.global_step == 0
+        assert trainer.policy_model.optimizer.steps == 0
+    else:
+        trainer = object.__new__(OmniTrainer)
+        trainer.state = SimpleNamespace(global_step=3)
+        with pytest.raises(ValueError, match="does not support padded micro-batches"):
+            trainer.train_step(iter([[{"padding_flag": True}]]))
+        assert trainer.state.global_step == 3
         trainer.offline_cache_writer = object()
         with pytest.raises(ValueError, match="does not support padded micro-batches"):
             trainer.offline_cache_step(iter([[{"padding_flag": True}]]))
         assert trainer.state.global_step == 3
+    with pytest.raises(ValueError, match="does not support padded micro-batches"):
+        trainer.forward_backward_step({"padding_flag": True})
 
 
 @pytest.mark.parametrize("trainer_name", ["base", "text", "vlm"])
@@ -642,6 +694,27 @@ def test_dpo_wrapper_reads_and_clears_base_preflight_clock_across_steps(monkeypa
         assert "_step_preflight_start_time" not in trainer.__dict__
 
 
+@pytest.mark.parametrize("preflight", [False, True])
+def test_reordered_channel_capture_counts_elapsed_once(monkeypatch, preflight):
+    from veomni.trainer.base import BaseTrainer
+    from veomni.trainer.callbacks import trace_callback
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.state = SimpleNamespace()
+    trainer.environ_meter = SimpleNamespace(add=lambda _batch: None)
+    trainer._step_preflight_start_time = 100.0 if preflight else None
+    meter = object.__new__(trace_callback.EnvironMeterCallback)
+    meter.trainer = trainer
+    channel = SimpleNamespace(on_step_begin=lambda *_args, **_kwargs: None)
+    trainer.channel_loss_callback, trainer.environ_meter_callback = channel, meter
+    trainer._callbacks = [meter, channel]
+    clock = iter((10.0, 13.0))
+    monkeypatch.setattr(trace_callback.time, "time", lambda: 130.0)
+    monkeypatch.setattr(trace_callback.time, "perf_counter", lambda: next(clock))
+    trainer.on_step_begin(micro_batches=[{"labels": torch.tensor([1])}])
+    assert meter.start_time == (100.0 if preflight else 127.0)
+
+
 def test_packed_train_step_and_adamw_update_match_without_padding(monkeypatch):
     import copy
 
@@ -738,24 +811,25 @@ def _dpo_weight_guard_worker(rank, endpoint):
 
     import torch.distributed as dist
 
-    from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+    from tests.trainer.test_dpo_pair_mean import _build_trainer, _microbatch
 
     dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        trainer = object.__new__(TextDPOTrainer)
-        trainer.base = SimpleNamespace(
-            state=SimpleNamespace(global_step=3),
-            _reset_async_activation_offload_if_enabled=lambda _model: None,
-            on_step_begin=lambda micro_batches, **_kwargs: micro_batches[0].pop("loss_weights", None),
-        )
-        trainer.policy_model = SimpleNamespace()
+        state = SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, fsdp_group=dist.group.WORLD)
+        trainer, _ = _build_trainer(state, distributed=True)
+        callback_calls = []
+        trainer.base.on_step_begin = lambda **_kwargs: callback_calls.append(True)
         for key in ("loss_weight", "loss_weights"):
-            batch = {"labels": torch.tensor([1, 2])}
+            batch = _microbatch([1])
             if rank == 1:
                 batch[key] = torch.tensor([0.5, 0.5])
-            with pytest.raises(RuntimeError, match="DPO preforward validation failed"):
+            with pytest.raises(
+                RuntimeError, match="DPO pair-count preflight failed.*does not support token loss_weights"
+            ):
                 trainer.train_step(iter([[batch]]))
-            assert trainer.state.global_step == 3
+            assert trainer.state.global_step == 0
+            assert trainer.policy_model.optimizer.steps == 0
+            assert not callback_calls
         with pytest.raises(RuntimeError, match="end of data at different times"):
             loss_utils.fetch_training_micro_batches(iter([] if rank == 0 else [[{"labels": torch.tensor([1])}]]))
         with pytest.raises(StopIteration):
@@ -777,36 +851,39 @@ def test_dpo_asymmetric_weights_fail_before_forward_on_all_ranks():
     spawn_with_rendezvous(_dpo_weight_guard_worker, args=(), nprocs=2)
 
 
-def test_dpo_step_begin_stop_iteration_is_not_loader_eof():
-    from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+def test_dpo_step_begin_stop_iteration_is_not_loader_eof(monkeypatch):
+    from tests.trainer.test_dpo_pair_mean import _build_trainer, _microbatch
 
     def stop(**_kwargs):
         raise StopIteration("callback")
 
-    trainer = object.__new__(TextDPOTrainer)
-    trainer.base = SimpleNamespace(
-        state=SimpleNamespace(global_step=3),
-        _reset_async_activation_offload_if_enabled=lambda _model: None,
-        on_step_begin=stop,
-    )
-    trainer.policy_model = SimpleNamespace()
+    state = SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0)
+    trainer, _ = _build_trainer(state, distributed=False, monkeypatch=monkeypatch)
+    trainer.base.on_step_begin = stop
     with pytest.raises(RuntimeError, match="step-begin callback raised StopIteration"):
-        trainer.train_step(iter([[{"labels": torch.tensor([1, 2])}]]))
-    assert trainer.state.global_step == 3
+        trainer.train_step(iter([[_microbatch([1])]]))
+    assert trainer.state.global_step == 0
+    assert trainer.policy_model.optimizer.steps == 0
 
 
 def test_dpo_preflight_timer_includes_padding_validation(monkeypatch):
     import veomni.trainer.text_dpo_trainer as dpo_module
+    from tests.trainer.test_dpo_pair_mean import _build_trainer, _microbatch
 
     events = []
     monkeypatch.setattr(dpo_module, "time", SimpleNamespace(time=lambda: events.append("timer") or 123))
-    monkeypatch.setattr(loss_utils, "contains_padding", lambda _batch: events.append("padding") or True)
-    trainer = object.__new__(dpo_module.TextDPOTrainer)
-    trainer.base = SimpleNamespace()
-    with pytest.raises(ValueError, match="does not support padded micro-batches"):
-        trainer.train_step(iter([[{"padding_flag": True}]]))
+
+    def reject(*_args, **_kwargs):
+        events.append("validation")
+        raise ValueError("rejected batch")
+
+    monkeypatch.setattr(dpo_module, "_dpo_pair_weighting", reject)
+    state = SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0)
+    trainer, _ = _build_trainer(state, distributed=False, monkeypatch=monkeypatch)
+    with pytest.raises(ValueError, match="rejected batch"):
+        trainer.train_step(iter([[_microbatch([1])]]))
     assert trainer.base._step_preflight_start_time == 123
-    assert events == ["timer", "padding"]
+    assert events == ["timer", "validation"]
 
 
 def _sft_fetch_guard_worker(rank, endpoint):

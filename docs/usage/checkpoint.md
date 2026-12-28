@@ -67,6 +67,38 @@ externally mapped storage cannot be reliably identified and must not be used
 for model aliases. Quantized, non-strided and meta model tensors are unsupported.
 File-backed optimizer moments are separate and are not restricted here.
 
+DPO's `dpo_provenance_protocol` records the producer contract, objective and
+recovery geometry; `dpo_position` contains `epoch`, `step_in_epoch` and
+`epoch_complete`. Resume requires both fields and matching positions across
+ranks; missing or incompatible state is rejected before training continues.
+Trainer-state recovery currently supports the native mapping dataset, native
+dataloader and standard stateful distributed sampler without persistent
+workers, a custom loader generator, out-of-order workers or background prefetch.
+Native DPO loaders take a worker snapshot at every source step, including
+fixed-batch runs, because one optimizer step can consume uneven microbatches.
+Other configurations can still be used for
+fresh training where supported, but their trainer-state exact resume is
+rejected. Set `data.resume_input_contract` and `data.resume_input_deterministic`
+as described below; the trusted input manifest must also cover the immutable
+DPO reference-model weights. This is a caller attestation; the trainer does not
+hash those weights. The reference is rebuilt from `model.model_path`, and the
+current trainer has no separate reference-model path. Starting a weights-only
+run from an exported policy sets the reference to those policy weights and can
+change the DPO objective; it is not an exact continuation. The saved dataset
+fingerprint is checked as an additional guard, not as a substitute for the
+manifest. Python, NumPy, and custom-component random states are not captured by
+this callback; data and worker transforms must also be deterministic, since
+worker torch RNG is not restored by this protocol. Recovery may temporarily copy
+the buffered samples on the host. The native multi-worker recovery checks were
+exercised with PyTorch 2.10 and torchdata
+0.11; other versions require their own validation.
+
+For native fixed-batch DPO on mapping datasets, `drop_last=False` includes a
+short final batch. Its optimizer step can contain fewer nonempty microbatches
+and is normalized by the actual pair count. The native distributed sampler may
+repeat samples to equalize DP ranks when the data size is not divisible by DP;
+the DPO microbatch collator does not add padding or replay.
+
 For main-process dynamic batching in the text and VLM trainers, exact resume
 requires either a native mapping dataset with an unchanged dataset fingerprint
 and native stateful and batch samplers, or an attested replayable weighted
@@ -90,10 +122,19 @@ are rejected because iterator initialization may advance CPU RNG.
 
 When the model checkpoint manager provides strict MultiOptimizer generation
 receipts, the trainer sidecar records that generation and recovery requires it
-to match the optimizer checkpoint and step. Managers without this protocol must
-still provide the standard completion manifest and DCP markers for optimizer
-continuation; custom checkpoint layouts without that evidence are rejected.
-These checks do not establish optimizer-to-cursor identity for such managers.
+to match the optimizer checkpoint and step. Dynamic-batching cursor checks
+alone do not establish optimizer-to-cursor identity for checkpoint managers
+without this protocol. The built-in ``ModelCheckpointManager`` and
+``DistributedCheckpointer`` record generation receipts for synchronous
+``MultiOptimizer`` checkpoints, including Muon and EP configurations. A
+same-output continuation is supported when the recorded step, generation and
+other optimizer, scheduler and data identities all match. An unversioned or
+otherwise ambiguous optimizer checkpoint requires a separately verified
+migration; changing the output directory does not establish its identity.
+Managers without this protocol must still provide the standard completion
+manifest and DCP markers for optimizer continuation; custom checkpoint layouts
+without that evidence are rejected. These checks alone do not establish
+optimizer-to-cursor identity for such managers.
 
 Set `data.resume_input_contract` to `sha256:<64 lowercase hex characters>`
 before training, and set `data.resume_input_deterministic=true` only when the
@@ -110,8 +151,8 @@ Omni trainer-state recovery also requires these fields: configure them before
 the first training run, or recovery is rejected. This source check alone does not
 establish exact recovery of the whole training trajectory. To start a new
 data stream, load the model weights as a new run instead of resuming its trainer
-state. Other trainer paths keep their existing resume contracts, including
-their own strict optimizer and data-codec checks where applicable.
+state. Other trainer paths retain their own optimizer, checkpoint-provider and
+data-codec checks.
 
 For the attested weighted multi-source streaming path, each worker reconstructs
 the original Hugging Face stream and rereads the rows that its source consumed
@@ -165,9 +206,10 @@ the loader and prefetch configuration used by a training profile.
 
 When main-process dynamic batching emits padded micro-batches in single-process
 SFT, padding is excluded from loss token counts, channel loss and auxiliary
-metrics, and its model forward/backward is skipped. Distributed main-process
-dynamic batching must use `drop_last=True` until tail step counts can be
-coordinated across ranks. All distributed loaders, including finite native
+metrics, and its model forward/backward is skipped. Distributed SFT main-process dynamic batching must use `drop_last=True` until tail
+step counts can be coordinated across ranks. The native DPO loader is an exception:
+it permits `drop_last=False`, forbids synthetic padding and implicit replay, and
+rejects an incomplete or uncoordinated final step. All distributed loaders, including finite native
 worker-based loaders, must coordinate fetch failures and EOF before entering
 the trainer and avoid injecting padded micro-batches. DPO and Omni reject padded
 micro-batches; custom data loaders must not inject padding into those objectives.
@@ -186,8 +228,9 @@ step; missing targets contribute zero and keys are reduced in sorted order.
 This includes MTP inputs; object-gather overhead on accelerators is unmeasured.
 Environment-meter token and FLOP estimates likewise count useful batches only.
 The main dynamic loader's configured `train_steps` limit is unchanged: a
-normal trainer does not consume extra flush batches beyond that limit, and a
-restartable source can be replayed to fill the requested number of steps.
+normal SFT trainer does not consume extra flush batches beyond that limit, and a
+restartable SFT source can be replayed to fill the requested number of steps.
+DPO never implicitly replays a source to fill that limit.
 
 For a `MultiOptimizer`, a completed checkpoint is not overwritten in place:
 the save fails before changing its manifest or shards. When rewinding to an
@@ -229,6 +272,13 @@ Optimizer class implementations, instance-level `state_dict` wrappers and
 registered hooks are trusted to preserve parameter IDs, group mappings and
 update semantics. A wrapper that changes the serialized mapping needs a
 matching, validated restore implementation for exact continuation.
+
+When epoch DCP saving is enabled, a step-scheduled HF/LoRA export first
+schedules its DCP through the trainer checkpoint callback. The built-in
+exporter already needs this DCP, so a later epoch save at the same step can
+reuse it. A custom HF-only exporter will also receive a DCP save at that HF
+step. Callers that save DCP outside the trainer callback must coordinate that
+save with the trainer's cadence to avoid writing the same step twice.
 
 When resuming a split-layout checkpoint with an ordinary Adam optimizer into
 its original output directory, the trainer reuses an unchanged same-step

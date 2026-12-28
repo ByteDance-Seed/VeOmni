@@ -7,7 +7,7 @@ it declares no method.
 
 - Mixin: [`OfflineEncodingMixin`](../../../veomni/models/seed_omni/mixins/offline_encoding_mixin.py#L20)
 - Run selector: [`train.training_task`](../../../veomni/arguments/omni_arguments_types.py#L746)
-- Meta build: [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L291)
+- Meta build: [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L308)
 
 ## Why cache a module's encoder
 
@@ -131,11 +131,11 @@ This follows the DiT trainer's condition model: either the module is loaded in
 full, or it is built on meta.
 
 - **`offline_training`.**
-  [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L291)
+  [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L308)
   is true when the module's class mixes in `OfflineEncodingMixin`. The class
   is resolved from the module config with `get_model_class`, because the init
   device has to be chosen before the module exists. Then
-  [`_build_model`](../../../veomni/models/seed_omni/omni_module_runtime.py#L344)
+  [`_build_model`](../../../veomni/models/seed_omni/omni_module_runtime.py#L404)
   passes `init_device="meta"`, and the
   [training build stops](../../../veomni/models/seed_omni/omni_module_runtime.py#L216)
   right after `requires_grad_(False)`: no parallel wrap, no weight load, no
