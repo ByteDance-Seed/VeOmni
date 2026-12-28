@@ -426,39 +426,25 @@ def test_causal_conv1d_fla_matches_eager(device):
     assert torch.allclose(b_e.grad, b_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
-def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
-    from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.triton import _host_varlen_metadata
+def test_ascendc_packed_boundaries():
+    from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.ascendc import _boundaries
 
-    cpu = torch.device("cpu")
-    with torch.inference_mode():
-        cu, indices = _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 32)
-    assert cu is None and not indices.is_inference()
-    assert indices.tolist() == [[0, 0], [0, 1], [1, 0], [2, 0]]
-    assert _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 32)[1] is indices
-    assert _host_varlen_metadata(cpu, torch.int32, (1, 33, 32), 32)[1].tolist() == [[0, 0], [1, 0], [1, 1], [2, 0]]
-    assert _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 16)[1].shape == (6, 2)
-    cu, indices64 = _host_varlen_metadata(cpu, torch.int64, (33, 1, 32), 32, (0, 33, 34, 66))
-    assert cu.tolist() == [0, 33, 34, 66]
-    assert indices64.dtype == cu.dtype == torch.int64
+    x = torch.empty(1, 128, 256)
+    cu = torch.tensor([0, 61, 128], dtype=torch.int32)
+    assert _boundaries(x, None, (61, 67)) == _boundaries(x, cu, None) == (0, 61, 128)
+    with pytest.raises(ValueError, match="every boundary"):
+        _boundaries(x, cu, (64, 64))
+    with pytest.raises(ValueError, match="positive"):
+        _boundaries(x, None, (61, 0, 67))
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 @pytest.mark.parametrize("dim", (256, 640))
-@pytest.mark.parametrize("layout", ("dense", "device_only", "host_lengths"))
+@pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("implementation", ("triton", "ascendc"))
-def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monkeypatch, implementation):
+def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, packed, implementation):
     _require_npu_conv_dependencies(implementation)
-    packed = layout != "dense"
-    lengths = (61, 67) if layout == "host_lengths" else None
-    if implementation == "triton" and lengths is not None:
-        from veomni.ops.kernels.gated_delta_rule.vendor.triton import convolution
-
-        def unexpected_prepare(*args, **kwargs):
-            pytest.fail("Packed host lengths must bypass device index preparation in forward and backward")
-
-        monkeypatch.setattr(convolution, "prepare_chunk_indices", unexpected_prepare)
-
     eager = resolve_op("causal_conv1d", "standard", "eager").wrapper
     other = resolve_op("causal_conv1d", "standard", implementation).wrapper
     torch.manual_seed(13)
@@ -479,7 +465,7 @@ def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monke
         out_e = torch.cat([eager(chunk, w_e, b_e, activation="silu") for chunk in x_e.split((61, 67), dim=1)], dim=1)
     else:
         out_e = eager(x_e, w_e, b_e, activation="silu")
-    out_o = other(x_o, w_o, b_o, cu_seqlens=cu, activation="silu", packed_seq_lens=lengths)
+    out_o = other(x_o, w_o, b_o, cu_seqlens=cu, activation="silu")
     torch.testing.assert_close(out_o.float().cpu(), out_e.float(), atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
 
     grad_output = torch.randn_like(out_o)
@@ -1259,18 +1245,18 @@ def test_fla_npu_as_int_list_accepts_inference_tensors():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Head-first packed convolution requires an NPU")
-@pytest.mark.parametrize("implementation", ("ascendc", "triton"))
-def test_head_first_packed_gradient(implementation):
+@pytest.mark.parametrize("activation", ("silu", None))
+def test_ascendc_head_first_packed_gradient(activation):
     from veomni.ops.kernels.gated_delta_rule import split_conv_qkv
 
-    _require_npu_conv_dependencies(implementation)
-    conv = resolve_op("causal_conv1d", "standard", implementation).wrapper
+    _require_fla_npu()
+    conv = resolve_op("causal_conv1d", "standard", "ascendc").wrapper
     torch.manual_seed(371)
     x = torch.randn(1, 128, 640, dtype=torch.bfloat16, device="npu", requires_grad=True)
     w = torch.randn(640, 4, dtype=torch.bfloat16, device="npu", requires_grad=True)
     cu = torch.tensor([0, 61, 128], device="npu", dtype=torch.int32)
-    ref = conv(x, w, None, cu, packed_seq_lens=(61, 67))
-    heads = conv(x, w, None, cu, packed_seq_lens=(61, 67), head_first=True)
+    ref = conv(x, w, None, cu, activation=activation)
+    heads = conv(x, w, packed_seq_lens=(61, 67), head_first=True, activation=activation)
     assert heads.shape == (1, 5, 128, 128) and heads.is_contiguous()
     qkv = split_conv_qkv(heads, 1, 3, 128, 128)
     assert all(t.transpose(1, 2).is_contiguous() for t in qkv)

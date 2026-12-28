@@ -55,7 +55,11 @@ when the selected implementation runs.
 | `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only), [`cce`](../../docs/usage/ops.md#cut-cross-entropy-on-ascend) (`standard` only, Ascend NPU, BF16) |
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
 | `load_balancing_loss` | `standard` | `eager`, `triton` |
-| `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
+| `rms_norm_gated` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `torch_npu`, [`triton`](../../docs/usage/gdn_gated_rmsnorm_triton.md) (Triton-Ascend) |
+| `causal_conv1d` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `triton` (Triton-Ascend), [`ascendc`](../../docs/usage/ops.md#qwen4-exp-gdn-convolution-on-ascend) (Ascend NPU, requires `fla_npu`) |
+| `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `triton` (Triton-Ascend), `fla_npu` |
+| `qhc` | `standard` | `eager`, [`ascendc`](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing) (Ascend NPU) |
+| `hc_inject` | `standard` | `eager`, [`triton`](../../docs/usage/ops.md#qwen4-exp-residual-injection) (Triton-Ascend) |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
 | `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |

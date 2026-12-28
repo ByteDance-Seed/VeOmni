@@ -20,7 +20,6 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ...optional import optional_tensor
-from . import head_first_output
 
 
 def wrapper(
@@ -32,8 +31,6 @@ def wrapper(
     activation: str | None = "silu",
     seq_idx: Tensor | None = None,
     backend: str | None = None,
-    packed_seq_lens: tuple[int, ...] | None = None,
-    head_first: bool = False,
 ) -> Tensor:
     """Dense causal depthwise conv1d. Empty or omitted *bias* is unused.
 
@@ -41,7 +38,7 @@ def wrapper(
     (``seq_idx`` / ``backend`` ignored). Nonempty *cu_seqlens* is
     unsupported on eager.
     """
-    del seq_idx, backend, packed_seq_lens
+    del seq_idx, backend
     if optional_tensor(cu_seqlens) is not None:
         raise ValueError("causal_conv1d eager does not support cu_seqlens")
 
@@ -59,5 +56,4 @@ def wrapper(
         out = F.silu(out)
     elif activation is not None:
         raise ValueError(f"unsupported causal_conv1d activation: {activation!r}")
-    output = out.transpose(1, 2).contiguous().to(dtype=x.dtype)
-    return head_first_output(output) if head_first else output
+    return out.transpose(1, 2).contiguous().to(dtype=x.dtype)

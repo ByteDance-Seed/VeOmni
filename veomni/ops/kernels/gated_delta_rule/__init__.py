@@ -23,7 +23,7 @@ through ``output_gate_type``. Functional extra is *weight*. FLA's unused norm
 bias is accepted.
 ``causal_conv1d`` is depthwise causal conv on ``[B, S, D]``. ``None`` or empty
 bias / ``cu_seqlens`` are unused. FLA ``seq_idx`` / ``backend`` are accepted.
-All rows accept ``head_first=True`` for contiguous [B, D // 128, S, 128]
+Only AscendC accepts ``head_first=True`` for contiguous [B, D // 128, S, 128]
 output. Eager has no varlen path.
 ``chunk_gated_delta_rule`` takes FLA ``[B, T, H, D]``. ``None`` or empty
 ``initial_state`` / ``cu_seqlens`` are unused. NPU varlen tables are accepted.

@@ -121,28 +121,6 @@ def _qwen4_exp_validate_packed_seq_lens(
     return lengths
 
 
-def _qwen4_exp_packed_seq_lens(
-    cu_seq_lens_q: torch.Tensor,
-    packed_sequence_slices: tuple[tuple[int, int], ...] | None,
-    batch_size: int,
-    sequence_length: int,
-) -> tuple[int, ...]:
-    """Prefer the collator's host boundaries over reading accelerator values."""
-    if packed_sequence_slices is None:
-        lengths = cu_seq_lens_q.diff().tolist()
-    else:
-        if len(packed_sequence_slices) + 1 != cu_seq_lens_q.numel():
-            raise ValueError("Qwen4-Exp packed slices must match the number of segments in cu_seq_lens_q.")
-        lengths = []
-        offset = 0
-        for start, end in packed_sequence_slices:
-            if start != offset:
-                raise ValueError("Qwen4-Exp packed slices must be contiguous and begin at zero.")
-            lengths.append(end - start)
-            offset = end
-    return _qwen4_exp_validate_packed_seq_lens(lengths, batch_size, sequence_length)
-
-
 def _qwen4_exp_sequence_parallel_state(parallel_state):
     """Resolve the active sequence-parallel group/rank/size across Ulysses and CP."""
     ulysses_enabled = bool(getattr(parallel_state, "ulysses_enabled", False))
@@ -727,6 +705,17 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 "Qwen4-Exp GatedDeltaNet does not support cache past-recording / assisted decoding rollback."
             )
 
+        # AscendC consumes the host lengths already derived from cu_seq_lens_q.
+        # Other backends retain the upstream tensor-only interface.
+        conv_cu_seqlens = cu_seq_lens_q
+        conv_kwargs = {}
+        if self.veomni_causal_conv1d.impl == "ascendc" and packed_seq_lens is not None:
+            conv_cu_seqlens = None
+            conv_kwargs["packed_seq_lens"] = packed_seq_lens
+            conv_kwargs["head_first"] = not sp_enabled and use_head_first_conv(
+                self.veomni_causal_conv1d, self.veomni_chunk_gated_delta_rule, self.head_k_dim, self.head_v_dim
+            )
+
         use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0)
         mixed_qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
@@ -805,11 +794,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 mixed_qkv,
                 conv_weight,
                 self.conv1d.bias,
-                cu_seq_lens_q,
+                conv_cu_seqlens,
                 activation=self.activation,
-                packed_seq_lens=packed_seq_lens,
                 seq_idx=None,
                 backend="triton",
+                **conv_kwargs,
             )
         else:
             local_num_k_heads = self.num_k_heads
@@ -840,17 +829,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         mixed_qkv,
                         conv_weight,
                         self.conv1d.bias,
-                        cu_seq_lens_q,
+                        conv_cu_seqlens,
                         activation=self.activation,
-                        packed_seq_lens=packed_seq_lens,
                         seq_idx=None,
                         backend="triton",
-                        head_first=use_head_first_conv(
-                            self.veomni_causal_conv1d,
-                            self.veomni_chunk_gated_delta_rule,
-                            self.head_k_dim,
-                            self.head_v_dim,
-                        ),
+                        **conv_kwargs,
                     )
             elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
                 cache.increase_count(self.layer_idx, 0)
@@ -2242,8 +2225,8 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
         if cu_seq_lens_q is not None and packed_seq_lens is None:
             sequence_length = inputs_embeds.shape[1] * sp_size if sp_enabled else inputs_embeds.shape[1]
-            packed_seq_lens = _qwen4_exp_packed_seq_lens(
-                cu_seq_lens_q, kwargs.get("packed_sequence_slices"), inputs_embeds.shape[0], sequence_length
+            packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
+                cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
             )
         cache_active = bool(use_cache or cache is not None)
         cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
@@ -3639,7 +3622,6 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         # --- Patch.5 ---
 
         cu_seq_lens_q = lm_kwargs.get("cu_seq_lens_q")
-        packed_sequence_slices = kwargs.get("packed_sequence_slices") if cu_seq_lens_q is not None else None
         if cu_seq_lens_q is None:
             if sp_enabled:
                 raise ValueError("Qwen4-Exp Ulysses/CP requires precomputed cu_seq_lens_q from the data collator.")
@@ -3647,10 +3629,12 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             lm_kwargs["cu_seq_lens_q"] = cu_seq_lens_q
         global_sequence_length = inputs_embeds.shape[1] * sp_size
         # --- Patch.7: Export host-side packed lengths once per forward. ---
-        # The collator exports host slices alongside cu_seq_lens_q. Reuse them
-        # across GDN/QSA/PLE without synchronizing the accelerator.
-        packed_seq_lens = _qwen4_exp_packed_seq_lens(
-            cu_seq_lens_q, packed_sequence_slices, inputs_embeds.shape[0], global_sequence_length
+        # Every GDN/QSA/PLE layer needs the same segment boundaries. The trainer
+        # moves cu_seq_lens_q onto the device, so deriving lengths per layer would
+        # sync GPU->CPU once per layer; derive them here once and thread the list
+        # through lm_kwargs for all layers to reuse.
+        packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
+            cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], global_sequence_length
         )
         lm_kwargs["packed_seq_lens"] = packed_seq_lens
         # --- Patch.7 ---
