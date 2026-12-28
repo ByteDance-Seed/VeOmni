@@ -402,7 +402,7 @@ def test_npu_matches_eager(variant: str):
     ],
     ids=["fp32x_bf16w", "bf16x_bf16w", "bf16x_fp32w", "fp16x_fp32w"],
 )
-def test_npu_deepseek_v4_mixed_precision_dtype_matrix(x_dtype: torch.dtype, w_dtype: torch.dtype):
+def test_npu_deepseek_v4_mixed_precision_dtype_matrix(x_dtype: torch.dtype, w_dtype: torch.dtype, monkeypatch):
     """Representative activation/weight pairs match eager with correct gradient dtypes.
 
     The fp32 activation with bf16 weight pair is the FSDP2 mixed-precision regression;
@@ -416,6 +416,24 @@ def test_npu_deepseek_v4_mixed_precision_dtype_matrix(x_dtype: torch.dtype, w_dt
     base_w = torch.randn(128, device="npu", dtype=w_dtype) * 0.1 + 1.0
     eager = resolve_op("rms_norm", "deepseek_v4", "eager").wrapper
     other = resolve_op("rms_norm", "deepseek_v4", "torch_npu").wrapper
+
+    import torch_npu
+
+    calls = []
+    real_forward = torch_npu.npu_rms_norm
+    real_backward = torch_npu.npu_rms_norm_backward
+
+    def traced_forward(*args, **kwargs):
+        calls.append("forward")
+        return real_forward(*args, **kwargs)
+
+    def traced_backward(*args, **kwargs):
+        calls.append("backward")
+        return real_backward(*args, **kwargs)
+
+    # Delegating spies pin that every mixed-precision row hits the fused kernels.
+    monkeypatch.setattr(torch_npu, "npu_rms_norm", traced_forward)
+    monkeypatch.setattr(torch_npu, "npu_rms_norm_backward", traced_backward)
 
     x_e, w_e = make_grad_leaves(base_x, base_w)
     x_o, w_o = make_grad_leaves(base_x, base_w)
@@ -436,6 +454,40 @@ def test_npu_deepseek_v4_mixed_precision_dtype_matrix(x_dtype: torch.dtype, w_dt
     assert x_o.grad.dtype == x_dtype
     assert w_o.grad.dtype == w_dtype
     torch.testing.assert_close(w_o.grad.float(), w_e.grad.float(), atol=grad_atol, rtol=grad_rtol)
+    assert calls == ["forward", "backward"]
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
+def test_npu_deepseek_v4_unsupported_dtype_falls_back_to_eager(monkeypatch):
+    """Unsupported activation dtypes (e.g. fp64) take the eager fallback path on NPU."""
+    import torch_npu
+
+    try:
+        base_x = torch.randn(2, 16, 128, device="npu", dtype=torch.float64)
+        base_w = torch.randn(128, device="npu", dtype=torch.float64) * 0.1 + 1.0
+    except (RuntimeError, TypeError):
+        pytest.skip("NPU device does not support float64 tensors")
+
+    calls = []
+    real_forward = torch_npu.npu_rms_norm
+
+    def traced_forward(*args, **kwargs):
+        calls.append("forward")
+        return real_forward(*args, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_rms_norm", traced_forward)
+    eager = resolve_op("rms_norm", "deepseek_v4", "eager").wrapper
+    other = resolve_op("rms_norm", "deepseek_v4", "torch_npu").wrapper
+    eps = 1e-6
+    out_e = eager(base_x, base_w, eps=eps)
+    out_o = other(base_x, base_w, eps=eps)
+    # Ascend does not support double backward (it casts compute to fp32), so this
+    # test only pins the forward eager fallback for an unsupported activation dtype.
+    assert calls == []
+    assert out_o.shape == out_e.shape
+    assert out_o.dtype == out_e.dtype
+    assert torch.isfinite(out_o).all()
+    torch.testing.assert_close(out_o.float(), out_e.float(), atol=RMS_NPU_FP32_ATOL, rtol=RMS_NPU_FP32_RTOL)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")

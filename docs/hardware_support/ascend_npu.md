@@ -96,8 +96,12 @@ Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It
 - **`rms_norm_implementation: eager`** — kept pinned in this recipe. The fused
   `rms_norm/deepseek_v4` row resolves to `torch_npu` and now casts the affine weight to fp32,
   supporting the FSDP2 mixed-precision pair (`fp32` activation × `bf16` weight) that previously
-  failed with `161002`; the eager row remains the default here until the fused row is enabled
-  by a separate rollout/parity decision.
+  failed with `161002`. To opt into A2 on Gemma 4, leave `rms_norm_implementation` unset
+  (`null`) rather than setting `torch_npu`: weighted norms (`deepseek_v4`) resolve to
+  `torch_npu` on Ascend while weightless `gemma4` norms (`v_norm`, router norm, embedding
+  pre-projection norm) resolve to `eager`; explicit `torch_npu` raises `KeyError` because
+  `rms_norm/gemma4` only registers `eager`. The eager row remains the default here until a
+  separate rollout/parity decision.
 - **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
   the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
   accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at

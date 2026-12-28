@@ -438,7 +438,10 @@ def wrapper(
         from . import eager as _eager
 
         if hidden_states.device.type == "npu":
-            logger.warning_once(f"moe_experts/standard/fused_npu falls back to eager for activation={activation!r}")
+            logger.warning_once(
+                f"moe_experts/standard/fused_npu falls back to eager for "
+                f"activation={activation!r}, swiglu_limit={swiglu_limit!r}"
+            )
         return _eager.wrapper(
             hidden_states,
             routing_weights,
