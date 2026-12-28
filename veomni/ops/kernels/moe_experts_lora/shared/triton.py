@@ -93,12 +93,16 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
             tile_total_M=tile_total_M,
         )
 
-        # Shared gate/up deltas depend only on the token, not the expert: compute
-        # them once on the [N, H] input, then scatter to the routed rows.
+        # Two independent shared LoRA deltas on gate / up halves.
+        # F.linear(x, W) computes x @ W.T, so each chain is:
+        #   tmp_side = hidden_states @ lora_a_side.T           [N, r]
+        #   delta_side = tmp_side    @ lora_b_side.T * scale    [N, I]
         tmp_gate = torch.nn.functional.linear(hidden_states, lora_a_gate)  # [N, r]
         delta_gate = torch.nn.functional.linear(tmp_gate, lora_b_gate) * lora_scale_gate  # [N, I]
         tmp_up = torch.nn.functional.linear(hidden_states, lora_a_up)  # [N, r]
         delta_up = torch.nn.functional.linear(tmp_up, lora_b_up) * lora_scale_up  # [N, I]
+        # Cat per-half deltas, scatter to routed rows and add into fc1_output *before*
+        # chunk + silu — LoRA must enter the pre-activation linear.
         fc1_output = fc1_output + moe_scatter(torch.cat([delta_gate, delta_up], dim=-1), scatter_index)
 
         # Standard fused MoE post-fc1.
@@ -253,8 +257,7 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
         # gives non-contiguous views into the [T, 2I] block; matmul handles
         # those, but we materialise contiguous copies for the wgrad
         # transpose-then-matmul to avoid pathological strides.
-        # Every routed row of a token shares one delta, so sum their grads per token.
-        grad_delta_gate, grad_delta_up = moe_gather(grad_fc1_output, scatter_index).chunk(2, dim=-1)  # [N, I]
+        grad_delta_gate, grad_delta_up = moe_gather(grad_fc1_output, scatter_index).chunk(2, dim=-1)
         grad_delta_gate = grad_delta_gate.contiguous()
         grad_delta_up = grad_delta_up.contiguous()
 
