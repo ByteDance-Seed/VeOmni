@@ -92,7 +92,9 @@ def permute_eager(
     elif routing_map is not None:
         if tokens.ndim != 2:
             raise ValueError(f"moe_token_permute expects 2-D tokens [N, H], got {tuple(tokens.shape)}.")
-        routing_width = indices.shape[1] if indices is not None else routing_map.shape[0]
+        if indices is None:
+            raise ValueError("moe_token_permute(eager) requires indices to validate routing_map.")
+        routing_width = indices.shape[1]
     else:
         if indices is None or num_experts is None:
             raise ValueError(
