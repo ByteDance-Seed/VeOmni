@@ -9,7 +9,8 @@ Reusable workflow definitions for AI coding agents working on VeOmni, following 
 | `veomni-new-model` | Integrate new models (LLM, MoE, VLM, DiT) & adapt GPU models to Ascend NPU |
 | `veomni-new-op` | Add/optimize GPU (Triton/QuACK) or Ascend NPU ops in `veomni/ops/kernels/` |
 | `veomni-profile` | Profile training, analyze Chrome traces (interval union), MFU, and memory bottlenecks |
-| `veomni-pr` | Fresh-subagent pre-PR review gate (including anti-bloat check) + `gh pr` workflow |
+| `veomni-pr-submit` | Author-side PR submission workflow (static checks, `/veomni-pr-review` gate, `gh pr create/edit`) |
+| `veomni-pr-review` | Read-only maintainer-style PR or branch review against `CONTRACT.md`, `tests/AGENTS.md`, and anti-bloat rules |
 | `veomni-dep-update` | Update `uv`, `torch`/CUDA, Ascend NPU, `transformers`, Docker pins, and `uv.lock` |
 | `veomni-seed-omni` | SeedOmni V2 composed modules, mixins, and training/generation graphs |
 

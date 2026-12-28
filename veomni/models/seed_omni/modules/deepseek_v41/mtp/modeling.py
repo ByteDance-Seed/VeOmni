@@ -66,6 +66,7 @@ from ..llm.modeling import (
     mhc_collapse,
     mhc_expand,
     require_fp32_pre_mix,
+    resolve_module_op_impl,
     round_window_kv,
 )
 from ..ngram.modeling import pack_ngram_inputs
@@ -102,7 +103,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             self.post_attention_layernorm.fuse_fp8_quant = True
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
-        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", config.ops_config.mhc_implementation)
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
         if stage_id == 0:
@@ -112,13 +113,11 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
                 config.hidden_size,
                 bias=False,
                 quant_dtype=linear_quant_dtype(config),
-                config=config,
-                site=f"layers.{layer_idx}.main_proj",
             )
             self.veomni_main_proj = VeomniOp(
                 "linear",
                 "standard",
-                config.ops_config.linear_implementation,
+                resolve_module_op_impl(config, "linear_implementation"),
                 site=f"layers.{layer_idx}.main_proj",
             )
             self.main_norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
@@ -264,9 +263,13 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         draft_positions = position_ids[:, :1] + 1 + torch.arange(block_size, device=hidden_states.device)
         cos, sin = rotary_emb(draft_positions, compressed=False)
 
-        wq_a_out, wkv_out = paired_linear(
-            hidden_states, attn.wq_a, attn.wkv, op_a=attn.veomni_wq_a, op_b=attn.veomni_wkv
-        )
+        if can_inplace and attn.veomni_wq_a.impl == "deepinfer" and attn.veomni_wkv.impl == "deepinfer":
+            wq_a_out, wkv_out = paired_linear(
+                hidden_states, attn.wq_a, attn.wkv, op_a=attn.veomni_wq_a, op_b=attn.veomni_wkv
+            )
+        else:
+            wq_a_out = dispatch_linear(attn.veomni_wq_a, attn.wq_a, hidden_states)
+            wkv_out = dispatch_linear(attn.veomni_wkv, attn.wkv, hidden_states)
         q_residual = attn.q_norm(wq_a_out)
         query = dispatch_linear(attn.veomni_wq_b, attn.wq_b, q_residual).unflatten(-1, (attn.n_heads, attn.head_dim))
         query = apply_interleaved_rope(
@@ -296,17 +299,31 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             .expand(batch, block_size, -1)
         )
 
-        output = attn.veomni_dsa_attention(
-            query,
-            window,
-            kv,
-            attn.attn_sink.float().contiguous(),
-            draft_positions,
-            sliding_window=attn.sliding_window,
-            compress_ratio=0,
-            sm_scale=attn.softmax_scale,
-            topk_idxs=topk_idxs,
-        )
+        sink = attn.attn_sink.float().contiguous()
+        if attn.veomni_dsa_attention.impl == "deepinfer":
+            output = attn.veomni_dsa_attention(
+                query,
+                window,
+                kv,
+                sink,
+                draft_positions,
+                sliding_window=attn.sliding_window,
+                compress_ratio=0,
+                sm_scale=attn.softmax_scale,
+                topk_idxs=topk_idxs,
+            )
+        else:
+            output = attn.veomni_dsa_attention(
+                query.contiguous(),
+                torch.cat([window, kv], dim=1).contiguous(),
+                None,
+                sink,
+                draft_positions,
+                sliding_window=attn.sliding_window,
+                compress_ratio=0,
+                sm_scale=attn.softmax_scale,
+                topk_idxs=topk_idxs.contiguous(),
+            )
         output = apply_interleaved_rope(
             output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=attn.veomni_rope
         )

@@ -71,5 +71,5 @@ code that must be maintained and scheduled; it has to earn its place.
   features `"conditional": true` with path triggers and `--include-conditional`;
   never add per-file `pytest` steps in `.github/workflows/`.
 
-See `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md` for full Docs/CI
+See `.agents/skills/veomni-pr-review/references/doc-ci-anti-bloat.md` for full Docs/CI
 audit rules.

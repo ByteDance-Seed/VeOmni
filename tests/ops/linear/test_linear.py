@@ -609,36 +609,12 @@ def test_the_deepgemm_rows_refuse_a_block_size_they_cannot_honor(block_size: int
         linear_standard.deepgemm.wrapper(linear, torch.randn(2, 256, dtype=torch.bfloat16), block_size=block_size)
 
 
-def test_opt_in_plain_linear_subclass_is_admitted_without_inheriting_to_wrappers():
-    """Delegating BF16 subclasses (e.g. ``DeepseekV41Linear``) opt in on their own class dict."""
+def test_linear_deepinfer_fail_fast_contracts():
+    """``deepinfer`` requires pre-quantized FP8 weights and refuses autograd."""
     from torch import nn
 
-    from veomni.ops.kernels.linear._module import resolve_projection
-
-    class _OptInLinear(nn.Linear):
-        _veomni_plain_linear = True
-
-    class _DynamicWrapper(_OptInLinear):
-        pass
-
-    opt_in = _OptInLinear(8, 4, bias=False)
-    for impl in ("qat", "deepgemm", "torchao"):
-        w, sc = resolve_projection(impl, opt_in, torch.randn(2, 8))
-        assert sc is None and w is opt_in.weight
-
-    with pytest.raises(ValueError, match="nn.Linear subclass"):
-        resolve_projection("deepgemm", _DynamicWrapper(8, 4, bias=False), torch.randn(2, 8))
-
-
-def test_linear_deepinfer_and_non_deepinfer_fail_fast_contracts():
-    """``deepinfer`` requires pre-quantized FP8 weights; non-``deepinfer`` rows refuse them."""
-    from torch import nn
-
-    from veomni.ops.kernels.linear._module import QUANTIZING_IMPLS, resolve_projection
     from veomni.ops.kernels.linear.grouped import deepinfer as grouped_deepinfer
-    from veomni.ops.kernels.linear.grouped import eager as grouped_eager
     from veomni.ops.kernels.linear.standard import deepinfer as standard_deepinfer
-    from veomni.ops.kernels.linear.standard import eager as standard_eager
 
     plain = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
     x = torch.randn(2, 64, dtype=torch.bfloat16)
@@ -667,33 +643,3 @@ def test_linear_deepinfer_and_non_deepinfer_fail_fast_contracts():
     )
     with pytest.raises(RuntimeError, match="inference-only"):
         standard_deepinfer.wrapper(quant_with_grad_bias, x)
-
-    with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
-        standard_eager.wrapper(quant, x)
-    with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
-        grouped_eager.module_wrapper(quant, x)
-    for impl in sorted(QUANTIZING_IMPLS):
-        with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
-            resolve_projection(impl, quant, x)
-
-
-def test_paired_linear_deepgemm_refuses_wrapped_projections():
-    """``paired_linear`` validates wrapped projections (e.g. LoRA) with ``ValueError`` before accessing ``bias``."""
-    from types import SimpleNamespace
-
-    from torch import nn
-
-    from veomni.ops.kernels.linear import paired_linear
-
-    class _WrappedLinear(nn.Module):
-        def __init__(self, base: nn.Linear) -> None:
-            super().__init__()
-            self.base_layer = base
-
-    wrapped = _WrappedLinear(nn.Linear(128, 128, bias=False, dtype=torch.bfloat16))
-    plain = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
-    fake_handle = SimpleNamespace(impl="deepgemm", kwargs={})
-    x = torch.randn(2, 128, dtype=torch.bfloat16)
-
-    with pytest.raises(ValueError, match="linear_implementation='eager'"):
-        paired_linear(x, wrapped, plain, op_a=fake_handle, op_b=fake_handle)

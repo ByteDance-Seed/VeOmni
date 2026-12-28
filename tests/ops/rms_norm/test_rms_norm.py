@@ -324,6 +324,57 @@ def test_triton_matches_eager():
     )
 
 
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton RMSNorm needs a GPU")
+def test_triton_fused_backward_edge_cases():
+    """Verify non-contiguous inputs, >MAX_FUSED_COLS fallback, create_graph, and batch invariance."""
+    pytest.importorskip("triton")
+    from veomni.ops.kernels.rms_norm.standard.triton import MAX_FUSED_COLS
+
+    triton_op = resolve_op("rms_norm", "standard", "triton").wrapper
+    eps = 1e-6
+    torch.manual_seed(0)
+
+    # Non-contiguous strided slice (odd hidden=153) & > MAX_FUSED_COLS fallback
+    for base, slc in (
+        (torch.randn(2, 16, 306, device="cuda", dtype=torch.bfloat16), lambda t: t[..., ::2]),
+        (torch.randn(4, MAX_FUSED_COLS + 64, device="cuda", dtype=torch.bfloat16), lambda t: t),
+    ):
+        xt = slc(base.clone()).detach().requires_grad_()
+        xr = slc(base.clone()).detach().requires_grad_()
+        w = torch.randn(xt.shape[-1], device="cuda", dtype=torch.bfloat16)
+        go = torch.randn_like(xt)
+        (wt,), (wr,) = make_grad_leaves(w), make_grad_leaves(w)
+        yt, yr = triton_op(xt, wt, eps=eps), _deepseek_v4_reference(xr, wr, eps)
+        torch.testing.assert_close(yt, yr, atol=RMS_TRITON_ATOL, rtol=RMS_TRITON_RTOL)
+        yt.backward(go)
+        yr.backward(go)
+        torch.testing.assert_close(xt.grad, xr.grad, atol=RMS_TRITON_GRAD_ATOL, rtol=RMS_TRITON_GRAD_RTOL)
+        torch.testing.assert_close(wt.grad, wr.grad, atol=RMS_TRITON_GRAD_ATOL, rtol=RMS_TRITON_GRAD_RTOL)
+
+    # Higher-order autograd (create_graph=True) falls back to differentiable backward
+    x32 = torch.randn(4, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+    w32 = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
+    gx, gw = torch.autograd.grad(triton_op(x32, w32, eps=eps), (x32, w32), torch.ones_like(x32), create_graph=True)
+    d2x, d2w = torch.autograd.grad(gx.sum() + gw.sum(), (x32, w32))
+    assert d2x.shape == x32.shape and d2w.shape == w32.shape
+
+    # Batch invariance: whole batch vs split chunks must be bitwise identical for fwd & grad_input
+    x_full = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
+    w_full = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    go_full = torch.randn_like(x_full)
+    xf, wf = make_grad_leaves(x_full, w_full)
+    yf = triton_op(xf, wf, eps=eps)
+    yf.backward(go_full)
+    ys, gxs = [], []
+    for xc, goc in zip(x_full.split((3, 5)), go_full.split((3, 5))):
+        xl, wl = make_grad_leaves(xc, w_full)
+        yc = triton_op(xl, wl, eps=eps)
+        yc.backward(goc)
+        ys.append(yc)
+        gxs.append(xl.grad)
+    assert torch.equal(yf, torch.cat(ys)) and torch.equal(xf.grad, torch.cat(gxs))
+
+
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 @pytest.mark.parametrize("variant", ["standard", "offset"])
 def test_npu_matches_eager(variant: str):

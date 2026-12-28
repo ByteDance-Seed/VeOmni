@@ -158,6 +158,46 @@ def test_deepseek_v4_variant_rounds_the_nope_prefix_only():
     assert dsv4.WINDOW_KV_BLOCK_SIZE == 64
 
 
+def test_fp8_roundtrip_allows_unaligned_unquantized_tail_when_quant_features_is_aligned():
+    """When quant_features is divisible by block_size, trailing untouched channels need not align."""
+    from veomni.ops.kernels.kv_round.deepseek_v4 import eager as dsv4_eager
+    from veomni.ops.kernels.kv_round.deepseek_v4 import triton as dsv4_triton
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
+    torch.manual_seed(0)
+    # 128 NoPE channels (divisible by block_size=64) + 32 untouched RoPE channels -> last=160 (160 % 64 != 0).
+    kv = torch.randn(2, 3, 160, dtype=torch.bfloat16)
+    expected = torch.cat([fp8_roundtrip(kv[..., :128], block_size=64), kv[..., 128:]], dim=-1)
+
+    eager_out = fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_out = triton_fp8_roundtrip(kv, block_size=64, quant_features=128)
+    triton_buf = torch.empty_like(kv)
+    returned_buf = triton_fp8_roundtrip(kv, block_size=64, quant_features=128, out=triton_buf)
+
+    torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
+    assert returned_buf is triton_buf
+    torch.testing.assert_close(triton_buf, expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_eager.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+    torch.testing.assert_close(dsv4_triton.round_window_kv(kv, rope_features=32), expected, rtol=0, atol=0)
+
+    # Full-tensor mode (quant_features=-1), misaligned quant_features, and non-positive block_size must still fail.
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by FP8 block size"):
+        triton_fp8_roundtrip(kv, block_size=64)
+    with pytest.raises(ValueError, match="not divisible by block_size"):
+        fp8_roundtrip(kv, block_size=64, quant_features=96)
+    with pytest.raises(ValueError, match="divisible by block_size"):
+        triton_fp8_roundtrip(kv, block_size=64, quant_features=96)
+    for bad_block_size in (0, -64):
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            fp8_roundtrip(kv, block_size=bad_block_size)
+        with pytest.raises(ValueError, match="FP8 block size must be positive"):
+            triton_fp8_roundtrip(kv, block_size=bad_block_size)
+
+
 def test_deepseek_v4_variant_rounds_whole_indexer_heads():
     """The indexer rounds the whole head over 128-wide groups, with no RoPE split."""
     from veomni.ops.kernels.kv_round.deepseek_v4 import eager as dsv4
@@ -282,6 +322,8 @@ def test_triton_round_trip_matches_eager(device: str, block_size: int):
 @pytest.mark.parametrize("block_size", [32, 64])
 def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     """``quant_features`` stops the round trip partway; the tail must stay untouched."""
+    from veomni.ops.kernels.kv_round.standard.triton import triton_fp8_roundtrip
+
     eager = VeomniOp("kv_round", "standard", "eager")
     triton = _triton_op("standard", device)
 
@@ -294,6 +336,31 @@ def test_triton_prefix_split_matches_eager(device: str, block_size: int):
     torch.testing.assert_close(actual, eager(x, block_size=block_size, quant_features=prefix), rtol=0, atol=0)
     torch.testing.assert_close(actual[..., prefix:], x[..., prefix:], rtol=0, atol=0)
 
+    # Unaligned untouched tail (e.g. last=160 with block_size=64, quant_features=128), including out=.
+    x_unaligned = torch.randn(2, 4, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    expected_unaligned = eager(x_unaligned, block_size=block_size, quant_features=prefix)
+    actual_unaligned = triton(x_unaligned, block_size=block_size, quant_features=prefix)
+    torch.testing.assert_close(actual_unaligned, expected_unaligned, rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., prefix:], x_unaligned[..., prefix:], rtol=0, atol=0)
+
+    out_buf = torch.empty_like(x_unaligned)
+    returned = triton_fp8_roundtrip(x_unaligned, block_size=block_size, quant_features=prefix, out=out_buf)
+    assert returned is out_buf
+    torch.testing.assert_close(out_buf, expected_unaligned, rtol=0, atol=0)
+
+    # Single-row contiguous prefix slice: out= must take precedence over inplace=True and leave x untouched.
+    x_single = torch.randn(1, prefix + block_size // 2, dtype=torch.bfloat16, device=device)
+    x_single_orig = x_single.clone()
+    out_single = torch.empty_like(x_single)
+    returned_single = triton_fp8_roundtrip(
+        x_single, block_size=block_size, quant_features=prefix, inplace=True, out=out_single
+    )
+    assert returned_single is out_single
+    torch.testing.assert_close(
+        out_single, eager(x_single_orig, block_size=block_size, quant_features=prefix), rtol=0, atol=0
+    )
+    assert torch.equal(x_single, x_single_orig)
+
 
 @_TRITON_DEVICE
 def test_triton_deepseek_v4_variants_match_eager(device: str):
@@ -305,6 +372,12 @@ def test_triton_deepseek_v4_variants_match_eager(device: str):
     # A KV entry: 128 NoPE channels in 64-wide groups, 64 RoPE channels kept.
     kv = torch.randn(2, 3, 192, dtype=torch.bfloat16, device=device)
     torch.testing.assert_close(triton(kv, rope_features=64), eager(kv, rope_features=64), rtol=0, atol=0)
+
+    # A KV entry with an unaligned RoPE tail: 128 NoPE + 32 RoPE -> last=160 (160 % 64 != 0).
+    kv_unaligned = torch.randn(2, 3, 160, dtype=torch.bfloat16, device=device)
+    actual_unaligned = triton(kv_unaligned, rope_features=32)
+    torch.testing.assert_close(actual_unaligned, eager(kv_unaligned, rope_features=32), rtol=0, atol=0)
+    torch.testing.assert_close(actual_unaligned[..., -32:], kv_unaligned[..., -32:], rtol=0, atol=0)
 
     # An indexer activation: the whole 128-wide head, no RoPE split.
     act = torch.randn(2, 3, 128, dtype=torch.bfloat16, device=device)

@@ -106,6 +106,7 @@ class VeomniFlopsCounter:
             "qwen3_5_moe": self._estimate_qwen3_5_family_flops,
             "qwen3_5_moe_text": self._estimate_qwen3_5_family_flops,
             "qwen4_exp": self._estimate_qwen4_exp_flops,
+            "qwen4_moe": self._estimate_qwen4_exp_flops,
             "gpt_oss": self._estimate_gpt_oss_flops,
             "gemma3": self._estimate_gemma3_flops,
             "gemma3_text": self._estimate_gemma3_flops,
@@ -866,6 +867,10 @@ class VeomniFlopsCounter:
         mlp_N = dim * mlp_hidden_dim * 2
         attn_linear_N = dim * (4 * dim)  # qkv and output proj
         merger_N = (out_hidden_size + (dim * (spatial_merge_size**2))) * (dim * (spatial_merge_size**2))
+        if self.config.model_type in ("qwen4_exp", "qwen4_moe"):
+            # Both merger projections run once per spatial group. The dense total
+            # below uses the pre-merge patch count, so amortize the work per patch.
+            merger_N //= spatial_merge_size**2
 
         # Qwen3 VL uses deep stack, one merger for every deepstack layer
         merger_count = 1 + len(getattr(config, "deepstack_visual_indexes", ()))

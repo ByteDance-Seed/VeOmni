@@ -1996,9 +1996,7 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: (
-        Optional[Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
-    ) = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
@@ -2009,17 +2007,17 @@ class OpsImplementationConfig:
             "inference-only Triton DeepSeek-V4.1 indexer."
         },
     )
-    dsa_attention_implementation: (
-        Optional[Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
-    ) = field(
-        default="eager",
-        metadata={
-            "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
-            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
-            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm; 'deepinfer' is the inference-only Triton sparse MQA "
-            "kernel."
-        },
+    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"] = (
+        field(
+            default="eager",
+            metadata={
+                "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
+                "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+                "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+                "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm; 'deepinfer' is the inference-only Triton sparse MQA "
+                "kernel."
+            },
+        )
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
         default="eager",
@@ -2174,8 +2172,6 @@ class OpsImplementationConfig:
         "gated_mlp_implementation",
         "linear_implementation",
         "kv_round_implementation",
-        "dsa_indexer_implementation",
-        "dsa_attention_implementation",
     )
 
     def _normalize_selections(self) -> None:

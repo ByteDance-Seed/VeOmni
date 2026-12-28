@@ -59,10 +59,9 @@ from ......models.transformers.deepseek_v4.dspark import (
     DSparkMarkovHead,
     main_window_indices,
 )
-from ......ops import VeomniOp
-from ......ops.kernels.dsa.attention.deepseek_v4.eager import SPARSE_QUERY_CHUNK
+from ......ops import OpsSelection, VeomniOp
+from ......ops.kernels.dsa.attention.deepseek_v4.eager import SPARSE_QUERY_CHUNK, dense_sparse_attn
 from ......ops.kernels.linear import paired_linear
-from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids, valid_seqlens_from_cu_seqlens
 from ......utils.tensor_utils import unflatten
@@ -96,25 +95,31 @@ from ..checkpoint_tensor_converter import (
 from .configuration import DeepseekV41LlmConfig
 
 
-_SHARED_EXPERT_STREAMS: dict[int, Any] = {}
-
-
-def _get_shared_expert_stream(device: torch.device):
-    idx = device.index if device.index is not None else 0
-    stream = _SHARED_EXPERT_STREAMS.get(idx)
-    if stream is None:
-        stream = get_torch_device().Stream(device=device)
-        _SHARED_EXPERT_STREAMS[idx] = stream
-    return stream
-
-
 # ---------------------------------------------------------------------------
 # DeepSeek-V4 reuse surface & module-level op resolution
 # ---------------------------------------------------------------------------
 
 
+def resolve_module_op_impl(config: Any, field: str, *, variant: str | None = None) -> str | OpsSelection | None:
+    """Read one op field off this module's own ``config.ops_implementation``.
+
+    ``None`` falls through to the host default for the ``(op, variant)``.
+    An explicit ``"none"`` is returned as written (for families like ``kv_round``).
+    Mapping-form per-site selections are converted to :class:`~veomni.ops.OpsSelection`.
+    """
+    del variant
+    ops_impl = getattr(config, "ops_implementation", None)
+    if isinstance(ops_impl, dict):
+        impl = ops_impl.get(field)
+        if isinstance(impl, dict):
+            return OpsSelection.from_config_value(impl)
+        if impl is not None:
+            return impl
+    return None
+
+
 class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
-    """RMS norm with VeOmni's ``rms_norm``/``deepseek_v4`` op dispatch."""
+    """RMS norm with VeOmni's fused-kernel dispatch, respecting module-level ``config.ops_implementation``."""
 
     fuse_fp8_quant: bool = False
 
@@ -124,20 +129,22 @@ class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
             self.veomni_rms_norm = VeomniOp(
                 "rms_norm",
                 "deepseek_v4",
-                config.ops_config.rms_norm_implementation,
+                resolve_module_op_impl(config, "rms_norm_implementation"),
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.veomni_rms_norm(
-            hidden_states,
-            self.weight,
-            eps=self.variance_epsilon,
-            fuse_fp8_quant=self.fuse_fp8_quant,
-        )
+        if self.fuse_fp8_quant and self.veomni_rms_norm.impl == "deepinfer":
+            return self.veomni_rms_norm(
+                hidden_states,
+                self.weight,
+                eps=self.variance_epsilon,
+                fuse_fp8_quant=True,
+            )
+        return super().forward(hidden_states)
 
 
 class DeepseekV4UnweightedRMSNorm(_generated.DeepseekV4UnweightedRMSNorm):
-    """The mHC input norm -- RMS without a learned weight, respecting module-level ``config.ops_config``."""
+    """The mHC input norm -- RMS without a learned weight, respecting module-level ``config.ops_implementation``."""
 
     def __init__(self, eps: float = 1e-6, config: Any = None) -> None:
         super().__init__(eps=eps)
@@ -145,7 +152,7 @@ class DeepseekV4UnweightedRMSNorm(_generated.DeepseekV4UnweightedRMSNorm):
             self.veomni_unweighted_rms_norm = VeomniOp(
                 "rms_norm",
                 "unweighted",
-                config.ops_config.rms_norm_implementation,
+                resolve_module_op_impl(config, "rms_norm_implementation", variant="unweighted"),
             )
 
 
@@ -275,20 +282,10 @@ def _raise_prequantized_forward_error(module_name: str, op_name: str, op_impl: s
 
 
 def dispatch_linear(op: VeomniOp, linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Dispatch a projection through ``op``."""
+    """Dispatch a projection through ``op``, failing fast on pre-quantized storage."""
+    if getattr(linear, "is_quantized", False) and op.impl != "deepinfer":
+        _raise_prequantized_forward_error(type(linear).__name__, "linear_implementation", op.impl)
     return op(linear, x)
-
-
-def quantized_linear_pair(
-    x: torch.Tensor,
-    linear_a: nn.Module,
-    linear_b: nn.Module,
-    *,
-    op_a: VeomniOp | None = None,
-    op_b: VeomniOp | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run two projections sharing input ``x`` via the ``linear`` family's paired dispatcher."""
-    return paired_linear(x, linear_a, linear_b, op_a=op_a, op_b=op_b)
 
 
 class QuantizedWeightMixin:
@@ -323,41 +320,25 @@ class QuantizedWeightMixin:
 class DeepseekV41Linear(nn.Linear, QuantizedWeightMixin):
     """``nn.Linear`` holding optional pre-quantized FP8 weight + ``weight_scale`` storage."""
 
-    _veomni_plain_linear = True
-    _veomni_self_dispatched = True
-
     def __init__(
         self,
         in_features: int,
         out_features: int,
         bias: bool = False,
         quant_dtype: torch.dtype | None = None,
-        config: Any = None,
-        *,
-        site: str | None = None,
     ) -> None:
         super().__init__(in_features, out_features, bias=bias)
-        self.veomni_linear = VeomniOp(
-            "linear",
-            "standard",
-            config.ops_config.linear_implementation if config is not None else None,
-            site=site,
-        )
         if quant_dtype is not None:
             self._replace_weight_with_quantized(quant_dtype)
 
-    def _eager_forward(self, x: torch.Tensor) -> torch.Tensor:
-        return nn.Linear.forward(self, x)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.veomni_linear(self, x)
+        if self.is_quantized:
+            _raise_prequantized_forward_error("DeepseekV41Linear", "linear_implementation", "eager")
+        return super().forward(x)
 
 
 class DeepseekV41GroupedLinear(DeepseekV4GroupedLinear, QuantizedWeightMixin):
     """Grouped linear holding optional pre-quantized FP8 weight + ``weight_scale`` storage."""
-
-    _veomni_plain_linear = True
-    _veomni_self_dispatched = True
 
     def __init__(
         self,
@@ -366,17 +347,8 @@ class DeepseekV41GroupedLinear(DeepseekV4GroupedLinear, QuantizedWeightMixin):
         n_groups: int,
         bias: bool = False,
         quant_dtype: torch.dtype | None = None,
-        config: Any = None,
-        *,
-        site: str | None = None,
     ) -> None:
         super().__init__(in_features_per_group, out_features, n_groups=n_groups, bias=bias)
-        self.veomni_linear = VeomniOp(
-            "linear",
-            "grouped",
-            config.ops_config.linear_implementation if config is not None else None,
-            site=site,
-        )
         if quant_dtype is None:
             return
         out_per_group = out_features // n_groups
@@ -387,11 +359,10 @@ class DeepseekV41GroupedLinear(DeepseekV4GroupedLinear, QuantizedWeightMixin):
             )
         self._replace_weight_with_quantized(quant_dtype)
 
-    def _eager_forward(self, x: torch.Tensor) -> torch.Tensor:
-        return DeepseekV4GroupedLinear.forward(self, x)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.veomni_linear(self, x)
+        if self.is_quantized:
+            _raise_prequantized_forward_error("DeepseekV41GroupedLinear", "linear_implementation", "eager")
+        return super().forward(x)
 
 
 def make_linear(
@@ -400,13 +371,11 @@ def make_linear(
     *,
     bias: bool = False,
     quant_dtype: torch.dtype | None = None,
-    config: Any = None,
-    site: str | None = None,
 ) -> nn.Linear:
     """Return a plain ``nn.Linear`` for training, or ``DeepseekV41Linear`` when holding pre-quantized FP8."""
     if quant_dtype is None:
         return nn.Linear(in_features, out_features, bias=bias)
-    return DeepseekV41Linear(in_features, out_features, bias=bias, quant_dtype=quant_dtype, config=config, site=site)
+    return DeepseekV41Linear(in_features, out_features, bias=bias, quant_dtype=quant_dtype)
 
 
 def make_grouped_linear(
@@ -416,20 +385,12 @@ def make_grouped_linear(
     n_groups: int,
     bias: bool = False,
     quant_dtype: torch.dtype | None = None,
-    config: Any = None,
-    site: str | None = None,
 ) -> DeepseekV4GroupedLinear:
     """Return a plain ``DeepseekV4GroupedLinear`` for training, or ``DeepseekV41GroupedLinear`` for FP8 storage."""
     if quant_dtype is None:
         return DeepseekV4GroupedLinear(in_features_per_group, out_features, n_groups=n_groups, bias=bias)
     return DeepseekV41GroupedLinear(
-        in_features_per_group,
-        out_features,
-        n_groups=n_groups,
-        bias=bias,
-        quant_dtype=quant_dtype,
-        config=config,
-        site=site,
+        in_features_per_group, out_features, n_groups=n_groups, bias=bias, quant_dtype=quant_dtype
     )
 
 
@@ -443,24 +404,28 @@ class DeepseekV41SharedExpert(DeepseekV4MLP):
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
         self.gate_proj = make_linear(
-            self.hidden_size, self.intermediate_size, bias=config.mlp_bias, quant_dtype=quant_dtype, config=config
+            self.hidden_size, self.intermediate_size, bias=config.mlp_bias, quant_dtype=quant_dtype
         )
         self.up_proj = make_linear(
-            self.hidden_size, self.intermediate_size, bias=config.mlp_bias, quant_dtype=quant_dtype, config=config
+            self.hidden_size, self.intermediate_size, bias=config.mlp_bias, quant_dtype=quant_dtype
         )
         self.down_proj = make_linear(
-            self.intermediate_size, self.hidden_size, bias=config.mlp_bias, quant_dtype=quant_dtype, config=config
+            self.intermediate_size, self.hidden_size, bias=config.mlp_bias, quant_dtype=quant_dtype
         )
         self.act_fn = ACT2FN[config.hidden_act]
         self.limit = config.swiglu_limit
         self.veomni_gated_mlp = VeomniOp(
             "gated_mlp",
             "standard",
-            config.ops_config.gated_mlp_implementation,
+            resolve_module_op_impl(config, "gated_mlp_implementation"),
             site=f"layers.{layer_idx}.mlp",
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self.gate_proj, "is_quantized", False) and self.veomni_gated_mlp.impl != "deepinfer":
+            _raise_prequantized_forward_error(
+                "DeepseekV41SharedExpert", "gated_mlp_implementation", self.veomni_gated_mlp.impl
+            )
         return self.veomni_gated_mlp(
             self,
             x,
@@ -488,7 +453,7 @@ class DeepseekV41QuantizedExperts(DeepseekV4Experts):
         self.veomni_moe = VeomniOp(
             "moe_experts",
             "standard",
-            config.ops_config.moe_implementation,
+            resolve_module_op_impl(config, "moe_implementation"),
             site=f"layers.{layer_idx}.experts",
         )
         self.experts_are_quantized = quant_dtype is not None
@@ -630,7 +595,7 @@ class DeepseekV41HyperConnection(nn.Module):
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps, config=config)
-        mhc_impl = config.ops_config.mhc_implementation
+        mhc_impl = resolve_module_op_impl(config, "mhc_implementation")
         self.veomni_mhc_pre = VeomniOp("mhc", "pre", mhc_impl)
         self.veomni_mhc_post = VeomniOp("mhc", "post", mhc_impl)
         mix = (2 + self.hc_mult) * self.hc_mult
@@ -739,13 +704,11 @@ class DeepseekV41EngramConnection(nn.Module):
             config.hidden_size * (config.hc_mult + 1),
             bias=False,
             quant_dtype=linear_quant_dtype(config),
-            config=config,
-            site=f"layers.{layer_idx}.engram_wkv",
         )
         self.veomni_wkv = VeomniOp(
             "linear",
             "standard",
-            config.ops_config.linear_implementation,
+            resolve_module_op_impl(config, "linear_implementation"),
             site=f"layers.{layer_idx}.engram_wkv",
         )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
@@ -753,7 +716,7 @@ class DeepseekV41EngramConnection(nn.Module):
         self.veomni_engram_gate = VeomniOp(
             "engram",
             "gate",
-            config.ops_config.engram_implementation,
+            resolve_module_op_impl(config, "engram_implementation"),
         )
 
     def forward(
@@ -1240,13 +1203,22 @@ def apply_interleaved_rope(
 ) -> torch.Tensor:
     """Rotate the trailing ``2 * cos.shape[-1]`` channels of ``x``, leaving NoPE alone."""
     if op is not None and x.ndim in (3, 4):
+        if op.impl == "deepinfer":
+            if x.ndim == 4:
+                c = cos.squeeze(-2) if cos.ndim == 4 else cos
+                s = sin.squeeze(-2) if sin.ndim == 4 else sin
+                return op(x, c, s, unsqueeze_dim=2, inplace=inplace, conjugate=conjugate)
+            c = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
+            s = sin.unsqueeze(0).expand(x.shape[0], -1, -1) if sin.ndim == 2 else sin
+            return op(x.unsqueeze(1), c, s, unsqueeze_dim=1, inplace=inplace, conjugate=conjugate).squeeze(1)
+        s = -sin if conjugate else sin
         if x.ndim == 4:
-            c = cos.squeeze(-2) if cos.ndim == 4 else cos
-            s = sin.squeeze(-2) if sin.ndim == 4 else sin
-            return op(x, c, s, unsqueeze_dim=2, inplace=inplace, conjugate=conjugate)
-        c = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
-        s = sin.unsqueeze(0).expand(x.shape[0], -1, -1) if sin.ndim == 2 else sin
-        return op(x.unsqueeze(1), c, s, unsqueeze_dim=1, inplace=inplace, conjugate=conjugate).squeeze(1)
+            c3 = cos.squeeze(-2) if cos.ndim == 4 else cos
+            s3 = s.squeeze(-2) if s.ndim == 4 else s
+            return op(x.transpose(1, 2), c3, s3, unsqueeze_dim=1).transpose(1, 2)
+        c3 = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
+        s3 = s.unsqueeze(0).expand(x.shape[0], -1, -1) if s.ndim == 2 else s
+        return op(x.unsqueeze(1), c3, s3, unsqueeze_dim=1).squeeze(1)
 
     cos_r = cos.repeat_interleave(2, dim=-1)
     sin_r = (-sin if conjugate else sin).repeat_interleave(2, dim=-1)
@@ -1320,7 +1292,9 @@ class DeepseekV41Compressor(nn.Module):
         self.norm = DeepseekV4RMSNorm(config.head_dim, eps=config.rms_norm_eps, config=config)
         self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
         self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False) if self.compress_ratio > 1 else None
-        self.veomni_compressor = VeomniOp("compressor", "deepseek_v41", config.ops_config.compressor_implementation)
+        self.veomni_compressor = VeomniOp(
+            "compressor", "deepseek_v41", resolve_module_op_impl(config, "compressor_implementation")
+        )
 
     def forward(
         self,
@@ -1344,6 +1318,11 @@ class DeepseekV41Compressor(nn.Module):
             hidden_states, self.wkv.weight, self.wgate.weight, plan.window_indices, plan.slices, shard=shard
         )
         return self.norm(pooled)
+
+
+def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
+    impl = resolve_module_op_impl(config, "kv_round_implementation")
+    return "none" if impl is None else impl
 
 
 @torch.no_grad()
@@ -1399,13 +1378,11 @@ class DeepseekV41Indexer(nn.Module):
             config.index_n_heads * config.index_head_dim,
             bias=False,
             quant_dtype=linear_quant_dtype(config),
-            config=config,
-            site=f"layers.{layer_idx}.indexer_q_b_proj",
         )
         self.veomni_wq_b = VeomniOp(
             "linear",
             "standard",
-            config.ops_config.linear_implementation,
+            resolve_module_op_impl(config, "linear_implementation"),
             site=f"layers.{layer_idx}.indexer_q_b_proj",
         )
         self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
@@ -1415,18 +1392,18 @@ class DeepseekV41Indexer(nn.Module):
         self.veomni_kv_round_fp4 = VeomniOp(
             "kv_round",
             "fp4",
-            config.ops_config.kv_round_implementation,
+            _resolve_kv_round_impl(config),
             site=f"layers.{layer_idx}.indexer",
         )
         self.veomni_rope = VeomniOp(
             "rope",
             "deepseek_v4",
-            config.ops_config.rotary_pos_emb_implementation,
+            resolve_module_op_impl(config, "rotary_pos_emb_implementation"),
         )
         self.veomni_dsa_indexer = VeomniOp(
             "dsa_indexer",
             "deepseek_v41",
-            config.ops_config.dsa_indexer_implementation,
+            resolve_module_op_impl(config, "dsa_indexer_implementation"),
             site=f"layers.{layer_idx}.indexer",
         )
 
@@ -1515,15 +1492,13 @@ class DeepseekV41Attention(nn.Module):
 
         self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
         quant_dtype = linear_quant_dtype(config)
-        linear_impl = config.ops_config.linear_implementation
+        linear_impl = resolve_module_op_impl(config, "linear_implementation")
 
         self.wq_a = make_linear(
             config.hidden_size,
             config.q_lora_rank,
             bias=False,
             quant_dtype=quant_dtype,
-            config=config,
-            site=f"layers.{layer_idx}.q_a_proj",
         )
         self.veomni_wq_a = VeomniOp("linear", "standard", linear_impl, site=f"layers.{layer_idx}.q_a_proj")
         self.q_norm = DeepseekV4RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps, config=config)
@@ -1534,8 +1509,6 @@ class DeepseekV41Attention(nn.Module):
             self.n_heads * config.head_dim,
             bias=False,
             quant_dtype=quant_dtype,
-            config=config,
-            site=f"layers.{layer_idx}.q_b_proj",
         )
         self.veomni_wq_b = VeomniOp("linear", "standard", linear_impl, site=f"layers.{layer_idx}.q_b_proj")
 
@@ -1544,8 +1517,6 @@ class DeepseekV41Attention(nn.Module):
             config.head_dim,
             bias=False,
             quant_dtype=quant_dtype,
-            config=config,
-            site=f"layers.{layer_idx}.kv_proj",
         )
         self.veomni_wkv = VeomniOp("linear", "standard", linear_impl, site=f"layers.{layer_idx}.kv_proj")
         self.kv_norm = DeepseekV4RMSNorm(config.head_dim, eps=config.rms_norm_eps, config=config)
@@ -1555,8 +1526,6 @@ class DeepseekV41Attention(nn.Module):
             self.n_groups * config.o_lora_rank,
             n_groups=self.n_groups,
             quant_dtype=quant_dtype,
-            config=config,
-            site=f"layers.{layer_idx}.o_a_proj",
         )
         self.veomni_wo_a = VeomniOp("linear", "grouped", linear_impl, site=f"layers.{layer_idx}.o_a_proj")
 
@@ -1565,15 +1534,13 @@ class DeepseekV41Attention(nn.Module):
             config.hidden_size,
             bias=False,
             quant_dtype=quant_dtype,
-            config=config,
-            site=f"layers.{layer_idx}.o_b_proj",
         )
         self.veomni_wo_b = VeomniOp("linear", "standard", linear_impl, site=f"layers.{layer_idx}.o_b_proj")
 
         self.compressor = DeepseekV41Compressor(config, layer_idx) if self.is_kv_source else None
         self.indexer = DeepseekV41Indexer(config, layer_idx) if self.is_index_source else None
         self.compress_kv_dtype = getattr(config, "compress_kv_dtype", "fp4")
-        kv_round_impl = config.ops_config.kv_round_implementation
+        kv_round_impl = _resolve_kv_round_impl(config)
         self.veomni_kv_round_fp8 = VeomniOp(
             "kv_round", "standard", kv_round_impl, site=f"layers.{layer_idx}.window_kv"
         )
@@ -1584,12 +1551,12 @@ class DeepseekV41Attention(nn.Module):
         self.veomni_rope = VeomniOp(
             "rope",
             "deepseek_v4",
-            config.ops_config.rotary_pos_emb_implementation,
+            resolve_module_op_impl(config, "rotary_pos_emb_implementation"),
         )
         self.veomni_dsa_attention = VeomniOp(
             "dsa_attention",
             "deepseek_v4",
-            config.ops_config.dsa_attention_implementation,
+            resolve_module_op_impl(config, "dsa_attention_implementation"),
             site=f"layers.{layer_idx}.attn",
         )
 
@@ -1628,7 +1595,7 @@ class DeepseekV41Attention(nn.Module):
         cos, sin = cached_rope
         can_inplace = not torch.is_grad_enabled()
 
-        if can_inplace:
+        if can_inplace and self.veomni_wq_a.impl == "deepinfer" and self.veomni_wkv.impl == "deepinfer":
             wq_a_out, wkv_out = paired_linear(
                 hidden_states, self.wq_a, self.wkv, op_a=self.veomni_wq_a, op_b=self.veomni_wkv
             )
@@ -1714,36 +1681,69 @@ class DeepseekV41Attention(nn.Module):
         sink = self.attn_sink.float().contiguous()
 
         indexer_loss = None
-        if student is None:
-            output = self.veomni_dsa_attention(
-                query,
-                ori_kv,
-                cmp_kv,
-                sink,
-                position_ids,
-                sliding_window=self.sliding_window,
-                compress_ratio=self.compress_ratio,
-                sm_scale=self.softmax_scale,
-                topk_idxs=topk_idxs,
-            )
+        if self.veomni_dsa_attention.impl == "deepinfer":
+            if student is None:
+                output = self.veomni_dsa_attention(
+                    query,
+                    ori_kv,
+                    cmp_kv,
+                    sink,
+                    position_ids,
+                    sliding_window=self.sliding_window,
+                    compress_ratio=self.compress_ratio,
+                    sm_scale=self.softmax_scale,
+                    topk_idxs=topk_idxs,
+                )
+            else:
+                output, lse = self.veomni_dsa_attention(
+                    query,
+                    ori_kv,
+                    cmp_kv,
+                    sink,
+                    position_ids,
+                    sliding_window=self.sliding_window,
+                    compress_ratio=self.compress_ratio,
+                    sm_scale=self.softmax_scale,
+                    return_lse=True,
+                    topk_idxs=topk_idxs,
+                )
+                full_kv = ori_kv if cmp_kv is None else torch.cat([ori_kv, cmp_kv], dim=1)
+                valid_rows = None if shard is None else shard.valid_rows(query.device)
+                indexer_loss = self._indexer_loss(
+                    query.contiguous(), full_kv.contiguous(), topk_idxs.contiguous(), lse, student, valid_rows
+                )
         else:
-            output, lse = self.veomni_dsa_attention(
-                query,
-                ori_kv,
-                cmp_kv,
-                sink,
-                position_ids,
-                sliding_window=self.sliding_window,
-                compress_ratio=self.compress_ratio,
-                sm_scale=self.softmax_scale,
-                return_lse=True,
-                topk_idxs=topk_idxs,
-            )
-            full_kv = ori_kv if cmp_kv is None else torch.cat([ori_kv, cmp_kv], dim=1)
-            valid_rows = None if shard is None else shard.valid_rows(query.device)
-            indexer_loss = self._indexer_loss(
-                query.contiguous(), full_kv.contiguous(), topk_idxs.contiguous(), lse, student, valid_rows
-            )
+            kv = ori_kv if cmp_kv is None else torch.cat([ori_kv, cmp_kv], dim=1)
+            query = query.contiguous()
+            kv = kv.contiguous()
+            topk_idxs = topk_idxs.contiguous()
+            if student is None:
+                output = self.veomni_dsa_attention(
+                    query,
+                    kv,
+                    None,
+                    sink,
+                    position_ids,
+                    sliding_window=self.sliding_window,
+                    compress_ratio=self.compress_ratio,
+                    sm_scale=self.softmax_scale,
+                    topk_idxs=topk_idxs,
+                )
+            else:
+                output, lse = self.veomni_dsa_attention(
+                    query,
+                    kv,
+                    None,
+                    sink,
+                    position_ids,
+                    sliding_window=self.sliding_window,
+                    compress_ratio=self.compress_ratio,
+                    sm_scale=self.softmax_scale,
+                    return_lse=True,
+                    topk_idxs=topk_idxs,
+                )
+                valid_rows = None if shard is None else shard.valid_rows(query.device)
+                indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
         inverse_sin = cached_rope.inverse_sin if isinstance(cached_rope, _RotaryTables) else -sin
         output = apply_interleaved_rope(
@@ -1927,7 +1927,7 @@ class DeepseekV41TopKRouter(nn.Module):
         self.veomni_moe_router = VeomniOp(
             "moe_router",
             "deepseek_v41",
-            config.ops_config.moe_router_implementation,
+            resolve_module_op_impl(config, "moe_router_implementation"),
         )
         self.reset_parameters()
 
@@ -2020,51 +2020,8 @@ class DeepseekV41SparseMoeBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, seq_len, hidden_dim = hidden_states.shape
         logits, weights, indices = self.gate(hidden_states, image_mask)
-        use_side_stream = (
-            IS_CUDA_AVAILABLE
-            and hidden_states.is_cuda
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and self.experts.veomni_moe.impl == "deepgemm"
-            and get_parallel_state().ep_enabled
-        )
-        if use_side_stream:
-            side_stream = _get_shared_expert_stream(hidden_states.device)
-            torch_device = get_torch_device()
-            main_stream = torch_device.current_stream(hidden_states.device)
-            fork_evt = torch_device.Event()
-            fork_evt.record(main_stream)
-            ran_on_side_stream = False
-
-            def _run_shared_on_side_stream() -> torch.Tensor:
-                nonlocal ran_on_side_stream
-                ran_on_side_stream = True
-                side_stream.wait_event(fork_evt)
-                with get_torch_device().stream(side_stream):
-                    hidden_states.record_stream(side_stream)
-                    for param in self.shared_experts.parameters():
-                        param.data.record_stream(side_stream)
-                    return self.shared_experts(hidden_states)
-
-            indices._shared_experts_fn = _run_shared_on_side_stream
-            try:
-                routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
-                shared_out = getattr(indices, "_shared_experts_out", None)
-            finally:
-                if ran_on_side_stream:
-                    main_stream.wait_stream(side_stream)
-                if hasattr(indices, "_shared_experts_fn"):
-                    delattr(indices, "_shared_experts_fn")
-                if hasattr(indices, "_shared_experts_out"):
-                    delattr(indices, "_shared_experts_out")
-            if shared_out is not None:
-                shared_out.record_stream(main_stream)
-            else:
-                shared_out = self.shared_experts(hidden_states)
-        else:
-            routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
-            shared_out = self.shared_experts(hidden_states)
-        return routed.view(batch, seq_len, hidden_dim) + shared_out, logits.detach()
+        routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
+        return routed.view(batch, seq_len, hidden_dim) + self.shared_experts(hidden_states), logits.detach()
 
 
 # ---------------------------------------------------------------------------
@@ -2168,7 +2125,7 @@ class DeepseekV41Backbone(nn.Module):
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
-        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", config.ops_config.mhc_implementation)
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
 
     @property
     def _backbone_config(self) -> DeepseekV41LlmConfig:
@@ -3818,6 +3775,7 @@ __all__ = [
     "build_compression_plans",
     "decode_backbone_block",
     "decode_backbone_step",
+    "dense_sparse_attn",
     "dispatch_linear",
     "engram_layer_order",
     "expand_to_streams",
@@ -3832,8 +3790,8 @@ __all__ = [
     "make_linear",
     "mhc_collapse",
     "mhc_expand",
-    "quantized_linear_pair",
     "require_fp32_pre_mix",
+    "resolve_module_op_impl",
     "rotate_half_interleaved",
     "round_compress_kv",
     "round_index_act",

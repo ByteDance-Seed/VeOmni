@@ -40,6 +40,7 @@ from ...base.llm_packing import item_token_len
 from ...base.packing import shift_packed_labels
 from ...base.sp_shard import sp_local_len, sp_valid_in_window
 from ...text_encoder.modeling import TextEncoder
+from ..llm.modeling import resolve_module_op_impl
 from .chat_template import DeepseekV41ChatTemplate
 from .configuration import DeepseekV41TextEncoderConfig
 from .processing import DeepseekV41TextEncoderPreprocessor
@@ -58,7 +59,7 @@ class TrainingMixin(TrainingModuleMixin):
         super().__init__(*args, **kwargs)
         # DSpark CE passes ``logits_bias`` / ``logits_bias_weight``, which ``liger_kernel``
         # does not accept; respect ``eager`` when requested and default to ``chunk_loss``.
-        ce_impl = self.config.ops_config.cross_entropy_loss_implementation
+        ce_impl = resolve_module_op_impl(self.config, "cross_entropy_loss_implementation")
         ce_name = ce_impl.name if isinstance(ce_impl, OpsSelection) else ce_impl
         dspark_ce_impl = "eager" if ce_name == "eager" else "chunk_loss"
         self.veomni_dspark_ce = VeomniOp("cross_entropy_loss", "standard", dspark_ce_impl)
