@@ -32,8 +32,9 @@ VeOmni registers the model as `qwen_audio_jev` for the Hugging Face / ModelScope
   shortcuts are not supported yet; both the packed audio placeholder spans and the audio features are not sharded
   across SP ranks. Full fine-tuning and VeOmni LoRA work.
 - Packed multi-segment micro batches need kernel-backed Qwen3.5 linear attention (`causal_conv1d` /
-  `chunk_gated_delta_rule`); the eager GatedDeltaNet ops only support a single collated segment (for example
-  `micro_batch_size: 1`) and raise on multi-segment rows.
+  `chunk_gated_delta_rule`). The eager GatedDeltaNet ops only support one real collated segment, which requires
+  `train.dyn_bsz: false` together with `train.micro_batch_size: 1` (`micro_batch_size: 1` alone still packs multiple
+  short requests while `dyn_bsz` is enabled).
 
 ## Data Format
 
@@ -132,15 +133,10 @@ run the upstream inference SDK on it, copy `modeling_jev.py`, `configuration_jev
 `mel_filters.npz` from the base checkpoint next to the exported weights, or load the tensors into the upstream
 `JevForAudioDecision` with `strict=True`.
 
-## Verification
+## Verifying a Run
 
-- `tests/models/transformers/qwen/test_qwen_audio_jev.py` covers registry/config loading, forward/loss/gradient
-  parity against a Transformers-module reference (including a BF16-unrepresentable FP32 Score target), packed
-  micro-batch parity (including per-head means), padded audio batch parity, head-width validation, initialization,
-  eager linear-attention collator handling (single segment allowed, multi-segment rejected), two-request fallback
-  boundaries, the collate hook, and save/reload round-trip.
-- `tests/models/transformers/qwen/test_qwen_audio_jev_accelerator.py` runs one mixed linear-attention case on the
-  accelerator (host kernel causal conv with eager delta rule) through `MainCollator`, comparing the packed collated
-  forward/backward and unpacked fallback against the kernel reference.
-- `tests/data/test_qwen_audio_jev_data.py` checks the exact upstream prompt layout, Choice/Noul/Score targets,
-  paired-audio spans, validation errors, and packed metadata construction.
+- Watch `jev_loss` and the per-head `choice_loss` / `noul_loss` / `score_loss` metrics in the training log; they
+  should be finite and trend down on the training data.
+- After training, reload the exported `hf_ckpt` directory (`config.json`, tokenizer files and weights) with
+  `QwenAudioJevForAudioDecision.from_pretrained(...)` or the upstream `JevForAudioDecision` (`strict=True`), and
+  evaluate predictions on a held-out labelled split.

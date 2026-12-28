@@ -320,23 +320,25 @@ def get_checkpoint_tensor_converter(
 FqnToIndexMappingConverter = Callable[[Dict[str, int]], Dict[str, int]]
 
 
+_HF_SHARD_PATTERN = re.compile(r"^(?P<prefix>.+?)-(?P<index>\d+)(?:-of-\d+)?(?:-.*)?\.safetensors$")
+_PART_SHARD_PATTERN = re.compile(r"^part-(?P<index>\d+)\.safetensors$")
+
+
 def shard_index_from_filename(filename: str) -> int:
     """Parse the shard index from a safetensors shard filename.
 
-    HuggingFace exports use ``model-00003-of-00014.safetensors`` (exporters may
-    append suffixes, e.g. ``model-00001-extra.safetensors``); released
-    checkpoints may use other prefixes such as ``part-00001.safetensors``. The
-    first numeric component of the stem is the shard index; names without one
-    map to shard 0.
+    Supported layouts are HuggingFace numbered shards (``model-00003-of-00014.safetensors``,
+    optionally with an exporter suffix such as ``model-00001-extra.safetensors``), released
+    ``part-00001.safetensors`` shards, and the single-file ``model.safetensors`` checkpoint.
+    Unrecognized indexed filenames raise instead of silently collapsing into shard 0.
     """
-    stem = filename.rsplit("/", 1)[-1]
-    if stem.endswith(".safetensors"):
-        stem = stem[: -len(".safetensors")]
-    for part in stem.split("-"):
-        if part.isdigit():
-            return int(part)
-    match = re.search(r"(\d+)$", stem)
-    return int(match.group(1)) if match else 0
+    name = filename.rsplit("/", 1)[-1]
+    if name == "model.safetensors":
+        return 0
+    match = _PART_SHARD_PATTERN.fullmatch(name) or _HF_SHARD_PATTERN.fullmatch(name)
+    if match is None:
+        raise ValueError(f"Unrecognized safetensors shard filename: {filename!r}.")
+    return int(match.group("index"))
 
 
 def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, int]:

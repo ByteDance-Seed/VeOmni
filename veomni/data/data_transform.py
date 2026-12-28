@@ -1102,7 +1102,8 @@ def process_sample_qwen_audio_jev(
         raise ValueError("The qwen_audio_jev data transform needs a tokenizer.")
     if not isinstance(sample, dict) or "request" not in sample or "target" not in sample:
         raise ValueError("A qwen_audio_jev record needs `request` and `target` fields.")
-    if "split" in sample and sample["split"] != "train":
+    split = sample.get("split")
+    if split is not None and split != "train":
         raise ValueError("Training requires split=train; make a validation or test split for evaluation.")
     request = sample["request"]
     if not isinstance(request, dict):
