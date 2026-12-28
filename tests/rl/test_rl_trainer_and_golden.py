@@ -21,9 +21,11 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.loss_utils.chunk_logprobs import chunk_logprobs_function
 from veomni.plugins import (
     list_custom_ops_backends,
@@ -58,6 +60,9 @@ from veomni.utils.moe_router_replay import (
     maybe_replay_indices,
     register_supported_moe_model_type,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 class _ToyRouter(nn.Module):

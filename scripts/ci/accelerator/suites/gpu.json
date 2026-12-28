@@ -614,6 +614,16 @@
     ]
   },
   {
+    "name": "rl-trainer-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/rl/test_rl_trainer_and_golden.py"
+    ]
+  },
+  {
     "name": "57-unit",
     "suite": "unit",
     "conditional": false,
