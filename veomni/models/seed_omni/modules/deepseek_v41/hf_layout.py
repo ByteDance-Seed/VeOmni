@@ -407,6 +407,7 @@ def export_llm_state(
         )
     rank, world = _rank_and_world()
     out: dict[str, torch.Tensor] = {}
+    quant_error: BaseException | None = None
     dense_index = slab_index = 0
     for key in sorted(state):
         tensor = state[key]
@@ -433,14 +434,20 @@ def export_llm_state(
         full_scale = scale.full_tensor() if isinstance(scale, DTensor) else scale
         owner = dense_index % world
         dense_index += 1
-        if rank != owner:
+        if rank != owner or quant_error is not None:
             continue
         if full_scale is not None:
             weight, weight_scale = full, full_scale
         else:
-            weight, weight_scale = quant_fp8_blockwise(_to_quant_input_dtype(full), fp8_blocks[key])
+            try:
+                weight, weight_scale = quant_fp8_blockwise(_to_quant_input_dtype(full), fp8_blocks[key])
+            except BaseException as exc:
+                quant_error = exc
+                continue
         out[key] = weight.cpu()
         out[module_scale_name(key)] = weight_scale.cpu()
+    if quant_error is not None:
+        raise quant_error
     return out
 
 

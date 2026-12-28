@@ -21,7 +21,21 @@ import math
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from transformers.optimization import Adafactor
+
+from ..utils.dtensor_utils import rewrap_dtensor_local
+
+
+def _reduced_placement(placement, axis):
+    if not isinstance(placement, (Shard, _StridedShard)):
+        return placement
+    if placement.dim == axis:
+        return Replicate()
+    dim = placement.dim - (placement.dim > axis)
+    if isinstance(placement, _StridedShard):
+        return _StridedShard(dim, split_factor=placement.split_factor)
+    return Shard(dim)
 
 
 def _replicate_partial_dtensor(value: torch.Tensor) -> torch.Tensor:
@@ -112,6 +126,47 @@ class DistributedAdafactor(Adafactor):
         # Keyed by `id(param)` outside `defaults`/`param_groups` so DCP state dicts stay clean.
         self._extra_parallel_specs = extra_parallel_specs or {}
 
+    def _uses_factored_state(self, param, group, ep_spec):
+        factored, use_first_moment = self._get_options(group, param.shape)
+        if factored and ep_spec is not None:
+            # Factoring a stripped EP axis would produce different layouts on EP owners.
+            factored = ep_spec.placement.dim % param.ndim < param.ndim - 2
+        return factored, use_first_moment
+
+    def checkpoint_tensor_layouts(self, param, group):
+        """Derive shapes and placements for this parameter without a synthetic step."""
+        factored, first = self._uses_factored_state(
+            param, group, _non_persistent_ep_spec(param, self._extra_parallel_specs)
+        )
+        reductions = (
+            {"exp_avg_sq_row": param.ndim - 1, "exp_avg_sq_col": param.ndim - 2} if factored else {"exp_avg_sq": None}
+        )
+        if first:
+            reductions["exp_avg"] = None
+        local = param.to_local() if isinstance(param, DTensor) else param
+        dtype = torch.float32 if param.dtype in (torch.float16, torch.bfloat16) else param.dtype
+        layouts = {}
+        for field, axis in reductions.items():
+            shape, local_shape = tuple(param.shape), tuple(local.shape)
+            placements = getattr(param, "placements", None)
+            if axis is not None:
+                shape = shape[:axis] + shape[axis + 1 :]
+                local_shape = local_shape[:axis] + local_shape[axis + 1 :]
+                if placements is not None:
+                    placements = tuple(_reduced_placement(p, axis) for p in placements)
+            layouts[field] = (shape, local_shape, dtype, placements)
+        return factored, layouts
+
+    def allocate_checkpoint_tensor(self, param, layout):
+        shape, local_shape, dtype, placements = layout
+        local = torch.zeros(local_shape, dtype=dtype, device=param.device)
+        if placements is None:
+            return local
+        stride = torch.empty(shape, device="meta").stride()
+        return rewrap_dtensor_local(
+            local, mesh=param.device_mesh, placements=placements, shape=torch.Size(shape), stride=stride
+        )
+
     @staticmethod
     def _approx_sq_grad(exp_avg_sq_row: torch.Tensor, exp_avg_sq_col: torch.Tensor) -> torch.Tensor:
         row_mean = _mean_over_dim(exp_avg_sq_row, dim=-1, keepdim=True)
@@ -137,17 +192,8 @@ class DistributedAdafactor(Adafactor):
                     raise RuntimeError("Adafactor does not support sparse gradients.")
 
                 state = self.state[p]
-                factored, use_first_moment = self._get_options(group, grad.shape)
                 ep_spec = _non_persistent_ep_spec(p, self._extra_parallel_specs)
-                if factored and ep_spec is not None:
-                    ep_dim = ep_spec.placement.dim
-                    if ep_dim < 0:
-                        ep_dim += grad.ndim
-                    if ep_dim >= grad.ndim - 2:
-                        # Factoring reduces the last two dims; if the stripped ExtraParallel
-                        # shard axis is one of them (e.g. 2D expert biases with Shard(0)),
-                        # keep unfactored state so placements stay EP- and DCP-consistent.
-                        factored = False
+                factored, use_first_moment = self._uses_factored_state(p, group, ep_spec)
 
                 squared_update = (grad**2) + group["eps"][0]
                 row_update = _mean_over_dim(squared_update, dim=-1) if factored else None
