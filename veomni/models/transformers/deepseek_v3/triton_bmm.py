@@ -15,6 +15,12 @@
 """Deterministic batched matmul Triton kernel used by DeepSeek V3's deterministic RoPE path.
 
 Originally adapted from https://github.com/thinking-machines-lab/batch_invariant_ops.
+
+For ``K == 1`` (the RoPE frequency computation ``(B, D/2, 1) x (B, 1, S)``),
+``triton_bmm`` uses elementwise broadcast multiplication ``(a * b)`` instead of
+routing through ``tl.dot``. Because there is no contraction, this remains fully
+deterministic and batch-invariant (no cuBLAS, no split-K) while avoiding
+``tl.dot``'s TF32 input truncation on fp32 ``position_ids > 2048``.
 """
 
 import torch
@@ -103,9 +109,15 @@ def triton_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     B, M, K = a.shape
     _, K2, N = b.shape
     assert K == K2 and a.shape[0] == b.shape[0]
+    if K == 1:
+        # Rank-1 outer product (e.g. deterministic RoPE: (B, D/2, 1) x (B, 1, S)).
+        # Broadcast multiply avoids tl.dot TF32 truncation while staying deterministic.
+        return (a * b).to(a.dtype)
     a = a.contiguous()
     b = b.contiguous()
     c = torch.empty((B, M, N), device=a.device, dtype=a.dtype)
+    if c.numel() == 0:
+        return c
     BLOCK_M = 16 if M <= 16 else (32 if M <= 32 else (64 if M <= 64 else 128))
     BLOCK_N = 16 if N <= 16 else (32 if N <= 32 else (64 if N <= 64 else 128))
     BLOCK_K = 16 if K <= 16 else (32 if K <= 32 else 64)
