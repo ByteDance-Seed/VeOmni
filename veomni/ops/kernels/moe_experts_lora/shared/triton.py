@@ -93,17 +93,13 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
             tile_total_M=tile_total_M,
         )
 
-        # Two independent shared LoRA deltas on gate / up halves.
-        # F.linear(x, W) computes x @ W.T, so each chain is:
-        #   tmp_side = scatter_output @ lora_a_side.T          [T, r]
-        #   delta_side = tmp_side    @ lora_b_side.T * scale    [T, I]
-        tmp_gate = torch.nn.functional.linear(scatter_output, lora_a_gate)  # [T, r]
-        delta_gate = torch.nn.functional.linear(tmp_gate, lora_b_gate) * lora_scale_gate  # [T, I]
-        tmp_up = torch.nn.functional.linear(scatter_output, lora_a_up)  # [T, r]
-        delta_up = torch.nn.functional.linear(tmp_up, lora_b_up) * lora_scale_up  # [T, I]
-        # Cat per-half deltas into [T, 2I] and add into fc1_output *before*
-        # chunk + silu — LoRA must enter the pre-activation linear.
-        fc1_output = fc1_output + torch.cat([delta_gate, delta_up], dim=-1)
+        # Shared gate/up deltas depend only on the token, not the expert: compute
+        # them once on the [N, H] input, then scatter to the routed rows.
+        tmp_gate = torch.nn.functional.linear(hidden_states, lora_a_gate)  # [N, r]
+        delta_gate = torch.nn.functional.linear(tmp_gate, lora_b_gate) * lora_scale_gate  # [N, I]
+        tmp_up = torch.nn.functional.linear(hidden_states, lora_a_up)  # [N, r]
+        delta_up = torch.nn.functional.linear(tmp_up, lora_b_up) * lora_scale_up  # [N, I]
+        fc1_output = fc1_output + moe_scatter(torch.cat([delta_gate, delta_up], dim=-1), scatter_index)
 
         # Standard fused MoE post-fc1.
         fc1_1_output, fc1_2_output = fc1_output.chunk(2, dim=-1)  # views, no copy
@@ -257,21 +253,22 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
         # gives non-contiguous views into the [T, 2I] block; matmul handles
         # those, but we materialise contiguous copies for the wgrad
         # transpose-then-matmul to avoid pathological strides.
-        grad_delta_gate, grad_delta_up = grad_fc1_output.chunk(2, dim=-1)
+        # Every routed row of a token shares one delta, so sum their grads per token.
+        grad_delta_gate, grad_delta_up = moe_gather(grad_fc1_output, scatter_index).chunk(2, dim=-1)  # [N, I]
         grad_delta_gate = grad_delta_gate.contiguous()
         grad_delta_up = grad_delta_up.contiguous()
 
         # Gate half.
-        grad_tmp_gate = torch.nn.functional.linear(grad_delta_gate, lora_b_gate.t()) * scale_gate  # [T, r]
+        grad_tmp_gate = torch.nn.functional.linear(grad_delta_gate, lora_b_gate.t()) * scale_gate  # [N, r]
         grad_lora_b_gate = grad_delta_gate.t().to(tmp_gate.dtype) @ tmp_gate * scale_gate  # [I, r]
-        grad_lora_a_gate = grad_tmp_gate.t().to(scatter_output.dtype) @ scatter_output  # [r, H]
-        grad_scatter_output_gate = torch.nn.functional.linear(grad_tmp_gate, lora_a_gate.t())  # [T, H]
+        grad_lora_a_gate = grad_tmp_gate.t().to(hidden_states.dtype) @ hidden_states  # [r, H]
+        grad_scatter_output_gate = torch.nn.functional.linear(grad_tmp_gate, lora_a_gate.t())  # [N, H]
 
         # Up half.
-        grad_tmp_up = torch.nn.functional.linear(grad_delta_up, lora_b_up.t()) * scale_up  # [T, r]
+        grad_tmp_up = torch.nn.functional.linear(grad_delta_up, lora_b_up.t()) * scale_up  # [N, r]
         grad_lora_b_up = grad_delta_up.t().to(tmp_up.dtype) @ tmp_up * scale_up  # [I, r]
-        grad_lora_a_up = grad_tmp_up.t().to(scatter_output.dtype) @ scatter_output  # [r, H]
-        grad_scatter_output_up = torch.nn.functional.linear(grad_tmp_up, lora_a_up.t())  # [T, H]
+        grad_lora_a_up = grad_tmp_up.t().to(hidden_states.dtype) @ hidden_states  # [r, H]
+        grad_scatter_output_up = torch.nn.functional.linear(grad_tmp_up, lora_a_up.t())  # [N, H]
 
         # MoE step 4 (base) — single dgrad for merged fc1, accumulated with
         # the per-half LoRA contributions so the input gradient is right.
@@ -284,7 +281,6 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             tile_total_M=tile_total_M,
         )
-        grad_scatter_output = grad_scatter_output + grad_scatter_output_gate + grad_scatter_output_up
 
         # MoE step 4 (base) — single wgrad for merged fc1.
         grad_fc1_1_2_weight = None
@@ -302,6 +298,7 @@ class MergedFc1TritonFusedLoRAMoeExpertFunction(torch.autograd.Function):
 
         # MoE step 3.
         grad_hidden_states = moe_gather(grad_scatter_output, scatter_index)
+        grad_hidden_states = grad_hidden_states + grad_scatter_output_gate + grad_scatter_output_up
         grad_hidden_states = grad_hidden_states.reshape(hidden_states.shape)
 
         return (
