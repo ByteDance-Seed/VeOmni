@@ -41,6 +41,7 @@ from .fp4_blockwise import (
     FP4_SHIFTED_SCALE_DIVISOR,
     fp4_dequant_weight,
     fp4_fake_quant_weight,
+    fp4_unpack_nibbles,
 )
 from .fp8_blockwise import (
     DEFAULT_SCALE_FMT,
@@ -79,6 +80,7 @@ __all__ = [
     "fp4_act_quant",
     "fp4_dequant_weight",
     "fp4_fake_quant_weight",
+    "fp4_unpack_nibbles",
     "fp8_fake_quant_act",
     "fp8_fake_quant_act_prefix",
     "fp8_fake_quant_stacked_weight",

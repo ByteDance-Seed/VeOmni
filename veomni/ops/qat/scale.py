@@ -26,14 +26,16 @@ FP8_MAX = 448.0
 #: (without BF16 intermediate rounding).
 #:
 #: * MXFP4 (E2M1) representable magnitudes are ``{0, 0.5, 1, 1.5, 2, 3, 4, 6}``,
-#:   so every block in a published checkpoint sits at ``amax / scale in {4.0, 6.0}``.
-#:   Any divisor ``D in (6.0, 8.0)`` keeps Step-0 quantization 100% bit-identical
-#:   to the checkpoint while eliminating the ``6.0 * 2^k + eps`` scale-doubling cliff
-#:   that otherwise flips ~42% of expert blocks on Step 1.
-#: * MXFP8 (E4M3) discrete magnitudes above ``224.0`` start at ``240.0``, so any
-#:   divisor ``D in (448.0, 480.0)`` keeps Step-0 quantization 100% bit-identical
-#:   while preventing ``448.0 * 2^k + eps`` scale flips.
-FP4_SHIFTED_SCALE_DIVISOR = 6.5
+#:   so every block in a published checkpoint sits at ``amax / scale in {3.0, 4.0, 6.0}``.
+#:   The exact midpoint between ``6.0`` (scale ``1``) and ``8.0 = 4.0 * 2`` (scale ``2``)
+#:   is ``7.0`` (equivalent to Even/RTNE E8M0 scale rounding): any value in ``(6.0, 7.0]``
+#:   would still round back to ``6.0`` even after doubling the scale, so keeping scale ``1``
+#:   up to ``7.0`` is strictly Pareto-optimal while keeping Step-0 checkpoints 100%
+#:   bit-identical and eliminating the ``6.0 * 2^k + eps`` scale-doubling cliff.
+#: * MXFP8 (E4M3) discrete magnitudes above ``224.0`` start at ``240.0``, so the exact
+#:   midpoint between ``448.0`` and ``480.0 = 240.0 * 2`` is ``464.0``, keeping Step-0
+#:   quantization 100% bit-identical while preventing ``448.0 * 2^k + eps`` scale flips.
+FP4_SHIFTED_SCALE_DIVISOR = 7.0
 FP8_SHIFTED_SCALE_DIVISOR = 464.0
 
 

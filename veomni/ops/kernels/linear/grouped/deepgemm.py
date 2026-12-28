@@ -58,8 +58,8 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
         raise RuntimeError("deepgemm requires NVIDIA Hopper SM90 or Blackwell SM100.")
     if x.ndim < 2 or x.dtype != torch.bfloat16:
         raise ValueError("deepgemm requires BF16 input with at least 2 dimensions.")
-    if weight.ndim != 2 or weight.dtype != torch.bfloat16 or weight.device != x.device:
-        raise ValueError("deepgemm requires a 2D BF16 weight on the same device as input.")
+    if weight.ndim != 2 or weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != x.device:
+        raise ValueError("deepgemm requires a 2D BF16 or FP32 weight on the same device as input.")
     if n_groups <= 0 or weight.shape[0] % n_groups != 0:
         raise ValueError(f"weight shape {tuple(weight.shape)} is incompatible with n_groups={n_groups}.")
     out_per_group = weight.shape[0] // n_groups
@@ -71,16 +71,18 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() != 0 and (bias.shape != (weight.shape[0],) or bias.device != x.device):
         raise ValueError("Non-empty bias must have shape [n_groups * out_per_group] on the same device as input.")
 
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
 
+    w = unwrap_fp32_qat_weight(weight)
     # One contiguous group per head group: the block-diagonal projection is a
     # grouped GEMM whose groups share the same token count, so the layout is a
     # uniform one and every group's row block is its own head group's tokens.
     n_rows = x.numel() // (n_groups * in_per_group)
     flat_x = x.reshape(n_rows, n_groups, in_per_group).transpose(0, 1).reshape(n_groups * n_rows, in_per_group)
     layout = get_uniform_layout(n_rows, n_groups, x.device)
-    recompute_weight = isinstance(weight, torch.nn.Parameter) and weight.is_contiguous()
-    w_3d = weight.contiguous().view(n_groups, out_per_group, in_per_group)
+    recompute_weight = isinstance(w, torch.nn.Parameter) and w.is_contiguous()
+    w_3d = w.contiguous().view(n_groups, out_per_group, in_per_group)
     out_flat = GroupedLinear.apply(flat_x, w_3d, layout, recompute_weight)
     out = (
         out_flat.view(n_groups, n_rows, out_per_group).transpose(0, 1).reshape(*x.shape[:-2], n_groups, out_per_group)
@@ -88,3 +90,10 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() > 0:
         out = out + bias.to(out.dtype).view(n_groups, out_per_group)
     return out
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``linear/grouped/deepgemm``."""
+    from ..standard.qat import all_gather_spec as _standard_all_gather_spec
+
+    return _standard_all_gather_spec(owner, path, attr, op, allow_linear_subclass=True)

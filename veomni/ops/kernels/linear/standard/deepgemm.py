@@ -63,8 +63,8 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
         raise RuntimeError("deepgemm requires NVIDIA Hopper SM90 or Blackwell SM100.")
     if x.ndim < 2 or x.dtype != torch.bfloat16:
         raise ValueError("deepgemm requires BF16 input with at least 2 dimensions.")
-    if weight.ndim != 2 or weight.dtype != torch.bfloat16 or weight.device != x.device:
-        raise ValueError("deepgemm requires a 2D BF16 weight on the same device as input.")
+    if weight.ndim != 2 or weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != x.device:
+        raise ValueError("deepgemm requires a 2D BF16 or FP32 weight on the same device as input.")
     out_features, in_features = weight.shape
     if x.shape[-1] != in_features:
         raise ValueError(f"Input last dimension {x.shape[-1]} does not match weight in_features {in_features}.")
@@ -73,16 +73,25 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() != 0 and (bias.shape != (out_features,) or bias.device != x.device):
         raise ValueError("Non-empty bias must have shape [out_features] on the same device as input.")
 
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
 
+    w = unwrap_fp32_qat_weight(weight)
     x_2d = x.reshape(-1, in_features)
     layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
     # Reuse only the parameter's storage: a cast, a dequantization or a
     # ``contiguous()`` copy would keep a second BF16 weight alive across backward,
     # which is the largest temporary this row can create.
-    recompute_weight = isinstance(weight, torch.nn.Parameter) and weight.is_contiguous()
-    w_3d = weight.contiguous().unsqueeze(0)
+    recompute_weight = isinstance(w, torch.nn.Parameter) and w.is_contiguous()
+    w_3d = w.contiguous().unsqueeze(0)
     out_2d = GroupedLinear.apply(x_2d, w_3d, layout, recompute_weight)
     if bias.numel() > 0:
         out_2d = out_2d + bias.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], out_features)
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``linear/standard/deepgemm``."""
+    from .qat import all_gather_spec as _qat_all_gather_spec
+
+    return _qat_all_gather_spec(owner, path, attr, op)

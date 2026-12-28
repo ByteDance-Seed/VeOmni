@@ -18,6 +18,32 @@ def is_tensorwise_fp8_weight(tensor: torch.Tensor) -> bool:
     return isinstance(tensor, Float8TrainingTensor) and role is GemmInputRole.WEIGHT
 
 
+_LOW_PRECISION_UNWRAP_BACKWARDS = frozenset(
+    {
+        "_UnwrapPreQuantizedQatWeightBackward",
+        "_UnwrapFP32WeightBackward",
+    }
+)
+
+
+def is_low_precision_gathered_weight(tensor: torch.Tensor) -> bool:
+    """Return whether ``tensor`` aliases an FSDP2-managed low-precision gathered weight.
+
+    Covers wrapper subclasses as well as straight-through unwrapped weight views
+    saved in ``ctx.save_for_backward`` (whose underlying storage is freed and
+    reallocated by FSDP2 across reshard/unshard).
+    """
+    from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
+
+    if isinstance(
+        tensor,
+        (FP8ExpertWeight, MXFP8GatheredWeight, PreQuantizedQatWeight, FP32QatWeight),
+    ) or is_tensorwise_fp8_weight(tensor):
+        return True
+    grad_fn = getattr(tensor, "grad_fn", None)
+    return grad_fn is not None and type(grad_fn).__name__ in _LOW_PRECISION_UNWRAP_BACKWARDS
+
+
 class PreQuantizedQatWeight(torch.Tensor):
     """BF16 view of a QAT weight already quantized from FP32 prior to FSDP all-gather.
 
@@ -144,6 +170,26 @@ class FP32QatWeight(torch.Tensor):
     __torch_function__ = torch._C._disabled_torch_function_impl
 
 
+class _UnwrapFP32Weight(torch.autograd.Function):
+    """Straight-through unwrap from :class:`FP32QatWeight` to a differentiable FP32 tensor."""
+
+    @staticmethod
+    def forward(ctx, weight: FP32QatWeight) -> torch.Tensor:
+        ctx.weight_dtype = weight.dtype
+        return weight.fp32_data
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+        return grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
+
+
+def unwrap_fp32_qat_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Return a plain differentiable FP32 tensor for an :class:`FP32QatWeight`."""
+    if isinstance(weight, FP32QatWeight):
+        return _UnwrapFP32Weight.apply(weight)
+    return weight
+
+
 class _UnwrapFP32QatWeightToDtype(torch.autograd.Function):
     """Straight-through cast of :class:`FP32QatWeight` for empty-token forward branches."""
 
@@ -245,9 +291,8 @@ class MXFP8AllGather:
     def _payload(self, local):
         from ...ops.torchao import _quantize_mxfp8
 
-        master = local.to(torch.bfloat16)
-        row = _quantize_mxfp8(master, self.emulated)
-        col = _quantize_mxfp8(master.t(), self.emulated)
+        row = _quantize_mxfp8(local, self.emulated)
+        col = _quantize_mxfp8(local.t(), self.emulated)
         return (
             row.qdata.view(torch.uint8),
             row.scale.view(torch.uint8),
@@ -258,7 +303,7 @@ class MXFP8AllGather:
     def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
         # PyTorch 2.11's singleton shortcut only forwards the first input.
         if mesh.size() == 1:
-            return (local.to(torch.bfloat16),), True
+            return (local,), True
         return self._payload(local), False
 
     def post(self, local, outputs, metadata, param_dtype, *, out=None):

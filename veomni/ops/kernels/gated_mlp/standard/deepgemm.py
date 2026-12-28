@@ -101,22 +101,27 @@ def wrapper(
     if min(hidden, intermediate) == 0 or hidden % _BLOCK or intermediate % _BLOCK:
         raise ValueError("FP8 gated-MLP requires positive dimensions and hidden/intermediate multiples of 128.")
     for weight in (gate_w, up_w, down_w):
-        if weight.dtype != torch.bfloat16 or weight.device != x.device:
-            raise ValueError("FP8 gated-MLP weights must be BF16 and on the same device as input.")
+        if weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != x.device:
+            raise ValueError("FP8 gated-MLP weights must be BF16 or FP32 and on the same device as input.")
     for bias, expected in ((gate_b, intermediate), (up_b, intermediate), (down_b, hidden)):
         if bias.numel() != 0 and (bias.shape != (expected,) or bias.device != x.device):
             raise ValueError("Non-empty gated-MLP bias must match its projection output width and device.")
 
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, RecomputedSwiGLU, get_uniform_layout
+
+    gate_w_src = unwrap_fp32_qat_weight(gate_w)
+    up_w_src = unwrap_fp32_qat_weight(up_w)
+    down_w_src = unwrap_fp32_qat_weight(down_w)
 
     x_2d = x.reshape(-1, hidden)
     layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
     # gate and up share one GEMM: their operands are the same activation, so
     # concatenating them along the output axis halves the launch count and the
     # activation quantization.
-    fc1 = torch.cat((gate_w, up_w), dim=0).unsqueeze(0).contiguous()
-    fc2 = down_w.contiguous().unsqueeze(0)
-    recompute_fc2 = isinstance(down_w, torch.nn.Parameter) and down_w.is_contiguous()
+    fc1 = torch.cat((gate_w_src, up_w_src), dim=0).unsqueeze(0).contiguous()
+    fc2 = down_w_src.contiguous().unsqueeze(0)
+    recompute_fc2 = isinstance(down_w_src, torch.nn.Parameter) and down_w_src.is_contiguous()
 
     projected = GroupedLinear.apply(x_2d, fc1, layout, False)
     if gate_b.numel() > 0 or up_b.numel() > 0:
@@ -143,3 +148,10 @@ def wrapper(
     if down_b.numel() > 0:
         out_2d = out_2d + down_b.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], hidden)
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``gated_mlp/standard/deepgemm``."""
+    from .qat import all_gather_spec as _qat_all_gather_spec
+
+    return _qat_all_gather_spec(owner, path, attr, op)

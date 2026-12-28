@@ -876,11 +876,13 @@ class DeepseekV4CheckpointTensorConverter:
             if should_quantize is not None and not should_quantize(origin):
                 continue
 
-            # 4. quantize the weight
+            # 4. quantize the weight directly from FP32 on CUDA/ROCm (BF16 on Ascend NPU)
             fp4_quantize = "ffn.experts." in origin and expert_dtype == "fp4"
             from veomni.models.transformers.deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
+            from veomni.utils.device import IS_NPU_AVAILABLE
 
-            param = param.to(torch.bfloat16)
+            if IS_NPU_AVAILABLE or param.dtype not in (torch.float32, torch.bfloat16):
+                param = param.to(torch.bfloat16)
             if fp4_quantize:
                 weight, scale = fp4_act_quant(param, block_size=32)
                 weight = weight.view(torch.int8)

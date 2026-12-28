@@ -606,8 +606,8 @@ class GroupedLinear(torch.autograd.Function):
                 qx, sx = quantize_columns(x, layout) if ctx.quantized_input else (x, None)
             if free_input and (ctx.quantized_input or not ctx.needs_input_grad[1]):
                 x.untyped_storage().resize_(0)
+            output = x.new_empty((n_padded, weight.shape[1]))
             del x
-            output = weight.new_empty((n_padded, weight.shape[1]))
             if n_padded:
                 deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
                     rq,
@@ -691,10 +691,12 @@ class GroupedLinear(torch.autograd.Function):
             if ctx.needs_input_grad[1]:
                 if ctx.quantized_input:
                     dw = _weight_gradient_quantized_input(
-                        qx, sx, grad_output, layout, ctx.weight_shape, ctx.weight_dtype
+                        qx, sx, grad_output, layout, ctx.weight_shape, ctx.input_dtype
                     )
                 else:
-                    dw = _weight_gradient(qx, grad_output, layout, ctx.weight_shape, ctx.weight_dtype)
+                    dw = _weight_gradient(qx, grad_output, layout, ctx.weight_shape, ctx.input_dtype)
+                if dw.dtype != ctx.weight_dtype:
+                    dw = dw.to(ctx.weight_dtype)
             return dx, dw, None, None, None
 
 

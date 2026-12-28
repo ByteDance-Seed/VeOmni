@@ -39,7 +39,7 @@ import tilelang.language as T
 import torch
 
 from ...utils.device import get_torch_device
-from .scale import validate_fp8_scale_pairing
+from .scale import resolve_fp4_scale_divisor, resolve_fp8_scale_divisor, validate_fp8_scale_pairing
 
 
 tilelang.set_log_level("WARNING")
@@ -277,7 +277,7 @@ def fp8_weight_quant(
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
     in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
     scale_tl_dtype = FE8M0 if scale_dtype == torch.float8_e8m0fnu else FP32
-    div = 448.0 if scale_divisor is None else float(scale_divisor)
+    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
     z = x.contiguous()
     y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)
@@ -311,6 +311,7 @@ def fp4_quant_kernel(
     M = T.symbolic("M")
     fp4_max = 6.0
     fp4_scale_div_inv = 1.0 / scale_divisor
+    fp4_min_amax = max(fp4_max, scale_divisor) * (2.0**-126)
     blk_m = 32
     group_size = block_size
     compute_dtype = FP32
@@ -340,7 +341,7 @@ def fp4_quant_kernel(
                 T.copy(x_shared, x_local)
                 T.reduce_absmax(x_local, amax_local, dim=1)
                 for i in T.Parallel(blk_m):
-                    amax_local[i] = T.max(amax_local[i], 6 * (2**-126))
+                    amax_local[i] = T.max(amax_local[i], fp4_min_amax)
                     s_local[i] = fast_round_scale(amax_local[i], fp4_scale_div_inv)
                 if dequant:
                     for i, j in T.Parallel(blk_m, group_size):
@@ -379,7 +380,7 @@ def fp4_act_quant(
     N = x.size(-1)
     assert N % block_size == 0
     in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
-    div = 6.0 if scale_divisor is None else float(scale_divisor)
+    div = resolve_fp4_scale_divisor(x.dtype, scale_divisor)
     z = x.contiguous()
     y = (
         z.new_empty(z.shape, dtype=torch.bfloat16)

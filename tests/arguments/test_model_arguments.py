@@ -177,7 +177,7 @@ def test_fp8_all_gather_validates_policies_only_for_matching_experts(
 def test_low_precision_all_gather_validation_and_normalization():
     from veomni.arguments.arguments_types import FSDPConfig
 
-    assert FSDPConfig().low_precision_all_gather == []
+    assert FSDPConfig().low_precision_all_gather == ["auto"]
     assert FSDPConfig(low_precision_all_gather="fp8").low_precision_all_gather == ["fp8"]
     assert FSDPConfig(low_precision_all_gather="mxfp8").low_precision_all_gather == ["mxfp8"]
     assert FSDPConfig(low_precision_all_gather="mxfp4").low_precision_all_gather == ["mxfp4"]
@@ -255,7 +255,7 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     hybrid.q_proj = nn.Linear(64, 64)
     hybrid.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
     hybrid.k_proj = nn.Linear(64, 64)
-    # torchao with nvfp4 declares no all-gather transport today and stays on ordinary BF16 all-gather.
+    # torchao with nvfp4 declares FP32 pass-through all-gather (qat_fp32) so weights quantize directly from FP32.
     hybrid.veomni_k_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "nvfp4"}))
     hybrid.experts = nn.Module()
     hybrid.experts.veomni_moe = VeomniOp("moe_experts", "standard", OpsSelection(name="deepgemm"))
@@ -264,8 +264,14 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     assert resolve_low_precision_all_gather(hybrid, [], mp) == ()
     assert resolve_low_precision_all_gather(hybrid, ["fp8"], mp) == ("fp8",)
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8"], mp) == ("mxfp8",)
+    assert resolve_low_precision_all_gather(hybrid, ["qat_fp32"], mp) == ("qat_fp32",)
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8", "fp8"], mp) == ("fp8", "mxfp8")
-    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp) == ("fp8", "mxfp8")
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp) == ("fp8", "mxfp8", "qat_fp32")
+    # Default ["auto"] degrades cleanly on incompatible policies while explicit modes still raise.
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, fsdp_mode="ddp") == ()
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, compile_enabled=True) == ()
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, offload=True) == ()
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], MixedPrecisionConfig(enable=False)) == ()
 
     dense = nn.Module()
     dense.q_proj = nn.Linear(64, 64)
@@ -577,7 +583,7 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
 def test_fp8_all_gather_is_opt_in():
     from veomni.arguments.arguments_types import FSDPConfig
 
-    assert FSDPConfig().low_precision_all_gather == []
+    assert FSDPConfig().low_precision_all_gather == ["auto"]
     assert FSDPConfig(low_precision_all_gather=["fp8"]).low_precision_all_gather == ["fp8"]
 
 

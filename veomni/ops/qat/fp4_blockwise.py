@@ -27,8 +27,9 @@ unlike FP8 there is no ``scale_fmt`` to choose.
 The quantization path accepts BF16 or FP32 weights on an NVIDIA SM90 or later
 GPU (and BF16 weights on an Ascend NPU). Direct FP32 quantization eliminates
 the BF16 intermediate rounding deadband and defaults to the anti-cliff UE8M0
-divisor ``6.5`` so Step-0 checkpoints remain bit-identical while small AdamW
-updates do not trigger mass scale flips.
+divisor ``7.0`` (Even/RTNE midpoint between ``6.0`` and ``8.0``) so Step-0
+checkpoints remain bit-identical while small AdamW updates do not trigger mass
+scale flips.
 """
 
 import torch
@@ -44,19 +45,20 @@ __all__ = [
     "FP4_SHIFTED_SCALE_DIVISOR",
     "fp4_dequant_weight",
     "fp4_fake_quant_weight",
+    "fp4_unpack_nibbles",
 ]
 
 # `[out, in/32]` per the checkpoint's expert scale layout.
 FP4_BLOCK_SIZE = 32
 
-_FP4_DEQUANT_KERNEL = None
+_FP4_TRITON_KERNELS = None
 
 
-def _get_fp4_dequant_kernel():
-    """Compile and cache the Triton MXFP4-to-BF16 dequantization kernel lazily."""
-    global _FP4_DEQUANT_KERNEL
-    if _FP4_DEQUANT_KERNEL is not None:
-        return _FP4_DEQUANT_KERNEL
+def _get_fp4_triton_kernels():
+    """Compile and cache Triton MXFP4 unpack and dequantization kernels lazily."""
+    global _FP4_TRITON_KERNELS
+    if _FP4_TRITON_KERNELS is not None:
+        return _FP4_TRITON_KERNELS
 
     import triton
     import triton.language as tl
@@ -72,7 +74,33 @@ def _get_fp4_dequant_kernel():
         return tl.where(sign != 0, -val, val)
 
     @triton.jit
-    def _mxfp4_dequant_to_bf16_kernel(
+    def _decode_e8m0(s_byte):
+        return tl.where(
+            s_byte == 0,
+            2.0**-127,
+            tl.where(
+                s_byte == 255,
+                float("nan"),
+                (s_byte << 23).to(tl.float32, bitcast=True),
+            ),
+        )
+
+    @triton.jit
+    def _mxfp4_unpack_nibbles_kernel(
+        PACKED_PTR,
+        OUT_PTR,
+        NUMEL,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < NUMEL
+        packed = tl.load(PACKED_PTR + offs, mask=mask, other=0)
+        tl.store(OUT_PTR + offs * 2, packed & 0xF, mask=mask)
+        tl.store(OUT_PTR + offs * 2 + 1, (packed >> 4) & 0xF, mask=mask)
+
+    @triton.jit
+    def _mxfp4_dequant_packed_to_bf16_kernel(
         PACKED_PTR,
         SCALE_PTR,
         OUT_PTR,
@@ -93,15 +121,7 @@ def _get_fp4_dequant_kernel():
         num_blocks = HALF_N // HALF_BLOCK
         scale_offsets = rows * num_blocks + pid_b
         s_byte = tl.load(SCALE_PTR + scale_offsets, mask=row_mask, other=127).to(tl.int32)
-        scale = tl.where(
-            s_byte == 0,
-            2.0**-127,
-            tl.where(
-                s_byte == 255,
-                float("nan"),
-                (s_byte << 23).to(tl.float32, bitcast=True),
-            ),
-        )[:, None]
+        scale = _decode_e8m0(s_byte)[:, None]
 
         lo = (_decode_e2m1(packed & 0xF) * scale).to(tl.bfloat16)
         hi = (_decode_e2m1((packed >> 4) & 0xF) * scale).to(tl.bfloat16)
@@ -111,8 +131,74 @@ def _get_fp4_dequant_kernel():
         tl.store(OUT_PTR + out_base, lo, mask=row_mask[:, None])
         tl.store(OUT_PTR + out_base + 1, hi, mask=row_mask[:, None])
 
-    _FP4_DEQUANT_KERNEL = _mxfp4_dequant_to_bf16_kernel
-    return _FP4_DEQUANT_KERNEL
+    @triton.jit
+    def _mxfp4_dequant_unpacked_to_bf16_kernel(
+        CODES_PTR,
+        SCALE_PTR,
+        OUT_PTR,
+        M,
+        N,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        row_mask = rows < M
+        cols = pid_b * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+
+        offsets = rows[:, None] * N + cols[None, :]
+        codes = tl.load(CODES_PTR + offsets, mask=row_mask[:, None], other=0).to(tl.int32)
+
+        num_blocks = N // BLOCK_N
+        scale_offsets = rows * num_blocks + pid_b
+        s_byte = tl.load(SCALE_PTR + scale_offsets, mask=row_mask, other=127).to(tl.int32)
+        scale = _decode_e8m0(s_byte)[:, None]
+
+        vals = (_decode_e2m1(codes & 0xF) * scale).to(tl.bfloat16)
+        tl.store(OUT_PTR + offsets, vals, mask=row_mask[:, None])
+
+    _FP4_TRITON_KERNELS = (
+        _mxfp4_unpack_nibbles_kernel,
+        _mxfp4_dequant_packed_to_bf16_kernel,
+        _mxfp4_dequant_unpacked_to_bf16_kernel,
+    )
+    return _FP4_TRITON_KERNELS
+
+
+def fp4_unpack_nibbles(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack packed MXFP4 ``[..., in_dim // 2]`` nibbles into ``[..., in_dim]`` uint8 E2M1 codes.
+
+    Used by FSDP2 ``Shard(1)`` MXFP4 expert all-gather so the gathered byte
+    payload preserves the parameter's exact element count for native copy-out
+    while still cutting communication 2x vs BF16 (4x vs FP32).
+    """
+    if packed.dtype not in (torch.float4_e2m1fn_x2, torch.uint8, torch.int8):
+        raise TypeError(f"fp4_unpack_nibbles expects float4_e2m1fn_x2, uint8, or int8 input, got {packed.dtype}")
+    if packed.ndim < 1:
+        raise ValueError(f"fp4_unpack_nibbles expects at least 1 dimension, got {tuple(packed.shape)}")
+    if not is_nvidia_cuda_device(packed.device):
+        raise ValueError(f"fp4_unpack_nibbles requires an NVIDIA CUDA tensor, got device {packed.device}")
+
+    out_shape = (*packed.shape[:-1], packed.shape[-1] * 2)
+    out = torch.empty(out_shape, device=packed.device, dtype=torch.uint8)
+    if packed.numel() == 0:
+        return out
+
+    packed_u8 = packed.contiguous().view(torch.uint8)
+    import triton
+
+    unpack_kernel, _, _ = _get_fp4_triton_kernels()
+    block = 1024
+    with get_torch_device().device(packed_u8.device):
+        unpack_kernel[(triton.cdiv(packed_u8.numel(), block),)](
+            packed_u8,
+            out,
+            packed_u8.numel(),
+            BLOCK=block,
+            num_warps=4,
+        )
+    return out
 
 
 def fp4_dequant_weight(
@@ -121,8 +207,9 @@ def fp4_dequant_weight(
     *,
     block_size: int = FP4_BLOCK_SIZE,
     out: torch.Tensor | None = None,
+    unpacked: bool = False,
 ) -> torch.Tensor:
-    """Dequantize packed MXFP4 E2M1 weights and UE8M0 scales to BF16.
+    """Dequantize packed or unpacked MXFP4 E2M1 weights and UE8M0 scales to BF16.
 
     Because every ``E2M1 * 2^k`` grid point uses at most 2 mantissa bits and an
     8-bit exponent, BF16 (7 mantissa bits + 8-bit exponent) represents the
@@ -130,12 +217,16 @@ def fp4_dequant_weight(
 
     Args:
         packed: Packed FP4 tensor (``float4_e2m1fn_x2``, ``uint8``, or ``int8``)
-            of shape ``[..., in_dim // 2]``.
+            of shape ``[..., in_dim // 2]`` when ``unpacked=False``, or unpacked
+            1-byte E2M1 code tensor (``uint8`` or ``int8``) of shape
+            ``[..., in_dim]`` when ``unpacked=True``.
         scale: UE8M0 block scale tensor (``float8_e8m0fnu`` or ``uint8``) of
             shape ``[..., in_dim // block_size]``.
         block_size: Number of input channels sharing one UE8M0 scale.
         out: Optional preallocated contiguous BF16 output tensor of shape
             ``[..., in_dim]``.
+        unpacked: Whether ``packed`` stores one E2M1 code per byte instead of
+            two packed nibbles per byte.
 
     Returns:
         Contiguous BF16 tensor of shape ``[..., in_dim]``.
@@ -144,12 +235,19 @@ def fp4_dequant_weight(
         raise ValueError(f"block_size must be a power of two >= 2, got {block_size}")
     if packed.ndim < 2:
         raise ValueError(f"fp4_dequant_weight expects at least 2 dimensions, got {tuple(packed.shape)}")
+    allowed_packed_dtypes = (
+        (torch.uint8, torch.int8) if unpacked else (torch.float4_e2m1fn_x2, torch.uint8, torch.int8)
+    )
+    if packed.dtype not in allowed_packed_dtypes:
+        raise TypeError(f"fp4_dequant_weight expects {allowed_packed_dtypes}, got {packed.dtype}")
+    if scale.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise TypeError(f"fp4_dequant_weight expects float8_e8m0fnu or uint8 scale, got {scale.dtype}")
     if not is_nvidia_cuda_device(packed.device):
         raise ValueError(f"fp4_dequant_weight requires an NVIDIA CUDA tensor, got device {packed.device}")
     if scale.device != packed.device:
         raise ValueError(f"scale device {scale.device} does not match packed device {packed.device}")
-    half_n = packed.shape[-1]
-    in_dim = half_n * 2
+
+    in_dim = packed.shape[-1] if unpacked else packed.shape[-1] * 2
     if in_dim % block_size != 0:
         raise ValueError(f"Unpacked width {in_dim} is not divisible by block_size {block_size}")
     expected_scale_shape = (*packed.shape[:-1], in_dim // block_size)
@@ -174,25 +272,36 @@ def fp4_dequant_weight(
     if out.numel() == 0:
         return out
 
-    packed_u8 = packed.contiguous().view(torch.uint8)
+    data_u8 = packed.contiguous().view(torch.uint8)
     scale_u8 = scale.contiguous().view(torch.uint8)
     rows = out.numel() // in_dim
-    half_block = block_size // 2
     block_m = 32
     import triton
 
-    kernel = _get_fp4_dequant_kernel()
-    with get_torch_device().device(packed_u8.device):
-        kernel[(triton.cdiv(rows, block_m), in_dim // block_size)](
-            packed_u8,
-            scale_u8,
-            out,
-            rows,
-            half_n,
-            BLOCK_M=block_m,
-            HALF_BLOCK=half_block,
-            num_warps=4,
-        )
+    _, packed_kernel, unpacked_kernel = _get_fp4_triton_kernels()
+    with get_torch_device().device(data_u8.device):
+        if unpacked:
+            unpacked_kernel[(triton.cdiv(rows, block_m), in_dim // block_size)](
+                data_u8,
+                scale_u8,
+                out,
+                rows,
+                in_dim,
+                BLOCK_M=block_m,
+                BLOCK_N=block_size,
+                num_warps=4,
+            )
+        else:
+            packed_kernel[(triton.cdiv(rows, block_m), in_dim // block_size)](
+                data_u8,
+                scale_u8,
+                out,
+                rows,
+                packed.shape[-1],
+                BLOCK_M=block_m,
+                HALF_BLOCK=block_size // 2,
+                num_warps=4,
+            )
     return out
 
 
@@ -235,7 +344,7 @@ def fp4_fake_quant_weight(
             the E separate matrices would be, because a group never spans two
             rows and therefore never spans two experts.
         block_size: Number of input channels sharing a scale.
-        scale_divisor: Optional UE8M0 scale divisor. Defaults to ``6.5`` for
+        scale_divisor: Optional UE8M0 scale divisor. Defaults to ``7.0`` for
             direct FP32 master-weight quantization (anti-cliff, lossless on
             Step-0 checkpoints) and ``6.0`` for legacy BF16 inputs.
 

@@ -128,8 +128,7 @@ def _worker(
             opt.zero_grad(set_to_none=True)
             if expert_weight_fp8_all_gather:
                 expected_weights[:] = [
-                    quantize_weights(p.full_tensor().bfloat16(), store_transpose=False)
-                    for p in (module.fc1, module.fc2)
+                    quantize_weights(p.full_tensor(), store_transpose=False) for p in (module.fc1, module.fc2)
                 ]
             with forward_context:
                 y = module(xi, ri, indices[rank])

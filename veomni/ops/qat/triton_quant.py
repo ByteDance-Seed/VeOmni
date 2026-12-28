@@ -28,7 +28,7 @@ import triton.language as tl
 
 from ...utils.device import get_rocm_gcn_arch, get_torch_device
 from ._hardware import TRITON_FP8_ARCHS
-from .scale import validate_fp8_scale_pairing
+from .scale import resolve_fp8_scale_divisor, validate_fp8_scale_pairing
 
 
 __all__ = ["act_quant", "fp8_weight_quant"]
@@ -237,7 +237,7 @@ def fp8_weight_quant(
     M, N = x.shape
     if M % block_size or N % block_size:
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
-    div = 448.0 if scale_divisor is None else float(scale_divisor)
+    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
     z = x.contiguous()
     y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z if dequant else z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)

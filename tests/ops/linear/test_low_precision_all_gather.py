@@ -47,7 +47,7 @@ def _gather_inputs(hooks, master, world):
         payload, metadata = hooks.pre(shard, mesh, master.shape, master.stride(), None, None)
         assert metadata is (world == 1)
         if world == 1:
-            assert len(payload) == 1 and payload[0].dtype == torch.bfloat16
+            assert len(payload) == 1 and payload[0].dtype == master.dtype
         else:
             assert len(payload) == 4
             assert all(p.dtype == torch.uint8 and p.is_contiguous() for p in payload)
@@ -77,7 +77,7 @@ def test_gathered_mxfp8_layout_and_storage_reuse(world, master_dtype):
         for transposed in (False, True):
             mx = weight.mx(transposed=transposed, emulated=True)
             operand = master.T if transposed else master
-            torch.testing.assert_close(mx.dequantize(), _mxfp8_roundtrip(operand.bfloat16()), rtol=0, atol=0)
+            torch.testing.assert_close(mx.dequantize(), _mxfp8_roundtrip(operand), rtol=0, atol=0)
 
     check_values()
     # Reshard frees the native gather outputs and any extra storage returned by post().
@@ -112,7 +112,8 @@ def test_gathered_mxfp8_forward_and_gradients(tokens):
     output = torchao_mxfp8_linear(x, weight, bias, emulated=True)
     output.backward(dy)
     if tokens:
-        reference = _mxfp8_reference(x.detach(), master.bfloat16(), bias.detach(), dy)
+        reference = _mxfp8_reference(x.detach(), master, bias.detach(), dy)
+        reference = (reference[0], reference[1], reference[2].to(weight.dtype), reference[3])
     else:
         reference = (dy, torch.zeros_like(x), torch.zeros_like(master, dtype=weight.dtype), torch.zeros_like(bias))
     for actual, expected in zip((output, x.grad, weight.grad, bias.grad), reference, strict=True):
@@ -141,9 +142,10 @@ def test_tensorwise_payload_and_gradients(mesh, tokens):
     def run(w):
         w = nn.Parameter(w)
         y = torchao_fp8_linear(x, w, bias, recipe="tensorwise", emulated=True)
-        return y, *torch.autograd.grad(y, (x, w, bias), dy)
+        dx, dw, db = torch.autograd.grad(y, (x, w, bias), dy)
+        return y, dx, dw.to(weight.dtype), db
 
-    torch.testing.assert_close(run(weight), run(master.bfloat16()), rtol=0, atol=0)
+    torch.testing.assert_close(run(weight), run(master), rtol=0, atol=0)
 
 
 def test_tensorwise_empty_input_never_materializes_the_weight(mesh):

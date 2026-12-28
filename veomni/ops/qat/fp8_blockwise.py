@@ -24,11 +24,12 @@ AMD GPUs use a Triton port held to the same reference.
 
 The backward pass is the usual straight-through approximation: a
 quantize-dequantize round trip is a step function whose true derivative is zero
-almost everywhere, so the gradient is passed through unchanged. What this
-recipe does avoid is the *second* approximation that clipped quantizers need.
-Every scale is derived from its own block's amax, and ``ue8m0`` rounds that
-scale up, so ``x / scale`` stays inside the representable FP8 range and no
-element sits in a saturated region whose gradient would have to be masked.
+almost everywhere, so the gradient is passed through unchanged. Under BF16
+inputs (divisor ``448.0``), ``ue8m0`` rounds every scale up so no element
+saturates; under direct FP32 + ``ue8m0`` weight quantization (anti-cliff
+divisor ``464.0``), elements in ``(448 * 2^k, 464 * 2^k]`` clamp to ``448 * 2^k``
+(matching Even/RTNE scale rounding, where doubling the scale would still round
+the block peak back to ``448 * 2^k``) while STE passes gradients straight through.
 
 Activation quantizing paths require BF16 operands; weight quantizing paths
 accept BF16 or FP32 operands (on NVIDIA SM90+ CUDA and AMD gfx942/gfx950; BF16
@@ -119,9 +120,10 @@ def fp8_weight_quant(
     if rows % block_size or cols % block_size:
         raise ValueError(f"weight shape {(rows, cols)} is not divisible by block_size {block_size}")
     backend = _check_operand(x, scale_fmt, "weight", allow_fp32=True)
+    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
     kwargs = {"dequant": dequant, "backend": backend}
-    if scale_divisor is not None and scale_divisor != FP8_MAX:
-        kwargs["scale_divisor"] = scale_divisor
+    if div != FP8_MAX:
+        kwargs["scale_divisor"] = div
     return _weight_quant_impl(x, block_size, scale_fmt, scale_dtype, **kwargs)
 
 

@@ -881,16 +881,16 @@ class FSDPConfig:
         },
     )
     low_precision_all_gather: List[str] = field(
-        default_factory=list,
+        default_factory=lambda: ["auto"],
         metadata={
             "help": (
-                "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
-                "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
-                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
-                "projections), 'mxfp4' (QAT MXFP4 routed experts quantized directly from FP32), 'qat_fp32' (QAT "
-                "weights gathered in FP32 without BF16 casting), 'auto' (all supported low-precision ops bound on the "
-                "model), or 'none' to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed "
-                "precision, no CPU offload, and no torch.compile."
+                "Quantized / FP32-direct FSDP2 parameter all-gather transports applied on top of "
+                "mixed_precision.param_dtype. Defaults to ['auto'] so bound QAT, DeepGEMM, and TorchAO "
+                "weights quantize directly from FP32 master shards without BF16 intermediate rounding. "
+                "Accepts 'auto', 'none' (disable and fall back to mixed_precision.param_dtype), or explicit "
+                "modes: 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
+                "projections), 'mxfp4' (QAT MXFP4 routed experts, supports both Shard(0) and Shard(1)), "
+                "'qat_fp32' (QAT / dense low-precision weights gathered in FP32 without BF16 casting)."
             )
         },
     )

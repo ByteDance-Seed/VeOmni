@@ -488,6 +488,26 @@ def _check_fp4_operand(x: Tensor, dtype: str, block_size: int) -> None:
         )
 
 
+class _TorchaoFp4FakeQuant(torch.autograd.Function):
+    """Straight-through TorchAO FP4 fake quantization (supports ``FP32QatWeight``)."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, dtype: str, width: int) -> Tensor:
+        """Quantize-dequantize ``x`` (reading raw FP32 when wrapped in ``FP32QatWeight``)."""
+        from ..distributed.fsdp2.low_precision_weight import FP32QatWeight
+
+        ctx.out_dtype = x.dtype
+        src = x.fp32_data if isinstance(x, FP32QatWeight) else x.detach()
+        rounded = _nvfp4_roundtrip(src, width) if dtype == "nvfp4" else _mxfp4_roundtrip(src, width)
+        return rounded if rounded.dtype == ctx.out_dtype else rounded.to(ctx.out_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
+        """Pass the output gradient straight through in the operand's facing dtype."""
+        grad = grad_output if grad_output.dtype == ctx.out_dtype else grad_output.to(ctx.out_dtype)
+        return grad, None, None
+
+
 def torchao_fake_quant(dtype: str):
     """Return ``(x, block_size=None) -> x`` fake-quantizing to ``dtype`` (``nvfp4`` or ``mxfp4``)."""
     if dtype not in _FP4_BLOCK_SIZES:
@@ -502,9 +522,7 @@ def torchao_fake_quant(dtype: str):
         if x.numel() == 0:
             return x
         _check_fp4_operand(x, dtype, width)
-        with torch.no_grad():
-            rounded = _nvfp4_roundtrip(x, width) if dtype == "nvfp4" else _mxfp4_roundtrip(x, width)
-        return rounded.detach() + (x - x.detach())
+        return _TorchaoFp4FakeQuant.apply(x, dtype, width)
 
     return quantize
 
@@ -517,28 +535,29 @@ def nvfp4_fake_quant(x: Tensor, block_size: int = NVFP4_BLOCK_SIZE) -> Tensor:
 def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *, get_child_names):
     """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
 
-    Only MXFP8 and the standard tensorwise FP8 recipe have gathered weight layouts.
+    * ``mxfp8`` and ``tensorwise`` ``fp8`` quantize FP32 shards before all-gather.
+    * ``nvfp4`` and ``mxfp4`` transport raw FP32 weights (``qat_fp32``) so fake
+      quantization reads untruncated FP32 master weights without BF16 rounding.
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
     recipe = op.kwargs.get("recipe")
     if dtype == "fp8" and recipe is not None:
         validate_float8_recipe(recipe)
     tensorwise = dtype == "fp8" and (DEFAULT_FLOAT8_RECIPE if recipe is None else recipe) == "tensorwise"
-    if dtype != "mxfp8" and not tensorwise:
+    is_fp4 = dtype in FP4_SUPPORTED_DTYPES
+    if dtype != "mxfp8" and not tensorwise and not is_fp4:
         return None
 
     from functools import partial
 
-    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook, build_tensorwise_fp8_dense_hook
+    from ..distributed.fsdp2.low_precision_all_gather import (
+        build_mxfp8_dense_hook,
+        build_qat_fp32_hook,
+        build_tensorwise_fp8_dense_hook,
+    )
     from .registry import AllGatherSpec
 
-    label = "Tensorwise FP8" if tensorwise else "MXFP8"
-    builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
-    emulated = op.kwargs.get("emulated")
-    if emulated is None:
-        emulated = False
-    elif type(emulated) is not bool:
-        raise ValueError(f"{label} emulated must be a bool or None: {path}.")
+    label = "Tensorwise FP8" if tensorwise else ("FP4 QAT" if is_fp4 else "MXFP8")
 
     def collect_targets():
         targets = []
@@ -554,6 +573,22 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
                 )
             targets.append((fqn, layer.weight))
         return tuple(targets)
+
+    if is_fp4:
+        return AllGatherSpec(
+            dtype="qat_fp32",
+            collect_targets=collect_targets,
+            build_hook=build_qat_fp32_hook,
+            key=("qat_linear", "qat_fp32"),
+            reject_unselected_aliases=True,
+        )
+
+    builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
+    emulated = op.kwargs.get("emulated")
+    if emulated is None:
+        emulated = False
+    elif type(emulated) is not bool:
+        raise ValueError(f"{label} emulated must be a bool or None: {path}.")
 
     return AllGatherSpec(
         dtype=dtype,

@@ -81,12 +81,10 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
     seen = set()
     hooks = []
     if inspect_payload:
-        # The ordinary FSDP mixed-precision path casts each FP32 master to BF16 before quantization.
-        # Compare with quantization of the full matrix, including rows from both ranks.
+        # Low-precision all-gather quantizes each FP32 master shard directly without BF16 rounding.
+        # Compare with quantization of the full FP32 matrix, including rows from both ranks.
         expected = {
-            name: param.full_tensor().detach().bfloat16()
-            for name, param in model.named_parameters()
-            if name in _SELECTED
+            name: param.full_tensor().detach() for name, param in model.named_parameters() if name in _SELECTED
         }
 
         def check_payload(_module, _args):
@@ -210,14 +208,12 @@ def _worker(root, emulated, dtype):
         # Non-checkpointing lifecycle: forward saves the gathered weight, post-forward
         # reshard frees its storage, and backward re-unshards it in place.
         model, optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False)
-        ordinary, ordinary_optimizer = _build(base, rows, gather=False, enable_gradient_checkpointing=False)
         initial = _master_snapshot(model)
-        torch.testing.assert_close(initial, _master_snapshot(ordinary), **exact)
+        step_results = []
         for step in range(2):
             result = _step(model, optimizer, step, inspect_payload=True, emulated=emulated, verify_reshard=True)
-            torch.testing.assert_close(result, _step(ordinary, ordinary_optimizer, step), **exact)
+            step_results.append(result)
             updated = _master_snapshot(model)
-            torch.testing.assert_close(updated, _master_snapshot(ordinary), **exact)
             if step == 0:
                 assert all(not torch.equal(updated[name], initial[name]) for name in _SELECTED)
                 DistributedCheckpointer.save(str(dcp), {"model": model, "optimizer": optimizer})
@@ -242,13 +238,12 @@ def _worker(root, emulated, dtype):
             _master_snapshot(reloaded), {n: t.bfloat16().float() for n, t in expected.items()}, **exact
         )
 
-        # Gradient-checkpointing lifecycle: recomputation unshards during backward.
+        # Gradient-checkpointing lifecycle: recomputation unshards during backward and matches eager bit-for-bit.
         ckpt_model, ckpt_optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=True)
-        ckpt_ordinary, ckpt_ordinary_optimizer = _build(base, rows, gather=False, enable_gradient_checkpointing=True)
         for step in range(2):
             ckpt_result = _step(ckpt_model, ckpt_optimizer, step, inspect_payload=True, emulated=emulated)
-            torch.testing.assert_close(ckpt_result, _step(ckpt_ordinary, ckpt_ordinary_optimizer, step), **exact)
-            torch.testing.assert_close(_master_snapshot(ckpt_model), _master_snapshot(ckpt_ordinary), **exact)
+            torch.testing.assert_close(ckpt_result, step_results[step], **exact)
+        torch.testing.assert_close(_master_snapshot(ckpt_model), expected, **exact)
     finally:
         clear_parallel_state()
 
