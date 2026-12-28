@@ -1320,7 +1320,7 @@ def _fsdp_shard_axis_enabled(parallel_state) -> bool:
     such as ``dp_replicate=2, dp_shard=1, sp=1``), this inspects the effective
     shard axis of ``fsdp_mesh`` (including any SP contribution).
     """
-    if not parallel_state.fsdp_enabled:
+    if not getattr(parallel_state, "fsdp_enabled", False):
         return False
     if getattr(parallel_state, "device_mesh", None) is not None:
         if getattr(parallel_state, "dp_replicate_enabled", False) and not getattr(
