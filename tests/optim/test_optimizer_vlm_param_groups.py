@@ -211,3 +211,50 @@ def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
     loss2 = model2(torch.randn(2, 4)).sum()
     loss2.backward()
     opt2.step()
+
+
+def test_optimizer_config_offload_options_remain_keyword_compatible():
+    from veomni.arguments.arguments_types import OptimizerConfig
+
+    config = OptimizerConfig(
+        type="cpu_offload_adamw",
+        lr=0.02,
+        cpu_offload_param_patterns=["backbone.weight"],
+        cpu_offload_resident_moment_dtype="bfloat16",
+        cpu_offload_cpu_moment_dtype="float32",
+    )
+    assert config.lr == 0.02
+    assert config.cpu_offload_param_patterns == ["backbone.weight"]
+    assert config.cpu_offload_resident_moment_dtype == "bfloat16"
+    assert config.cpu_offload_cpu_moment_dtype == "float32"
+
+
+@pytest.mark.parametrize("optimizer_type", ["cpu_offload_adamw", "full_fp32_adamw", "master_fp32_adamw"])
+def test_precision_optimizer_exposes_live_groups_to_omni(optimizer_type):
+    from veomni.models.seed_omni.omni_model_runtime import MultiOptimizer as OmniMultiOptimizer
+    from veomni.optim.lr_scheduler import build_lr_scheduler
+
+    model = _TinyModel()
+    optimizer = build_optimizer(
+        model,
+        lr=0.02,
+        weight_decay=0,
+        optimizer_type=optimizer_type,
+        cpu_offload_param_patterns=["backbone.weight"] if optimizer_type == "cpu_offload_adamw" else None,
+    )
+    other = torch.nn.Linear(4, 4, bias=False)
+    other_optimizer = torch.optim.AdamW(other.parameters(), lr=0.03, foreach=False)
+    combined = OmniMultiOptimizer({"precision": optimizer, "other": other_optimizer})
+    leaf_group = optimizer.param_groups[0]
+    assert combined.param_groups[0] is leaf_group
+    combined.param_groups[0]["lr"] = 0.01
+    assert leaf_group["lr"] == 0.01
+
+    schedule = build_lr_scheduler(optimizer, train_steps=4, lr=0.01, lr_decay_style="linear")
+    before = model.backbone.weight.detach().clone()
+    for param in (*model.parameters(), *other.parameters()):
+        param.grad = torch.ones_like(param)
+    combined.step()
+    schedule.step()
+    assert not torch.equal(model.backbone.weight, before)
+    assert combined.param_groups[0]["lr"] == schedule.get_last_lr()[0]
