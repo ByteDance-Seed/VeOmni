@@ -36,7 +36,7 @@ import types
 _dcp_consolidation_patch_applied = False
 
 # Fixed torch versions for this patch - update when upgrading torch
-_SUPPORTED_TORCH_VERSION_PREFIXES = ("2.9", "2.10", "2.11")
+_SUPPORTED_TORCH_VERSION_PREFIXES = ("2.9", "2.10", "2.11", "2.12")
 _EXPECTED_PROCESS_OUTPUT_FILE_ARGS = ("output_file", "output_data", "input_files_data")
 _EXPECTED_PARSE_INPUT_METADATA_ARGS = ("input_files_data", "output_files_data")
 _SUPPORTED_PROCESS_OUTPUT_FILE_SHA256 = {
@@ -48,9 +48,11 @@ _SUPPORTED_PROCESS_OUTPUT_FILE_SHA256 = {
     "ff25a85cc52018707334f1206760fe186146771e5357388f0b4d6bc19bdf61c1",
     # torch 2.11.0+cu130 CI wheel
     "433c9d026092f48f5ba02631975294de1a8ae98e020d5cb6ffd0f5db760476fe",
+    # torch 2.12.0 / 2.12.1 (handle-based _read_tensor_data upstream; our patch uses bounded Python streams)
+    "26f969037aed2bad375fa167bbe9d4e49ead5b900ea152afc353d40c11529af3",
 }
 _SUPPORTED_PARSE_INPUT_METADATA_SHA256 = {
-    # torch 2.9.1, 2.10.0, and 2.11.0 (upstream source and cu130 CI wheel)
+    # torch 2.9.1, 2.10.0, 2.11.0, and 2.12.x (unchanged)
     "f6c476c9467a32928c8b29c211988c78a14a934bc4cbc5763a3882a7fc3b11f0",
 }
 

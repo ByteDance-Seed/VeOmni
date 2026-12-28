@@ -772,6 +772,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         self.output_index_for_resume = output_index_for_resume
 
         self._just_resumed = False
+        self._epoch_rng_initialized = False
+        self._epoch_rng_epoch = 0
 
     @property
     def output_index_for_resume(self) -> bool:
@@ -836,6 +838,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         Args:
             epoch: Current epoch number.
         """
+        if epoch != self._epoch:
+            self._epoch_rng_initialized = False
         self._epoch = epoch
         self._shared_epoch.fill_(epoch)
         for dataset in self._datasets:
@@ -857,6 +861,8 @@ class WeightedMultiSourceDataset(IterableDataset):
             self._epoch = int(self._shared_epoch.item())
             for ds in self._datasets:
                 _detach_hf_epoch_for_worker(ds)
+        self._epoch_rng_initialized = True
+        self._epoch_rng_epoch = self._epoch
         if not self._just_resumed:
             # Without upstream sharding every rank reads the same full upstream
             # streams and keeps every ``dp_size``-th draw, so all ranks must draw
@@ -1056,6 +1062,17 @@ class WeightedMultiSourceDataset(IterableDataset):
                 "reset_counts": reset_counts_by_id,
                 "global_sample_idx": self._global_sample_idx,
                 "dataset_states": dataset_states_by_id,
+                "epoch_rng_initialized": (
+                    self._epoch_rng_initialized and self._epoch_rng_epoch == int(self._shared_epoch.item())
+                )
+                or (
+                    int(self._shared_epoch.item()) == self._epoch
+                    and (
+                        self._global_sample_idx > 0
+                        or any(self._reset_counts)
+                        or any(count > 0 for count in self._avg_len_count)
+                    )
+                ),
             },
         }
 
@@ -1137,7 +1154,9 @@ class WeightedMultiSourceDataset(IterableDataset):
         else:
             self._reset_counts = [0 for _ in range(self._ds_num)]
 
-        self._just_resumed = True
+        self._epoch_rng_initialized = bool(runtime.get("epoch_rng_initialized", True))
+        self._epoch_rng_epoch = self._epoch
+        self._just_resumed = self._epoch_rng_initialized
 
 
 class _MapStyleSamplerWrapper(IterableDataset):
