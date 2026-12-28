@@ -16,6 +16,7 @@ import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from functools import wraps
 from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
@@ -83,6 +84,22 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #
 
 
+def _accept_positional_state_offload(cls):
+    """Keep both the upstream offload and historical learning-rate call forms."""
+    original_init = cls.__init__
+
+    @wraps(original_init)
+    def init(self, *args, **kwargs):
+        if len(args) > 1 and not isinstance(args[1], str):
+            offload = kwargs.pop("state_offload", "none")
+            args = (args[0], offload, *args[1:])
+        original_init(self, *args, **kwargs)
+
+    cls.__init__ = init
+    return cls
+
+
+@_accept_positional_state_offload
 @dataclass
 class OptimizerConfig:
     """model.optimizer.* — Optimizer and learning-rate schedule.
@@ -92,7 +109,17 @@ class OptimizerConfig:
     norms use AdamW.
     """
 
-    type: Literal["adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"] = field(
+    type: Literal[
+        "adamw",
+        "adafactor",
+        "anyprecision_adamw",
+        "muon",
+        "hyper_muon",
+        "master_fp32_adamw",
+        "full_fp32_adamw",
+        "cpu_offload_adamw",
+        "qwen38_muon",
+    ] = field(
         default="adamw",
         metadata={"help": "Optimizer type. Default to adamw."},
     )
@@ -313,7 +340,22 @@ class OptimizerConfig:
         },
     )
 
+    cpu_offload_param_patterns: List[str] = field(
+        default_factory=list,
+        metadata={"help": "Full parameter-name regexes selecting CPU master and moments for optimizer offload."},
+    )
+    cpu_offload_resident_moment_dtype: Literal["float32", "bfloat16"] = field(
+        default="float32", metadata={"help": "Resident Adam moment precision; master remains FP32."}
+    )
+    cpu_offload_cpu_moment_dtype: Literal["float32", "bfloat16"] = field(
+        default="float32", metadata={"help": "CPU-offloaded Adam moment precision; master remains FP32."}
+    )
+
     def __post_init__(self):
+        if isinstance(self.lr, (list, tuple)):
+            raise TypeError("Pass CPU-offload options by keyword; the second positional argument is learning rate")
+        if isinstance(self.lr, str) and self.lr in ("none", "cpu"):
+            raise TypeError("Pass state_offload by keyword; the second positional argument is learning rate")
         # YAML sequences arrive as lists; the declared tuple also prevents
         # optimizer defaults and groups from sharing mutable beta options.
         if isinstance(self.betas, list):
@@ -324,6 +366,10 @@ class OptimizerConfig:
             "anyprecision_adamw",
             "muon",
             "hyper_muon",
+            "master_fp32_adamw",
+            "full_fp32_adamw",
+            "cpu_offload_adamw",
+            "qwen38_muon",
         )
         if self.type not in supported_types:
             raise ValueError(

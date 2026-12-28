@@ -866,8 +866,9 @@ def save_hf_safetensor(
         save_checkpoint_path: [Legacy only] Path to the distributed checkpoint for conversion.
         output_dir: [Legacy only] Output directory passed to ``ckpt_to_state_dict``.
         is_rank_0: [Legacy only] Whether the current process is global rank 0.
-            Only rank 0 reads and converts the checkpoint. Every rank must call
-            this function to participate in distributed failure coordination.
+            Only rank 0 reads, converts and writes the checkpoint in legacy mode.
+            When distributed is initialized, all ranks must call this function
+            to participate in the failure-coordination collective.
             Set to true on the global rank 0 whenever the legacy path is selected.
         model: Live model for distributed export and row-count metadata in legacy export.
             Without a model, legacy conversion skips row cropping. Older padded
@@ -945,7 +946,7 @@ def save_lora_adapter_with_dcp(
 
     from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
     from veomni.lora import is_veomni_lora_model
-    from veomni.lora.state_dict import get_lora_state_dict
+    from veomni.lora.state_dict import get_lora_state_dict, validate_lora_export_covers_trainable
 
     from .dist_utils import raise_if_any_rank_failed
 
@@ -963,8 +964,10 @@ def save_lora_adapter_with_dcp(
     )
 
     fqn2spec_info = getattr(model, "_fqn2spec_info", None)
-    error = None
+    lora_state, error = None, None
     try:
+        lora_state = get_lora_state_dict(model, adapter_name=adapter_name, config=model.get_lora_config())
+        validate_lora_export_covers_trainable(model, lora_state)
         if _needs_extra_parallel_layout_marker(fqn2spec_info):
             _extra_parallel_layout_key(fqn2spec_info)
     except BaseException as exc:
@@ -977,9 +980,8 @@ def save_lora_adapter_with_dcp(
 
     os.makedirs(save_path, exist_ok=True)
     dcp_save_path = os.path.join(save_path, dcp_subdir)
-    lora_state, error = None, None
+    error = None
     try:
-        lora_state = get_lora_state_dict(model, adapter_name=adapter_name, config=model.get_lora_config())
         lora_state = {k: v.to(torch.bfloat16) if v.dtype == torch.float32 else v for k, v in lora_state.items()}
         for name, value in lora_state.items():
             spec = (fqn2spec_info or {}).get(name)

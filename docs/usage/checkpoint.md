@@ -85,13 +85,28 @@ trusted deterministic implementation on resume. The recipe is an attestation,
 not a sandbox or a proof about arbitrary Python code. Unregistered schedulers
 and checkpoints carrying only the older callable-hash identity require a
 verified migration or a new weights-only run. Scheduler step, optimizer group
-identity and checkpoint generation remain checked independently.
-See [custom scheduler checkpoint recipes](checkpoint_scheduler_recipes.md) for the registration contract and example.
+identity and checkpoint generation remain checked independently. See the
+[scheduler extension contract](checkpoint_scheduler_recipes.md) for registration,
+versioning, and a complete example.
+
+```python
+from veomni.optim.lr_scheduler import register_checkpoint_scheduler
+
+register_checkpoint_scheduler(scheduler, name="my.schedule", version=1,
+                              parameters={"warmup_steps": 100})
+```
 
 Optimizer class implementations, instance-level `state_dict` wrappers and
 registered hooks are trusted to preserve parameter IDs, group mappings and
 update semantics. A wrapper that changes the serialized mapping needs a
 matching, validated restore implementation for exact continuation.
+
+When epoch DCP saving is enabled, a step-scheduled HF/LoRA export first
+schedules its DCP through the trainer checkpoint callback. The built-in
+exporter already needs this DCP, so a later epoch save at the same step can
+reuse it. A custom HF-only exporter will also receive a DCP save at that HF
+step. Callers that save DCP outside the trainer callback must coordinate that
+save with the trainer's cadence to avoid writing the same step twice.
 
 ## Converting DCP to HuggingFace Format
 
@@ -279,6 +294,9 @@ Raw `torch.distributed.checkpoint.load(..., planner=DefaultLoadPlanner(allow_par
 supported migration API: it can return success without reading any tensor when
 the namespaces differ. Replicated values must already agree across ranks.
 ## MultiOptimizer recovery identity
+
+Optimizer authors can find the registration callbacks and precision/placement
+contract in the [rank-local AdamW adapter guide](../design/rank_local_adamw_checkpoint_adapter.md).
 
 **Breaking change relative to earlier VeOmni checkpoint behavior:**
 

@@ -266,7 +266,13 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         fsdp_mode = getattr(getattr(getattr(args, "accelerator", None), "fsdp_config", None), "fsdp_mode", None)
         if fsdp_mode == "hyper_fsdp2" or optimizer_type == "hyper_muon":
             return None
-        if getattr(self.model, "_fqn2spec_info", None) is not None or optimizer_type in ("muon",):
+        if getattr(self.model, "_fqn2spec_info", None) is not None or optimizer_type in (
+            "cpu_offload_adamw",
+            "full_fp32_adamw",
+            "master_fp32_adamw",
+            "muon",
+            "qwen38_muon",
+        ):
             return checkpoint_path
         return None
 

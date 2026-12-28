@@ -103,6 +103,10 @@ For complete general field lists and defaults, inspect `veomni/arguments/argumen
 
 ## Additional configuration
 
+- `model.optimizer.type` additionally accepts `master_fp32_adamw` (BF16 moments), `full_fp32_adamw` (FP32 moments), and `cpu_offload_adamw` for FP32 masters with selective CPU state offload.
+
+- [Qwen3.8 logical-matrix Muon](qwen38_muon.md) uses FP32 master weights and optimizer states.
+
 - Optimizer-managed state offload and selective ExtraParallel parameter CPU offload cannot be combined.
 
 - `train.checkpoint.extra_parallel_canonical_layout` opts into the [canonical EP/PLE checkpoint layout](checkpoint.md#versioned-extraparallel-layout).

@@ -183,7 +183,11 @@ def recover_frozen_optimizer_ownership(model, checkpoint_path, *, module="", gro
         reader = DistributedCheckpointer._create_storage_reader(path)
         metadata = reader.read_metadata()
         if not isinstance(metadata.state_dict_metadata.get(f"optimizer.{MULTI_LAYOUT_MARKER}"), BytesStorageMetadata):
-            raise RuntimeError("Cannot recover frozen ownership from an unproven optimizer checkpoint")
+            raise RuntimeError(
+                "Cannot recover frozen ownership from an unproven optimizer checkpoint "
+                f"(missing {MULTI_LAYOUT_MARKER!r}); pre-provenance EP checkpoints require an "
+                "explicit verified migration or a fresh weights-only start via model_path / HF export"
+            )
         rank = current_rank()
         prefix = f"optimizer.{rank_prefix(rank)}"
         inventory_path = "optimizer." + rank_inventory_key(rank)
