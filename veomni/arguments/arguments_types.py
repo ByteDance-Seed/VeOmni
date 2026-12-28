@@ -1054,6 +1054,10 @@ class AcceleratorConfig:
         default=False,
         metadata={"help": "Enable expert parallelism outside in ep-fsdp."},
     )
+    global_ple_mesh: bool = field(
+        default=False,
+        metadata={"help": "Keep persistent PLE table ownership global while dense and expert weights use HSDP."},
+    )
     extra_parallel_sizes: List[int] = field(
         default_factory=list,
         metadata={"help": "Extra parallelism sizes."},
