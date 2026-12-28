@@ -444,7 +444,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/rl/test_rl_trainer_and_golden.py"
+      "tests/rl/test_rl_trainer.py"
     ]
   },
   {

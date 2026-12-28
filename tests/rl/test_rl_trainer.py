@@ -13,12 +13,11 @@
 # limitations under the License.
 
 """Unit tests for Open-VeOmni RLTrainer, MoERouterReplay, plugins, MTP isolation,
-SP/FP8 data packing, HF weight export, 3-Step Golden parity, and OSS purity.
+SP/FP8 data packing, HF weight export, fused vs eager parity, and OSS purity.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -41,16 +40,12 @@ from veomni.plugins import (
 from veomni.rl import (
     RLMicroBatchPrefetcher,
     RLRuntimeConfig,
-    compare_golden_parity,
     compute_alignment_factor,
     compute_pad_size,
     export_hf_weight_shards,
     export_hf_weights,
-    load_golden_artifacts,
     pack_and_pad_rl_inputs,
     resolve_vlm_token_ids,
-    run_golden_steps,
-    save_golden_artifacts,
     strip_rl_padding,
 )
 from veomni.trainer.rl_trainer import VeOmniRLTrainer
@@ -195,7 +190,7 @@ def test_chunk_logprobs_parity_with_sampling_mask():
     torch.testing.assert_close(weight.grad, weight_ref.grad, atol=1e-5, rtol=1e-5)
 
 
-def test_rl_trainer_fused_vs_eager_3step_golden_and_artifacts(tmp_path: Path):
+def test_rl_trainer_fused_vs_eager_3step_parity():
     register_supported_moe_model_type("toy_moe_rl")
     torch.manual_seed(7)
     base_model = _ToyCausalLMWithMTP()
@@ -227,16 +222,38 @@ def test_rl_trainer_fused_vs_eager_3step_golden_and_artifacts(tmp_path: Path):
     assert getattr(m_fused.mtp_head, "_veomni_skip_fsdp", False) is True
     assert trainer_fused.isolated_mtp_fqns == ["mtp_head"]
 
-    batches = _make_golden_batches(num_steps=3)
-    rec_eager = run_golden_steps(trainer_eager, batches, num_steps=3)
-    rec_fused = run_golden_steps(trainer_fused, batches, num_steps=3)
+    def _loss_fn(outputs: dict[str, torch.Tensor], ctx: dict[str, torch.Tensor]) -> torch.Tensor:
+        lp = outputs["log_probs"]
+        mask = ctx["response_mask"].to(lp.device, dtype=lp.dtype)
+        adv = ctx["advantages"].to(lp.device, dtype=lp.dtype)
+        return -(lp * adv * mask).sum() / mask.sum().clamp_min(1.0)
 
-    report = compare_golden_parity(rec_eager, rec_fused, mode="prod")
-    assert report.passed, f"Fused vs Eager parity failed: {report}"
-    assert report.max_log_prob_abs_err < 1e-4
-    assert report.max_loss_rel_err < 1e-4
-    assert report.max_grad_norm_rel_err < 1e-4
-    assert report.max_update_norm_rel_err < 1e-4
+    batches = _make_golden_batches(num_steps=3)
+    for batch in batches:
+        lp_eager: list[torch.Tensor] = []
+        lp_fused: list[torch.Tensor] = []
+
+        with trainer_eager.train_mode():
+            res_eager = trainer_eager.train_minibatch(
+                iter([(batch, {}, batch)]),
+                lambda out, ctx, _buf=lp_eager: (_buf.append(out["log_probs"].detach().float()), _loss_fn(out, ctx))[
+                    1
+                ],
+                max_grad_norm=1.0,
+            )
+        with trainer_fused.train_mode():
+            res_fused = trainer_fused.train_minibatch(
+                iter([(batch, {}, batch)]),
+                lambda out, ctx, _buf=lp_fused: (_buf.append(out["log_probs"].detach().float()), _loss_fn(out, ctx))[
+                    1
+                ],
+                max_grad_norm=1.0,
+            )
+
+        torch.testing.assert_close(lp_fused[0], lp_eager[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(res_fused.outputs[0], res_eager.outputs[0], atol=1e-4, rtol=1e-4)
+        assert abs(float(res_fused.grad_norm or 0.0) - float(res_eager.grad_norm or 0.0)) < 1e-4
+
     # Gate EMA updates must remain disabled during RL.
     assert all(r.ema_updates == 0 for r in m_fused.model.routers)
 
@@ -251,12 +268,6 @@ def test_rl_trainer_fused_vs_eager_3step_golden_and_artifacts(tmp_path: Path):
     shard1 = dict(export_hf_weight_shards(m_fused, dtype=torch.float32, shard_rank=1, shard_world_size=2))
     assert set(shard0).isdisjoint(set(shard1))
     assert set(shard0) | set(shard1) == set(exported_names)
-
-    # Save & reload Golden artifacts.
-    paths = save_golden_artifacts(tmp_path, golden_inputs=batches, records=rec_fused, report=report)
-    loaded = load_golden_artifacts(paths["parity"])
-    assert len(loaded["records"]) == 3
-    assert loaded["report"]["passed"] is True
 
 
 def test_moe_router_replay_record_replay_ac_recompute_and_sentinel():

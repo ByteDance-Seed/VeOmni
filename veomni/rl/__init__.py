@@ -24,17 +24,6 @@ from .data import (
     resolve_vlm_token_ids,
     strip_rl_padding,
 )
-from .golden import (
-    GoldenParityReport,
-    GoldenStepRecord,
-    compare_golden_parity,
-    compute_param_update_norm,
-    grpo_clipped_policy_loss,
-    load_golden_artifacts,
-    run_golden_steps,
-    save_golden_artifacts,
-    snapshot_parameters,
-)
 from .invariants import apply_rl_model_invariants
 from .mtp import collect_mtp_auxiliary_modules, get_mtp_auxiliary_module_fqns, isolate_mtp_modules
 from .prefetcher import RLMicroBatchPrefetch, RLMicroBatchPrefetcher, validate_cpu_microbatch_payload
@@ -44,8 +33,6 @@ from .weight_export import export_hf_weight_shards, export_hf_weights, save_hf_w
 
 
 __all__ = [
-    "GoldenParityReport",
-    "GoldenStepRecord",
     "PackedRLBatchMeta",
     "RLBatch",
     "RLMicroBatchPrefetch",
@@ -55,23 +42,16 @@ __all__ = [
     "RLStepResult",
     "apply_rl_model_invariants",
     "collect_mtp_auxiliary_modules",
-    "compare_golden_parity",
     "compute_alignment_factor",
     "compute_pad_size",
-    "compute_param_update_norm",
     "export_hf_weight_shards",
     "export_hf_weights",
     "get_mtp_auxiliary_module_fqns",
-    "grpo_clipped_policy_loss",
     "isolate_mtp_modules",
-    "load_golden_artifacts",
     "pack_and_pad_rl_inputs",
     "prepare_packed_fa_kwargs",
     "resolve_vlm_token_ids",
-    "run_golden_steps",
-    "save_golden_artifacts",
     "save_hf_weights_safetensors",
-    "snapshot_parameters",
     "strip_rl_padding",
     "validate_cpu_microbatch_payload",
 ]
