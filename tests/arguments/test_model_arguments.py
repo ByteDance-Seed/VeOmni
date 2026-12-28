@@ -172,7 +172,7 @@ def test_low_precision_all_gather_op_entry_supports_multi_dtype_and_multi_op_sam
     from torch import nn
 
     from veomni.distributed.fsdp2.low_precision_all_gather import (
-        prepare_low_precision_all_gather,
+        register_low_precision_all_gather,
         resolve_low_precision_all_gather,
     )
     from veomni.ops import OP_REGISTRY, AllGatherSpec, OpsSelection, VeomniOp, register_op
@@ -237,7 +237,7 @@ def test_low_precision_all_gather_op_entry_supports_multi_dtype_and_multi_op_sam
     # Sharing one weight across two ops with incompatible all-gather keys is rejected.
     model.c.weight = model.a.weight
     with pytest.raises(ValueError, match="conflicting all-gather configs"):
-        prepare_low_precision_all_gather(model)
+        register_low_precision_all_gather(model)
 
 
 @pytest.mark.parametrize("impl", [None, "eager"])

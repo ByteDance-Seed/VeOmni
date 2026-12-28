@@ -16,7 +16,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.linear.test_linear import _mxfp8_reference, _mxfp8_roundtrip
 from veomni.distributed.fsdp2.low_precision_all_gather import (
     _validate_dense_param,
-    prepare_low_precision_all_gather,
     register_low_precision_all_gather,
     register_mxfp8_all_gather,
 )
@@ -318,7 +317,7 @@ def test_shared_tensorwise_weight_rejects_incompatible_consumers(other, error):
     model = nn.Sequential(_linear_target("q_proj", dtype="fp8"), _linear_target("k_proj", **other))
     model[1].k_proj.weight = model[0].q_proj.weight
     with pytest.raises(ValueError, match=error):
-        prepare_low_precision_all_gather(model)
+        register_low_precision_all_gather(model)
 
 
 def test_invalid_shard_leaves_all_hooks_uninstalled(mesh):

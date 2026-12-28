@@ -4,7 +4,7 @@
 """Native FSDP2 low-precision parameter all-gather driven by ``OpEntry.all_gather``."""
 
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -416,46 +416,20 @@ def _iter_model_all_gather_specs(
 def _collect_selected_params(
     model: nn.Module,
     modes: Sequence[str] | None = None,
-    *,
-    allow_fallback: bool = False,
-    exclude_fqns: Sequence[str] | set[str] = (),
-    skipped_fqns: set[str] | None = None,
-) -> tuple[dict[int, tuple[str, AllGatherSpec]], dict[str, str]]:
-    """Collect unique selected parameters and shared-weight aliases across active op specs."""
-    excluded = set(exclude_fqns)
+) -> dict[int, tuple[str, AllGatherSpec]]:
+    """Collect unique selected parameters across active op specs."""
     selected: dict[int, tuple[str, AllGatherSpec]] = {}
-    shared_aliases: dict[str, str] = {}
     selected_names: set[str] = set()
     for spec in _iter_model_all_gather_specs(model, modes):
-        try:
-            targets = spec.collect_targets()
-        except ValueError as exc:
-            if allow_fallback:
-                logger.warning_rank0(f"Skipping automatic low_precision_all_gather ({spec.dtype}): {exc}")
-                continue
-            raise
-        for fqn, param in targets:
-            if fqn in excluded:
-                continue
+        for fqn, param in spec.collect_targets():
             param_id = id(param)
             first_name, first_spec = selected.setdefault(param_id, (fqn, spec))
             first_key = first_spec.key if first_spec.key is not None else first_spec.build_hook
             spec_key = spec.key if spec.key is not None else spec.build_hook
             if first_spec.dtype != spec.dtype or first_key != spec_key:
-                if allow_fallback:
-                    logger.warning_rank0(
-                        f"Skipping automatic low_precision_all_gather on shared weight {first_name}, {fqn} "
-                        "with conflicting configs."
-                    )
-                    if skipped_fqns is not None:
-                        skipped_fqns.update((first_name, fqn))
-                    selected.pop(param_id, None)
-                    continue
                 raise ValueError(
                     f"Shared low-precision weight has conflicting all-gather configs: {first_name}, {fqn}."
                 )
-            if first_name != fqn:
-                shared_aliases[fqn] = first_name
             selected_names.add(fqn)
 
     # FSDP exposes the same gathered weight object at every alias. An unselected
@@ -465,20 +439,10 @@ def _collect_selected_params(
     if guarded_ids:
         for fqn, weight in model.named_parameters(remove_duplicate=False):
             pid = id(weight)
-            if pid in guarded_ids and fqn not in selected_names and pid in selected:
+            if pid in guarded_ids and fqn not in selected_names:
                 first_name, spec = selected[pid]
-                if allow_fallback:
-                    logger.warning_rank0(
-                        f"Skipping automatic {spec.dtype} all-gather on {first_name}: weight is also used by {fqn}."
-                    )
-                    if skipped_fqns is not None:
-                        skipped_fqns.add(first_name)
-                        skipped_fqns.update(k for k, v in shared_aliases.items() if v == first_name)
-                    selected.pop(pid, None)
-                    shared_aliases = {k: v for k, v in shared_aliases.items() if v != first_name}
-                    continue
                 raise ValueError(f"Selected {spec.dtype} weight {first_name} is also used by {fqn}.")
-    return selected, shared_aliases
+    return selected
 
 
 def resolve_low_precision_all_gather(
@@ -517,27 +481,6 @@ def resolve_low_precision_all_gather(
     return active
 
 
-def prepare_low_precision_all_gather(
-    model: nn.Module,
-    modes: Sequence[str] | None = None,
-    *,
-    allow_fallback: bool = False,
-    skipped_fqns: set[str] | None = None,
-) -> dict[str, str]:
-    """Validate shared-weight consumers and record selected aliases before FSDP sharding."""
-    _, shared_aliases = _collect_selected_params(
-        model, modes, allow_fallback=allow_fallback, skipped_fqns=skipped_fqns
-    )
-    return shared_aliases
-
-
-def validate_low_precision_all_gather_after_shard(model: nn.Module, shared_aliases: Mapping[str, str]) -> None:
-    """Verify every shared selected parameter landed in the same FSDP unit."""
-    for alias, first_name in shared_aliases.items():
-        if model.get_parameter(alias) is not model.get_parameter(first_name):
-            raise ValueError(f"Shared low-precision weights must belong to the same FSDP unit: {first_name}, {alias}.")
-
-
 def _bind_local_all_gather_hooks(local: torch.Tensor, hook) -> None:
     """Attach FSDP2 all-gather hooks on ``local`` without a strong reference cycle.
 
@@ -571,10 +514,9 @@ def register_low_precision_all_gather(
     modes: Sequence[str] | None = None,
     *,
     allow_fallback: bool = False,
-    exclude_fqns: Sequence[str] | set[str] = (),
 ) -> dict[str, int]:
     """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
-    selected, _ = _collect_selected_params(model, modes, allow_fallback=allow_fallback, exclude_fqns=exclude_fqns)
+    selected = _collect_selected_params(model, modes)
     if not selected:
         return {}
 

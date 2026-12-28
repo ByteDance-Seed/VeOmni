@@ -642,27 +642,6 @@ def parallelize_model_fsdp2(
     We will use this model for illustration of Expert Parallel + Embed Parallel below.
     """
     compile_config = compile_config or CompileConfig()
-    from .fsdp2.low_precision_all_gather import (
-        prepare_low_precision_all_gather,
-        resolve_low_precision_all_gather,
-    )
-
-    active_low_precision_all_gather = resolve_low_precision_all_gather(
-        model,
-        mixed_precision,
-        extra_parallel_only=extra_parallel_only,
-        compile_enabled=compile_config.enable,
-        fsdp_enabled=True,
-    )
-    low_precision_all_gather_aliases: dict[str, str] = {}
-    low_precision_all_gather_skipped: set[str] = set()
-    if active_low_precision_all_gather:
-        low_precision_all_gather_aliases = prepare_low_precision_all_gather(
-            model,
-            allow_fallback=True,
-            skipped_fqns=low_precision_all_gather_skipped,
-        )
-
     parallel_state = get_parallel_state()
     if extra_parallel_only and mixed_precision.enable:
         raise ValueError(
@@ -1113,10 +1092,6 @@ def parallelize_model_fsdp2(
     # above pass `reshard_after_forward` explicitly).
     root_fsdp_kwargs = {k: v for k, v in fsdp_kwargs.items() if k != "reshard_after_forward"}
     fully_shard(model, **root_fsdp_kwargs)
-    if active_low_precision_all_gather:
-        from .fsdp2.low_precision_all_gather import validate_low_precision_all_gather_after_shard
-
-        validate_low_precision_all_gather_after_shard(model, low_precision_all_gather_aliases)
     # Persistent ExtraParallel parameters are ignored by every FSDP group and
     # retain their original 2D DTensor identity. Record them after wrapping so
     # gradient clipping can reduce their unique local shards once over the
@@ -1204,14 +1179,16 @@ def parallelize_model_fsdp2(
         module_adapter_path=kwargs.pop("module_adapter_path", None),
     )
 
-    if active_low_precision_all_gather:
-        from .fsdp2.low_precision_all_gather import register_low_precision_all_gather
+    from .fsdp2.low_precision_all_gather import register_low_precision_all_gather, resolve_low_precision_all_gather
 
-        counts = register_low_precision_all_gather(
-            model,
-            allow_fallback=True,
-            exclude_fqns=low_precision_all_gather_skipped,
-        )
+    if resolve_low_precision_all_gather(
+        model,
+        mixed_precision,
+        extra_parallel_only=extra_parallel_only,
+        compile_enabled=compile_config.enable,
+        fsdp_enabled=True,
+    ):
+        counts = register_low_precision_all_gather(model, allow_fallback=True)
         for transport, count in counts.items():
             logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
