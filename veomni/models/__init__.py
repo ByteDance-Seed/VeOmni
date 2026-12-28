@@ -77,6 +77,9 @@ __all__ = [
 ]
 
 if is_diffusers_available():
-    from . import diffusers
-
-    __all__.append("diffusers")
+    try:
+        from . import diffusers
+    except ImportError:
+        pass
+    else:
+        __all__.append("diffusers")
