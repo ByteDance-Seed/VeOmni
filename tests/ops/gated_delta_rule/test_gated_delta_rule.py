@@ -49,10 +49,12 @@ from tests.ops.tol import (
 from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves, require_triton_ascend
 from tests.tools.gdn_reference import torch_gdn_reference
 from veomni.ops import resolve_op
+from veomni.ops.kernels.gated_delta_rule.rms_norm_gated.standard import triton as gated_triton
 from veomni.ops.registry import OpEntry
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _FLA_DEVICE_CASES = (
     pytest.param("cuda", marks=pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="FLA needs a CUDA GPU")),
     pytest.param("mlu", marks=pytest.mark.skipif(not IS_MLU_AVAILABLE, reason="FLA needs an MLU")),
@@ -131,7 +133,7 @@ def test_rms_norm_gated_eager_sigmoid_matches_hf():
     assert torch.allclose(w_e.grad, module.weight.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
-def test_rms_norm_gated_rejects_an_unknown_activation():
+def test_rms_norm_gated_rejects_unsupported_arguments():
     from veomni.ops.kernels.gated_delta_rule.rms_norm_gated.standard.torch_npu import wrapper as npu_rms
 
     eager = resolve_op("rms_norm_gated", "standard", "eager").wrapper
@@ -142,8 +144,13 @@ def test_rms_norm_gated_rejects_an_unknown_activation():
         eager(x, gate, weight, activation="gelu")
     with pytest.raises(ValueError, match="unsupported rms_norm_gated activation"):
         npu_rms(x, gate, weight, activation="gelu")
+    with pytest.raises(ValueError, match="activation"):
+        gated_triton.forward(x, gate, weight, activation="gelu")
+    with pytest.raises(ValueError, match="bias"):
+        gated_triton.forward(x, gate, weight, torch.ones_like(weight))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 def test_rms_norm_gated_fla_matches_eager(device, activation):
@@ -170,6 +177,7 @@ def test_rms_norm_gated_fla_matches_eager(device, activation):
     assert torch.allclose(w_e.grad, w_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 @pytest.mark.parametrize("shape", [(2, 16, 128), (1, 8, 64)])
 def test_rms_norm_gated_npu_matches_eager(shape):
@@ -200,6 +208,7 @@ def test_rms_norm_gated_npu_matches_eager(shape):
         )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @pytest.mark.parametrize("implementation", ["torch_npu", "triton"])
@@ -228,6 +237,7 @@ def test_rms_norm_gated_npu_bf16_weight_gradient(activation, implementation):
     assert matched >= 0.99, f"BF16 weight-gradient match rate: {matched.item():.2%}"
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 def test_rms_norm_gated_npu_zero_gate_is_zero():
     other = resolve_op("rms_norm_gated", "standard", "torch_npu").wrapper
@@ -239,6 +249,7 @@ def test_rms_norm_gated_npu_zero_gate_is_zero():
     assert torch.count_nonzero(output) == 0
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 def test_rms_norm_gated_npu_uses_eps():
     eager = resolve_op("rms_norm_gated", "standard", "eager").wrapper
@@ -259,6 +270,7 @@ def test_rms_norm_gated_npu_uses_eps():
     assert all(not torch.equal(left, right) for left, right in zip(outputs[:-1], outputs[1:], strict=True))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 def test_rms_norm_gated_npu_sigmoid_matches_eager_bf16():
     """A sigmoid gate must not take the SiLU-only ``npu_swiglu`` path."""
@@ -272,6 +284,77 @@ def test_rms_norm_gated_npu_sigmoid_matches_eager_bf16():
     out_e = eager(x, gate, weight, eps=1e-6, activation="sigmoid")
     out_o = other(x, gate, weight, eps=1e-6, activation="sigmoid")
     torch.testing.assert_close(out_o.float(), out_e.float(), atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
+
+
+def test_gated_triton_unavailable_is_explicit(monkeypatch):
+    """An unavailable optional runtime must not silently execute eager math."""
+    monkeypatch.setattr(gated_triton, "triton", None)
+    x = torch.ones(2, 8)
+    with pytest.raises(RuntimeError, match="triton-ascend"):
+        gated_triton.forward(x, x, x[0])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
+@pytest.mark.parametrize(
+    "activation,dtype,shape,fp32_weight,noncontiguous",
+    [
+        ("silu", torch.float32, (2, 17, 128), False, False),
+        ("silu", torch.float16, (2, 17, 192), True, True),
+        ("sigmoid", torch.bfloat16, (2, 17, 192), True, True),
+        ("silu", torch.bfloat16, (2, 17, 4096), False, False),
+        ("sigmoid", torch.float16, (2, 17, 4096), False, False),
+        # A partial final block exercises low-precision weight-gradient reduction.
+        ("sigmoid", torch.bfloat16, (4097, 128), False, False),
+        ("sigmoid", torch.float16, (4097, 128), False, False),
+    ],
+)
+def test_gated_triton_forward_backward(activation, dtype, shape, fp32_weight, noncontiguous):
+    """Compare all differentiable inputs with an independent eager reference."""
+    require_triton_ascend()
+    torch.manual_seed(17)
+    base = torch.randn(shape, device="npu", dtype=dtype)
+    gate_base = torch.randn_like(base)
+    if noncontiguous:
+        base = base.transpose(0, 1)
+        gate_base = gate_base.transpose(0, 1)
+    weight = torch.randn(shape[-1], device="npu", dtype=torch.float32 if fp32_weight else dtype)
+    inputs = make_grad_leaves(base, gate_base, weight)
+    refs = make_grad_leaves(base, gate_base, weight)
+    x, gate, w = refs
+    xf = x.float()
+    normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-5)
+    activated = torch.sigmoid(gate.float()) if activation == "sigmoid" else F.silu(gate.float())
+    expected = ((w.float() * normalized) * activated).to(dtype)
+    op = resolve_op("rms_norm_gated", "standard", "triton").wrapper
+    actual = op(*inputs, eps=1e-5, activation=activation)
+    grad = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, inputs, grad)
+    want = torch.autograd.grad(expected, refs, grad)
+    atol, rtol = (2e-5, 2e-4) if dtype == torch.float32 else (0.025, 0.025)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    for result, reference in zip(got, want, strict=True):
+        torch.testing.assert_close(result, reference, atol=atol, rtol=rtol)
+    with torch.no_grad():
+        inference = op(*inputs, eps=1e-5, activation=activation)
+    torch.testing.assert_close(inference, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
+def test_gated_triton_empty_and_invalid_width():
+    """Empty batches preserve zero gradients; unsupported widths are explicit."""
+    require_triton_ascend()
+    x = torch.empty(0, 128, device="npu", requires_grad=True)
+    g = torch.empty_like(x, requires_grad=True)
+    w = torch.ones(128, device="npu", requires_grad=True)
+    out = resolve_op("rms_norm_gated", "standard", "triton").wrapper(x, g, w)
+    grads = torch.autograd.grad(out.sum(), (x, g, w))
+    assert grads[0].numel() == grads[1].numel() == 0
+    torch.testing.assert_close(grads[2], torch.zeros_like(w))
+    x = torch.empty(1, 4097, device="npu")
+    with pytest.raises(ValueError, match="4096"):
+        resolve_op("rms_norm_gated", "standard", "triton").wrapper(x, x, torch.ones(4097, device="npu"))
 
 
 def _hf_qwen3_5_prefill_causal_conv1d(x: Tensor, weight: Tensor, bias: Tensor, *, kernel_size: int) -> Tensor:
@@ -317,6 +400,7 @@ def test_causal_conv1d_eager_matches_hf():
     assert torch.allclose(b_e.grad, b_r.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
 def test_causal_conv1d_fla_matches_eager(device):
     pytest.importorskip("fla")
@@ -342,7 +426,6 @@ def test_causal_conv1d_fla_matches_eager(device):
     assert torch.allclose(b_e.grad, b_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
     from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.triton import _host_varlen_metadata
 
@@ -359,6 +442,7 @@ def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
     assert indices64.dtype == cu.dtype == torch.int64
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 @pytest.mark.parametrize("dim", (256, 640))
 @pytest.mark.parametrize("layout", ("dense", "device_only", "host_lengths"))
@@ -410,6 +494,7 @@ def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monke
         )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 def test_causal_conv1d_npu_accepts_cpu_cu_seqlens():
     """NPU fusion attention leaves ``cu_seqlens`` on CPU; the Triton adapter moves it."""
@@ -427,6 +512,7 @@ def test_causal_conv1d_npu_accepts_cpu_cu_seqlens():
     assert x.grad is not None and weight.grad is not None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
     """A packed segment shorter than the window must not leak into ``dw`` or ``dh0``.
@@ -678,6 +764,7 @@ def test_chunk_gated_delta_rule_npu_l2norm_preserves_grad_chain(
     assert seen_scales == [("forward", explicit_scale), ("backward", explicit_scale)]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
 def test_chunk_gated_delta_rule_fla_matches_eager(device):
     pytest.importorskip("fla")
@@ -724,6 +811,7 @@ def test_chunk_gated_delta_rule_fla_matches_eager(device):
         )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="chunk_gated_delta_rule npu needs torch_npu")
 @pytest.mark.parametrize(
     ("impl", "seq", "dim", "repeats", "packed"),
@@ -775,6 +863,7 @@ def test_chunk_gated_delta_rule_npu_matches_eager_forward_and_backward(impl, seq
             )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="chunk_gated_delta_rule npu needs torch_npu")
 def test_chunk_gated_delta_rule_npu_accepts_cpu_cu_seqlens():
     """The Triton chunk adapter must accept a CPU ``cu_seqlens`` without a pointer error."""
@@ -804,6 +893,7 @@ def test_chunk_gated_delta_rule_npu_accepts_cpu_cu_seqlens():
     assert query.grad is not None and key.grad is not None and value.grad is not None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not is_nvidia_cuda_available(min_cc=90, max_cc=100),
     reason="flash_qla requires an NVIDIA GPU from SM90 through SM100",
@@ -1026,6 +1116,7 @@ def _require_fla_npu() -> None:
         pytest.skip(f"fla_npu is unavailable: {error}")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize(("key_heads", "value_heads"), [(2, 4), (2, 6), (2, 10)])
 def test_fla_npu_grouped_value_heads_match_expanded_reference(packed: bool, key_heads: int, value_heads: int) -> None:
@@ -1166,8 +1257,8 @@ def test_fla_npu_as_int_list_accepts_inference_tensors():
     fla_npu._HOST_CU_SEQLENS_LIST_CACHE.clear()
 
 
-@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Head-first packed convolution requires an NPU")
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Head-first packed convolution requires an NPU")
 @pytest.mark.parametrize("implementation", ("ascendc", "triton"))
 def test_head_first_packed_gradient(implementation):
     from veomni.ops.kernels.gated_delta_rule import split_conv_qkv

@@ -15,7 +15,7 @@
 import math
 import os
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
@@ -1999,8 +1999,8 @@ class OpsImplementationConfig:
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
-            "The torch_npu mapping accepts kwargs.use_triton_mask (boolean) to override "
-            "VEOMNI_QSA_TRITON_MASK for this model. It requires triton-ascend when enabled. "
+            "Set kwargs.use_triton_mask to true to enable Triton-Ascend mask preparation. "
+            "If omitted, VEOMNI_QSA_TRITON_MASK is read once at configuration time (default off). "
             "Both fused backends cover training forward/backward only, no KV cache, and raise on an "
             "attention mask. Nonzero attention dropout falls back to eager with a warning."
         },
@@ -2192,7 +2192,13 @@ class OpsImplementationConfig:
         if isinstance(qsa, dict):
             if qsa.keys() - {"name", "kwargs", "overrides"} or not isinstance(qsa.get("kwargs", {}), dict):
                 raise ValueError("Set the QSA mask flag under qsa_attention_implementation.kwargs.use_triton_mask.")
-            self.qsa_attention_implementation = OpsSelection.from_config_value(qsa)
+            qsa = OpsSelection.from_config_value(qsa)
+        if qsa == "torch_npu":
+            qsa = OpsSelection(name=qsa)
+        if isinstance(qsa, OpsSelection) and qsa.name == "torch_npu" and not qsa.kwargs:
+            # Resolve the legacy flag once and persist the choice without mutating a shared selection.
+            qsa = replace(qsa, kwargs={"use_triton_mask": os.getenv("VEOMNI_QSA_TRITON_MASK") == "1"})
+        self.qsa_attention_implementation = qsa
 
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)

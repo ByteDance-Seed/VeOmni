@@ -10,6 +10,9 @@ from veomni.ops.kernels.hc_inject import eager, triton_forward
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
 def _require_hc_triton() -> None:
     if not IS_NPU_AVAILABLE or not torch.npu.is_available():
         pytest.skip("Ascend device unavailable")
@@ -34,7 +37,6 @@ def operands(device="cpu", dtype=torch.float32, hidden=13, groups=4, rows=3, str
     return result
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("rows", [0, 3])
 @pytest.mark.parametrize("strided", [False, True])
 def test_eager_matches_independent_reference(rows, strided):
@@ -48,7 +50,6 @@ def test_eager_matches_independent_reference(rows, strided):
         torch.testing.assert_close(a, e)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_registry_and_explicit_npu_requirement():
     assert {"eager", "triton"} <= set(OP_REGISTRY.list_registered("hc_inject", "standard"))
     with pytest.raises(ValueError, match="Ascend NPU"):
@@ -57,7 +58,6 @@ def test_registry_and_explicit_npu_requirement():
         VeomniOp("hc_inject", "standard", "unknown")
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("error", ["dtype", "leading", "width"])
 def test_contract_rejects_incompatible_inputs(error):
     args = operands()
@@ -71,6 +71,7 @@ def test_contract_rejects_incompatible_inputs(error):
         triton_forward(*args)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("hidden,groups,rows,strided", [(13, 2, 3, False), (2560, 4, 7, False), (13, 4, 3, True)])
 def test_triton_forward_backward(dtype, hidden, groups, rows, strided):
@@ -91,6 +92,7 @@ def test_triton_forward_backward(dtype, hidden, groups, rows, strided):
         )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("needs", [(True, False, False), (False, True, False), (False, False, True)])
 def test_triton_partial_gradients(needs):
     _require_hc_triton()
@@ -103,7 +105,6 @@ def test_triton_partial_gradients(needs):
     torch.testing.assert_close(ga[0], ge[0], atol=3e-5, rtol=3e-5)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_eager_preserves_mixed_dtype_promotion():
     args = operands()
     args[1:] = [x.detach().to(torch.bfloat16).requires_grad_() for x in args[1:]]
@@ -117,6 +118,7 @@ def test_eager_preserves_mixed_dtype_promotion():
         torch.testing.assert_close(a, e, atol=0, rtol=0)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_triton_saved_tensor_hooks_and_recompute(checkpointed):
     _require_hc_triton()
@@ -135,7 +137,6 @@ def test_triton_saved_tensor_hooks_and_recompute(checkpointed):
         torch.testing.assert_close(a, e, atol=0.03, rtol=0.02)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize(
     "name, a3", [("Ascend910_9382", True), ("Ascend910C", True), ("Ascend950", False), ("Ascend910B", False)]
 )
@@ -163,6 +164,7 @@ def test_triton_device_and_shape_selection(monkeypatch, name, a3):
         select(device, torch.float32, 4097, 4)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize(
     "dtype,hidden,groups,needs",
     [

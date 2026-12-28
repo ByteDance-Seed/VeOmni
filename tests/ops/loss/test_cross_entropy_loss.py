@@ -1081,3 +1081,28 @@ def test_npu_cce_sparse_labels_and_partial_vocab_tile(case):
     expected = torch.autograd.grad(ref, inputs)
     for grad, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(grad.float(), reference.float(), atol=0.0015, rtol=0.03)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_npu_cce_checks_bounds_after_ignore_mask():
+    """Keep custom ignore values distinct from invalid labels, even in a mixed batch."""
+    require_triton_ascend()
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    hidden = torch.zeros(3, 128, device="npu", dtype=torch.bfloat16)
+    weight = torch.zeros(256, 128, device="npu", dtype=torch.bfloat16)
+    labels = torch.tensor([0, 256, 255], device="npu")
+
+    class NoDeviceScalar(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default and args[0].device.type == "npu":
+                raise AssertionError("CCE read a device scalar for valid labels")
+            return func(*args, **(kwargs or {}))
+
+    with NoDeviceScalar():
+        loss = impl(hidden, labels, weight, ignore_index=256)
+    expected = F.cross_entropy((hidden @ weight.t()).float(), labels, ignore_index=256)
+    torch.testing.assert_close(loss, expected)
+    for targets in ([0, 256, -100], [0, 256, 257]):
+        with pytest.raises(IndexError, match="out of bounds"):
+            impl(hidden, torch.tensor(targets, device="npu"), weight, ignore_index=256)

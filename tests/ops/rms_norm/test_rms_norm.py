@@ -25,6 +25,7 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     EAGER_ATOL,
     EAGER_GRAD_ATOL,
@@ -73,6 +74,9 @@ from veomni.ops.kernels.rms_norm.standard import eager as standard_eager
 from veomni.ops.kernels.rms_norm.standard import liger_kernel as standard_liger
 from veomni.ops.kernels.rms_norm.standard import torch_npu as standard_npu
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _hf_rms_norm(variant: str, hidden: int, eps: float) -> nn.Module:
@@ -198,6 +202,7 @@ def test_gemma4_eager_matches_hf_bitwise():
             assert not torch.equal(actual, shared), "the two weightless rows must not collapse"
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_gemma4_grouped_rms_norm(dtype):
     torch.manual_seed(1)
@@ -270,6 +275,7 @@ def _fused_matches_eager(
     assert torch.allclose(w_e.grad, w_o.grad, atol=grad_atol, rtol=grad_rtol)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger RMSNorm needs a GPU")
 @pytest.mark.parametrize("variant", ["standard", "deepseek_v4", "offset"])
 def test_liger_matches_eager(variant: str):
@@ -288,6 +294,7 @@ def test_liger_matches_eager(variant: str):
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger RMSNorm needs a GPU")
 def test_unweighted_liger_matches_eager():
     pytest.importorskip("liger_kernel")
@@ -309,6 +316,7 @@ def test_unweighted_liger_matches_eager():
     assert torch.allclose(x_e.grad, x_o.grad, atol=RMS_FUSED_GRAD_ATOL, rtol=RMS_FUSED_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton RMSNorm needs a GPU")
 def test_triton_matches_eager():
     pytest.importorskip("triton")
@@ -324,6 +332,7 @@ def test_triton_matches_eager():
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 @pytest.mark.parametrize("variant", ["standard", "offset"])
 def test_npu_matches_eager(variant: str):
@@ -340,6 +349,7 @@ def test_npu_matches_eager(variant: str):
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 def test_npu_standard_matches_eager_fp32():
     _fused_matches_eager(
@@ -358,6 +368,7 @@ def _npu_forward_only(variant: str, x: Tensor, weight: Tensor, eps: float) -> tu
     return eager(x, weight, eps=eps), other(x, weight, eps=eps)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 @pytest.mark.parametrize(
     "hidden,dtype,atol",
@@ -378,6 +389,7 @@ def test_npu_standard_production_shape(hidden: int, dtype: torch.dtype, atol: fl
     assert torch.allclose(out_e, out_o, atol=atol, rtol=atol)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 @pytest.mark.parametrize(
     "hidden,atol",
@@ -395,6 +407,7 @@ def test_npu_offset_production_shape(hidden: int, atol: float):
     assert torch.allclose(out_e.float(), out_o.float(), atol=atol, rtol=atol)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 def test_npu_standard_zero_input_keeps_zero():
     x = torch.zeros(1, 4, 64, device="npu", dtype=torch.float32)
@@ -404,6 +417,7 @@ def test_npu_standard_zero_input_keeps_zero():
     assert out_o.abs().max().item() < 1e-5
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 def test_npu_standard_uniform_weight_matches_eager():
     torch.manual_seed(42)
@@ -413,6 +427,7 @@ def test_npu_standard_uniform_weight_matches_eager():
     assert torch.allclose(out_e, out_o, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
 @pytest.mark.parametrize("eps", [1e-3, 1e-5, 1e-8])
 def test_npu_standard_eps_matches_eager(eps: float):
@@ -534,6 +549,23 @@ def test_grouped_offset_matches_qwen4_formula():
     assert torch.equal(op_grads[1], ref_grads[1])
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_grouped_offset_ple_norm_npu(dtype):
+    torch.manual_seed(247)
+    x = torch.randn(1, 15, 10240, device="npu", dtype=dtype, requires_grad=True)
+    w = torch.randn(10240, device="npu", dtype=dtype, requires_grad=True)
+    op = resolve_op("rms_norm", "offset", "torch_npu").wrapper
+    actual = op(x, w, eps=1e-6, group_size=2560)
+    expected = _qwen4_grouped_offset(x, w, eps=1e-6, group_size=2560)
+    dy = torch.randn_like(actual)
+    rtol, atol = (0.015, 0.025) if dtype == torch.bfloat16 else (0.0001, 0.0001)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    for a, b in zip(torch.autograd.grad(actual, (x, w), dy), torch.autograd.grad(expected, (x, w), dy), strict=True):
+        torch.testing.assert_close(a, b, rtol=rtol, atol=atol)
+
+
 def test_group_size_rejects_indivisible_last_dim():
     x = torch.randn(2, 8, 64)
     weight = torch.randn(64)
@@ -541,6 +573,7 @@ def test_group_size_rejects_indivisible_last_dim():
         resolve_op("rms_norm", "standard", "eager").wrapper(x, weight, eps=1e-6, group_size=12)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger RMSNorm needs a GPU")
 @pytest.mark.parametrize("variant", ["standard", "offset"])
 def test_liger_grouped_delegates_to_eager(variant: str):
@@ -567,6 +600,7 @@ def test_liger_grouped_delegates_to_eager(variant: str):
     assert torch.equal(w_e.grad, w_o.grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not (IS_NPU_AVAILABLE and torch.npu.is_available()), reason="Frozen-weight fused RMSNorm requires a visible NPU"
 )
@@ -751,6 +785,7 @@ def test_residual_add_eager_matches_unfused(variant: str, base_variant: str, dty
         torch.testing.assert_close(actual.float(), expected.float(), atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused add RMSNorm needs a GPU")
 @pytest.mark.parametrize("variant", ["residual_add", "residual_add_offset"])
 def test_residual_add_liger_matches_eager(variant: str):
@@ -791,6 +826,7 @@ def test_residual_add_liger_matches_eager(variant: str):
     assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton fused add RMSNorm needs a GPU")
 def test_residual_add_triton_matches_eager():
     """Triton fused add + RMSNorm matches eager on forward, full backward, and single-output backward."""
@@ -823,6 +859,7 @@ def test_residual_add_triton_matches_eager():
     assert x_only.grad is not None and r_only.grad is not None and w_only.grad is not None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU residual_add RMSNorm needs NPU")
 @pytest.mark.parametrize("variant", ["residual_add", "residual_add_offset"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
@@ -960,6 +997,7 @@ def test_residual_add_grouped_matches_unfused(variant: str, base_variant: str):
         torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused add RMSNorm needs a GPU")
 @pytest.mark.parametrize("fused", (residual_add_liger, residual_add_offset_liger))
 def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):

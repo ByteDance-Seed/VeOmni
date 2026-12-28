@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 from torch import Tensor
 from torch.autograd.function import once_differentiable
@@ -67,16 +65,6 @@ def _blocked_mask(indices: Tensor, kv_length: int) -> Tensor:
     slots = torch.where(indices >= 0, indices, kv_length).long()
     blocked.scatter_(-1, slots, 0)
     return blocked[..., :kv_length].unsqueeze(1).bool().contiguous()
-
-
-def _resolve_triton_mask(use_triton_mask: bool | None) -> bool:
-    """Prefer the per-op setting, including explicit False, over the legacy environment flag."""
-    if use_triton_mask is None:
-        use_triton_mask = os.environ.get("VEOMNI_QSA_TRITON_MASK", "0") == "1"
-    if not use_triton_mask:
-        return False
-    _require_triton_ascend()
-    return True
 
 
 def _require_triton_ascend() -> None:
@@ -180,19 +168,20 @@ class _CompactFusedAttention(torch.autograd.Function):
         indices: Tensor,
         scale: float,
         chunk_size: int,
-        use_triton_mask: bool | None = None,
+        use_triton_mask: bool = False,
     ):
         """Run chunked BNSD fused attention over pruned KV intervals and save softmax statistics."""
+        if use_triton_mask:
+            _require_triton_ascend()
         key, value = key.contiguous(), value.contiguous()
         output = torch.empty_like(query, memory_format=torch.contiguous_format)
         statistics = []
-        use_triton = _resolve_triton_mask(use_triton_mask)
         ranges = _kv_ranges(indices, key.shape[2], chunk_size)
         for block, start in enumerate(range(0, query.shape[2], chunk_size)):
             section = slice(start, start + chunk_size)
             q = query[:, :, section].contiguous()
             lo, hi = ranges[block]
-            blocked = _chunk_mask(indices[:, section], lo, hi, use_triton)
+            blocked = _chunk_mask(indices[:, section], lo, hi, use_triton_mask)
             result, maximum, denominator, *_ = _forward(
                 q, key[:, :, lo:hi].contiguous(), value[:, :, lo:hi].contiguous(), blocked, scale
             )
@@ -202,7 +191,7 @@ class _CompactFusedAttention(torch.autograd.Function):
             statistics.extend((maximum, denominator))
         ctx.save_for_backward(query, key, value, indices, output, *statistics)
         ctx.ranges = ranges
-        ctx.use_triton_mask = use_triton
+        ctx.use_triton_mask = use_triton_mask
         ctx.scale = scale
         ctx.chunk_size = chunk_size
         return output
@@ -252,7 +241,7 @@ def qsa_attn_npu_fused(
     sm_scale: float | None = None,
     query_chunk_size: int = 2048,
     *,
-    use_triton_mask: bool | None = None,
+    use_triton_mask: bool = False,
 ) -> Tensor:
     """Return ``[B, S, H, D]`` QSA output on Ascend NPU, preserving global selection semantics.
 
@@ -284,7 +273,7 @@ def wrapper(
     scaling: float,
     dropout: float = 0.0,
     attention_mask: Tensor | None = None,
-    use_triton_mask: bool | None = None,
+    use_triton_mask: bool = False,
 ) -> tuple[Tensor, None]:
     """Run bounded-mask Ascend fused attention over the compact QSA selection.
 
@@ -295,8 +284,8 @@ def wrapper(
 
     The selection already encodes causality and packed-sample boundaries, so an
     additive or boolean *attention_mask* raises. Nonzero *dropout* falls back
-    to the dense eager reference with a one-time warning. The optional
-    ``use_triton_mask`` setting overrides ``VEOMNI_QSA_TRITON_MASK`` for this handle.
+    to the dense eager reference with a one-time warning. Set ``use_triton_mask``
+    to enable Triton-Ascend mask preparation for contiguous index rows.
     """
     if attention_mask is not None:
         raise ValueError(

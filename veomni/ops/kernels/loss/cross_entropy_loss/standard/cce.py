@@ -43,10 +43,13 @@ def forward(
     target = labels.flatten()
     if target.dtype != torch.long or target.numel() != x.shape[0]:
         raise ValueError("Ascend CCE expects one int64 label per token")
-    valid = torch.nonzero(target != ignore_index).flatten()
-    target = target.index_select(0, valid)
-    if target.numel() and torch.any((target < 0) | (target >= weight.shape[0])):
+    keep = target != ignore_index
+    has_invalid = (keep & ((target < 0) | (target >= weight.shape[0]))).any()
+    # An invalid batch selects no rows. Inspect the device flag only on the empty path.
+    valid = torch.nonzero(keep & ~has_invalid).flatten()
+    if valid.numel() == 0 and bool(has_invalid):
         raise IndexError("Target out of bounds for the vocabulary")
+    target = target.index_select(0, valid)
     rows = x.index_select(0, valid)
     denom = target.numel() if num_items_in_batch is None else num_items_in_batch
     denom = torch.as_tensor(denom, device=x.device, dtype=torch.float32).reshape(())

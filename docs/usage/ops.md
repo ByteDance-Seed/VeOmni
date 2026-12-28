@@ -42,20 +42,22 @@ Set `cross_entropy_loss_implementation: cce` to project supervised rows in vocab
 tiles of 8192 columns. This path requires Triton on Ascend, BF16 hidden states, a
 nonempty BF16 LM head weight of shape `[vocab, hidden]`, and one int64 label per
 token. It skips ignored labels and uses `num_items_in_batch` when supplied.
-Use the default `chunk_loss` for other input dtypes.
+
+Qwen4 models with `head_dtype="float32"` project logits in FP32 even during
+BF16 training. This setting is incompatible with `cce`. Use the default
+`chunk_loss` for FP32 heads and other non-BF16 inputs.
 
 ## Qwen4-Exp GDN convolution on Ascend
 
 Set `model.ops_implementation.causal_conv1d_implementation: ascendc` to use
 the `fla_npu` AscendC convolution with channels divisible by 128 and SiLU or
-no activation. Packed inputs use a single flattened batch. With 128-wide
-heads and `chunk_gated_delta_rule_implementation: fla_npu`, Qwen4-Exp can
-feed the convolution output to GDN in head-first layout. All convolution
-implementations support the same optional `head_first=True` call argument for
-128-wide heads. It returns contiguous `[B, D // 128, S, 128]` instead of the
-default `[B, S, D]`. The model selects it automatically for the packed
-AscendC and FLA NPU combination, which avoids a layout conversion. Select
-`rms_norm_gated_implementation: triton` independently for the fused gate.
+no activation. Packed inputs use a single flattened batch. Qwen4-Exp derives
+the segment lengths once from `cu_seq_lens_q` and shares them across layers.
+Only AscendC supports `head_first=True` for contiguous `[B, D // 128, S, 128]`
+output. Qwen4-Exp selects it automatically for packed inputs with 128-wide
+heads, `chunk_gated_delta_rule_implementation: fla_npu` and no sequence
+parallelism.
+Select `rms_norm_gated_implementation: triton` independently for the fused gate.
 
 ## Qwen4-Exp gated residual mixing
 
@@ -96,12 +98,14 @@ model:
 The compact selection encodes packed sample boundaries. The Ascend backend
 uses the same chunked attention path for equal and unequal segment lengths.
 
-An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
-Set it to `false` to force the native mask. With the scalar form or the
-option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
-The default is off. Enabling it requires Triton-Ascend. Indices with
-noncontiguous rows use the native path. The backward pass reuses the forward
-choice. This setting works independently of `qsa_indexer_implementation`.
+Set `kwargs.use_triton_mask` to `true` to enable Triton-Ascend or `false` to
+use the native mask. If omitted, including with the scalar `torch_npu` form,
+the configuration reads `VEOMNI_QSA_TRITON_MASK` once for compatibility.
+Only `1` enables Triton. The resolved boolean is saved in the operator
+configuration, so later environment changes do not affect the model.
+
+Noncontiguous index rows use the native path. The backward pass reuses the
+forward choice. This setting is independent of `qsa_indexer_implementation`.
 
 ## Qwen4-Exp residual injection
 

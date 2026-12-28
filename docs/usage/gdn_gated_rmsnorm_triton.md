@@ -38,7 +38,7 @@ inputs fail explicitly.
 Run the numerical tests on an Ascend device.
 
 ```bash
-python -m pytest -q tests/ops/gated_delta_rule/test_rms_norm_gated_triton.py
+python -m pytest -q tests/ops/gated_delta_rule/test_gated_delta_rule.py -k "gated_triton or rms_norm_gated"
 ```
 
 The kernel scheduling is adapted from MindSpeed-MM
