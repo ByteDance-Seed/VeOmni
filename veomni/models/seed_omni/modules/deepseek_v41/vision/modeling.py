@@ -57,7 +57,6 @@ from veomni.ops import VeomniOp
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import (
     TrainingModuleMixin,
-    packed_post_forward,
     packed_pre_forward,
     post_forward,
     pre_forward,
@@ -396,7 +395,6 @@ class TrainingMixin(TrainingModuleMixin):
         super().__init__(*args, **kwargs)
         self._conversation_carrier: Any = None
         self._visual_output_slots: list[_VisualOutputSlot] | None = None
-        self._packed_is_dummy: bool = False
 
     @pre_forward("forward")
     def forward_pre(
@@ -460,14 +458,11 @@ class TrainingMixin(TrainingModuleMixin):
         **_kwargs: Any,
     ) -> dict[str, Any]:
         if not getattr(self.config, "enable_vision", True):
-            self._packed_is_dummy = False
             return {"pixel_values": None}
         if pixel_values is None or pixel_values.numel() == 0:
-            self._packed_is_dummy = True
             return self.dummy_inputs()
         if image_grid_hw is None:
             raise ValueError("`image_grid_hw` must be provided alongside `pixel_values`.")
-        self._packed_is_dummy = False
         grids = [[int(h), int(w)] for h, w in image_grid_hw.detach().reshape(-1, 2).cpu().tolist()]
         ratio = self.config.downsample_ratio
         token_types = [image_token_types(-(-h // ratio), -(-w // ratio)) for h, w in grids]
@@ -483,18 +478,6 @@ class TrainingMixin(TrainingModuleMixin):
             "token_types": token_types,
             "vit_metadata": vit_metadata,
         }
-
-    @packed_post_forward("forward")
-    def packed_forward_post(
-        self,
-        image_embeds: torch.Tensor | None = None,
-        **_outputs: Any,
-    ) -> dict[str, Any]:
-        is_dummy = self._packed_is_dummy
-        self._packed_is_dummy = False
-        if is_dummy:
-            return {"image_embeds": None, "_dummy_image_embeds": image_embeds}
-        return {"image_embeds": image_embeds}
 
     def dummy_inputs(self) -> dict[str, Any]:
         ratio, patch = self.config.downsample_ratio, self.config.patch_size
