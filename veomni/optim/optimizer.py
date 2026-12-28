@@ -456,6 +456,12 @@ def _build_adafactor(
     *,
     model: Optional["nn.Module"] = None,
 ) -> DistributedAdafactor:
+    if any(
+        parameter.requires_grad and getattr(parameter, "_veomni_optimizer_compute_device", None) is not None
+        for group in param_groups
+        for parameter in group["params"]
+    ):
+        raise ValueError("DistributedAdafactor does not support selectively CPU-offloaded parameters")
     extra_parallel_specs = _collect_extra_parallel_specs(model) if model is not None else None
     return DistributedAdafactor(
         param_groups,
@@ -545,6 +551,11 @@ def build_optimizer(
     takes the elementwise path elsewhere.
     """
     if optimizer_type == "muon":
+        if any(
+            parameter.requires_grad and getattr(parameter, "_veomni_optimizer_compute_device", None) is not None
+            for parameter in model.parameters()
+        ):
+            raise ValueError("DistributedMuon does not support selectively CPU-offloaded parameters")
         if optimizer_config is not None:
             muon_kwargs = {**_collect_muon_kwargs(optimizer_config), **(muon_kwargs or {})}
         if param_groups is not None:
