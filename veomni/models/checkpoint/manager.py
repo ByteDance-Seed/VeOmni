@@ -30,6 +30,8 @@ Two blobs, two owners:
   :class:`~veomni.trainer.callbacks.global_state_callback.GlobalStateCallback`.
 """
 
+import os
+import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch.distributed as dist
@@ -223,6 +225,8 @@ class ModelCheckpointManager:
         Only model-bound state goes in here. Job-level state — where the
         dataloader is, the rng — has its own writer.
         """
+        if self.config.weights_save_async:
+            self.wait_for_pending_save()
         extra_state = self._extra_state(state)
         helper.empty_cache()
         self.checkpointer.save(
@@ -243,6 +247,38 @@ class ModelCheckpointManager:
         dist.barrier()
         self._last_saved_step = state.global_step
         logger.info_rank0(f"Distributed checkpoint saved at {self.save_dir(state)} successfully!")
+
+    def save_weights_only(self, state: "TrainerState") -> None:
+        """Save a full model-only DCP in a separate export namespace.
+
+        This is not a resumable training checkpoint: it has no optimizer, master
+        weights, scheduler, data cursor or RNG. It must be converted to HF for
+        consumers that cannot read DCP. The regular checkpoint marker and
+        last-saved step are deliberately not advanced.
+        """
+        if self.config.manager != "dcp" or self.trainable_only:
+            raise ValueError("model-only export requires a full model and the DCP manager")
+        started = time.perf_counter()
+        self.wait_for_pending_save()
+        pending_wait_seconds = time.perf_counter() - started
+        helper.empty_cache()
+        self.checkpointer.save(
+            os.path.join(self.config.save_path, "weights_only"),
+            {"model": self.runtime.model},
+            global_steps=state.global_step,
+            save_async=self.config.weights_save_async,
+            save_to_lowest_rank=self.config.dcp_save_to_lowest_rank,
+            stage_dir=self.config.stage_dir,
+            save_timeout_seconds=self.config.save_timeout_seconds,
+            **self._checkpointer_kwargs(),
+        )
+        helper.empty_cache()
+        dist.barrier()
+        logger.info_rank0(
+            f"Model-only checkpoint step={state.global_step} async={self.config.weights_save_async} "
+            f"foreground_seconds={time.perf_counter() - started:.3f} "
+            f"pending_wait_seconds={pending_wait_seconds:.3f}"
+        )
 
     def prepare_export(self, state: "TrainerState", stage: str) -> str:
         """Make sure this step's DCP exists, then return its weights directory.

@@ -1373,6 +1373,18 @@ class CheckpointConfig:
         default=0,
         metadata={"help": "Number of steps between two checkpoint saves."},
     )
+    weights_save_steps: int = field(
+        default=0,
+        metadata={"help": "Save model-only DCP weights every N steps for export; 0 disables it."},
+    )
+    weights_save_epochs: int = field(
+        default=0,
+        metadata={"help": "Save model-only DCP weights every N epochs for export; 0 disables it."},
+    )
+    weights_save_async: bool = field(
+        default=False,
+        metadata={"help": "Write model-only DCP asynchronously after staging a consistent snapshot."},
+    )
     save_epochs: int = field(
         default=1,
         metadata={"help": "Number of epochs between two checkpoint saves."},
@@ -1397,6 +1409,19 @@ class CheckpointConfig:
         ``save_async`` too, but not until the first checkpoint is due -- a
         ``save_steps``-long wait to be told the configuration was never valid.
         """
+        if self.weights_save_steps < 0 or self.weights_save_epochs < 0:
+            raise ValueError("weights-only save intervals must be nonnegative")
+        if self.weights_save_steps and self.weights_save_epochs:
+            raise ValueError("choose a single weights-only save cadence")
+        weights_cadence = self.weights_save_steps or self.weights_save_epochs
+        if weights_cadence and self.manager != "dcp":
+            raise ValueError("weights_save_steps currently requires the DCP checkpoint manager")
+        if weights_cadence and self.stage_dir:
+            raise ValueError("weights_save_steps does not support staged checkpoint promotion")
+        if weights_cadence and self.save_hf_weights:
+            raise ValueError("weights-only cadence requires save_hf_weights=false to avoid duplicate snapshots")
+        if self.weights_save_steps and self.save_epochs:
+            raise ValueError("step-based weights cadence requires save_epochs=0 to avoid duplicate snapshots")
         if self.stage_dir and self.save_async:
             raise ValueError(
                 "stage_dir cannot be combined with save_async: the staged copy is dropped when the save "

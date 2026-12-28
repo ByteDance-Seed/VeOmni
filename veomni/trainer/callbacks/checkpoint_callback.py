@@ -51,6 +51,16 @@ class CheckpointCallback(Callback):
         args: "VeOmniArguments" = self.trainer.args
         ckpt = args.train.checkpoint
         self.dcp_every_n_steps = ckpt.save_steps
+        self.weights_every_n_steps = getattr(ckpt, "weights_save_steps", 0)
+        self.weights_every_n_epochs = getattr(ckpt, "weights_save_epochs", 0)
+        if (self.weights_every_n_steps or self.weights_every_n_epochs) and not callable(
+            getattr(getattr(self.trainer.model, "checkpoint", None), "save_weights_only", None)
+        ):
+            raise ValueError("weights_save_steps requires a single model with model-only checkpoint support")
+        if (self.weights_every_n_steps or self.weights_every_n_epochs) and getattr(
+            self.trainer.model.checkpoint, "trainable_only", False
+        ) is True:
+            raise ValueError("weights_save_steps does not support LoRA checkpoints")
         self.dcp_every_n_epochs = ckpt.save_epochs
         self.save_hf_weights = ckpt.save_hf_weights
         self.hf_every_n_steps = ckpt.hf_save_steps
@@ -80,6 +90,12 @@ class CheckpointCallback(Callback):
     def on_step_end(self, state: TrainerState, **kwargs):
         if self.dcp_every_n_steps and state.global_step % self.dcp_every_n_steps == 0:
             self._save_dcp(state)
+        if (
+            self.weights_every_n_steps
+            and state.global_step % self.weights_every_n_steps == 0
+            and self._last_dcp_step != state.global_step
+        ):
+            self.trainer.model.checkpoint.save_weights_only(state)
         if self.save_hf_weights and self.hf_every_n_steps and state.global_step % self.hf_every_n_steps == 0:
             self._save_hf(state)
 
@@ -101,6 +117,12 @@ class CheckpointCallback(Callback):
                     f"Skipping duplicate checkpoint save at epoch_end (global_step {state.global_step} "
                     f"already saved at step_end)."
                 )
+        if (
+            self.weights_every_n_epochs
+            and (state.epoch + 1) % self.weights_every_n_epochs == 0
+            and self._last_dcp_step != state.global_step
+        ):
+            self.trainer.model.checkpoint.save_weights_only(state)
         if self.save_hf_weights and self.hf_every_n_epochs and (state.epoch + 1) % self.hf_every_n_epochs == 0:
             if state.global_step != self._last_hf_step:
                 self._save_hf(state)

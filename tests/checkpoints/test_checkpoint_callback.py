@@ -36,6 +36,7 @@ def _make_mock_trainer(save_path="/tmp/test_ckpt", save_async=False):
         save_steps=5,
         save_epochs=1,
         save_async=save_async,
+        weights_save_async=False,
         load_path=None,
         manager="dcp",
         dcp_save_to_lowest_rank=False,
@@ -120,9 +121,151 @@ def test_due_checkpoint_and_cursor_are_saved_before_moe_logging(monkeypatch):
     save_cursor.assert_called_once_with(base.state)
 
 
+def test_epoch_weights_cadence_skips_when_full_checkpoint_was_saved():
+    trainer = _make_mock_trainer()
+    cfg = trainer.args.train.checkpoint
+    cfg.weights_save_epochs = 1
+    cfg.weights_save_steps = 0
+    cfg.save_epochs = 2
+    cfg.save_steps = 0
+    cfg.save_hf_weights = False
+    trainer.model.checkpoint.trainable_only = False
+    cb = CheckpointCallback(trainer)
+    cb.on_epoch_end(TrainerState(global_step=1, epoch=0))
+    trainer.model.checkpoint.save_weights_only.assert_called_once()
+    assert cb._last_dcp_step == -1
+    trainer.model.checkpoint.save_weights_only.reset_mock()
+    cb.on_epoch_end(TrainerState(global_step=2, epoch=1))
+    trainer.save_dcp.assert_called_once()
+    trainer.model.checkpoint.save_weights_only.assert_not_called()
+    assert cb._last_dcp_step == 2
+
+
+def test_epoch_weights_config_validates_cadence():
+    from veomni.arguments.arguments_types import CheckpointConfig
+
+    CheckpointConfig(weights_save_epochs=1, save_epochs=2, save_hf_weights=False)
+    CheckpointConfig(weights_save_steps=2, weights_save_async=True, save_epochs=0, save_hf_weights=False)
+    with pytest.raises(ValueError, match="single weights-only"):
+        CheckpointConfig(weights_save_steps=1, weights_save_epochs=1, save_epochs=0, save_hf_weights=False)
+
+
+def _async_weights_gloo_worker(rank, init_path, output_path):
+    import threading
+
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+
+    from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+    dist.init_process_group("gloo", init_method=f"file://{init_path}", rank=rank, world_size=2)
+    allow_write = threading.Event()
+
+    class DelayedWriter(dcp.FileSystemWriter):
+        def write_data(self, plan, planner):
+            if not allow_write.wait(timeout=30):
+                raise TimeoutError("background checkpoint writer timed out")
+            return super().write_data(plan, planner)
+
+    original_writer = DistributedCheckpointer._create_storage_writer
+    DistributedCheckpointer._create_storage_writer = classmethod(lambda cls, path: DelayedWriter(path))
+    try:
+        runtime = _make_mock_runtime(save_path=output_path)
+        runtime.model = torch.nn.Linear(4, 4, bias=False)
+        runtime.model.weight.data.fill_(3)
+        runtime.parallel_state = SimpleNamespace(global_rank=rank, dp_mode="fsdp2")
+        runtime.train_args.checkpoint.weights_save_async = True
+        manager = ModelCheckpointManager(runtime)
+        manager.save_weights_only(TrainerState(global_step=1))
+        assert not DistributedCheckpointer._save_futures["ckpt"].done()
+        runtime.model.weight.data.fill_(9)
+        allow_write.set()
+        manager.wait_for_pending_save()
+        restored = {"model.weight": torch.empty(4, 4)}
+        dcp.load(restored, checkpoint_id=str(Path(output_path) / "weights_only/global_step_1/model/ckpt"))
+        assert torch.equal(restored["model.weight"], torch.full((4, 4), 3.0))
+    finally:
+        allow_write.set()
+        DistributedCheckpointer._create_storage_writer = original_writer
+        dist.destroy_process_group()
+
+
+def test_async_model_only_snapshot_gloo_two_ranks(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_async_weights_gloo_worker, args=(str(tmp_path / "rdzv"), str(tmp_path / "out")), nprocs=2, join=True)
+
+
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
 class TestCheckpointCallbackDcpLastSavedStep:
     """Tests for CheckpointCallback DCP _last_dcp_step placement."""
+
+    def test_model_only_and_full_cadences_are_independent(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.save_hf_weights = False
+        trainer.args.train.checkpoint.weights_save_steps = 2
+        cb = CheckpointCallback(trainer)
+        for step in range(1, 11):
+            cb.on_step_end(TrainerState(global_step=step))
+        assert [call.args[0].global_step for call in trainer.save_dcp.call_args_list] == [5, 10]
+        assert [call.args[0].global_step for call in trainer.model.checkpoint.save_weights_only.call_args_list] == [
+            2,
+            4,
+            6,
+            8,
+        ]
+
+    def test_full_checkpoint_failure_never_falls_back_to_model_only(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.save_hf_weights = False
+        trainer.args.train.checkpoint.weights_save_steps = 5
+        trainer.save_dcp.side_effect = RuntimeError("save failed")
+        cb = CheckpointCallback(trainer)
+        with pytest.raises(RuntimeError, match="save failed"):
+            cb.on_step_end(TrainerState(global_step=5))
+        trainer.model.checkpoint.save_weights_only.assert_not_called()
+
+    def test_full_every_step_avoids_redundant_model_only_save(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.save_steps = 1
+        trainer.args.train.checkpoint.weights_save_steps = 5
+        trainer.args.train.checkpoint.save_hf_weights = False
+        cb = CheckpointCallback(trainer)
+        for step in range(1, 6):
+            cb.on_step_end(TrainerState(global_step=step))
+        assert trainer.save_dcp.call_count == 5
+        trainer.model.checkpoint.save_weights_only.assert_not_called()
+
+    def test_model_only_cadence_is_disabled_by_default(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.save_hf_weights = False
+        cb = CheckpointCallback(trainer)
+        cb.on_step_end(TrainerState(global_step=5))
+        trainer.save_dcp.assert_called_once()
+        trainer.model.checkpoint.save_weights_only.assert_not_called()
+
+    def test_model_only_rejects_unsupported_model_at_initialization(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.weights_save_steps = 2
+        trainer.model.checkpoint = None
+        with pytest.raises(ValueError, match="single model"):
+            CheckpointCallback(trainer)
+
+    def test_model_only_rejects_lora_at_initialization(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.weights_save_steps = 2
+        trainer.model.checkpoint.trainable_only = True
+        with pytest.raises(ValueError, match="LoRA"):
+            CheckpointCallback(trainer)
+
+    def test_model_only_rejects_epoch_and_hf_full_save_paths(self, mock_helper):
+        from veomni.arguments.arguments_types import CheckpointConfig
+
+        with pytest.raises(ValueError, match="save_epochs=0"):
+            CheckpointConfig(weights_save_steps=5, save_epochs=1, save_hf_weights=False)
+        with pytest.raises(ValueError, match="save_hf_weights=false"):
+            CheckpointConfig(weights_save_steps=5, save_epochs=0, save_hf_weights=True)
+        CheckpointConfig(weights_save_steps=5, save_epochs=0, save_hf_weights=False)
 
     def test_last_saved_step_updated_after_successful_save(self, mock_helper):
         trainer = _make_mock_trainer()
@@ -336,6 +479,20 @@ class TestModelCheckpointManagerSaveContract:
     The manager forwards this model's lr_scheduler like the optimizer; the
     dataloader cursor, rng, and meters belong to ``GlobalStateCallback``.
     """
+
+    def test_model_only_save_omits_optimizer_and_resume_marker(
+        self, mock_helper, mock_dist, mock_build_ckpt, tmp_path
+    ):
+        runtime = _make_mock_runtime(save_path=str(tmp_path))
+        checkpointer = MagicMock()
+        mock_build_ckpt.return_value = checkpointer
+        manager = ModelCheckpointManager(runtime)
+        manager.save_weights_only(TrainerState(global_step=20))
+        args, kwargs = checkpointer.save.call_args
+        assert args[0] == str(tmp_path / "weights_only")
+        assert args[1] == {"model": runtime.model}
+        assert kwargs["global_steps"] == 20 and kwargs["save_async"] is False
+        assert manager.last_saved_step == -1
 
     def test_the_step_reaches_save_instead_of_being_folded_into_the_path(
         self, mock_helper, mock_dist, mock_build_ckpt, tmp_path

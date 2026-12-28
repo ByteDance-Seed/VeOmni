@@ -17,6 +17,7 @@ import gc
 import hashlib
 import os
 import shutil
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -910,6 +911,7 @@ class DistributedCheckpointer(CheckpointerBase):
         cls._save_extra_state(checkpoint_dir=write_root, state=state)
 
         try:
+            weights_start = time.monotonic()
             cls.execute_save(
                 save_state={
                     "model": ModelState(state["model"], trainable_only=trainable_only, parallel_state=parallel_state)
@@ -920,8 +922,13 @@ class DistributedCheckpointer(CheckpointerBase):
                 slot=WEIGHTS_DIRNAME,
                 timeout_seconds=save_timeout_seconds,
             )
+            logger.info_rank0(
+                f"DCP_SAVE_SLOT slot=weights step={global_steps} async={save_async} "
+                f"elapsed_seconds={time.monotonic() - weights_start:.3f}"
+            )
 
             if "optimizer" in state and state["optimizer"] is not None:
+                optimizer_start = time.monotonic()
                 cls.execute_save(
                     save_state={
                         "optimizer": OptimizerState(
@@ -937,6 +944,10 @@ class DistributedCheckpointer(CheckpointerBase):
                     slot=OPTIMIZER_DIRNAME,
                     timeout_seconds=save_timeout_seconds,
                 )
+                logger.info_rank0(
+                    f"DCP_SAVE_SLOT slot=optimizer step={global_steps} async={save_async} "
+                    f"elapsed_seconds={time.monotonic() - optimizer_start:.3f}"
+                )
         except BaseException:
             if stage_path is not None and _local_rank() == 0:
                 shutil.rmtree(stage_path, ignore_errors=True)
@@ -945,7 +956,10 @@ class DistributedCheckpointer(CheckpointerBase):
         if stage_path is not None:
             _promote_staged_checkpoint(stage_path, model_root, group=stage_group)
 
-        logger.info_rank0(f"Saved checkpoint to {model_root}")
+        if save_async:
+            logger.info_rank0(f"Submitted asynchronous checkpoint to {model_root}; completion is pending")
+        else:
+            logger.info_rank0(f"Saved checkpoint to {model_root}")
 
     @classmethod
     def _remove_dcp_markers(cls, checkpoint_dir: str, module: str) -> None:
