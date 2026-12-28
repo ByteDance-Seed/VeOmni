@@ -411,7 +411,10 @@ def test_magi_fa4_autograd_detects_range_mutation(monkeypatch):
         (90, magi_kernel.KERNEL_UNSUPPORTED),
         (99, magi_kernel.KERNEL_UNSUPPORTED),
         (100, magi_kernel.KERNEL_CUTE_JIT),
-        (110, magi_kernel.KERNEL_CUTE_JIT),
+        (103, magi_kernel.KERNEL_CUTE_JIT),
+        (110, magi_kernel.KERNEL_UNSUPPORTED),
+        (120, magi_kernel.KERNEL_UNSUPPORTED),
+        (121, magi_kernel.KERNEL_UNSUPPORTED),
     ],
 )
 def test_magi_kernel_mode_follows_query_device(monkeypatch, compute_capability, expected_mode):
@@ -451,9 +454,11 @@ def test_magi_sm100_prepare_is_cached(monkeypatch):
         (torch.device("cuda"), 80, "SM80"),
         (torch.device("cuda"), 90, "SM90"),
         (torch.device("cuda"), 99, "SM99"),
+        (torch.device("cuda"), 110, "SM110"),
+        (torch.device("cuda"), 120, "SM120"),
     ],
 )
 def test_magi_unsupported_mode_fails_before_backend_call(monkeypatch, device, compute_capability, expected_hardware):
     monkeypatch.setattr(magi_kernel, "get_gpu_compute_capability", lambda device: compute_capability)
-    with pytest.raises(RuntimeError, match=rf"does not support {expected_hardware}.*SM100\+"):
+    with pytest.raises(RuntimeError, match=rf"does not support {expected_hardware}.*SM10x"):
         magi_kernel.prepare_kernel(device)

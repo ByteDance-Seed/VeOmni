@@ -28,7 +28,6 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...platform import (
     NVIDIA_GPU,
     NVIDIA_SM90_PLUS,
-    NVIDIA_SM100_PLUS,
     ROCM_GPU,
     GpuKernelRequirement,
     KernelRequirement,
@@ -138,6 +137,7 @@ def lookup(impl: str) -> Callable:
 
 
 _NVIDIA_SM80_PLUS = NvidiaGpuPlatform(min_cc=80)
+_NVIDIA_SM10X = NvidiaGpuPlatform(min_cc=100, max_cc=109)
 _FA2_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
     (
         GpuKernelRequirement(platforms=(_NVIDIA_SM80_PLUS, ROCM_GPU)),
@@ -167,7 +167,7 @@ _FLEX_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
 )
 _MAGI_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
     (
-        GpuKernelRequirement(platforms=(NVIDIA_SM100_PLUS,)),
+        GpuKernelRequirement(platforms=(_NVIDIA_SM10X,)),
         ("magi_attention", "flash_attn_cute", "debugpy"),
     ),
 )

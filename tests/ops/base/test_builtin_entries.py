@@ -49,7 +49,7 @@ _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950 = (
     (("nvidia", 90, None), ("rocm", ("gfx942", "gfx950"), None)),
 )
 _GPU_NVIDIA_SM90_OR_SM100 = ("gpu", (("nvidia", 90, 90), ("nvidia", 100, 100)))
-_GPU_NVIDIA_SM100 = ("gpu", (("nvidia", 100, None),))
+_GPU_NVIDIA_SM10X = ("gpu", (("nvidia", 100, 109),))
 _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
@@ -93,7 +93,7 @@ _BUILTIN_ENTRIES = (
         "standard",
         "magi_attention",
         "cuda",
-        _GPU_NVIDIA_SM100,
+        _GPU_NVIDIA_SM10X,
         ("magi_attention", "flash_attn_cute", "debugpy"),
     ),
     ("attention", "standard", "veomni_eager", "any", _ANY, ()),
@@ -119,7 +119,7 @@ _BUILTIN_ENTRIES = (
         "standard",
         "veomni_magi_attention",
         "cuda",
-        _GPU_NVIDIA_SM100,
+        _GPU_NVIDIA_SM10X,
         ("magi_attention", "flash_attn_cute", "debugpy"),
     ),
     ("attention", "standard", "veomni_sage_attention", "cuda", _GPU_NVIDIA_SM80, ("sageattention",)),
