@@ -35,13 +35,24 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
-from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerCausalLMOutputWithPast
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLCausalLMOutputWithPast
-from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLCausalLMOutputWithPast
-from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerCausalLMOutputWithPast
-from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
-from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeCausalLMOutputWithPast
+from transformers.modeling_outputs import (
+    CausalLMOutputWithPast,
+    MoeCausalLMOutputWithPast,
+    MoeModelOutputWithPast,
+)
+
+
+try:
+    from transformers.modeling_outputs import (
+        MultimodalCausalLMOutputWithPast,
+        MultimodalMoeCausalLMOutputWithPast,
+    )
+except ImportError:
+    # transformers < 5.23 (e.g. RL containers pinned to 5.18) does not define the
+    # generic Multimodal*OutputWithPast bases; fall back to the standard bases so
+    # ``model_outputs`` remains importable across environments.
+    MultimodalCausalLMOutputWithPast = CausalLMOutputWithPast
+    MultimodalMoeCausalLMOutputWithPast = MoeCausalLMOutputWithPast
 
 
 @dataclass
@@ -150,17 +161,134 @@ class CausalLMOutputWithLogProbs(FusedLinearAuxOutputMixin, CausalLMOutputWithPa
 
 @dataclass
 class MoeCausalLMOutputWithLogProbs(FusedLinearAuxOutputMixin, MoeCausalLMOutputWithPast):
-    __doc__ = "``MoeCausalLMOutputWithPast`` + ``fused_linear_aux`` payload." + _FUSED_LINEAR_AUX_ARGS_DOC
+    __doc__ = (
+        "``MoeCausalLMOutputWithPast`` + ``fused_linear_aux`` payload, and scalar "
+        "auxiliary metrics already folded into ``loss``."
+        + _FUSED_LINEAR_AUX_ARGS_DOC
+        + """
+        aux_metrics (`dict[str, torch.Tensor]`, *optional*):
+            Detached 0-d tensors a forward wants reported next to the loss --
+            DeepSeek-V4's ``indexer_kl`` is the first. Whatever the forward chose
+            to add to ``loss`` it has already added; the trainer reports these and
+            must not sum them into the backward scalar a second time.
+    """
+    )
+
+    aux_metrics: Optional[dict[str, torch.Tensor]] = None
 
 
-# ──────────────────────────────────────────────────────────────────────────────
+@dataclass
+class MoeModelOutputWithIndexerKL(MoeModelOutputWithPast):
+    """``MoeModelOutputWithPast`` + the auxiliary KL a model body accumulated.
+
+    Declared fields rather than attributes assigned onto the output object, which
+    is what the DeepSeek-V4 indexer loss originally called for.
+    ``ModelOutput.__setattr__`` writes into the underlying dict only for keys that
+    already exist, so ``outputs.indexer_kl_total = kl`` on the base class creates a
+    plain instance attribute: absent from ``keys()``, from ``to_tuple()`` and from
+    pytree flattening, and dropped by any round-trip. The immediate read in
+    ``ForCausalLM.forward`` would still work and the loss would look right, while
+    FSDP2's pre-backward unshard hook -- which walks that same flattened output to
+    find the tensors a backward will need -- would never see it.
+
+    Every field below is ``None`` with the loss disabled, and ``ModelOutput.keys()``
+    skips ``None``, so a flag-off output is indistinguishable from the base class's.
+
+    The entries below are in HuggingFace's ``name (type):`` form because
+    ``@auto_docstring`` parses this class -- it is the return annotation of a
+    decorated ``forward`` -- and raises ``No `Args` or `Parameters` section is
+    found`` on a docstring whose parameters it cannot match.
+
+    Args:
+        indexer_kl_total (`torch.Tensor`, *optional*):
+            0-d, summed over the CSA layers and over this rank's query rows. Not
+            yet divided by the token count: that division and the cross-rank
+            reduction belong together, in ``ForCausalLM.forward``.
+        indexer_uniform_total (`torch.Tensor`, *optional*):
+            0-d, ``log(n_candidates) - H(target)`` accumulated over exactly the rows
+            and layers ``indexer_kl_total`` covers: the KL a student would pay
+            knowing the candidate set and nothing else. Detached -- it is the scale
+            the KL is reported against and must never reach the objective. Summed
+            here rather than divided per row so the reported quantity can be a ratio
+            of means.
+        indexer_query_tokens (`int`, *optional*):
+            Number of local query rows the sums above cover.
+        indexer_kl_layers (`int`, *optional*):
+            Number of CSA layers that contributed to the sums. The loss keeps the
+            sum; the reported metric divides by this, so runs with different CSA
+            layer counts are comparable.
+        mtp_hidden_states (`torch.FloatTensor`, *optional*):
+            Last-stage DSpark draft hidden states ``[B, S, hidden_size]`` after
+            ``hc_head`` collapse and ``norm``, ready for the shared LM head.
+        mtp_markov_embed (`torch.FloatTensor`, *optional*):
+            Rank-``dspark_markov_rank`` token embeddings ``[B, S, dspark_markov_rank]``
+            produced by the last DSpark stage's ``markov_head.embed`` on the input
+            token ids for chunked Markov residual projection.
+        mtp_markov_head_weight (`torch.FloatTensor`, *optional*):
+            Vocabulary projection weight ``[vocab_size, dspark_markov_rank]`` of the
+            last DSpark stage's ``markov_head.head``.
+        mtp_markov_bias (`torch.FloatTensor`, *optional*):
+            Optional pre-projected residual logits ``[B, S, vocab_size]`` when not
+            using the factored ``(mtp_markov_embed, mtp_markov_head_weight)`` path.
+    """
+
+    indexer_kl_total: Optional[torch.Tensor] = None
+    indexer_uniform_total: Optional[torch.Tensor] = None
+    indexer_query_tokens: Optional[int] = None
+    indexer_kl_layers: Optional[int] = None
+    mtp_hidden_states: Optional[torch.FloatTensor] = None
+    mtp_markov_embed: Optional[torch.FloatTensor] = None
+    mtp_markov_head_weight: Optional[torch.FloatTensor] = None
+    mtp_markov_bias: Optional[torch.FloatTensor] = None
+
+
+# ------------------------------------------------------------------------------
 # Model-specific subclasses for multimodal/omni outputs.
 #
-# These mirror the HF base classes (preserving ``rope_deltas`` and other
-# model-specific fields) and pick up ``fused_linear_aux`` via the mixin. They
-# live here (rather than inline in each patchgen config) so the GPU and NPU
-# generated modeling files can share one definition.
-# ──────────────────────────────────────────────────────────────────────────────
+# transformers 5.23.0 deleted the per-model ``*CausalLMOutputWithPast`` classes
+# for qwen2_vl / qwen2_5_vl / qwen3_vl / qwen2_5_omni / qwen3_omni_moe and
+# replaced them with the generic ``Multimodal*OutputWithPast`` bases, none of
+# which carry ``rope_deltas``. VeOmni re-adds that field here so the modeling
+# files keep their public output surface; the subclasses below pick up
+# ``fused_linear_aux`` via the mixin on top.
+#
+# They live in this module (rather than inline in each modeling file) so the
+# GPU and NPU generated code can share one definition, and so ``model_outputs``
+# stays importable without pulling in the modeling modules (which import this
+# file in turn).
+# ------------------------------------------------------------------------------
+
+
+@dataclass
+class Qwen2VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen2_5_VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen2_5OmniThinkerCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3OmniMoeThinkerCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3VLMoeCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
+    # Upstream keeps a class of this name but re-parented it onto a generic
+    # multimodal base that has no ``rope_deltas``, so the field is re-added here.
+    rope_deltas: Optional[torch.LongTensor] = None
 
 
 @dataclass

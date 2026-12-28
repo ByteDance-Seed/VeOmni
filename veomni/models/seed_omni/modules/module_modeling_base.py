@@ -1,0 +1,149 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""HF-native base for every SeedOmni sub-module ``modeling.py``."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
+
+
+class PretrainedOmniModule(PreTrainedModel):
+    """Base for every ``modules/<family>/<sub>/modeling.py`` class.
+
+    Subclasses hold weights, ``forward``, and FSM ``generate`` endpoints only.
+    """
+
+    #: Whether this module can hand its sequence-parallel shard straight to the
+    #: next module in the graph instead of all-gathering it back to the full
+    #: sequence (``ParallelState.skip_sp_gather_between_modules``).
+    #:
+    #: ``False`` by default. A module that implements the handoff sets
+    #: ``supports_sp_sharded_handoff = True`` on its own class, beside its other
+    #: class attributes; a family whose reason is not obvious says why in a
+    #: comment next to it.
+    #:
+    #: What ``True`` claims: once ``pre_forward`` has sliced this rank's
+    #: ``1 / sp_size`` chunk and ``forward`` has run, ``post_forward`` writes, item
+    #: by item and in carrier order, exactly this rank's slice of the packed
+    #: backbone sequence onto ``item.value`` -- no gather, no reordering, and no
+    #: padding left on the last item beyond the SP pad tail, which the consumer
+    #: recomputes from the same lengths. A module that gathers unconditionally, or
+    #: whose outputs are not a plain concatenation of the carrier items (a packed
+    #: MoT scattering through a dense two-stream mask, an image-batch-dim VAE),
+    #: leaves this ``False``. A module that never moves sequence activations
+    #: through the carrier (an n-gram table lookup) satisfies it trivially and may
+    #: say ``True``.
+    #:
+    #: :func:`~veomni.models.seed_omni.omni_model_runtime.build_omni_model_runtime`
+    #: rejects a run that turns the switch on while any participating module
+    #: leaves this ``False``, so the two sides of a handoff can never disagree.
+    supports_sp_sharded_handoff: bool = False
+
+    #: Optional explicit opt-in list of training ``hook_prefix`` names supported
+    #: by this module without registering per-method hooks (for pass-through
+    #: modules). Modules that register ``@pre_forward(..., prefix=...)`` or
+    #: ``@post_forward(..., prefix=...)`` hooks (including ``@packed_pre_forward``
+    #: / ``@packed_post_forward``) are recognized automatically per endpoint.
+    supported_hook_prefixes: tuple[str, ...] = ("carrier",)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: Any,
+        *args: Any,
+        bind_assets: bool = True,
+        **kwargs: Any,
+    ):
+        """Load weights, then optionally bind module-owned processor / tokenizer sidecars."""
+        model = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        if not bind_assets:
+            return model
+
+        from .module_processing_base import bind_module_assets
+
+        # ``kwargs`` may carry an HF ``config=<PretrainedConfig>`` (the loaded
+        # module config, forwarded by ``OmniModel._load_modules``) — that's a
+        # different "config" than the launcher/runtime overrides dict
+        # ``config_overrides`` represents. Strip the HF ``config`` key before
+        # binding so it cannot collide with a preprocessor helper that also
+        # takes a positional ``config``.
+        config_overrides = {k: v for k, v in kwargs.items() if k != "config"}
+        bind_module_assets(
+            model,
+            checkpoint_path=str(pretrained_model_name_or_path),
+            config_overrides=config_overrides,
+        )
+        return model
+
+    def save_pretrained(
+        self,
+        save_directory: str | os.PathLike,
+        *args: Any,
+        save_module_weights: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Write this module's config and its processor / tokenizer sidecars.
+
+        ``save_module_weights=False`` skips the weight files. The sidecars are
+        written either way, so a weights-free export can still preprocess.
+        Weights go last so this module's ``config.json`` is the one that remains.
+        """
+        save_directory = str(save_directory)
+        os.makedirs(save_directory, exist_ok=True)
+        for attr in ("_processor", "_image_processor", "_video_processor", "_tokenizer"):
+            asset = getattr(self, attr, None)
+            if asset is not None and hasattr(asset, "save_pretrained"):
+                asset.save_pretrained(save_directory)
+        if not save_module_weights:
+            self.config.save_pretrained(save_directory)
+            return
+        super().save_pretrained(save_directory, *args, **kwargs)
+
+    def get_assets(self) -> list[Any]:
+        """Module-owned auxiliary artefacts to save alongside the weights."""
+        return []
+
+    def generate(self, generation_kwargs: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Default FSM endpoint: same as training ``forward``. Override when inference differs.
+
+        :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` calls
+        ``generate(**ctx, generation_kwargs=...)`` for every generation-graph
+        node. Bare endpoints resolve to this method.
+        """
+        del generation_kwargs
+        return self.forward(**kwargs)
+
+    def reset_local_inference_state(self) -> None:
+        """Reset per-turn state inside an ongoing generation request."""
+        return None
+
+    def reset_global_inference_state(self) -> None:
+        """Reset the full request-level inference state."""
+        self.reset_local_inference_state()
+
+    def finalize(self, *, ctx: dict[str, Any]) -> dict[str, Any]:
+        """Abort-only flush of leftover buffers into a one-shot ``generated`` payload.
+
+        Invoked when generation hits ``max_new_tokens`` before ``done``, not
+        after a normal FSM completion.
+        """
+        del ctx
+        return {}
+
+
+__all__ = ["PretrainedOmniModule"]

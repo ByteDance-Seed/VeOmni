@@ -1,14 +1,5 @@
 # Adding a New Model to VeOmni
 
-## 🔖 Table of Contents
-
-- [Adding a New Model to VeOmni](#adding-a-new-model-to-veomni)
-  - [🔖 Table of Contents](#🔖-table-of-contents)
-  - [📚 Overview](#📚-overview)
-  - [🔍 Model Registry System](#🔍-model-registry-system)
-  - [🛠️ Add Your Own Model](#🛠️-add-your-own-model)
-
-
 ## 📚 Overview
 In this tutorial, we will guide you through the process of adding a new model to VeOmni. We use a registry-based system to manage different model implementations.
 
@@ -28,7 +19,7 @@ To enable users to quickly train models from HuggingFace and flexibly train cust
 Users can directly load models from HuggingFace and start the training process by specifying the model name or model path. Additionally, they can implement their own custom models or enhance existing HuggingFace models with advanced features such as sequence parallelism or expert parallelism. Custom modeling can be implemented in one of the supported modeling paths:
 
 - `veomni/models/transformers/`
-- `veomni/models/seed_omni/`
+- `veomni/models/diffusers/`
 
 
 
@@ -36,53 +27,60 @@ Users can directly load models from HuggingFace and start the training process b
 
 ### 1. Create Your Model Implementation
 
-First, create new modeling file for your model implementation. Note that the custom models should inherit from `PreTrainedModel` and implement the necessary methods.
+Create a model package under `veomni/models/transformers/` with a standalone
+`modeling_<model>.py` and
+instance-local `VeomniOp` handles.
 
 
 ### 2. Register Your Model
 
-See the [new-model guide](../usage/support_new_models/guide_and_checklist.md) for more details.
+See [Adding New Models](../usage/adding_models.md) for more details.
 
 
 ### 3. Model Configuration
 
-Your model should have a corresponding configuration class that inherits from `PretrainedConfig`. The configuration should include:
+Your model should have a corresponding configuration class that inherits from `VeOmniPretrainedConfig`. The configuration should include:
 
 ```python
-class YourCustomConfig(PretrainedConfig):
+from veomni.models import VeOmniPretrainedConfig
+
+class YourCustomConfig(VeOmniPretrainedConfig):
     model_type = "your_custom_model"
     architectures = ["YourCustomModel"]  # This should match your model class name
 ```
 
-You can also use the model configuration from HuggingFace if you are only modifying the modeling component of an existing HuggingFace model.
+To extend an HF schema, inherit `(VeOmniPretrainedConfig, HFConfig)`; declared
+`sub_configs` are adapted recursively. To construct an adapted HF config without
+defining an extension, use `get_veomni_config_class(HFConfig)`. VeOmni's
+loaders and generated model base adapt native HF inputs automatically; native HF
+classes themselves remain unchanged. Custom config constructors forward
+`ops_implementation` to `super().__init__`. See [Op Selection](../usage/ops.md).
 
 
-Here's a complete example of adding a new model:
+Register the model class lazily from the package's `__init__.py` (and add the new
+subpackage name to the explicit import list in `veomni/models/transformers/__init__.py`):
 
 ```python
-# veomni/models/transformers/your_custom_model.py
+# veomni/models/transformers/your_custom_model/__init__.py
+from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
 
-from transformers import PreTrainedModel, PretrainedConfig
 
-class YourCustomConfig(PretrainedConfig):
-    model_type = "your_custom_model"
-    architectures = ["YourCustomModel"]
+@MODEL_CONFIG_REGISTRY.register("your_custom_model")
+def register_config():
+    from .configuration_your_custom_model import YourCustomConfig
 
-class YourCustomModel(PreTrainedModel):
-    config_class = YourCustomConfig
+    return YourCustomConfig
 
-    def __init__(self, config):
-        super().__init__(config)
-        # Initialize your model components
 
-    def forward(self, input_ids, **kwargs):
-        ...
+@MODELING_REGISTRY.register("your_custom_model")
+def register_modeling(architecture: str):
+    from .modeling_your_custom_model import YourCustomModel
 
-# Register your model
-ModelClass = YourCustomModel
+    return YourCustomModel
 ```
 
-Check existing model implementations in the `veomni/models/transformers/` and `veomni/models/seed_omni/` directory for reference.
+See [Adding New Models](../usage/adding_models.md) for the
+`modeling_<model>.py` authoring and validation workflow.
 
 ### 4. Loading Your Model
 

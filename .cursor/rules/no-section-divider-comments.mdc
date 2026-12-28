@@ -23,3 +23,10 @@ or
 ```
 
 These add visual noise without value. If code needs grouping, use module-level or class-level docstrings, or simply rely on class/function structure.
+
+## Exception: HF-derived `modeling_*.py` patch comments
+
+`veomni/models/transformers/*/modeling_*.py` files are exempt. There, inline
+`# --- Patch.N ---` markers and `[MODIFIED CLASS]` / `[PATCHED FUNCTION]` banners
+help distinguish VeOmni customizations from the upstream HuggingFace source.
+See `.agents/skills/veomni-new-model/SKILL.md`.

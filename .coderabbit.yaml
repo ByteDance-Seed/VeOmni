@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Automatic CodeRabbit reviews are disabled repo-wide to prevent noisy Minor/Trivial
+# churn and bot-driven test bloat. Invoke `@coderabbitai review` manually if needed.
+language: "en-US"
+tone_instructions: >-
+  Review VeOmni (PyTorch GPU/NPU trainer). Flag only concrete correctness,
+  distributed safety, or contract bugs. Skip Minor/Trivial nits and do not
+  suggest unnecessary unit tests. Write in English.
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: false
+  poem: false
+  collapse_walkthrough: true
+  review_status: false
+  auto_review:
+    enabled: false
+    auto_incremental_review: false
+    drafts: false
+  path_filters:
+    - "!**/*.diff"
+    - "!docs/assets/**"
+    - "!uv.lock"
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - files: "AGENTS.md"
+        applyTo: "**/*"
+      - files: "tests/AGENTS.md"
+        applyTo: "tests/**/*.py,scripts/ci/**/*"
+      - files: "veomni/*/CONTRACT.md"
+        applyTo: "veomni/**/*.py,veomni/**/*.yaml,veomni/**/*.yml,configs/**/*.yaml,configs/**/*.yml"
+      - files: ".agents/skills/veomni-pr-review/references/doc-ci-anti-bloat.md"
+        applyTo: "**/*"
+      - files: ".agents/skills/veomni-pr-review/references/review-checklist.md"
+        applyTo: "**/*"
+chat:
+  auto_reply: false
