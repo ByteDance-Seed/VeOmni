@@ -50,13 +50,25 @@ def _deep_update(source: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str,
     """
     Recursively update the source dictionary with the overrides dictionary.
     This ensures nested dictionaries are merged rather than overwritten.
+
+    An empty mapping is a merge of nothing, not an erasure: an override that names
+    a key without saying anything under it (``accelerator: {}``, a bare module
+    name under ``modules:``) leaves what is already there alone. Lists and scalars
+    replace, and an explicit ``None`` still clears.
+
+    A key the source holds as ``None`` counts as absent, so an override's mapping
+    fills it in. Saved configs make that the normal case: they serialize every
+    field, so an optional block that was never configured comes back as ``null``,
+    and a nested override onto it would otherwise be merged into ``None``.
     """
     for key, value in overrides.items():
-        if isinstance(value, dict) and value:
-            returned = _deep_update(source.get(key, {}), value)
-            source[key] = returned
+        if isinstance(value, dict):
+            current = source.get(key)
+            if not isinstance(current, dict):
+                current = {}
+            source[key] = _deep_update(current, value)
         else:
-            source[key] = overrides[key]
+            source[key] = value
     return source
 
 
@@ -115,13 +127,34 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
             parser.add_argument(f"--{arg_name}", **kwargs)
 
 
-def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any]) -> T:
+def _reject_unknown_keys(cls: Type[Any], config_dict: Dict[str, Any], path: str) -> None:
+    """Fail on config keys the dataclass does not declare.
+
+    Silently dropping them is how a moved knob keeps its old default while the
+    config still looks like it sets something.
+    """
+    known = {field_info.name for field_info in dataclasses.fields(cls)}
+    unknown = [key for key in config_dict if key not in known]
+    if not unknown:
+        return
+
+    problems = []
+    for key in unknown:
+        dotted = f"{path}.{key}" if path else key
+        problems.append(f"  {dotted} is not a field of {cls.__name__} (known: {', '.join(sorted(known))})")
+
+    raise ValueError("Invalid configuration keys:\n" + "\n".join(problems))
+
+
+def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str = "") -> T:
     """
     Recursively convert a dictionary into Dataclass instances.
     This triggers __post_init__ validation at every level.
     """
     if not is_dataclass(cls):
         return config_dict
+
+    _reject_unknown_keys(cls, config_dict, path)
 
     try:
         type_hints = get_type_hints(cls)
@@ -150,7 +183,8 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any]) -> T:
 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):
-            field_values[field_name] = _instantiate_recursive(field_type, raw_value)
+            child_path = f"{path}.{field_name}" if path else field_name
+            field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
         else:
             field_values[field_name] = raw_value
 

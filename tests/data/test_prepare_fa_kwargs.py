@@ -1,11 +1,16 @@
+import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
 from veomni.utils.seqlen_pos_transform_utils import (
     coalesce_tail_padding_cu_seqlens,
     prepare_fa_kwargs_from_position_ids,
     valid_seqlens_from_cu_seqlens,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def make_pos_ids_concat(lengths):
@@ -137,6 +142,8 @@ def test_add_flash_attention_kwargs_coalesces_fa_and_linear_cu_seqlens():
     assert torch.equal(batch["cu_seq_lens_q"], expected)
     assert torch.equal(batch["cu_seq_lens_k"], expected)
     assert torch.equal(batch["linear_attn_cu_seq_lens_q"], expected)
+    assert batch["packed_sequence_slices"] == ((0, 4), (4, 7), (7, 10))
+    assert batch["packed_sequence_slices_k"] == batch["packed_sequence_slices"]
     assert int(batch["tail_padding_length"]) == tail_padding_length
     assert max_q == 4 and max_k == 4
     assert torch.equal(
@@ -163,6 +170,24 @@ def test_valid_seqlens_with_exact_tail_padding_preserves_real_one_token_sequence
         valid_seqlens_from_cu_seqlens(cu_seq_lens, tail_padding_length=3),
         torch.tensor([4, 1], dtype=torch.int32),
     )
+
+
+def test_prepare_fa_kwargs_accepts_non_contiguous_3d_position_ids():
+    """A (batch, dim, seq) position_ids slice keeps gaps between rows; flattening must not require contiguity."""
+    pos_3d = torch.arange(5).view(1, 1, 5).expand(2, 3, 5).clone()
+    pos_2d = pos_3d[:, 0, :]
+    assert not pos_2d.is_contiguous()
+
+    (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(pos_2d)
+    assert cu_q.tolist() == [0, 5, 10]
+    assert torch.equal(cu_k, cu_q)
+    assert (max_q, max_k) == (5, 5)
+
+    batch = {"position_ids": pos_3d}
+    batch_cu_q, batch_cu_k, batch_max_q, batch_max_k = add_flash_attention_kwargs_from_position_ids(batch)
+    assert batch_cu_q.tolist() == [0, 5, 10]
+    assert torch.equal(batch_cu_k, batch_cu_q)
+    assert (batch_max_q, batch_max_k) == (5, 5)
 
 
 if __name__ == "__main__":

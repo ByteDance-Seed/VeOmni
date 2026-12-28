@@ -41,17 +41,10 @@ class BaseRLTrainer(BaseTrainer):
         super().__init__(args)
         # ``super().__init__`` builds under its own ``use_parallel_state`` scope
         # and exits it; the collators built here also read the current
-        # ParallelState, so re-enter this trainer's state for them.
-        with use_parallel_state("base"):
+        # ParallelState, so re-enter this model's mesh for them.
+        with use_parallel_state(self.model.parallel_state):
             self._build_preforward_postforward()
 
-    def _setup(self):
-        if self.args.train.chunk_mbs_config.enable:
-            raise ValueError("ChunkMBS is not supported by RL trainers yet.")
-
-        super()._setup()
-
-    # post init preforward and postforward hooks
     def _build_preforward_postforward(self):
         """Build preforward and postforward hooks."""
         self.pre_forward = Preforward()
@@ -80,6 +73,10 @@ class BaseRLTrainer(BaseTrainer):
             dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
             seed=args.train.seed,
             build_collate_fn=False,
+            save_steps=args.train.checkpoint.save_steps,
+            hf_save_steps=args.train.checkpoint.hf_save_steps,
+            save_hf_weights=args.train.checkpoint.save_hf_weights,
+            save_epochs=args.train.checkpoint.save_epochs,
             **dataloader_kwargs,
         )
 

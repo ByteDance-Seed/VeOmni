@@ -12,44 +12,221 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Registry entries for manifold-constrained Hyper-Connection kernels."""
+"""Manifold-constrained Hyper-Connection kernels used by DeepSeek-V4 and DeepSeek-V4.1.
 
-from ...kernel_registry import KERNEL_REGISTRY, HardwareRequirement, KernelSpec
+Four variants share this package: ``pre`` (supports ``collapse=True`` for V4 and
+``collapse=False`` for V4.1 staggered mHC), ``post``, ``head`` (DeepSeek-V4),
+and ``collapse`` (DeepSeek-V4.1 multi-stream weighted collapse). Eager is the
+modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
+``triton`` uses AMD Primus kernels on ROCm for DeepSeek-V4 ``pre``, ``post``,
+and ``head`` only.
+``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
+``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
+For the V4.1 staggered mHC the ``pre`` kernel is ``mhc_pre_sinkhorn(pre_mix=...)``,
+which fuses the projection, the Sinkhorn normalization and the pre-mix collapse
+(with backward); ``cann_ops_transformer`` builds without that kernel keep the
+eager pre transform.
+"""
 
-
-def _mhc_pre_tile_kernels_factory():
-    from .tile_kernels import mhc_pre_tile_kernels
-
-    return mhc_pre_tile_kernels
-
-
-def _mhc_post_tile_kernels_factory():
-    from .tile_kernels import mhc_post_tile_kernels
-
-    return mhc_post_tile_kernels
-
-
-def _mhc_head_tile_kernels_factory():
-    from .tile_kernels import mhc_head_tile_kernels
-
-    return mhc_head_tile_kernels
-
-
-for variant, factory, description in (
-    ("pre", _mhc_pre_tile_kernels_factory, "TileKernels DeepSeek V4 mHC pre/Sinkhorn/collapse"),
-    ("post", _mhc_post_tile_kernels_factory, "TileKernels DeepSeek V4 mHC residual post-mix"),
-    ("head", _mhc_head_tile_kernels_factory, "TileKernels DeepSeek V4 final mHC collapse"),
-):
-    KERNEL_REGISTRY.register(
-        KernelSpec(
-            name="tilelang",
-            op_name="mhc",
-            variant=variant,
-            factory=factory,
-            hardware=HardwareRequirement(device_type="gpu", min_compute_capability=90),
-            description=description,
-        )
-    )
+from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
+from ...registry import register_op
+from .collapse import eager as collapse_eager
+from .collapse import tilelang as collapse_tilelang
+from .head import eager as head_eager
+from .head import tilelang as head_tilelang
+from .head import triton as head_triton
+from .post import cann as post_cann
+from .post import eager as post_eager
+from .post import tilelang as post_tilelang
+from .post import triton as post_triton
+from .pre import cann as pre_cann
+from .pre import eager as pre_eager
+from .pre import tilelang as pre_tilelang
+from .pre import triton as pre_triton
 
 
-__all__ = []
+_TILELANG = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_TRITON = GpuKernelRequirement(platforms=(ROCM_GPU,))
+_CANN = NpuKernelRequirement()
+
+register_op(
+    "mhc",
+    "pre",
+    "eager",
+    description="PyTorch DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization and optional collapse",
+    wrapper=pre_eager.wrapper,
+)
+
+register_op(
+    "mhc",
+    "pre",
+    "tilelang",
+    description="TileKernels DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization and optional collapse",
+    wrapper=pre_tilelang.wrapper,
+    requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "pre",
+    "tilelang",
+    description="TileKernels DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization and optional collapse on Ascend NPU",
+    wrapper=pre_tilelang.wrapper,
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "pre",
+    "triton",
+    description="Triton DeepSeek-V4 mHC pre transform with Sinkhorn normalization and collapse for AMD ROCm",
+    wrapper=pre_triton.wrapper,
+    requirement=_TRITON,
+    requires=("triton",),
+)
+
+register_op(
+    "mhc",
+    "pre",
+    "cann",
+    description="Ascend CANN DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization; fuses the V4.1 pre-mix collapse (mhc_pre_sinkhorn)",
+    wrapper=pre_cann.wrapper,
+    requirement=_CANN,
+    requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "eager",
+    description="PyTorch DeepSeek-V4 mHC residual post-mix",
+    wrapper=post_eager.wrapper,
+)
+
+register_op(
+    "mhc",
+    "post",
+    "tilelang",
+    post_tilelang.forward,
+    post_tilelang.backward,
+    description="TileKernels DeepSeek-V4 mHC residual post-mix",
+    requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "tilelang",
+    post_tilelang.forward,
+    post_tilelang.backward,
+    description="TileKernels DeepSeek-V4/V4.1 mHC residual post-mix on Ascend NPU",
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "triton",
+    description="Triton DeepSeek-V4 mHC residual post-mix for AMD ROCm",
+    wrapper=post_triton.wrapper,
+    requirement=_TRITON,
+    requires=("triton",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "cann",
+    description="Ascend CANN DeepSeek-V4 mHC residual post-mix",
+    wrapper=post_cann.wrapper,
+    requirement=_CANN,
+    requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "mhc",
+    "head",
+    "eager",
+    description="PyTorch DeepSeek-V4 final mHC collapse",
+    wrapper=head_eager.wrapper,
+)
+
+register_op(
+    "mhc",
+    "head",
+    "tilelang",
+    description="TileKernels DeepSeek-V4 final mHC collapse",
+    wrapper=head_tilelang.wrapper,
+    requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "head",
+    "tilelang",
+    description="TileKernels DeepSeek-V4 final mHC collapse on Ascend NPU",
+    wrapper=head_tilelang.wrapper,
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "head",
+    "triton",
+    description="Triton DeepSeek-V4 final mHC collapse for AMD ROCm",
+    wrapper=head_triton.wrapper,
+    requirement=_TRITON,
+    requires=("triton",),
+)
+
+register_op(
+    "mhc",
+    "head",
+    "cann",
+    description="PyTorch DeepSeek-V4 final mHC collapse for CANN builds (no CANN head kernel)",
+    wrapper=head_eager.wrapper,
+    requirement=_CANN,
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "eager",
+    description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse",
+    wrapper=collapse_eager.wrapper,
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "tilelang",
+    description="TileKernels DeepSeek-V4.1 mHC multi-stream weighted collapse",
+    wrapper=collapse_tilelang.wrapper,
+    requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "tilelang",
+    description="TileKernels DeepSeek-V4.1 mHC multi-stream weighted collapse on Ascend NPU",
+    wrapper=collapse_tilelang.wrapper,
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "cann",
+    description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds",
+    wrapper=collapse_eager.wrapper,
+    requirement=_CANN,
+)

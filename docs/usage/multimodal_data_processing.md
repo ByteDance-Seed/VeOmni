@@ -7,9 +7,14 @@ This guide explains how VeOmni processes image and video inputs for vision-langu
 The multimodal data pipeline lives in `veomni/data/multimodal/` and handles:
 
 1. **Preprocessing** (`preprocess.py`) — converts raw data samples into a unified conversation format via the [Preprocessor Registry](../key_features/preprocessor_registry.md).
+
+> **SeedOmni (Janus / Bagel):** uses `data_type: seedomni` and a flat
+> chat JSON with `type="image"` routed by `role`. See
+> [SeedOmni Data Format](../seed_omni/usage/data_format.md) for the full schema and
+> I2T / T2I / interleave examples.
 2. **Image processing** (`image_utils.py`) — loads images, resizes them to fit pixel budgets while preserving aspect ratio and ViT patch alignment.
 3. **Video processing** (`video_utils.py`) — loads videos (via torchcodec), samples frames by FPS, resizes spatially, and optionally extracts audio.
-4. **Transform** (`multimodal_transform.py`) — orchestrates the above into tokenized model inputs with proper masking.
+4. **Transform** (`veomni/data/data_transform.py`) — orchestrates the above into tokenized model inputs with proper masking.
 
 All processing parameters are configured through the `mm_configs` section in your YAML config.
 
@@ -26,6 +31,8 @@ Images are resized by `smart_resize` to satisfy three constraints simultaneously
 
 The resize preserves aspect ratio: it scales H and W by the same factor, then rounds to `scale_factor` multiples.
 
+`mm_configs` sets the pixel budget and resizes before the processor. Set `scale_factor` to the model's patch alignment (28 for Qwen-VL) so the processor has nothing left to round.
+
 **Example config:**
 ```yaml
 data:
@@ -33,6 +40,21 @@ data:
     image_max_pixels: 602112  # 28 * 28 * 768
     # image_min_pixels: 3136  # optional lower bound
 ```
+
+### Image Input Formats
+
+The `images` column of a sample accepts the formats produced by Hugging Face `datasets` table loaders:
+
+- path strings — `"/data/imgs/a.jpg"` (also `http(s)://` URLs);
+- raw encoded `bytes` — embedded PNG/JPEG bytes;
+- decoded `PIL.Image.Image` objects — e.g. parquet-backed datasets with an `Image` feature;
+- `datasets`-style dicts — `{"path": ..., "bytes": ...}` (embedded images) or `{"image": <PIL.Image.Image>}`.
+
+For dicts, `path` is loaded first — falling back to the embedded `bytes` when
+the path is an unavailable basename (how `datasets` stores embedded images) —
+then `bytes` when no usable path was given, and `image` for dicts holding only
+a decoded `PIL.Image.Image`. Every input is converted to RGB (`convert("RGB")`),
+so RGBA/grayscale images train identically to RGB ones.
 
 ## Video Frame Sampling
 
@@ -43,10 +65,21 @@ Video processing has two stages: **temporal sampling** (selecting which frames t
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `fps` | Target sampling FPS | 2.0 |
-| `min_frames` | Minimum output frames | None |
+| `min_frames` | Minimum output frames | processor-derived (see below) |
 | `max_frames` | Maximum output frames | None |
 | `frame_factor` | Align frame count to multiples of this | None |
 | `frame_factor_remainder` | Remainder for frame alignment (e.g., 1 for counts like 1, 5, 9, 13...) | 0 |
+
+On the VLM transforms (`qwen_vl`, `minimax_m3_vl`), when `min_frames` is not set in
+`mm_configs`, the video pipeline injects `min_frames = temporal_patch_size` from the
+model's video processor. This pads clips shorter than the processor's temporal patch
+grid with their last frame (e.g. a single-frame clip becomes 2 for Qwen-VL) instead
+of crashing the processor. Valid frame counts are otherwise untouched: an explicit
+`frames` value or an fps-derived count is sampled as-is, and the processor pads odd
+counts itself during patchification. Override the floor with an explicit `min_frames`
+(any video input) or `frames` (predecoded frame lists/arrays only — encoded
+path/bytes videos are sampled by `fps` / `min_frames` / `max_frames`, and a `frames`
+value is ignored on that path).
 
 Frame sampling flow:
 1. Compute target frame count: `nframes = total_frames / video_fps * fps`
@@ -54,6 +87,49 @@ Frame sampling flow:
 3. Align to `frame_factor` (round down)
 4. Uniformly sample `nframes` indices from the video
 5. Pad with last frame if `nframes > total_frames`
+
+### Video Timing Metadata
+
+`fps` in `mm_configs` is a **target sampling rate**. Frame limits, alignment,
+rounding, and padding can change the actual intervals between selected frames.
+For example, limiting a 15-second video to 16 frames at a target of 2 FPS still
+selects frames across the whole video; it does not produce an 8-second clip.
+
+`smart_video_nframes`, `fetch_videos_metadata`, and the `load_video*` wrappers
+return metadata in the **source frame coordinate system**:
+
+| Field | Meaning |
+|-------|---------|
+| `fps` | Source frame rate, before sampling |
+| `total_num_frames` | Source frame count, before sampling |
+| `frames_indices` | Source index of each output frame; padding repeats the last selected index |
+
+Use `video.shape[0]` or `len(metadata["frames_indices"])` for the sampled frame
+count. Callers that previously treated metadata `fps` as the output sampling
+rate or `total_num_frames` as the sampled count must use these source semantics.
+`fetch_videos` retains its `(videos, audios)` return format.
+
+For paths/URLs and encoded video bytes, the decoder supplies the source FPS.
+Pre-decoded dicts use `video_fps`; for compatibility, a `video` array dict defaults
+to 30 FPS, while a `frames` bytes dict defaults to `mm_configs.fps` (2 FPS if
+omitted). Bare PIL/bytes frame lists also use `mm_configs.fps` as their input
+frame rate. To express a different source frame rate, wrap the frames in a dict
+with `video_fps`. A bare frame list cannot recover timing lost during earlier
+extraction, or represent irregular source timestamps.
+
+The Qwen-VL transform calls the video processor with `do_sample_frames=False`:
+VeOmni has already sampled the frames, and another sampling pass would overwrite
+their source indices. The processor still performs its spatial preprocessing
+and patch construction. Qwen3-VL/Qwen3.5 chat templates compute frame times as
+`frames_indices / fps` and average the first/last frame times within each temporal
+patch. This uses the source's average FPS; exact timing for variable-frame-rate
+containers would require retaining decoder presentation timestamps separately.
+
+The Qwen-Omni transform also forwards this metadata with `do_sample_frames=False`.
+Its processors use Hugging Face `VideoMetadata.sampled_fps` to calculate
+`video_second_per_grid = temporal_patch_size / sampled_fps` for audio/video token
+interleaving and position precomputation. This accounts for frame-count limits
+without adding fields to VeOmni metadata.
 
 ### Spatial Resize Parameters
 
@@ -175,3 +251,19 @@ data:
     use_audio_in_video: false
     sample_rate: 16000
 ```
+
+## LeRobot Episode Export
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for `build_dataset("mapping" | "iterable", ...)` using `scripts/multimodal/convert_data/lerobot_to_parquet.py` (run in a separate `lerobot==0.4.4` environment because LeRobot and VeOmni pin different `datasets` versions):
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+- **Default episode layout**: one row per episode keeping `state`, `action`, `index`, `frame_index`, `timestamp`, `task_index` (indexing `tasks`), and extra 1D `float32` `observations` aligned on the timestep axis (single-component vectors stored as 1-element lists). Video-backed RGB cameras record `{path, start, end}` windows in `videos` (paired with `video_keys`, relative to `--root`, half-open `[start, end)` seconds on the shared MP4 timeline); image-backed RGB cameras store PNG sequences under `images`.
+- **Frame layout (`--layout frame`)**: one row per timestep with inline PNGs and original `observation.state` / `action` columns.

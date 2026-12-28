@@ -20,7 +20,7 @@ import torch
 from tools import hf_local_or_remote
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from veomni.data import build_multimodal_chat_template
+from veomni.data import build_chat_template
 from veomni.data.data_transform import (
     process_sample_qwen_vl,
 )
@@ -130,7 +130,7 @@ def load_veomni_model(config_path, device):
         moe_implementation="eager",
         cross_entropy_loss_implementation="eager",
         rms_norm_implementation="eager",
-        swiglu_mlp_implementation="eager",
+        gated_mlp_implementation="eager",
         rotary_pos_emb_implementation="eager",
         load_balancing_loss_implementation="eager",
         rms_norm_gated_implementation="eager",
@@ -172,9 +172,9 @@ def veomni_process_sample(
     }
 
     # Initialize chat template
-    chat_template = build_multimodal_chat_template(
+    chat_template = build_chat_template(
         config.chat_template_name,
-        veomni_processor.tokenizer,
+        veomni_processor,
     )
 
     position_id_func = veomni_model.get_position_id_func()

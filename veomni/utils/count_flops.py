@@ -105,7 +105,12 @@ class VeomniFlopsCounter:
             "qwen3_5_text": self._estimate_qwen3_5_family_flops,
             "qwen3_5_moe": self._estimate_qwen3_5_family_flops,
             "qwen3_5_moe_text": self._estimate_qwen3_5_family_flops,
+            "qwen4_exp": self._estimate_qwen4_exp_flops,
+            "qwen4_moe": self._estimate_qwen4_exp_flops,
             "gpt_oss": self._estimate_gpt_oss_flops,
+            "gemma3": self._estimate_gemma3_flops,
+            "gemma3_text": self._estimate_gemma3_flops,
+            "MiniMaxH3DiTModel": self._estimate_minimax_h3_flops,
         }
 
         self.config = config
@@ -113,6 +118,34 @@ class VeomniFlopsCounter:
 
     def _estimate_unknown_flops(self, tokens_sum, batch_seqlens, delta_time, **kwargs):
         return 0
+
+    def _estimate_minimax_h3_flops(self, tokens_sum, batch_seqlens, delta_time, model_metadata=None, **kwargs):
+        """Estimate useful full-parameter H3 training TFLOPS for the conditional branch.
+
+        Counts the major DiT and text-refiner projections and attention matmuls.
+        This is model FLOPs, not device FLOPs: checkpoint recomputation, CFG's
+        extra forward, normalization, embeddings and small projections are omitted.
+        """
+        if not batch_seqlens:
+            return 0.0
+        h3_text_seqlens = (model_metadata or {}).get("h3_text_seqlens")
+        if h3_text_seqlens is None or len(h3_text_seqlens) != len(batch_seqlens):
+            raise ValueError("MiniMax-H3 FLOPs requires one text length per packed sample")
+        if delta_time <= 0:
+            raise ValueError("MiniMax-H3 FLOPs requires a positive step time")
+        if any(t < 0 or t > s for t, s in zip(h3_text_seqlens, batch_seqlens)):
+            raise ValueError("MiniMax-H3 text lengths must be within packed sequence lengths")
+
+        cfg = self.config
+        hidden = int(cfg.hidden_size)
+        attn_dim = int(cfg.num_attention_heads) * int(cfg.attention_head_dim)
+        ffn = int(cfg.ffn_hidden_size)
+        linear_params = 4 * hidden * attn_dim + 3 * hidden * ffn
+        main = 6 * int(cfg.num_layers) * linear_params * tokens_sum
+        main += 12 * int(cfg.num_layers) * attn_dim * sum(s * s for s in batch_seqlens)
+        refiner = 6 * int(cfg.token_refiner_num_layers) * linear_params * sum(h3_text_seqlens)
+        refiner += 12 * int(cfg.token_refiner_num_layers) * attn_dim * sum(t * t for t in h3_text_seqlens)
+        return (main + refiner) / delta_time / 1e12
 
     @staticmethod
     def _compute_lm_head_params(hidden_size, vocab_size):
@@ -591,6 +624,72 @@ class VeomniFlopsCounter:
         flops_achieved = flops_all_token * (1.0 / delta_time) / 1e12
         return flops_achieved
 
+    def _estimate_gemma3_flops(
+        self,
+        tokens_sum,
+        batch_seqlens,
+        delta_time,
+        images_seqlens=None,
+        freeze_vit=False,
+    ):
+        """Estimate dominant Gemma 3 text and optional SigLIP vision FLOPs."""
+        config = self.config.text_config if hasattr(self.config, "text_config") else self.config
+        hidden_size = config.hidden_size
+        head_dim = getattr(config, "head_dim", hidden_size // config.num_attention_heads)
+        q_size = config.num_attention_heads * head_dim
+        kv_size = config.num_key_value_heads * head_dim
+
+        mlp_params = hidden_size * config.intermediate_size * 3
+        attention_projection_params = hidden_size * (2 * q_size + 2 * kv_size)
+        lm_head_params = self._compute_lm_head_params(hidden_size, config.vocab_size)
+        linear_params = (mlp_params + attention_projection_params) * config.num_hidden_layers + lm_head_params
+        linear_flops = 6 * linear_params * tokens_sum
+
+        layer_types = getattr(config, "layer_types", None)
+        if layer_types is None:
+            full_attention_layers = config.num_hidden_layers
+            sliding_attention_layers = 0
+        else:
+            full_attention_layers = sum(layer_type == "full_attention" for layer_type in layer_types)
+            sliding_attention_layers = sum(layer_type == "sliding_attention" for layer_type in layer_types)
+            if full_attention_layers + sliding_attention_layers != config.num_hidden_layers:
+                raise ValueError("Gemma 3 layer_types contains an unsupported attention type.")
+
+        full_attention_scores = sum(seqlen * seqlen for seqlen in batch_seqlens)
+        sliding_attention_scores = 0
+        if sliding_attention_layers:
+            if config.sliding_window is None:
+                raise ValueError("Gemma 3 has sliding-attention layers but no sliding_window.")
+            sliding_attention_scores = self._compute_sliding_attention_score_sum(batch_seqlens, config.sliding_window)
+        attention_scores = (
+            full_attention_scores * full_attention_layers + sliding_attention_scores * sliding_attention_layers
+        )
+        attention_flops = 12 * attention_scores * head_dim * config.num_attention_heads
+
+        vision_flops = 0
+        if images_seqlens:
+            vision_config = self.config.vision_config
+            vision_tokens = sum(images_seqlens)
+            vision_hidden_size = vision_config.hidden_size
+            # Patch embedding and pooling are small relative to the encoder body.
+            vision_linear_params = vision_config.num_hidden_layers * (
+                2 * vision_hidden_size * vision_config.intermediate_size + 4 * vision_hidden_size**2
+            )
+            vision_factor = 2 if freeze_vit else 6
+            vision_flops = vision_factor * vision_linear_params * vision_tokens
+            vision_attention_factor = 4 if freeze_vit else 12
+            vision_flops += (
+                vision_attention_factor
+                * sum(seqlen * seqlen for seqlen in images_seqlens)
+                * (vision_hidden_size // vision_config.num_attention_heads)
+                * vision_config.num_attention_heads
+                * vision_config.num_hidden_layers
+            )
+            projected_tokens = len(images_seqlens) * self.config.mm_tokens_per_image
+            vision_flops += 6 * projected_tokens * vision_hidden_size * config.hidden_size
+
+        return (linear_flops + attention_flops + vision_flops) * (1.0 / delta_time) / 1e12
+
     def _estimate_qwen2_flops(
         self,
         tokens_sum,
@@ -768,6 +867,10 @@ class VeomniFlopsCounter:
         mlp_N = dim * mlp_hidden_dim * 2
         attn_linear_N = dim * (4 * dim)  # qkv and output proj
         merger_N = (out_hidden_size + (dim * (spatial_merge_size**2))) * (dim * (spatial_merge_size**2))
+        if self.config.model_type in ("qwen4_exp", "qwen4_moe"):
+            # Both merger projections run once per spatial group. The dense total
+            # below uses the pre-merge patch count, so amortize the work per patch.
+            merger_N //= spatial_merge_size**2
 
         # Qwen3 VL uses deep stack, one merger for every deepstack layer
         merger_count = 1 + len(getattr(config, "deepstack_visual_indexes", ()))
@@ -943,13 +1046,14 @@ class VeomniFlopsCounter:
         return vit_flops
 
     @staticmethod
-    def _compute_hybrid_attn_params(config):
+    def _compute_hybrid_attn_params(config, full_attention_types=("full_attention",)):
         """
         Compute hybrid attention (full + GatedDeltaNet) linear param count and layer info.
 
         Layers alternate between full attention and GatedDeltaNet (linear attention). The
-        per-layer schedule is read from `config.layer_types` ("full_attention" /
-        "linear_attention"); the typical pattern is (interval - 1) linear layers followed
+        per-layer schedule is read from `config.layer_types`. Full-attention layer names
+        are supplied by the caller because some model configs normalize them to a
+        model-specific value. The typical pattern is (interval - 1) linear layers followed
         by 1 full attention layer.
 
         Full attention (Qwen3_5Attention) projections:
@@ -989,7 +1093,7 @@ class VeomniFlopsCounter:
         num_hidden_layers = config.num_hidden_layers
         layer_types = getattr(config, "layer_types", None)
         if layer_types is not None:
-            num_full_attn_layers = sum(t == "full_attention" for t in layer_types)
+            num_full_attn_layers = sum(t in full_attention_types for t in layer_types)
             num_linear_attn_layers = sum(t == "linear_attention" for t in layer_types)
         else:
             full_attention_interval = getattr(config, "full_attention_interval", None)
@@ -1071,6 +1175,124 @@ class VeomniFlopsCounter:
             * tokens_sum
             * num_gdn_layers
         )
+
+    @staticmethod
+    def _compute_qsa_attention_score_sum(batch_seqlens, compress_ratio, token_budget):
+        """Count the causal query-key pairs selected by Qwen4-Exp QSA.
+
+        QSA partitions every query's visible prefix into complete compressed
+        blocks, selects at most ``token_budget // compress_ratio`` blocks, and
+        keeps the incomplete tail. The current eager/SDPA implementation uses
+        a dense mask, but MFU counts useful model FLOPs rather than redundant
+        implementation work.
+        """
+        if compress_ratio <= 0:
+            raise ValueError(f"QSA compression ratio must be positive, got {compress_ratio}.")
+        if token_budget <= 0:
+            raise ValueError(f"QSA token budget must be positive, got {token_budget}.")
+
+        block_topk = token_budget // compress_ratio
+        score_sum = 0
+        for seqlen in batch_seqlens:
+            quotient, remainder = divmod(seqlen, compress_ratio)
+            if quotient <= block_topk:
+                capped_block_sum = compress_ratio * quotient * (quotient - 1) // 2
+                capped_block_sum += quotient * (remainder + 1)
+            else:
+                capped_block_sum = compress_ratio * block_topk * (block_topk - 1) // 2
+                capped_block_sum += block_topk * (seqlen - block_topk * compress_ratio + 1)
+
+            tail_sum = quotient * compress_ratio * (compress_ratio - 1) // 2
+            tail_sum += remainder * (remainder + 1) // 2
+            score_sum += compress_ratio * capped_block_sum + tail_sum
+
+        return score_sum
+
+    def _estimate_qwen4_exp_flops(
+        self,
+        tokens_sum,
+        batch_seqlens,
+        delta_time,
+        **kargs,
+    ):
+        """Estimate useful training FLOPs for Qwen4-Exp.
+
+        PLE embedding tables are sparse lookups and are intentionally excluded.
+        Their trainable projections and depthwise convolution are included.
+        """
+        text_config = self.config.text_config
+        hidden_size = text_config.hidden_size
+        num_hidden_layers = text_config.num_hidden_layers
+
+        attn_linear_N, num_full_attn_layers, num_linear_attn_layers, head_dim, num_attention_heads = (
+            self._compute_hybrid_attn_params(
+                text_config,
+                full_attention_types=("full_attention", "qwen_sparse_attention", "indexed_attention"),
+            )
+        )
+
+        # QSA indexer projection on every full-attention layer.
+        indexer_linear_N = hidden_size * (text_config.indexer_n_heads + text_config.indexer_kv_heads)
+        indexer_linear_N *= text_config.indexer_head_dim * num_full_attn_layers
+
+        # Every layer computes router logits, top-k routed experts, one shared
+        # expert, and the shared-expert scalar gate.
+        moe_router_N = hidden_size * text_config.num_experts
+        moe_expert_N = hidden_size * text_config.moe_intermediate_size * text_config.num_experts_per_tok * 3
+        shared_expert_N = hidden_size * text_config.shared_expert_intermediate_size * 3
+        shared_expert_gate_N = hidden_size
+        moe_N = (moe_router_N + moe_expert_N + shared_expert_N + shared_expert_gate_N) * num_hidden_layers
+
+        # Two mHC mappings per decoder layer, plus the final mixer without an
+        # injection projection.
+        hc_hidden_size = text_config.hc_count * hidden_size
+        mhc_mapping_N = 2 * hc_hidden_size * text_config.hc_lowrank
+        mhc_mapping_N += hc_hidden_size * text_config.hc_count
+        mhc_final_N = 2 * hc_hidden_size * text_config.hc_lowrank
+        mhc_N = 2 * mhc_mapping_N * num_hidden_layers + mhc_final_N
+
+        # PLE table lookup is not a matmul. Count only the key/value projections
+        # and the depthwise convolution at configured PLE layers.
+        ple_N = text_config.ple_embed_dim * (hc_hidden_size + hidden_size)
+        ple_N += hc_hidden_size * text_config.ple_conv_kernel_size
+        ple_N *= len(text_config.ple_layer_ids)
+
+        lm_head_N = self._compute_lm_head_params(hidden_size, text_config.vocab_size)
+        trainable_linear_N = attn_linear_N + moe_N + mhc_N + ple_N + lm_head_N
+        linear_flops = 6 * trainable_linear_N * tokens_sum
+        # Top-k indices are discrete and no indexer loss is exposed, so this
+        # branch is forward-only during SFT.
+        linear_flops += 2 * indexer_linear_N * tokens_sum
+
+        qsa_score_sum = self._compute_qsa_attention_score_sum(
+            batch_seqlens,
+            text_config.indexer_compress_ratio,
+            text_config.indexer_budget,
+        )
+        qsa_attention_flops = 12 * qsa_score_sum * head_dim * num_attention_heads * num_full_attn_layers
+
+        # The indexer scores every query against all complete compressed blocks.
+        indexer_score_sum = self._compute_compressed_attention_score_sum(
+            batch_seqlens, text_config.indexer_compress_ratio
+        )
+        indexer_flops = (
+            2 * indexer_score_sum * text_config.indexer_head_dim * text_config.indexer_n_heads * num_full_attn_layers
+        )
+
+        gdn_recurrence_flops = self._compute_gdn_recurrence_flops(text_config, tokens_sum, num_linear_attn_layers)
+
+        images_seqlens = kargs.get("images_seqlens", None)
+        if images_seqlens:
+            vit_flops = self._estimate_qwen3_vit_flop(
+                images_seqlens,
+                getattr(self.config, "vision_config", None),
+                freeze_vit=kargs.get("freeze_vit", False),
+            )
+        else:
+            vit_flops = 0
+
+        flops_all_token = linear_flops + qsa_attention_flops + indexer_flops + gdn_recurrence_flops + vit_flops
+        return flops_all_token * (1.0 / delta_time) / 1e12
 
     def _estimate_qwen3_next_flops(
         self,
@@ -1293,6 +1515,7 @@ class VeomniFlopsCounter:
         lora_config: VeOmniLoraConfig | None = None,
         images_seqlens=None,
         freeze_vit: bool | None = None,
+        model_metadata=None,
     ):
         """
         Estimate the FLOPS based on the number of valid tokens in the current batch and the time taken.
@@ -1310,6 +1533,8 @@ class VeomniFlopsCounter:
                 models.
             freeze_vit (bool, optional): Whether the vision tower is frozen during full
                 fine-tuning. Ignored when ``lora_config`` is provided.
+            model_metadata (dict, optional): Model-specific metadata interpreted by the selected estimator.
+                Metadata-aware estimators must also handle an omitted argument when no metadata was collected.
 
         Returns:
             estimated_flops (float): The estimated FLOPS based on the input tokens and time.
@@ -1332,6 +1557,8 @@ class VeomniFlopsCounter:
             kwargs["images_seqlens"] = images_seqlens
         if freeze_vit is not None:
             kwargs["freeze_vit"] = freeze_vit
+        if model_metadata is not None:
+            kwargs["model_metadata"] = model_metadata
 
         tokens_sum = sum(batch_seqlens)
         func = self.estimate_func.get(self.config.model_type, self._estimate_unknown_flops)
