@@ -104,8 +104,13 @@ the ESC-10 notebook in [Qwen-Audio-Jev](https://github.com/QwenAudio/Qwen-Audio-
 `data/esc10`. Then run:
 
 ```bash
-bash train.sh tasks/train_vlm.py configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml
+NPROC_PER_NODE=4 bash train.sh tasks/train_vlm.py configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml
 ```
+
+The preset uses `micro_batch_size: 1` and `global_batch_size: 4`, so `global_batch_size` must be a multiple of
+`NPROC_PER_NODE * micro_batch_size`; `train.sh` otherwise launches on every visible GPU, which on a node with more
+than four GPUs would violate that check. Set `NPROC_PER_NODE` to a divisor of `global_batch_size / micro_batch_size`
+(or raise `global_batch_size` accordingly).
 
 `configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml` sets `audio_root: data/esc10`,
 `max_seq_len: 512`, `train_size: 32000` (tokens; with `dyn_bsz`, steps per epoch is
