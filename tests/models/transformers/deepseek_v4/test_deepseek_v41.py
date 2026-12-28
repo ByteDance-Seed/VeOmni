@@ -261,9 +261,8 @@ def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
     assert "layers.0.engram.embed.scale" not in filtered
 
 
-def test_deepseek_v41_export_weights_quantizes_fp32_directly_on_non_npu(monkeypatch):
+def test_deepseek_v41_export_weights_quantizes_fp32_directly(monkeypatch):
     from veomni.models.transformers.deepseek_v4 import export_quant
-    from veomni.utils.device import IS_NPU_AVAILABLE
 
     cfg = _tiny_v41_config(enable_vision=False, enable_engram=False)
     cfg.text_config.quantization_config = {
@@ -296,7 +295,6 @@ def test_deepseek_v41_export_weights_quantizes_fp32_directly_on_non_npu(monkeypa
     monkeypatch.setattr(export_quant, "fp8_weight_quant", fake_fp8_weight_quant)
 
     exported = dict(conv.export_weights(model))
-    expected_dtype = torch.bfloat16 if IS_NPU_AVAILABLE else torch.float32
-    assert fp4_dtypes and all(d == expected_dtype for d in fp4_dtypes)
-    assert fp8_dtypes and all(d == expected_dtype for d in fp8_dtypes)
+    assert fp4_dtypes and all(d == torch.float32 for d in fp4_dtypes)
+    assert fp8_dtypes and all(d == torch.float32 for d in fp8_dtypes)
     assert any(k.endswith(".scale") for k in exported)

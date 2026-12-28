@@ -244,6 +244,9 @@ def torchao_fp8_linear(
         _require_fp8_device(weight.device)
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
+    from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+
+    weight = unwrap_fp32_qat_weight(weight)
     if x.numel() == 0:
         if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
             raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
@@ -411,6 +414,9 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     if x.dtype not in (torch.bfloat16, torch.float32) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"MXFP8 linear requires BF16 or FP32 inputs and weights, got {x.dtype} and {weight.dtype}.")
     _require_mxfp8_runtime(None if emulated else x.device)
+    from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+
+    weight = unwrap_fp32_qat_weight(weight)
     output = _MXFP8LinearFunction.apply(x, weight, emulated)
     return output if bias is None else output + bias.to(output.dtype)
 
@@ -532,16 +538,20 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
     """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
 
     * ``mxfp8`` and ``tensorwise`` ``fp8`` quantize FP32 shards before all-gather.
-    * ``nvfp4`` and ``mxfp4`` transport raw FP32 weights (``qat_fp32``) so fake
-      quantization reads untruncated FP32 master weights without BF16 rounding.
+    * ``nvfp4``, ``mxfp4``, and ``rowwise`` / ``rowwise_with_gw_hp`` ``fp8``
+      transport raw FP32 weights (``qat_fp32``) so quantizers read untruncated
+      FP32 master weights without BF16 intermediate rounding.
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
     recipe = op.kwargs.get("recipe")
     if dtype == "fp8" and recipe is not None:
         validate_float8_recipe(recipe)
-    tensorwise = dtype == "fp8" and (DEFAULT_FLOAT8_RECIPE if recipe is None else recipe) == "tensorwise"
-    is_fp4 = dtype in FP4_SUPPORTED_DTYPES
-    if dtype != "mxfp8" and not tensorwise and not is_fp4:
+    resolved_recipe = DEFAULT_FLOAT8_RECIPE if recipe is None else recipe
+    tensorwise = dtype == "fp8" and resolved_recipe == "tensorwise"
+    fp32_passthrough = dtype in FP4_SUPPORTED_DTYPES or (
+        dtype == "fp8" and resolved_recipe in ("rowwise", "rowwise_with_gw_hp")
+    )
+    if dtype != "mxfp8" and not tensorwise and not fp32_passthrough:
         return None
 
     from functools import partial
@@ -553,7 +563,7 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
     )
     from .registry import AllGatherSpec
 
-    label = "Tensorwise FP8" if tensorwise else ("FP4 QAT" if is_fp4 else "MXFP8")
+    label = "Tensorwise FP8" if tensorwise else ("TorchAO FP32" if fp32_passthrough else "MXFP8")
 
     def collect_targets():
         targets = []
@@ -570,7 +580,7 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
             targets.append((fqn, layer.weight))
         return tuple(targets)
 
-    if is_fp4:
+    if fp32_passthrough:
         return AllGatherSpec(
             dtype="qat_fp32",
             collect_targets=collect_targets,

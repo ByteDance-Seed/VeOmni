@@ -194,7 +194,9 @@ def all_gather_spec(owner, path: str, attr: str, op):
             raise ValueError(f"QAT expert all-gather found no 3D floating expert weights at {path}.")
         return tuple(params)
 
-    if expert_dtype == "fp4":
+    from .....utils.device import IS_NPU_AVAILABLE
+
+    if expert_dtype == "fp4" and not IS_NPU_AVAILABLE:
         return AllGatherSpec(
             dtype="mxfp4",
             collect_targets=collect_targets,

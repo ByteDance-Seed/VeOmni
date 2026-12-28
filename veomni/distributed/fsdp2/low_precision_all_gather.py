@@ -24,6 +24,58 @@ from .low_precision_weight import FP32QatWeight, MXFP8AllGather, PreQuantizedQat
 logger = logging.get_logger(__name__)
 
 
+def _param_compute_device(param) -> torch.device:
+    """Return the accelerator device where FSDP2 runs all-gather for ``param``."""
+    return param.device if param.offload_to_cpu else param._sharded_local_tensor.device
+
+
+class _CPUOffloadAllGatherShard(torch.Tensor):
+    """Thin ``torch.Tensor`` subclass preserving FSDP2 all-gather hooks across H2D ``.to(device)``.
+
+    Under PyTorch FSDP2 ``CPUOffloadPolicy``, ``FSDPParam.all_gather_inputs`` copies
+    ``_sharded_local_tensor`` onto ``param.device`` via ``.to(self.device, non_blocking=True)``
+    before calling ``fsdp_pre_all_gather``. Plain tensor ``__dict__`` attributes are dropped by
+    ``.to()``, whereas a C++ ``_make_subclass`` tensor preserves hooks across ``.to()`` /
+    ``.pin_memory()`` / ``.narrow()`` while delegating all other ops (optimizer updates,
+    ``full_tensor()``, checkpoints) to plain ``torch.Tensor`` storage.
+    """
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, hook):
+        obj = torch.Tensor._make_subclass(cls, data, require_grad=data.requires_grad)
+        obj._veomni_hook = hook
+        return obj
+
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        return self._veomni_hook.pre(self.as_subclass(torch.Tensor), mesh, outer_size, outer_stride, module, mp_policy)
+
+    def fsdp_post_all_gather(self, outputs, metadata, param_dtype, *, out=None):
+        return self._veomni_hook.post(self.as_subclass(torch.Tensor), outputs, metadata, param_dtype, out=out)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        hook = None
+
+        def _unwrap(x):
+            nonlocal hook
+            if isinstance(x, cls):
+                if hook is None:
+                    hook = getattr(x, "_veomni_hook", None)
+                return x.as_subclass(torch.Tensor)
+            if isinstance(x, (list, tuple)):
+                return type(x)(_unwrap(item) for item in x)
+            return x
+
+        unwrapped_args = tuple(_unwrap(a) for a in args)
+        unwrapped_kwargs = {k: _unwrap(v) for k, v in kwargs.items()}
+        res = func(*unwrapped_args, **unwrapped_kwargs)
+        if hook is not None and func in (torch.Tensor.to, torch.Tensor.pin_memory, torch.Tensor.narrow):
+            if isinstance(res, torch.Tensor):
+                return cls(res, hook)
+        return res
+
+
 class _MXFP4ExpertAllGather:
     """FSDP2 all-gather hook that quantizes FP32 expert shards directly to MXFP4 (1x32).
 
@@ -107,6 +159,8 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
             f"MXFP4 expert all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
         )
     local = param._sharded_local_tensor
+    compute_device = _param_compute_device(param)
+    expected_local_device = "cpu" if param.offload_to_cpu else get_device_type()
     shape, dim, world = tuple(param._orig_size), param.fsdp_placement.dim, param.shard_mesh_from_root.size()
     if dim not in (0, 1):
         raise ValueError(
@@ -114,7 +168,8 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
         )
     if (
         not IS_CUDA_AVAILABLE
-        or local.device.type != get_device_type()
+        or compute_device.type != get_device_type()
+        or local.device.type != expected_local_device
         or torch.version.hip is not None
         or local.dtype not in (torch.float32, torch.bfloat16)
         or not local.is_contiguous()
@@ -227,12 +282,15 @@ class _ExpertAllGather:
 def build_deepgemm_fp8_expert_hook(param, fqn: str) -> _ExpertAllGather:
     """Validate one FSDP2-managed DeepGEMM 3D expert weight and build its FP8 hook."""
     local = param._sharded_local_tensor
+    compute_device = _param_compute_device(param)
+    expected_local_device = "cpu" if param.offload_to_cpu else get_device_type()
     shape, dim, world = param._orig_size, param.fsdp_placement.dim, param.shard_mesh_from_root.size()
     if (
         not IS_CUDA_AVAILABLE
-        or local.device.type != get_device_type()
+        or compute_device.type != get_device_type()
+        or local.device.type != expected_local_device
         or torch.version.hip is not None
-        or get_torch_device().get_device_capability(local.device) not in ((9, 0), (10, 0))
+        or get_torch_device().get_device_capability(compute_device) not in ((9, 0), (10, 0))
         or local.dtype not in (torch.float32, torch.bfloat16)
         or not local.is_contiguous()
         or min(local.shape) == 0
@@ -280,8 +338,7 @@ def _validate_dense_param(param, fqn: str, *, tensorwise: bool) -> None:
 def build_mxfp8_dense_hook(param, fqn: str, *, emulated: bool) -> MXFP8AllGather:
     """Validate one FSDP2-managed dense projection weight and build its MXFP8 hook."""
     _validate_dense_param(param, fqn, tensorwise=False)
-    local = param._sharded_local_tensor
-    _require_mxfp8_runtime(None if emulated else local.device)
+    _require_mxfp8_runtime(None if emulated else _param_compute_device(param))
     return MXFP8AllGather(emulated)
 
 
@@ -325,7 +382,7 @@ def build_tensorwise_fp8_dense_hook(param, fqn: str, *, emulated: bool) -> Tenso
 
     _validate_dense_param(param, fqn, tensorwise=True)
     if not emulated:
-        _require_fp8_device(param._sharded_local_tensor.device)
+        _require_fp8_device(_param_compute_device(param))
     _, mm_config = _float8_linear_configs("tensorwise", emulated)
     return TensorwiseFP8AllGather(mm_config)
 
@@ -360,18 +417,34 @@ def _iter_model_all_gather_specs(
 def _collect_selected_params(
     model: nn.Module,
     modes: Sequence[str] | None = None,
+    *,
+    allow_fallback: bool = False,
 ) -> tuple[dict[int, tuple[str, AllGatherSpec]], dict[str, str]]:
     """Collect unique selected parameters and shared-weight aliases across active op specs."""
     selected: dict[int, tuple[str, AllGatherSpec]] = {}
     shared_aliases: dict[str, str] = {}
     selected_names: set[str] = set()
     for spec in _iter_model_all_gather_specs(model, modes):
-        for fqn, param in spec.collect_targets():
+        try:
+            targets = spec.collect_targets()
+        except ValueError as exc:
+            if allow_fallback:
+                logger.warning_rank0(f"Skipping automatic low_precision_all_gather ({spec.dtype}): {exc}")
+                continue
+            raise
+        for fqn, param in targets:
             param_id = id(param)
             first_name, first_spec = selected.setdefault(param_id, (fqn, spec))
             first_key = first_spec.key if first_spec.key is not None else first_spec.build_hook
             spec_key = spec.key if spec.key is not None else spec.build_hook
             if first_spec.dtype != spec.dtype or first_key != spec_key:
+                if allow_fallback:
+                    logger.warning_rank0(
+                        f"Skipping automatic low_precision_all_gather on shared weight {first_name}, {fqn} "
+                        "with conflicting configs."
+                    )
+                    selected.pop(param_id, None)
+                    continue
                 raise ValueError(
                     f"Shared low-precision weight has conflicting all-gather configs: {first_name}, {fqn}."
                 )
@@ -385,8 +458,16 @@ def _collect_selected_params(
     guarded_ids = {pid for pid, (_, spec) in selected.items() if spec.reject_unselected_aliases}
     if guarded_ids:
         for fqn, weight in model.named_parameters(remove_duplicate=False):
-            if id(weight) in guarded_ids and fqn not in selected_names:
-                first_name, spec = selected[id(weight)]
+            pid = id(weight)
+            if pid in guarded_ids and fqn not in selected_names and pid in selected:
+                first_name, spec = selected[pid]
+                if allow_fallback:
+                    logger.warning_rank0(
+                        f"Skipping automatic {spec.dtype} all-gather on {first_name}: weight is also used by {fqn}."
+                    )
+                    selected.pop(pid, None)
+                    shared_aliases = {k: v for k, v in shared_aliases.items() if v != first_name}
+                    continue
                 raise ValueError(f"Selected {spec.dtype} weight {first_name} is also used by {fqn}.")
     return selected, shared_aliases
 
@@ -401,14 +482,18 @@ def resolve_low_precision_all_gather(
     extra_parallel_only: bool = False,
     compile_enabled: bool = False,
     sharded: bool = True,
+    tp_enabled: bool = False,
+    fsdp_enabled: bool = True,
 ) -> tuple[str, ...]:
     """Validate and resolve active low-precision all-gather dtypes for ``model``.
 
     Queries every bound ``VeomniOp`` whose ``OpEntry.all_gather`` provider is
     registered, returning the sorted concrete ``dtype`` names matched by
-    ``modes`` (or ``()`` when disabled or no bound op matches). A single-rank or
-    replica-only FSDP2 mesh (``sharded=False``) degrades cleanly to ordinary
-    all-gather.
+    ``modes`` (or ``()`` when disabled or no bound op matches). Under default
+    ``["auto"]``, replica-only FSDP2 with BF16 mixed precision (``fsdp_enabled=True,
+    sharded=False``) still activates hooks so ``wait_for_unshard`` does not cast
+    FP32 master weights to BF16, while unsupported runtimes (TP, ``torch.compile``,
+    non-FSDP2) degrade cleanly with a warning.
     """
     requested = normalize_low_precision_all_gather(modes)
     if not requested:
@@ -418,28 +503,41 @@ def resolve_low_precision_all_gather(
     if not active:
         return ()
 
-    if fsdp_mode == "fsdp2" and not sharded:
-        return ()
-
+    del offload  # FSDP2 CPUOffloadPolicy is supported via _CPUOffloadAllGatherShard.
     is_auto = requested == ("auto",)
+    if fsdp_mode == "fsdp2" and not sharded:
+        if not (
+            is_auto
+            and fsdp_enabled
+            and not extra_parallel_only
+            and not compile_enabled
+            and not tp_enabled
+            and mixed_precision is not None
+            and mixed_precision.enable
+            and mixed_precision.param_dtype == "bfloat16"
+        ):
+            return ()
+
+    if tp_enabled:
+        if is_auto:
+            logger.warning_rank0(
+                f"Skipping automatic low_precision_all_gather ({', '.join(active)}) because tensor parallel is enabled."
+            )
+            return ()
+        raise ValueError(f"low_precision_all_gather ({', '.join(active)}) does not support tensor parallel.")
+
     incompatible_policy = (
         fsdp_mode != "fsdp2"
         or extra_parallel_only
-        or offload
         or mixed_precision is None
         or not mixed_precision.enable
         or mixed_precision.param_dtype != "bfloat16"
     )
     if incompatible_policy:
         if is_auto:
-            if offload:
-                logger.warning_rank0(
-                    f"Skipping automatic low_precision_all_gather ({', '.join(active)}) because FSDP CPU offload is enabled."
-                )
             return ()
         raise ValueError(
-            f"low_precision_all_gather ({', '.join(active)}) requires native FSDP2 "
-            "with BF16 mixed precision and no CPU offload."
+            f"low_precision_all_gather ({', '.join(active)}) requires native FSDP2 with BF16 mixed precision."
         )
     if compile_enabled:
         if is_auto:
@@ -451,9 +549,14 @@ def resolve_low_precision_all_gather(
     return active
 
 
-def prepare_low_precision_all_gather(model: nn.Module, modes: Sequence[str]) -> dict[str, str]:
+def prepare_low_precision_all_gather(
+    model: nn.Module,
+    modes: Sequence[str],
+    *,
+    allow_fallback: bool = False,
+) -> dict[str, str]:
     """Validate shared-weight consumers and record selected aliases before FSDP sharding."""
-    _, shared_aliases = _collect_selected_params(model, modes)
+    _, shared_aliases = _collect_selected_params(model, modes, allow_fallback=allow_fallback)
     return shared_aliases
 
 
@@ -483,13 +586,28 @@ def _bind_local_all_gather_hooks(local: torch.Tensor, hook) -> None:
     local.fsdp_post_all_gather = _post
 
 
-def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | None = None) -> dict[str, int]:
+def _bind_param_all_gather_hooks(param, hook) -> None:
+    """Attach FSDP2 all-gather hooks on ``param._sharded_local_tensor`` (GPU or CPU-offloaded)."""
+    local = param._sharded_local_tensor
+    if param.offload_to_cpu:
+        param.sharded_param._local_tensor = _CPUOffloadAllGatherShard(local, hook)
+    else:
+        _bind_local_all_gather_hooks(local, hook)
+
+
+def register_low_precision_all_gather(
+    model: nn.Module,
+    modes: Sequence[str] | None = None,
+    *,
+    allow_fallback: bool = False,
+) -> dict[str, int]:
     """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
-    selected, _ = _collect_selected_params(model, modes)
+    selected, _ = _collect_selected_params(model, modes, allow_fallback=allow_fallback)
     if not selected:
         return {}
 
     pending = []
+    skipped = 0
     for module in model.modules():
         if not isinstance(module, FSDPModule):
             continue
@@ -502,29 +620,64 @@ def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | N
             fqn, spec = selected[id(param.sharded_param)]
             if group._reset_sharded_params or hasattr(param, "_unsharded_param"):
                 raise ValueError(f"Install {spec.dtype} all-gather before the first FSDP unshard of {fqn}.")
-            if param.offload_to_cpu or (
-                param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info
-            ):
-                raise ValueError(
-                    f"{spec.dtype} all-gather requires accelerator shards and full or no resharding: {fqn}."
-                )
+            if param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info:
+                if allow_fallback:
+                    logger.warning_rank0(
+                        f"Skipping automatic {spec.dtype} all-gather on {fqn}: requires full or no resharding."
+                    )
+                    skipped += 1
+                    continue
+                raise ValueError(f"{spec.dtype} all-gather requires full or no resharding: {fqn}.")
             if param.mp_policy.param_dtype != torch.bfloat16:
+                if allow_fallback:
+                    logger.warning_rank0(
+                        f"Skipping automatic {spec.dtype} all-gather on {fqn}: "
+                        f"FSDP unit uses param_dtype={param.mp_policy.param_dtype}."
+                    )
+                    skipped += 1
+                    continue
                 raise ValueError(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
             if not param._sharded_local_tensor.is_meta:
                 param.reset_sharded_param()
             local = param._sharded_local_tensor
             if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
                 raise ValueError(f"An FSDP all-gather hook is already installed on {fqn}.")
-            hook = spec.build_hook(param, fqn)
-            pending.append((param, local, hook, spec.dtype))
+            resolved_dtype = spec.dtype
+            try:
+                hook = spec.build_hook(param, fqn)
+            except ValueError as exc:
+                if not allow_fallback:
+                    raise
+                # Per-parameter Order-A -> Order-B (FP32 pass-through) fallback preserves
+                # zero-BF16 quantization when local shard alignment precludes pre-AG quantization.
+                if spec.dtype != "qat_fp32":
+                    try:
+                        hook = build_qat_fp32_hook(param, fqn)
+                        resolved_dtype = "qat_fp32"
+                        logger.info_rank0(f"Falling back from {spec.dtype} to qat_fp32 all-gather on {fqn}: {exc}")
+                    except ValueError as fallback_exc:
+                        logger.warning_rank0(f"Skipping automatic low_precision_all_gather on {fqn}: {fallback_exc}")
+                        skipped += 1
+                        continue
+                else:
+                    logger.warning_rank0(f"Skipping automatic low_precision_all_gather on {fqn}: {exc}")
+                    skipped += 1
+                    continue
+            pending.append((param, hook, resolved_dtype))
 
-    if len(pending) != len(selected):
-        raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
+    if len(pending) + skipped != len(selected):
+        if allow_fallback:
+            logger.warning_rank0(
+                f"Skipped {len(selected) - len(pending) - skipped} parameter(s) not managed by native FSDP2 "
+                "during automatic low_precision_all_gather registration."
+            )
+        else:
+            raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
     counts: dict[str, int] = {}
     # Validate all parameters before installing any hooks.
-    for param, local, hook, dtype in pending:
+    for param, hook, dtype in pending:
         param._veomni_lp_ag_hook = hook
-        _bind_local_all_gather_hooks(local, hook)
+        _bind_param_all_gather_hooks(param, hook)
         counts[dtype] = counts.get(dtype, 0) + 1
     return counts
 
@@ -538,7 +691,7 @@ def reattach_low_precision_all_gather(model: nn.Module) -> int:
     Calling this helper after moving a model back to its accelerator restores
     all registered hooks idempotently.
     """
-    expected_device_type = get_device_type()
+    accel_device_type = get_device_type()
     reattached = 0
     for module in model.modules():
         if not isinstance(module, FSDPModule):
@@ -551,13 +704,17 @@ def reattach_low_precision_all_gather(model: nn.Module) -> int:
             if hook is None:
                 continue
             local = param._sharded_local_tensor
+            expected_device_type = "cpu" if param.offload_to_cpu else accel_device_type
             if local.device.type != expected_device_type:
                 raise ValueError(
-                    f"reattach_low_precision_all_gather expects accelerator-resident parameters "
+                    f"reattach_low_precision_all_gather expects "
+                    f"{'CPU-offloaded' if param.offload_to_cpu else 'accelerator-resident'} parameters "
                     f"({expected_device_type}), got {local.device}."
                 )
             if not hasattr(local, "fsdp_pre_all_gather") or not hasattr(local, "fsdp_post_all_gather"):
-                _bind_local_all_gather_hooks(local, hook)
+                if not local.is_meta:
+                    param.reset_sharded_param()
+                _bind_param_all_gather_hooks(param, hook)
                 reattached += 1
     return reattached
 

@@ -514,11 +514,10 @@ class DeepseekV41ReleaseSourceConverter:
         config = getattr(unwrapped, "root_config", getattr(unwrapped, "config", self.config))
         has_quant, fp8_block_size, scale_fmt, expert_dtype = _extract_v41_quant_config(config)
         if has_quant:
-            from ....utils.device import IS_NPU_AVAILABLE
             from ..deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
 
             def _to_quant_input(t: torch.Tensor) -> torch.Tensor:
-                if IS_NPU_AVAILABLE or t.dtype not in (torch.float32, torch.bfloat16):
+                if t.dtype not in (torch.float32, torch.bfloat16):
                     return t.to(torch.bfloat16)
                 return t
 

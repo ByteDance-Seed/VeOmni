@@ -318,7 +318,7 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
         ctx.weight_dtype = weight.dtype
         src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
         kwargs = {"dequant": True}
-        if scale_divisor != FP4_MAX:
+        if src.dtype != torch.bfloat16 or scale_divisor != FP4_MAX:
             kwargs["scale_divisor"] = scale_divisor
         return fp4_act_quant(src, block_size, **kwargs)
 

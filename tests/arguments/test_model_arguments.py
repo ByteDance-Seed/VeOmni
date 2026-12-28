@@ -120,7 +120,6 @@ def _make_deepgemm_moe_op(monkeypatch, *, dtype: str | None = None):
     [
         ({"fsdp_mode": "ddp"}, False),
         ({"fsdp_mode": "eager"}, False),
-        ({"offload": True}, False),
         ({"mixed_precision": {"enable": False}}, False),
         ({"mixed_precision": {"param_dtype": "float16"}}, False),
         ({}, True),
@@ -270,7 +269,14 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     # Default ["auto"] degrades cleanly on incompatible policies while explicit modes still raise.
     assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, fsdp_mode="ddp") == ()
     assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, compile_enabled=True) == ()
-    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, offload=True) == ()
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, tp_enabled=True) == ()
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, offload=True) == ("fp8", "mxfp8", "qat_fp32")
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, sharded=False, fsdp_enabled=True) == (
+        "fp8",
+        "mxfp8",
+        "qat_fp32",
+    )
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp, sharded=False, fsdp_enabled=False) == ()
     assert resolve_low_precision_all_gather(hybrid, ["auto"], MixedPrecisionConfig(enable=False)) == ()
 
     dense = nn.Module()
@@ -279,9 +285,14 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
         dense.veomni_q_proj = VeomniOp(
             "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": recipe})
         )
-        active = ("fp8",) if recipe in (None, "tensorwise") else ()
+        active = ("fp8",) if recipe in (None, "tensorwise") else ("qat_fp32",)
         assert resolve_low_precision_all_gather(dense, ["auto"], mp) == active
-        assert resolve_low_precision_all_gather(dense, ["fp8"], mp) == active
+        assert resolve_low_precision_all_gather(dense, ["fp8"], mp) == (
+            ("fp8",) if recipe in (None, "tensorwise") else ()
+        )
+        assert resolve_low_precision_all_gather(dense, ["qat_fp32"], mp) == (
+            () if recipe in (None, "tensorwise") else ("qat_fp32",)
+        )
         assert resolve_low_precision_all_gather(dense, ["mxfp8"], mp) == ()
 
     dense.veomni_q_proj = VeomniOp(
@@ -381,7 +392,6 @@ def test_low_precision_all_gather_op_entry_supports_multi_dtype_and_multi_op_sam
 @pytest.mark.parametrize(
     "options, message",
     [
-        ({"enable_fsdp_offload": True}, "no CPU offload"),
         ({"mixed_precision": None}, "BF16"),
         ({"mixed_precision": MixedPrecisionConfig(param_dtype="float16")}, "BF16"),
         ({"extra_parallel_only": True}, "native FSDP2"),

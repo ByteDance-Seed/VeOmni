@@ -122,7 +122,7 @@ def fp8_weight_quant(
     backend = _check_operand(x, scale_fmt, "weight", allow_fp32=True)
     div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
     kwargs = {"dequant": dequant, "backend": backend}
-    if div != FP8_MAX:
+    if x.dtype != torch.bfloat16 or div != FP8_MAX:
         kwargs["scale_divisor"] = div
     return _weight_quant_impl(x, block_size, scale_fmt, scale_dtype, **kwargs)
 
@@ -202,7 +202,7 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
         ctx.weight_dtype = weight.dtype
         src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
         kwargs = {"dequant": True, "backend": backend}
-        if scale_divisor != FP8_MAX:
+        if src.dtype != torch.bfloat16 or scale_divisor != FP8_MAX:
             kwargs["scale_divisor"] = scale_divisor
         return _weight_quant_impl(src, block_size, scale_fmt, **kwargs)
 
@@ -230,7 +230,7 @@ class _Fp8FakeQuantStackedWeight(torch.autograd.Function):
         experts, rows, cols = weight.shape
         src = weight.fp32_data.reshape(experts * rows, cols)
         kwargs = {"dequant": True, "backend": backend}
-        if scale_divisor != FP8_MAX:
+        if src.dtype != torch.bfloat16 or scale_divisor != FP8_MAX:
             kwargs["scale_divisor"] = scale_divisor
         return _weight_quant_impl(src, block_size, scale_fmt, **kwargs).view(experts, rows, cols)
 

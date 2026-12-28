@@ -88,6 +88,7 @@ register_op(
     wrapper=standard_qat.wrapper,
     requirement=_NPU,
     requires=("tilelang",),
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -126,6 +127,7 @@ register_op(
     wrapper=grouped_qat.module_wrapper,
     requirement=_NPU,
     requires=("tilelang",),
+    all_gather=grouped_qat.all_gather_spec,
 )
 
 register_op(

@@ -245,26 +245,33 @@ def wrapper(
         raise ValueError("Expert indices must be int64 and routing weights must be floating point.")
     if selected_experts.device != hidden_states.device or routing_weights.device != hidden_states.device:
         raise ValueError("Routing tensors must be on the same device as hidden_states.")
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+
     merged = fc1_1_2_weight.numel() != 0
     split = fc1_1_weight.numel() != 0 or fc1_2_weight.numel() != 0
     if merged == split or (split and (fc1_1_weight.numel() == 0 or fc1_2_weight.numel() == 0)):
         raise ValueError("Provide either both split fc1 weights or merged fc1 weights, not both or neither.")
-    fc1 = fc1_1_2_weight if merged else torch.cat((fc1_1_weight, fc1_2_weight), dim=1)
-    if fc1.ndim != 3 or fc2_weight.ndim != 3:
+    fc1_src = (
+        unwrap_fp32_qat_weight(fc1_1_2_weight)
+        if merged
+        else torch.cat((unwrap_fp32_qat_weight(fc1_1_weight), unwrap_fp32_qat_weight(fc1_2_weight)), dim=1)
+    )
+    fc2_src = unwrap_fp32_qat_weight(fc2_weight)
+    if fc1_src.ndim != 3 or fc2_src.ndim != 3:
         raise ValueError("Expert weights must have shapes [E,2*I,H] and [E,H,I].")
-    e, h, intermediate = fc2_weight.shape
-    if fc1.shape != (e, 2 * intermediate, h) or hidden_states.shape[1] != h:
+    e, h, intermediate = fc2_src.shape
+    if fc1_src.shape != (e, 2 * intermediate, h) or hidden_states.shape[1] != h:
         raise ValueError("Incompatible expert weights or hidden dimension.")
     if min(e, h, intermediate) == 0 or h % 128 or intermediate % 128:
         raise ValueError("FP8 MoE requires positive dimensions and hidden/intermediate multiples of 128.")
-    for weight in (fc1, fc2_weight):
-        if weight.dtype != torch.bfloat16 or weight.device != hidden_states.device:
-            raise ValueError("FP8 MoE weights must be BF16 and on the same device as hidden_states.")
+    for weight in (fc1_src, fc2_src):
+        if weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != hidden_states.device:
+            raise ValueError("FP8 MoE weights must be BF16 or FP32 and on the same device as hidden_states.")
     # Reuse only parameter storage: casts, QAT, concat and contiguous copies
     # can otherwise keep a larger BF16 temporary alive than the FP8 cache.
     # FSDP2 repopulates its unsharded Parameter before the backward hook.
-    recompute_weights = tuple(isinstance(w, torch.nn.Parameter) and w.is_contiguous() for w in (fc1, fc2_weight))
-    fc1, fc2 = fc1.contiguous(), fc2_weight.contiguous()
+    recompute_weights = tuple(isinstance(w, torch.nn.Parameter) and w.is_contiguous() for w in (fc1_src, fc2_src))
+    fc1, fc2 = fc1_src.contiguous(), fc2_src.contiguous()
     if get_parallel_state().ep_enabled:
         if e * get_parallel_state().ep_size != num_experts:
             raise ValueError("The EP-local expert weight count does not match num_experts / ep_size.")

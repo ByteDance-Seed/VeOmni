@@ -644,14 +644,18 @@ def parallelize_model_fsdp2(
     We will use this model for illustration of Expert Parallel + Embed Parallel below.
     """
     compile_config = compile_config or CompileConfig()
-    active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    requested_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    low_precision_all_gather_is_auto = requested_low_precision_all_gather == ("auto",)
+    active_low_precision_all_gather = requested_low_precision_all_gather
     low_precision_all_gather_aliases: dict[str, str] = {}
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import (
             prepare_low_precision_all_gather,
             resolve_low_precision_all_gather,
         )
+        from .parallel_state import is_parallel_state_initialized
 
+        ps = get_parallel_state() if is_parallel_state_initialized() else None
         active_low_precision_all_gather = resolve_low_precision_all_gather(
             model,
             active_low_precision_all_gather,
@@ -659,9 +663,16 @@ def parallelize_model_fsdp2(
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
             compile_enabled=compile_config.enable,
+            sharded=_fsdp_shard_axis_enabled(ps) if ps is not None else True,
+            tp_enabled=bool(getattr(ps, "tp_enabled", False)) if ps is not None else False,
+            fsdp_enabled=bool(getattr(ps, "fsdp_enabled", True)) if ps is not None else True,
         )
         if active_low_precision_all_gather:
-            low_precision_all_gather_aliases = prepare_low_precision_all_gather(model, active_low_precision_all_gather)
+            low_precision_all_gather_aliases = prepare_low_precision_all_gather(
+                model,
+                active_low_precision_all_gather,
+                allow_fallback=low_precision_all_gather_is_auto,
+            )
 
     parallel_state = get_parallel_state()
     if extra_parallel_only and mixed_precision.enable:
@@ -1207,7 +1218,11 @@ def parallelize_model_fsdp2(
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import register_low_precision_all_gather
 
-        counts = register_low_precision_all_gather(model, active_low_precision_all_gather)
+        counts = register_low_precision_all_gather(
+            model,
+            active_low_precision_all_gather,
+            allow_fallback=low_precision_all_gather_is_auto,
+        )
         for transport, count in counts.items():
             logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
@@ -1386,7 +1401,9 @@ def build_parallelize_model(
     parallel_state = get_parallel_state()
     reject_qat_without_native_bf16(model)
     compile_config = compile_config or CompileConfig()
-    active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    requested_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    low_precision_all_gather_is_auto = requested_low_precision_all_gather == ("auto",)
+    active_low_precision_all_gather = requested_low_precision_all_gather
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import resolve_low_precision_all_gather
 
@@ -1399,7 +1416,11 @@ def build_parallelize_model(
             extra_parallel_only=extra_parallel_only,
             compile_enabled=compile_config.enable,
             sharded=_fsdp_shard_axis_enabled(parallel_state),
+            tp_enabled=bool(getattr(parallel_state, "tp_enabled", False)),
+            fsdp_enabled=bool(getattr(parallel_state, "fsdp_enabled", False)),
         )
+        if active_low_precision_all_gather and low_precision_all_gather_is_auto:
+            active_low_precision_all_gather = ("auto",)
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim, fsdp_mode=parallel_state.dp_mode)
     if low_precision_reduce_scatter_comm is not False:
         # Only literal False bypasses validation; false-like non-booleans must still raise.

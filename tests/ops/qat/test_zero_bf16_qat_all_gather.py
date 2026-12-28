@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import Shard
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
@@ -150,6 +150,23 @@ def test_shifted_ue8m0_divisor_step0_lossless_pareto_even_and_zero_deadband():
     assert float(q_70[0, 1]) == 0.5 and float(q_70[0, 2]) == 1.5
     # Under D=6.5, scale doubles to 2.0: 0.5/2=0.25 -> 0.0 (even), 1.5/2=0.75 -> 1.0 (even) -> 2.0.
     assert float(q_65[0, 1]) == 0.0 and float(q_65[0, 2]) == 2.0
+
+    # Verify explicit legacy scale_divisor=6.0 / 448.0 on FP32 is honored (never silently overwritten to 7.0 / 464.0).
+    edge4 = torch.zeros(32, 32, device=device, dtype=torch.float32)
+    edge4[:, 0] = 6.0 + 1e-3
+    edge4[:, 1] = 0.5
+    q4_explicit_6 = fp4_fake_quant_weight(edge4, scale_divisor=6.0)
+    q4_default_7 = fp4_fake_quant_weight(edge4)
+    assert float(q4_explicit_6[0, 1]) == 0.0 and float(q4_default_7[0, 1]) == 0.5
+
+    edge8 = torch.zeros(32, 32, device=device, dtype=torch.float32)
+    edge8[0, 0] = 448.0 + 1.0
+    _, s8_explicit_448 = fp8_weight_quant(
+        edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu, scale_divisor=448.0
+    )
+    _, s8_default_464 = fp8_weight_quant(edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    assert int(s8_explicit_448.view(torch.uint8).item()) == 128  # scale = 2.0
+    assert int(s8_default_464.view(torch.uint8).item()) == 127  # scale = 1.0
 
     # Verify zero BF16 deadband: a +2e-6 FP32 step across the 1.25 midpoint changes FP4 immediately.
     anchor = torch.full((32, 32), 1.0, device=device, dtype=torch.float32)
@@ -369,13 +386,15 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         assert before_offload - after_offload >= expected_freed, (
             f"Leaked GPU memory after model.cpu(): freed {before_offload - after_offload}, expected >= {expected_freed}"
         )
+        from veomni.distributed.offloading import load_model_to_gpu
+
         # Calling reattach while still on CPU must fail fast instead of attaching CUDA hooks to CPU shards.
         with pytest.raises(ValueError, match="accelerator-resident parameters"):
             reattach_low_precision_all_gather(model)
 
-        model.to(device)
-        n_reattached = reattach_low_precision_all_gather(model)
-        assert n_reattached == 9, f"Expected 9 reattached hooks after CPU->GPU reload, got {n_reattached}"
+        # VeOmni's own load_model_to_gpu() must automatically reattach all low-precision all-gather hooks.
+        load_model_to_gpu(model, device)
+        assert reattach_low_precision_all_gather(model) == 0, "load_model_to_gpu should have reattached all hooks"
 
         y_ref2 = _run_ref_step()
         y2 = model(x, top_k_index, top_k_weights)
@@ -403,6 +422,168 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         clear_parallel_state()
 
 
+def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
+    """2-GPU FSDP2 worker verifying CPUOffloadPolicy + MXFP4 + QAT FP32 across 2 steps, clip_grad_norm, AdamW, and export."""
+    from veomni.arguments import MixedPrecisionConfig
+    from veomni.distributed.parallel_state import ParallelState, clear_parallel_state, set_parallel_state
+
+    local_rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    device_type = get_device_type()
+    device = torch.device(f"{device_type}:{local_rank}")
+    set_parallel_state(ParallelState(dp_size=world_size, dp_shard_size=world_size))
+
+    try:
+        mesh = init_device_mesh(device_type, (world_size,))
+
+        torch.manual_seed(1234)
+        ref = _TinyZeroBF16QatModel().to(device=device, dtype=torch.float32)
+        with torch.no_grad():
+            for p in ref.parameters():
+                p.normal_(0.0, 0.05)
+        model = _TinyZeroBF16QatModel().to(device="cpu", dtype=torch.float32)
+        model.load_state_dict({k: v.cpu() for k, v in ref.state_dict().items()})
+
+        active = resolve_low_precision_all_gather(
+            model,
+            ["auto"],
+            MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32"),
+            offload=True,
+        )
+        assert active == ("mxfp4", "qat_fp32"), f"Unexpected active modes under CPU offload: {active}"
+
+        mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        offload_policy = CPUOffloadPolicy(pin_memory=False)
+        fully_shard(
+            model.experts_fp4,
+            mesh=mesh,
+            mp_policy=mp,
+            offload_policy=offload_policy,
+            reshard_after_forward=True,
+            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
+        )
+        fully_shard(
+            model.experts_fp8,
+            mesh=mesh,
+            mp_policy=mp,
+            offload_policy=offload_policy,
+            reshard_after_forward=True,
+            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
+        )
+        fully_shard(
+            model.shared_mlp,
+            mesh=mesh,
+            mp_policy=mp,
+            offload_policy=offload_policy,
+            reshard_after_forward=True,
+        )
+        fully_shard(
+            model,
+            mesh=mesh,
+            mp_policy=mp,
+            offload_policy=offload_policy,
+            reshard_after_forward=True,
+        )
+
+        counts = register_low_precision_all_gather(model, ["auto"])
+        assert counts == {"mxfp4": 2, "qat_fp32": 7}, f"Unexpected hook counts: {counts}"
+        for name, p in model.named_parameters():
+            assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}, got {p.to_local().device}"
+
+        observed: dict[str, tuple[type, torch.dtype]] = {}
+
+        def _obs_fp4(m, _a):
+            observed["experts_fp4"] = (type(m.gate_up_proj.data), m.gate_up_proj.dtype)
+
+        def _obs_fp8(m, _a):
+            observed["experts_fp8"] = (type(m.gate_up_proj.data), m.gate_up_proj.dtype)
+
+        def _obs_root(m, _a):
+            observed["proj"] = (type(m.proj.weight.data), m.proj.weight.dtype)
+            observed["grouped"] = (type(m.grouped_proj.weight.data), m.grouped_proj.weight.dtype)
+            observed["plain"] = (type(m.plain_out.weight.data), m.plain_out.weight.dtype)
+
+        handles = [
+            model.experts_fp4.register_forward_pre_hook(_obs_fp4),
+            model.experts_fp8.register_forward_pre_hook(_obs_fp8),
+            model.register_forward_pre_hook(_obs_root),
+        ]
+
+        torch.manual_seed(999 + local_rank)
+        x = torch.randn(2, 16, 128, device=device, dtype=torch.bfloat16)
+        top_k_index = torch.randint(0, 4, (2, 16, 2), device=device)
+        top_k_weights = torch.softmax(torch.randn(2, 16, 2, device=device, dtype=torch.bfloat16), dim=-1)
+
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
+        ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
+
+        def _run_ref_step():
+            ref_plain_orig = ref.plain_out.weight.data.clone()
+            ref.plain_out.weight.data = ref.plain_out.weight.data.bfloat16()
+            y_r = ref(x, top_k_index, top_k_weights)
+            (y_r.float().pow(2).mean()).backward()
+            ref.plain_out.weight.data = ref_plain_orig
+            for p in ref.parameters():
+                g = p.grad.to(torch.bfloat16).float()
+                dist.all_reduce(g, op=dist.ReduceOp.AVG)
+                p.grad = g
+            return y_r
+
+        for step in (1, 2):
+            observed.clear()
+            y_ref = _run_ref_step()
+            y = model(x, top_k_index, top_k_weights)
+            assert observed["experts_fp4"][0] is PreQuantizedQatWeight
+            assert observed["experts_fp8"][0] is FP32QatWeight
+            assert observed["proj"][0] is FP32QatWeight
+            assert observed["grouped"][0] is FP32QatWeight
+            assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
+            assert torch.equal(y, y_ref), f"CPU-offload Step {step} forward mismatch (shard_dim={expert_shard_dim})!"
+
+            (y.float().pow(2).mean()).backward()
+            for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+                assert p.grad.to_local().device.type == "cpu", f"Expected CPU grad for {name}"
+                actual_grad = p.grad.to(device).full_tensor()
+                torch.testing.assert_close(
+                    actual_grad,
+                    ref_p.grad,
+                    rtol=1e-5,
+                    atol=1e-6,
+                    msg=f"CPU-offload Step {step} grad mismatch on {name}",
+                )
+
+            from veomni.distributed.fsdp2.clip_grad_norm import _cpu_offload_fsdp2_clip_grad_norm
+
+            grad_norm = _cpu_offload_fsdp2_clip_grad_norm(model, 10.0)
+            assert torch.isfinite(torch.as_tensor(grad_norm))
+            torch.nn.utils.clip_grad_norm_(ref.parameters(), 10.0)
+
+            opt.step()
+            ref_opt.step()
+            opt.zero_grad()
+            ref_opt.zero_grad()
+
+            # Verify streaming per-parameter export (p.to(device).full_tensor()) returns plain Tensor & matches ref.
+            for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+                assert p.to_local().device.type == "cpu"
+                exported = p.to(device).full_tensor()
+                assert type(exported) is torch.Tensor, f"Exported weight leaked subclass: {type(exported)}"
+                torch.testing.assert_close(
+                    exported,
+                    ref_p.data,
+                    rtol=1e-5,
+                    atol=1e-6,
+                    msg=f"CPU-offload Step {step} post-AdamW export mismatch on {name}",
+                )
+
+        # Verify reattach is a safe no-op for CPU-offloaded parameters.
+        assert reattach_low_precision_all_gather(model) == 0
+        for h in handles:
+            h.remove()
+    finally:
+        clear_parallel_state()
+
+
 @pytest.mark.launch_plan(provider=_LAUNCH)
 @pytest.mark.parametrize("expert_shard_dim", [0, 1], ids=["shard0_packed", "shard1_unpacked"])
 @pytest.mark.skipif(
@@ -412,6 +593,17 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
 def test_zero_bf16_qat_two_gpu_fsdp2_and_rl_reload(expert_shard_dim):
     """2-GPU FSDP2 verifies Shard(0) packed & Shard(1) unpacked MXFP4, FP8 experts, grouped linear, grads & reload."""
     torchrun(_worker_two_gpu_fsdp2, _LAUNCH.nproc, expert_shard_dim)
+
+
+@pytest.mark.launch_plan(provider=_LAUNCH)
+@pytest.mark.parametrize("expert_shard_dim", [0, 1], ids=["shard0_packed", "shard1_unpacked"])
+@pytest.mark.skipif(
+    not _HAS_SM90_QAT or runner_device_count() < 2,
+    reason="Requires >=2 NVIDIA SM90+ CUDA GPUs with TileLang and Triton",
+)
+def test_zero_bf16_qat_two_gpu_fsdp2_cpu_offload_policy(expert_shard_dim):
+    """2-GPU FSDP2 CPUOffloadPolicy verifies Zero-BF16 MXFP4 & QAT FP32 all-gather, AdamW, clip_grad, and export."""
+    torchrun(_worker_two_gpu_fsdp2_cpu_offload, _LAUNCH.nproc, expert_shard_dim)
 
 
 @pytest.mark.skipif(not _HAS_SM90_QAT, reason="Requires NVIDIA SM90+ CUDA GPU with TileLang")

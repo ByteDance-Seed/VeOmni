@@ -46,8 +46,8 @@ def _uses_ue8m0(device: torch.device) -> bool:
 
 
 @triton.jit
-def _quant_scale(amax, USE_UE8M0: tl.constexpr):
-    scale = tl.maximum(amax, 1.0e-4) / 448.0
+def _quant_scale(amax, USE_UE8M0: tl.constexpr, SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0):
+    scale = tl.maximum(amax, 1.0e-4) * SCALE_DIV_INV
     if USE_UE8M0:
         # Match DeepGEMM ceil_to_ue8m0 before quantizing the payload. Rounding
         # only the GEMM scale would change the values represented by that payload.
@@ -259,6 +259,7 @@ def _weight_quant_kernel(
     STORE_NORMAL: tl.constexpr,
     STORE_TRANSPOSE: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0,
 ):
     mb, kb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     m = mb * BLOCK + tl.arange(0, BLOCK)
@@ -272,13 +273,13 @@ def _weight_quant_kernel(
     w = tl.load(W + offsets).to(tl.float32)
     if ROUND_BF16:
         w = w.to(tl.bfloat16).to(tl.float32)
-    scale = _quant_scale(tl.max(tl.max(tl.abs(w), 1), 0), USE_UE8M0)
+    scale = _quant_scale(tl.max(tl.max(tl.abs(w), 1), 0), USE_UE8M0, SCALE_DIV_INV)
     if STORE_NORMAL:
-        tl.store(Q + offsets, w / scale)
+        tl.store(Q + offsets, tl.clamp(w / scale, -448.0, 448.0))
         tl.store(S + (expert * (N // BLOCK) + mb) * (K // BLOCK) + kb, scale)
     if STORE_TRANSPOSE:
         transposed = expert.to(tl.int64) * N * K + k[None, :] * N + m[:, None]
-        tl.store(QT + transposed, w / scale)
+        tl.store(QT + transposed, tl.clamp(w / scale, -448.0, 448.0))
         tl.store(ST + (expert * (K // BLOCK) + kb) * (N // BLOCK) + mb, scale)
 
 
@@ -295,6 +296,8 @@ def quantize_weights(
     ``round_bf16`` preserves the FSDP BF16-cast recipe when the source is an
     FP32 master shard, without materializing a separate BF16 temporary.
     """
+    from ....qat.scale import resolve_fp8_scale_divisor
+
     if not (store_normal or store_transpose):
         raise ValueError("At least one quantized weight orientation must be requested.")
     e, n, k = w.shape
@@ -304,9 +307,24 @@ def quantize_weights(
     scales_t = torch.empty((e, k // 128, n // 128), dtype=torch.float32, device=w.device) if store_transpose else None
     if use_ue8m0 is None:
         use_ue8m0 = _uses_ue8m0(w.device)
+    src_dtype = torch.bfloat16 if round_bf16 else w.dtype
+    scale_div = resolve_fp8_scale_divisor(src_dtype, "ue8m0" if use_ue8m0 else None)
     with torch.cuda.device(w.device):
         _weight_quant_kernel[(n // 128, k // 128, e)](
-            w, q, qt, scales, scales_t, n, k, 128, use_ue8m0, store_normal, store_transpose, round_bf16, num_warps=8
+            w,
+            q,
+            qt,
+            scales,
+            scales_t,
+            n,
+            k,
+            128,
+            use_ue8m0,
+            store_normal,
+            store_transpose,
+            round_bf16,
+            1.0 / scale_div,
+            num_warps=8,
         )
     return q, scales, qt, scales_t
 

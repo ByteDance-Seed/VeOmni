@@ -220,6 +220,7 @@ register_op(
     wrapper=standard_qat.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("tilelang",),
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
