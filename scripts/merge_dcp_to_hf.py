@@ -58,13 +58,13 @@ def save_lora_adapter_weights(
     config_dest = os.path.join(output_dir, "adapter_config.json")
     if adapter_config_path is not None:
         adapter_config_path = str(adapter_config_path)
+        if os.path.isdir(adapter_config_path):
+            raise IsADirectoryError(f"--adapter-config-path is a directory: {adapter_config_path}")
         if not os.path.isfile(adapter_config_path):
             raise FileNotFoundError(f"--adapter-config-path does not exist: {adapter_config_path}")
-        if os.path.exists(config_dest) and os.path.samefile(adapter_config_path, config_dest):
-            raise shutil.SameFileError(f"{adapter_config_path!r} and {config_dest!r} are the same file")
-
-    os.makedirs(output_dir, exist_ok=True)
-    logger.info(f"Saving LoRA adapter to {output_dir}")
+    reuse_config = os.path.isfile(config_dest) and (
+        adapter_config_path is None or os.path.samefile(adapter_config_path, config_dest)
+    )
 
     # ``shard_size=None`` forces a single shard so we get ``adapter_model.safetensors`` directly.
     all_keys, _total_size, _all_dcp_keys = _get_sharding_plan(checkpoint_path, shard_size=None, save_dtype=save_dtype)
@@ -77,6 +77,8 @@ def save_lora_adapter_weights(
     logger.info(f"Found {len(lora_keys)} LoRA tensors; loading and re-saving as adapter_model.safetensors")
     processed_dict = _process_shard(lora_keys, checkpoint_path, save_dtype)
 
+    os.makedirs(output_dir, exist_ok=True)
+    logger.info(f"Saving LoRA adapter to {output_dir}")
     save_path = os.path.join(output_dir, "adapter_model.safetensors")
     save_file(processed_dict, save_path, metadata={"format": "pt"})
     del processed_dict
@@ -84,7 +86,9 @@ def save_lora_adapter_weights(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    if adapter_config_path is not None:
+    if reuse_config:
+        logger.info(f"Reusing {config_dest} without copying it")
+    elif adapter_config_path is not None:
         shutil.copyfile(adapter_config_path, config_dest)
         logger.info(f"Copied adapter_config.json from {adapter_config_path}")
     else:
