@@ -66,10 +66,12 @@ tensor produced by a layer.
 PyTorch saved-tensor hooks allow custom logic when saving and retrieving tensors
 needed by backward. VeOmni uses them to implement the transfers above.
 
-The synchronous `custom_save_on_cpu` skips tensors of at most 1,024 bytes and
-weight views identified by the `TBackward0` heuristic. Other eligible tensors stay
-on-device until the retention counter reaches the threshold; subsequent tensors
-move to CPU. The trainer uses pageable host memory (`pin_memory=False`). The
+The synchronous `custom_save_on_cpu` skips directly saved `nn.Parameter` objects,
+including frozen parameters. They do not count toward `activation_gpu_limit`.
+It also skips tensors of at most 1,024 bytes and weight views identified by
+the `TBackward0` heuristic. Other eligible tensors stay on the device until the
+retention counter reaches the threshold. Subsequent tensors move to CPU.
+The trainer uses pageable host memory (`pin_memory=False`). The
 synchronous threshold applies as follows:
 
 | Gradient checkpointing             | Where `activation_gpu_limit` applies                                                                                                                                                                                                                                                    |

@@ -31,6 +31,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.utils.checkpoint import checkpoint
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.distributed.offloading import OffloadPolicy, custom_save_on_cpu
 from veomni.ops import VeomniOp, npu_quant
 from veomni.ops.kernels.gated_mlp.standard import torch_npu as gated
 from veomni.ops.kernels.linear.standard import torch_npu as linear
@@ -301,7 +302,7 @@ def test_autocast_and_checkpoint(casts, recipe, use_reentrant):
         assert operand.grad.dtype == torch.float32 and torch.isfinite(operand.grad).all()
 
 
-@pytest.mark.parametrize("recipe", [{"dtype": "mxfp8"}, {"dtype": "fp8"}, {"dtype": "hifp8"}])
+@pytest.mark.parametrize("recipe", _RECIPES)
 @pytest.mark.parametrize("mlp", [False, True])
 def test_reshard_releases_weight_storage(casts, tmp_path, recipe, mlp):
     if not dist.is_gloo_available():
@@ -321,12 +322,20 @@ def test_reshard_releases_weight_storage(casts, tmp_path, recipe, mlp):
     if not mlp:
         model.float()  # Casting the parameter before save_for_backward would keep an unsharded copy.
     reference = deepcopy(model)
+    offload = custom_save_on_cpu(gpu_limit_in_gb=0)
     saved = []
+    input_policies = []
 
     def pack(tensor):
+        packed = offload.pack_hook(tensor)
         if tensor.shape in ((96, 32), (32, 96)):
+            assert packed[0] is OffloadPolicy.IGNORE
+            assert packed[2] is tensor
             saved.append(tensor.untyped_storage())
-        return tensor.detach()
+        elif tensor.ndim == 2 and tensor.size(1) == x.size(1):
+            # The saved input can be padded (MXFP8) or quantized (tensorwise).
+            input_policies.append(packed[0])
+        return packed
 
     dist.init_process_group("gloo", init_method=(tmp_path / "rdzv").as_uri(), rank=0, world_size=1)
     try:
@@ -334,8 +343,9 @@ def test_reshard_releases_weight_storage(casts, tmp_path, recipe, mlp):
         x = torch.randn(37, 32, dtype=torch.bfloat16, requires_grad=True)
         x_ref = x.detach().requires_grad_()
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not mlp):
-            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            with torch.autograd.graph.saved_tensors_hooks(pack, offload.unpack_hook):
                 y = model(x)
+            assert input_policies == [OffloadPolicy.OFFLOAD]
             assert len(saved) == (3 if mlp else 1)
             assert all(storage.nbytes() == 0 for storage in saved)
             expected = reference(x_ref)
