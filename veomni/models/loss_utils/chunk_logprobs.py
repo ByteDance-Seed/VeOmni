@@ -103,6 +103,7 @@ def chunk_logprobs_function(
     ignore_index: int = -100,
     shift_labels: torch.Tensor | None = None,
     temperature: float = 1.0,
+    sampling_mask: torch.Tensor | None = None,
     *,
     op: Callable[..., torch.Tensor] | None = None,
     impl: str | None = None,
@@ -152,25 +153,53 @@ def chunk_logprobs_function(
         Sign conventions match HF / verl — no negation needed at the
         call site.
     """
-    hidden_states, labels_shifted, _, needs_trailing_pad = _prepare_causal_chunk_inputs(
+    label_aligned = (sampling_mask,) if sampling_mask is not None else ()
+    hidden_states, labels_shifted, aligned_out, needs_trailing_pad = _prepare_causal_chunk_inputs(
         hidden_states,
         labels,
         shift_labels,
         sp_enabled=get_parallel_state().sp_enabled,
+        label_aligned_tensors=label_aligned,
     )
+    shifted_mask = aligned_out[0] if aligned_out else None
 
-    token_logprobs_fn = (
-        op if op is not None else resolve_token_logprobs_op(impl, device_type=hidden_states.device.type)
-    )
-    log_probs, entropy = chunk_linear_logprobs(
-        hidden_states,
-        weights,
-        labels_shifted,
-        temperature=temperature,
-        chunk_size=chunk_size,
-        ignore_index=ignore_index,
-        token_logprobs_fn=token_logprobs_fn,
-    )
+    if shifted_mask is not None:
+        orig_shape = labels_shifted.shape
+        flat_h = hidden_states.reshape(-1, hidden_states.shape[-1])
+        flat_y = labels_shifted.reshape(-1)
+        flat_m = shifted_mask.reshape(-1, weights.shape[0]).to(device=flat_h.device, dtype=torch.bool)
+        lp_chunks: list[torch.Tensor] = []
+        ent_chunks: list[torch.Tensor] = []
+        for start in range(0, flat_h.shape[0], chunk_size):
+            end = min(start + chunk_size, flat_h.shape[0])
+            logits = torch.nn.functional.linear(flat_h[start:end], weights).float()
+            if temperature != 1.0:
+                logits = logits / float(temperature)
+            logits = logits.masked_fill(~flat_m[start:end], float("-inf"))
+            log_sm = torch.nn.functional.log_softmax(logits, dim=-1)
+            y_chunk = flat_y[start:end]
+            safe_y = y_chunk.clamp(min=0).long()
+            valid = (y_chunk != ignore_index).to(dtype=log_sm.dtype)
+            lp = torch.gather(log_sm, dim=-1, index=safe_y.unsqueeze(-1)).squeeze(-1) * valid
+            probs = torch.exp(log_sm)
+            ent = -(probs * torch.where(probs > 0, log_sm, torch.zeros_like(log_sm))).sum(dim=-1) * valid
+            lp_chunks.append(lp)
+            ent_chunks.append(ent)
+        log_probs = torch.cat(lp_chunks, dim=0).view(orig_shape)
+        entropy = torch.cat(ent_chunks, dim=0).view(orig_shape)
+    else:
+        token_logprobs_fn = (
+            op if op is not None else resolve_token_logprobs_op(impl, device_type=hidden_states.device.type)
+        )
+        log_probs, entropy = chunk_linear_logprobs(
+            hidden_states,
+            weights,
+            labels_shifted,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            ignore_index=ignore_index,
+            token_logprobs_fn=token_logprobs_fn,
+        )
 
     log_probs, entropy = _pad_causal_chunk_outputs(
         (log_probs, entropy),
