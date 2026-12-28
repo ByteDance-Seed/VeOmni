@@ -37,7 +37,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from ....utils import logging
-from ...checkpoint import ConvertedCheckpointTensor
+from ...checkpoint import ConvertedCheckpointTensor, ExportNameMapper, default_map_expert
 
 
 logger = logging.get_logger(__name__)
@@ -164,6 +164,24 @@ class KimiK3CheckpointTensorConverter:
                 f"Expert range [{start}, {start + num_local}) is outside this converter's {self.num_experts} experts."
             )
         return KimiK3CheckpointTensorConverter(num_experts=num_local, expert_offset=self.expert_offset + start)
+
+    def get_export_name_mapper(self, model: torch.nn.Module) -> ExportNameMapper:
+        """Map fused ``*.experts.{gate_up_proj,down_proj}`` back to Kimi-K3 ``w1``/``w3``/``w2`` keys."""
+        del model
+
+        def _map_expert(name: str, expert_id: int) -> List[Tuple[str, str]]:
+            if name.endswith(".experts.gate_up_proj"):
+                base = name[: -len(".gate_up_proj")]
+                return [
+                    (f"{base}.{expert_id}.w1.weight", "gate"),
+                    (f"{base}.{expert_id}.w3.weight", "up"),
+                ]
+            if name.endswith(".experts.down_proj"):
+                base = name[: -len(".down_proj")]
+                return [(f"{base}.{expert_id}.w2.weight", "down")]
+            return default_map_expert(name, expert_id)
+
+        return ExportNameMapper(map_expert=_map_expert)
 
 
 def _get_text_config(config):

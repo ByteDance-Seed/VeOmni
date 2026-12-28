@@ -55,6 +55,52 @@ class ConvertedCheckpointTensor:
     tensor: "torch.Tensor"
 
 
+def default_map_expert(name: str, expert_id: int) -> List[Tuple[str, str]]:
+    """Default fused 3D MoE FQN -> per-expert HF safetensor ``[(hf_name, slice_kind)]``.
+
+    ``slice_kind`` is ``"gate"`` (first half of dim-1), ``"up"`` (second half of
+    dim-1), or ``"down"`` (entire dim-1).
+    """
+    if name.endswith(".gate_up_proj"):
+        base = name[: -len(".gate_up_proj")]
+        return [
+            (f"{base}.{expert_id}.gate_proj.weight", "gate"),
+            (f"{base}.{expert_id}.up_proj.weight", "up"),
+        ]
+    if name.endswith(".down_proj"):
+        base = name[: -len(".down_proj")]
+        return [(f"{base}.{expert_id}.down_proj.weight", "down")]
+    suffix = "" if name.endswith(".weight") else ".weight"
+    if ".experts." in name:
+        return [(name.replace(".experts.", f".experts.{expert_id}.", 1) + suffix, "down")]
+    return [(f"{name}.{expert_id}{suffix}", "down")]
+
+
+def _default_map_dense(name: str) -> Optional[str]:
+    """Identity dense key mapper."""
+    return name
+
+
+def _default_keep_fp32(_hf_name: str) -> bool:
+    """Default FP32 retention predicate (cast all weights to target dtype)."""
+    return False
+
+
+@dataclass(frozen=True)
+class ExportNameMapper:
+    """Pure, collective-free mapping from model ``state_dict()`` keys to HF/release keys.
+
+    Consumed by sharded weight exporters (e.g. verl ``sharded_p2p`` / ``delta_sync``)
+    so every rank maps its local shards directly to final HF safetensor names without
+    gathering full tensors or baking quantization into the converter.
+    """
+
+    skip_names: frozenset[str] = frozenset()
+    map_dense: Callable[[str], Optional[str]] = _default_map_dense
+    map_expert: Callable[[str, int], List[Tuple[str, str]]] = default_map_expert
+    keep_fp32: Callable[[str], bool] = _default_keep_fp32
+
+
 class CheckpointTensorConverter(Protocol):
     """Per-tensor converter protocol for runtime checkpoint format conversion.
 
@@ -203,6 +249,13 @@ class CheckpointTensorConverter(Protocol):
         """
         ...
 
+    def get_export_name_mapper(self, model: "torch.nn.Module") -> "ExportNameMapper":
+        """Optional export hook: return a pure, collective-free :class:`ExportNameMapper`
+        for sharded weight exporters (mapping local ``state_dict()`` keys directly to
+        final HF/release names without gathering full tensors or quantizing).
+        """
+        ...
+
 
 def checkpoint_converter_is_dim0_zero_pad(
     converter: Optional["CheckpointTensorConverter"],
@@ -314,6 +367,49 @@ def get_checkpoint_tensor_converter(
         logger.warning_rank0("Ignore invalid checkpoint tensor converter: missing can_handle/convert.")
         return None
     return converter
+
+
+def get_export_name_mapper(
+    model: Union["nn.Module", "PreTrainedModel"],
+    *,
+    skip_frozen_ple: bool = True,
+    skip_frozen_engram: bool = True,
+) -> ExportNameMapper:
+    """Return the pure HF/release :class:`ExportNameMapper` for *model*.
+
+    Delegates to ``converter.get_export_name_mapper(model, ...)`` when the model's
+    :class:`CheckpointTensorConverter` defines it, and folds in frozen PLE table
+    exclusions when ``skip_frozen_ple=True``.
+    """
+    unwrapped = unwrap_checkpoint_model(model)
+    converter = get_checkpoint_tensor_converter(unwrapped)
+    mapper: Optional[ExportNameMapper] = None
+    if converter is not None:
+        fn = getattr(converter, "get_export_name_mapper", None)
+        if callable(fn):
+            params = inspect.signature(fn).parameters
+            if "skip_frozen_engram" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                mapper = fn(unwrapped, skip_frozen_engram=skip_frozen_engram)
+            else:
+                mapper = fn(unwrapped)
+
+    if mapper is None:
+        mapper = ExportNameMapper()
+
+    if skip_frozen_ple:
+        from veomni.models.frozen_ple import is_ple_table
+
+        ple_skip = {
+            name for name, param in unwrapped.named_parameters() if is_ple_table(name) and not param.requires_grad
+        }
+        if ple_skip:
+            mapper = ExportNameMapper(
+                skip_names=mapper.skip_names | frozenset(ple_skip),
+                map_dense=mapper.map_dense,
+                map_expert=mapper.map_expert,
+                keep_fp32=mapper.keep_fp32,
+            )
+    return mapper
 
 
 FqnToIndexMappingConverter = Callable[[Dict[str, int]], Dict[str, int]]

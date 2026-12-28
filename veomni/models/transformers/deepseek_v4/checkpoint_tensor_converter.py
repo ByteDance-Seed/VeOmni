@@ -49,7 +49,12 @@ import torch
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.core_model_loading import WeightRenaming, rename_source_key
 
-from veomni.models.checkpoint.convert import ConvertedCheckpointTensor, export_weights
+from veomni.models.checkpoint.convert import (
+    ConvertedCheckpointTensor,
+    ExportNameMapper,
+    default_map_expert,
+    export_weights,
+)
 from veomni.utils import logging
 from veomni.utils.device import IS_NPU_AVAILABLE
 
@@ -763,6 +768,71 @@ class DeepseekV4CheckpointTensorConverter:
             target_model_prefix=self.target_model_prefix,
             should_quantize=should_quantize,
             enable_mtp=self.enable_mtp,
+        )
+
+    def get_export_name_mapper(self, model: torch.nn.Module) -> ExportNameMapper:
+        """Pure release-format name mapper for sharded weight export (without quantization)."""
+        fqn_to_index_mapping = getattr(model, "_veomni_fqn_to_index_mapping", None)
+        if fqn_to_index_mapping is None:
+            fqn_to_index_mapping = _build_default_deepseek_v4_fqn_to_index_mapping(
+                model, target_model_prefix=self.target_model_prefix, enable_mtp=self.enable_mtp
+            )
+
+        origin_names: dict[str, str] = {}
+        for origin in fqn_to_index_mapping:
+            if origin.endswith(".scale") or (not self.enable_mtp and _is_mtp_checkpoint_key(origin)):
+                continue
+            converted = convert_deepseek_v4_checkpoint_key(
+                origin, target_model_prefix=self.target_model_prefix, enable_mtp=self.enable_mtp
+            )
+            if "mlp.experts." in converted:
+                fields = converted.split(".")
+                if len(fields) >= 2 and fields[-2] in _PROJ_NAME_TO_W_NAME:
+                    fields[-2] = _PROJ_NAME_TO_W_NAME[fields[-2]]
+                    converted = ".".join(fields)
+            origin_names[converted] = origin
+
+        target_model_prefix = self.target_model_prefix
+        enable_mtp = self.enable_mtp
+
+        def _revert(name: str) -> str | None:
+            origin = origin_names.get(name)
+            if origin is not None:
+                return origin
+            if not fqn_to_index_mapping:
+                return _revert_deepseek_v4_checkpoint_key(
+                    name, target_model_prefix=target_model_prefix, enable_mtp=enable_mtp
+                )
+            return None
+
+        def _map_expert(name: str, expert_id: int) -> list[tuple[str, str]]:
+            if name.endswith(".gate_up_proj"):
+                base = name[: -len(".gate_up_proj")]
+                w1 = _revert(f"{base}.{expert_id}.w1.weight") or _revert_deepseek_v4_checkpoint_key(
+                    f"{base}.{expert_id}.w1.weight",
+                    target_model_prefix=target_model_prefix,
+                    enable_mtp=enable_mtp,
+                )
+                w3 = _revert(f"{base}.{expert_id}.w3.weight") or _revert_deepseek_v4_checkpoint_key(
+                    f"{base}.{expert_id}.w3.weight",
+                    target_model_prefix=target_model_prefix,
+                    enable_mtp=enable_mtp,
+                )
+                return [(w1, "gate"), (w3, "up")]
+            if name.endswith(".down_proj"):
+                base = name[: -len(".down_proj")]
+                w2 = _revert(f"{base}.{expert_id}.w2.weight") or _revert_deepseek_v4_checkpoint_key(
+                    f"{base}.{expert_id}.w2.weight",
+                    target_model_prefix=target_model_prefix,
+                    enable_mtp=enable_mtp,
+                )
+                return [(w2, "down")]
+            return default_map_expert(name, expert_id)
+
+        return ExportNameMapper(
+            map_dense=_revert,
+            map_expert=_map_expert,
+            keep_fp32=lambda hf_name: not hf_name.endswith(".weight"),
         )
 
     def export_weights(

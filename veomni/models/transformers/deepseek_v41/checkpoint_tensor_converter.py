@@ -36,7 +36,10 @@ import torch
 from ....utils import logging
 from ...checkpoint.convert import (
     ConvertedCheckpointTensor,
+    ExportNameMapper,
+    default_map_expert,
     maybe_convert_checkpoint_tensor,
+    unwrap_checkpoint_model,
 )
 from ...checkpoint.convert import (
     export_weights as _export_weights,
@@ -480,6 +483,67 @@ class DeepseekV41ReleaseSourceConverter:
             expert_prefixes=self._expert_prefixes,
             source_path=self._source_path,
             expert_scoped=True,
+        )
+
+    def get_export_name_mapper(
+        self,
+        model: torch.nn.Module,
+        *,
+        skip_frozen_engram: bool = True,
+    ) -> ExportNameMapper:
+        """Pure release-format name mapper for sharded weight export (without quantization)."""
+        unwrapped = unwrap_checkpoint_model(model)
+
+        skip_names: set[str] = set()
+        if skip_frozen_engram:
+            for pname, param in unwrapped.named_parameters():
+                if pname.startswith(self._ngram_prefix) and not param.requires_grad:
+                    skip_names.add(pname)
+            for bname, _ in unwrapped.named_buffers():
+                if bname.startswith(self._ngram_prefix):
+                    skip_names.add(bname)
+
+        reverse_dense_map: dict[str, str] = {
+            target: released for released, target in self._exact_map.items() if not released.endswith(".scale")
+        }
+        reverse_ngram_scale_map: dict[str, str] = {
+            hf_layout.module_scale_name(target): hf_layout.released_scale_name(released)
+            for released, target in self._exact_map.items()
+            if not released.endswith(".scale") and target.startswith(self._ngram_prefix)
+        }
+        reverse_expert_prefixes = tuple((dst, src) for src, dst in self._expert_prefixes)
+        vision_prefix = self._vision_prefix
+
+        def _map_dense(name: str) -> str | None:
+            if name.startswith(vision_prefix):
+                return name[len(vision_prefix) :]
+            ngram_scale = reverse_ngram_scale_map.get(name)
+            if ngram_scale is not None:
+                return ngram_scale
+            return reverse_dense_map.get(name)
+
+        def _map_expert(name: str, expert_id: int) -> list[tuple[str, str]]:
+            for dst_prefix, src_prefix in reverse_expert_prefixes:
+                if name.startswith(dst_prefix):
+                    proj = name[len(dst_prefix) :]
+                    if proj == "gate_up_proj":
+                        return [
+                            (f"{src_prefix}{expert_id}.w1.weight", "gate"),
+                            (f"{src_prefix}{expert_id}.w3.weight", "up"),
+                        ]
+                    if proj == "down_proj":
+                        return [(f"{src_prefix}{expert_id}.w2.weight", "down")]
+                    break
+            return default_map_expert(name, expert_id)
+
+        def _keep_fp32(hf_name: str) -> bool:
+            return hf_name.endswith(_RELEASE_FP32_SUFFIXES)
+
+        return ExportNameMapper(
+            skip_names=frozenset(skip_names),
+            map_dense=_map_dense,
+            map_expert=_map_expert,
+            keep_fp32=_keep_fp32,
         )
 
     def export_weights(
