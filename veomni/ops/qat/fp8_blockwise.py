@@ -185,7 +185,7 @@ class _Fp8FakeQuantAct(torch.autograd.Function):
 
 
 class _Fp8FakeQuantWeight(torch.autograd.Function):
-    """Straight-through FP8 weight fake quantization."""
+    """Straight-through 2D or stacked-3D FP8 weight fake quantization."""
 
     @staticmethod
     def forward(
@@ -201,38 +201,14 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
 
         ctx.weight_dtype = weight.dtype
         src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
+        orig_shape = src.shape
+        if src.ndim == 3:
+            src = src.reshape(orig_shape[0] * orig_shape[1], orig_shape[2])
         kwargs = {"dequant": True, "backend": backend}
         if src.dtype != torch.bfloat16 or scale_divisor != FP8_MAX:
             kwargs["scale_divisor"] = scale_divisor
-        return _weight_quant_impl(src, block_size, scale_fmt, **kwargs)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
-        """Pass the output gradient straight through to the master weight."""
-        grad = grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
-        return grad, None, None, None, None
-
-
-class _Fp8FakeQuantStackedWeight(torch.autograd.Function):
-    """Straight-through 3D stacked FP8 weight fake quantization for ``FP32QatWeight``."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        weight: torch.Tensor,
-        block_size: int,
-        scale_fmt: str | None,
-        backend: str,
-        scale_divisor: float,
-    ) -> torch.Tensor:
-        """Return the stacked 3D weight quantize-dequantize round trip as BF16."""
-        ctx.weight_dtype = weight.dtype
-        experts, rows, cols = weight.shape
-        src = weight.fp32_data.reshape(experts * rows, cols)
-        kwargs = {"dequant": True, "backend": backend}
-        if src.dtype != torch.bfloat16 or scale_divisor != FP8_MAX:
-            kwargs["scale_divisor"] = scale_divisor
-        return _weight_quant_impl(src, block_size, scale_fmt, **kwargs).view(experts, rows, cols)
+        out = _weight_quant_impl(src, block_size, scale_fmt, **kwargs)
+        return out.view(orig_shape) if len(orig_shape) == 3 else out
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
@@ -392,9 +368,6 @@ def fp8_fake_quant_stacked_weight(
     backend = _check_operand(weight, scale_fmt, "weight", allow_fp32=True)
     from ...distributed.fsdp2.low_precision_weight import FP32QatWeight
 
-    if isinstance(weight, FP32QatWeight):
-        div = resolve_fp8_scale_divisor(torch.float32, scale_fmt, scale_divisor)
-        return _Fp8FakeQuantStackedWeight.apply(weight, block_size, scale_fmt, backend, div)
-    div = resolve_fp8_scale_divisor(weight.dtype, scale_fmt, scale_divisor)
-    flat = _Fp8FakeQuantWeight.apply(weight.reshape(experts * rows, cols), block_size, scale_fmt, backend, div)
-    return flat.view(experts, rows, cols)
+    src_dtype = torch.float32 if isinstance(weight, FP32QatWeight) else weight.dtype
+    div = resolve_fp8_scale_divisor(src_dtype, scale_fmt, scale_divisor)
+    return _Fp8FakeQuantWeight.apply(weight, block_size, scale_fmt, backend, div)

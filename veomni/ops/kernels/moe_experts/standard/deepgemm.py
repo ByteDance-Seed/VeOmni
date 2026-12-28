@@ -328,5 +328,4 @@ def all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op):
         collect_targets=collect_targets,
         build_hook=build_deepgemm_fp8_expert_hook,
         key=("deepgemm_moe", "fp8"),
-        reject_unselected_aliases=True,
     )

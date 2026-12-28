@@ -35,7 +35,7 @@ scale flips.
 import torch
 from torch.distributed.tensor import DTensor
 
-from ...utils.device import get_torch_device, is_nvidia_cuda_device
+from ...utils.device import get_torch_device
 from ._hardware import require_tilelang_sm90
 from .scale import FP4_MAX, FP4_SHIFTED_SCALE_DIVISOR, resolve_fp4_scale_divisor
 
@@ -167,21 +167,8 @@ def _get_fp4_triton_kernels():
 
 
 def fp4_unpack_nibbles(packed: torch.Tensor) -> torch.Tensor:
-    """Unpack packed MXFP4 ``[..., in_dim // 2]`` nibbles into ``[..., in_dim]`` uint8 E2M1 codes.
-
-    Used by FSDP2 ``Shard(1)`` MXFP4 expert all-gather so the gathered byte
-    payload preserves the parameter's exact element count for native copy-out
-    while still cutting communication 2x vs BF16 (4x vs FP32).
-    """
-    if packed.dtype not in (torch.float4_e2m1fn_x2, torch.uint8, torch.int8):
-        raise TypeError(f"fp4_unpack_nibbles expects float4_e2m1fn_x2, uint8, or int8 input, got {packed.dtype}")
-    if packed.ndim < 1:
-        raise ValueError(f"fp4_unpack_nibbles expects at least 1 dimension, got {tuple(packed.shape)}")
-    if not is_nvidia_cuda_device(packed.device):
-        raise ValueError(f"fp4_unpack_nibbles requires an NVIDIA CUDA tensor, got device {packed.device}")
-
-    out_shape = (*packed.shape[:-1], packed.shape[-1] * 2)
-    out = torch.empty(out_shape, device=packed.device, dtype=torch.uint8)
+    """Unpack packed MXFP4 ``[..., in_dim // 2]`` nibbles into ``[..., in_dim]`` uint8 E2M1 codes."""
+    out = torch.empty((*packed.shape[:-1], packed.shape[-1] * 2), device=packed.device, dtype=torch.uint8)
     if packed.numel() == 0:
         return out
 
@@ -209,66 +196,17 @@ def fp4_dequant_weight(
     out: torch.Tensor | None = None,
     unpacked: bool = False,
 ) -> torch.Tensor:
-    """Dequantize packed or unpacked MXFP4 E2M1 weights and UE8M0 scales to BF16.
-
-    Because every ``E2M1 * 2^k`` grid point uses at most 2 mantissa bits and an
-    8-bit exponent, BF16 (7 mantissa bits + 8-bit exponent) represents the
-    dequantized values bit-for-bit losslessly relative to FP32.
-
-    Args:
-        packed: Packed FP4 tensor (``float4_e2m1fn_x2``, ``uint8``, or ``int8``)
-            of shape ``[..., in_dim // 2]`` when ``unpacked=False``, or unpacked
-            1-byte E2M1 code tensor (``uint8`` or ``int8``) of shape
-            ``[..., in_dim]`` when ``unpacked=True``.
-        scale: UE8M0 block scale tensor (``float8_e8m0fnu`` or ``uint8``) of
-            shape ``[..., in_dim // block_size]``.
-        block_size: Number of input channels sharing one UE8M0 scale.
-        out: Optional preallocated contiguous BF16 output tensor of shape
-            ``[..., in_dim]``.
-        unpacked: Whether ``packed`` stores one E2M1 code per byte instead of
-            two packed nibbles per byte.
-
-    Returns:
-        Contiguous BF16 tensor of shape ``[..., in_dim]``.
-    """
-    if block_size < 2 or block_size & (block_size - 1):
-        raise ValueError(f"block_size must be a power of two >= 2, got {block_size}")
-    if packed.ndim < 2:
-        raise ValueError(f"fp4_dequant_weight expects at least 2 dimensions, got {tuple(packed.shape)}")
-    allowed_packed_dtypes = (
-        (torch.uint8, torch.int8) if unpacked else (torch.float4_e2m1fn_x2, torch.uint8, torch.int8)
-    )
-    if packed.dtype not in allowed_packed_dtypes:
-        raise TypeError(f"fp4_dequant_weight expects {allowed_packed_dtypes}, got {packed.dtype}")
-    if scale.dtype not in (torch.float8_e8m0fnu, torch.uint8):
-        raise TypeError(f"fp4_dequant_weight expects float8_e8m0fnu or uint8 scale, got {scale.dtype}")
-    if not is_nvidia_cuda_device(packed.device):
-        raise ValueError(f"fp4_dequant_weight requires an NVIDIA CUDA tensor, got device {packed.device}")
-    if scale.device != packed.device:
-        raise ValueError(f"scale device {scale.device} does not match packed device {packed.device}")
-
+    """Dequantize packed or unpacked MXFP4 E2M1 weights and UE8M0 scales losslessly to BF16."""
+    allowed = (torch.uint8, torch.int8) if unpacked else (torch.float4_e2m1fn_x2, torch.uint8, torch.int8)
+    if packed.dtype not in allowed or scale.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise TypeError(f"fp4_dequant_weight expects {allowed} data and UE8M0 scale, got {packed.dtype}/{scale.dtype}")
     in_dim = packed.shape[-1] if unpacked else packed.shape[-1] * 2
-    if in_dim % block_size != 0:
-        raise ValueError(f"Unpacked width {in_dim} is not divisible by block_size {block_size}")
-    expected_scale_shape = (*packed.shape[:-1], in_dim // block_size)
-    if tuple(scale.shape) != expected_scale_shape:
-        raise ValueError(f"Expected scale shape {expected_scale_shape}, got {tuple(scale.shape)}")
-
     out_shape = (*packed.shape[:-1], in_dim)
+    if in_dim % block_size != 0 or tuple(scale.shape) != (*packed.shape[:-1], in_dim // block_size):
+        raise ValueError(f"Invalid MXFP4 dequant shape: packed={tuple(packed.shape)}, scale={tuple(scale.shape)}")
+
     if out is None:
         out = torch.empty(out_shape, device=packed.device, dtype=torch.bfloat16)
-    else:
-        if (
-            out.device != packed.device
-            or tuple(out.shape) != out_shape
-            or out.dtype != torch.bfloat16
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"out must be a contiguous bfloat16 tensor on {packed.device} of shape {out_shape}, "
-                f"got device={out.device} shape={tuple(out.shape)} dtype={out.dtype} contiguous={out.is_contiguous()}"
-            )
-
     if out.numel() == 0:
         return out
 

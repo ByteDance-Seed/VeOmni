@@ -148,50 +148,30 @@ class _MXFP4ExpertAllGather:
 
 
 def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
-    """Validate one FSDP2-managed 3D QAT MXFP4 expert weight and build its hook."""
+    """Build FSDP2 MXFP4 pre-all-gather hook for a 3D QAT expert weight."""
     from ...ops.qat import FP4_BLOCK_SIZE
     from ...ops.qat._hardware import require_tilelang_sm90
     from ...ops.qat.scale import resolve_fp4_scale_divisor
 
-    if param.is_dtensor:
-        raise ValueError(
-            f"MXFP4 expert all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
-        )
+    require_tilelang_sm90()
     local = param._sharded_local_tensor
-    compute_device = _param_compute_device(param)
-    expected_local_device = "cpu" if param.offload_to_cpu else get_device_type()
     shape, dim, world = tuple(param._orig_size), param.fsdp_placement.dim, param.shard_mesh_from_root.size()
-    if dim not in (0, 1):
-        raise ValueError(
-            f"MXFP4 expert all-gather supports Shard(0) or Shard(1) expert sharding, got Shard({dim}) on {fqn}."
-        )
     if (
-        not IS_CUDA_AVAILABLE
-        or compute_device.type != get_device_type()
-        or local.device.type != expected_local_device
-        or torch.version.hip is not None
+        dim not in (0, 1)
         or local.dtype not in (torch.float32, torch.bfloat16)
         or not local.is_contiguous()
-        or min(local.shape) == 0
-        or len(shape) != 3
         or shape[dim] % world
         or local.shape[-1] % FP4_BLOCK_SIZE
     ):
         raise ValueError(
-            f"MXFP4 expert all-gather needs contiguous CUDA FP32/BF16 3D weights with even Shard({dim}) shards "
-            f"and input width divisible by {FP4_BLOCK_SIZE}: {fqn}, {tuple(local.shape)}."
+            f"MXFP4 expert all-gather needs contiguous FP32/BF16 Shard(0/1) weights with even shards "
+            f"and width divisible by {FP4_BLOCK_SIZE}: {fqn}, {tuple(local.shape)}."
         )
-    require_tilelang_sm90()
     return _MXFP4ExpertAllGather(shape, dim, scale_divisor=resolve_fp4_scale_divisor(local.dtype))
 
 
 class _QatFP32AllGather:
-    """FSDP2 all-gather hook that transports QAT weights in FP32 without BF16 casting.
-
-    Used for dense QAT projections (128x128 MXFP8 tiles that can span FSDP
-    shards) and FP8 QAT experts so the QAT quantizer in forward sees raw FP32
-    master weights while non-QAT modules stay on BF16 mixed precision.
-    """
+    """FSDP2 all-gather hook that transports weights in FP32 without BF16 casting."""
 
     def __init__(self, shape: tuple[int, ...], padded_size: tuple[int, ...], shard_dim: int):
         self.shape = tuple(shape)
@@ -220,23 +200,48 @@ class _QatFP32AllGather:
 
 
 def build_qat_fp32_hook(param, fqn: str) -> _QatFP32AllGather:
-    """Validate one FSDP2-managed QAT parameter and build its FP32 pass-through hook."""
-    if param.is_dtensor:
-        raise ValueError(
-            f"QAT FP32 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
-        )
+    """Build FP32 pass-through all-gather hook for an FSDP2-managed weight."""
     local = param._sharded_local_tensor
-    shape = tuple(param._orig_size)
-    padded_size = tuple(param.padded_sharded_param_size)
-    dim = param.fsdp_placement.dim
-    if local.is_meta or local.dtype != torch.float32 or not local.is_contiguous():
+    shape, padded_size, dim = tuple(param._orig_size), tuple(param.padded_sharded_param_size), param.fsdp_placement.dim
+    if local.dtype != torch.float32 or not local.is_contiguous() or (dim != 0 and tuple(local.shape) != padded_size):
         raise ValueError(
-            f"QAT FP32 all-gather requires materialized contiguous FP32 master shards: "
-            f"{fqn}, dtype={local.dtype}, shape={tuple(local.shape)}."
+            f"QAT FP32 all-gather requires contiguous FP32 shards (even when Shard(dim!=0)): {fqn}, {tuple(local.shape)}."
         )
-    if dim != 0 and tuple(local.shape) != padded_size:
-        raise ValueError(f"QAT FP32 all-gather with Shard({dim}) requires even shards: {fqn}.")
     return _QatFP32AllGather(shape, padded_size, dim)
+
+
+def make_fp32_all_gather_spec(
+    owner: nn.Module,
+    path: str,
+    child_names: Sequence[str],
+    *,
+    allow_linear_subclass: bool = False,
+) -> AllGatherSpec:
+    """Declare FP32 pass-through all-gather for child ``nn.Linear`` weights on ``owner``."""
+
+    def collect_targets():
+        targets = []
+        for name in child_names:
+            child_path = f"{path}.{name}" if path else name
+            layer = getattr(owner, name, None)
+            valid = (
+                isinstance(layer, nn.Linear) and not isinstance(layer, FSDPModule)
+                if allow_linear_subclass
+                else type(layer) is nn.Linear
+            )
+            if not valid:
+                raise ValueError(
+                    f"QAT all-gather requires nn.Linear at '{child_path}', got {type(layer).__name__ if layer else None}."
+                )
+            targets.append((f"{child_path}.weight", layer.weight))
+        return tuple(targets)
+
+    return AllGatherSpec(
+        dtype="qat_fp32",
+        collect_targets=collect_targets,
+        build_hook=build_qat_fp32_hook,
+        key=("qat_linear", "qat_fp32"),
+    )
 
 
 class _ExpertAllGather:
@@ -522,6 +527,14 @@ def register_low_precision_all_gather(
 
     pending = []
     skipped = 0
+
+    def _skip_or_raise(msg: str) -> None:
+        nonlocal skipped
+        if not allow_fallback:
+            raise ValueError(msg)
+        logger.warning_rank0(f"Skipping automatic low-precision all-gather: {msg}")
+        skipped += 1
+
     for module in model.modules():
         if not isinstance(module, FSDPModule):
             continue
@@ -535,22 +548,11 @@ def register_low_precision_all_gather(
             if group._reset_sharded_params or hasattr(param, "_unsharded_param"):
                 raise ValueError(f"Install {spec.dtype} all-gather before the first FSDP unshard of {fqn}.")
             if param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info:
-                if allow_fallback:
-                    logger.warning_rank0(
-                        f"Skipping automatic {spec.dtype} all-gather on {fqn}: requires full or no resharding."
-                    )
-                    skipped += 1
-                    continue
-                raise ValueError(f"{spec.dtype} all-gather requires full or no resharding: {fqn}.")
+                _skip_or_raise(f"{spec.dtype} all-gather requires full or no resharding: {fqn}.")
+                continue
             if param.mp_policy.param_dtype != torch.bfloat16:
-                if allow_fallback:
-                    logger.warning_rank0(
-                        f"Skipping automatic {spec.dtype} all-gather on {fqn}: "
-                        f"FSDP unit uses param_dtype={param.mp_policy.param_dtype}."
-                    )
-                    skipped += 1
-                    continue
-                raise ValueError(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
+                _skip_or_raise(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
+                continue
             if not param._sharded_local_tensor.is_meta:
                 param.reset_sharded_param()
             local = param._sharded_local_tensor
@@ -562,33 +564,23 @@ def register_low_precision_all_gather(
             except ValueError as exc:
                 if not allow_fallback:
                     raise
-                # Per-parameter Order-A -> Order-B (FP32 pass-through) fallback preserves
-                # zero-BF16 quantization when local shard alignment precludes pre-AG quantization.
+                # Fall back from pre-AG quantized transport to FP32 pass-through when shard alignment fails.
                 if spec.dtype != "qat_fp32":
                     try:
                         hook = build_qat_fp32_hook(param, fqn)
                         resolved_dtype = "qat_fp32"
                         logger.info_rank0(f"Falling back from {spec.dtype} to qat_fp32 all-gather on {fqn}: {exc}")
                     except ValueError as fallback_exc:
-                        logger.warning_rank0(f"Skipping automatic low_precision_all_gather on {fqn}: {fallback_exc}")
-                        skipped += 1
+                        _skip_or_raise(f"{fqn}: {fallback_exc}")
                         continue
                 else:
-                    logger.warning_rank0(f"Skipping automatic low_precision_all_gather on {fqn}: {exc}")
-                    skipped += 1
+                    _skip_or_raise(f"{fqn}: {exc}")
                     continue
             pending.append((param, hook, resolved_dtype))
 
     if len(pending) + skipped != len(selected):
-        if allow_fallback:
-            logger.warning_rank0(
-                f"Skipped {len(selected) - len(pending) - skipped} parameter(s) not managed by native FSDP2 "
-                "during automatic low_precision_all_gather registration."
-            )
-        else:
-            raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
+        _skip_or_raise("Every selected low-precision parameter must be managed by native FSDP2.")
     counts: dict[str, int] = {}
-    # Validate all parameters before installing any hooks.
     for param, hook, dtype in pending:
         param._veomni_lp_ag_hook = hook
         _bind_param_all_gather_hooks(param, hook)

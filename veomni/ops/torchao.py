@@ -586,7 +586,6 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
             collect_targets=collect_targets,
             build_hook=build_qat_fp32_hook,
             key=("qat_linear", "qat_fp32"),
-            reject_unselected_aliases=True,
         )
 
     builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
@@ -601,5 +600,4 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
         collect_targets=collect_targets,
         build_hook=partial(builder, emulated=emulated),
         key=(builder, emulated),
-        reject_unselected_aliases=True,
     )

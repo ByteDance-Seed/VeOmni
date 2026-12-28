@@ -52,9 +52,9 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     assert shortcut is None
     bias = getattr(linear, "bias", None)
     if x.numel() == 0:
-        from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight_to_dtype
+        from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
 
-        return F.linear(x, unwrap_fp32_qat_weight_to_dtype(weight, x.dtype), bias)
+        return F.linear(x, unwrap_fp32_qat_weight(weight).to(x.dtype), bias)
     if dtype == "fp4":
         # FP4 rounds the weight only: the checkpoint's scales are per weight group,
         # and the activation layout of the FP4 expert kernels is not one a dense
@@ -73,42 +73,16 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
 
 def all_gather_spec(owner: nn.Module, path: str, attr: str, op, *, allow_linear_subclass: bool = False):
     """Declare FSDP2 FP32 pass-through all-gather for ``linear/standard/qat``."""
-    dtype = op.kwargs.get("dtype", "fp8")
-    if dtype != "fp8":
+    if op.kwargs.get("dtype", "fp8") != "fp8":
         return None
     if not attr.startswith("veomni_"):
         owner_attr = f"{path}.{attr}" if path else attr
         raise ValueError(
             f"QAT all-gather expects linear VeomniOp attribute '{owner_attr}' to be named 'veomni_<child_attr>'."
         )
-    child_name = attr.removeprefix("veomni_")
 
-    from torch.distributed.fsdp import FSDPModule
+    from .....distributed.fsdp2.low_precision_all_gather import make_fp32_all_gather_spec
 
-    from .....distributed.fsdp2.low_precision_all_gather import build_qat_fp32_hook
-    from ....registry import AllGatherSpec
-
-    def collect_targets():
-        child_path = f"{path}.{child_name}" if path else child_name
-        layer = getattr(owner, child_name, None)
-        if layer is None:
-            raise ValueError(f"QAT all-gather could not find child projection module at '{child_path}'.")
-        valid = (
-            isinstance(layer, nn.Linear) and not isinstance(layer, FSDPModule)
-            if allow_linear_subclass
-            else type(layer) is nn.Linear
-        )
-        if not valid:
-            expected = "a non-FSDP nn.Linear subclass" if allow_linear_subclass else "a plain nn.Linear"
-            raise ValueError(
-                f"QAT all-gather requires {expected} at '{child_path}.weight', got {type(layer).__name__}."
-            )
-        return ((f"{child_path}.weight", layer.weight),)
-
-    return AllGatherSpec(
-        dtype="qat_fp32",
-        collect_targets=collect_targets,
-        build_hook=build_qat_fp32_hook,
-        key=("qat_linear", "qat_fp32"),
-        reject_unselected_aliases=True,
+    return make_fp32_all_gather_spec(
+        owner, path, (attr.removeprefix("veomni_"),), allow_linear_subclass=allow_linear_subclass
     )

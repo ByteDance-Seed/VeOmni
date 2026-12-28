@@ -26,7 +26,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from .....distributed.fsdp2.low_precision_weight import (
-    is_prequantized_qat_weight,
+    PreQuantizedQatWeight,
     unwrap_prequantized_qat_weight,
 )
 from ....activation import supported_activations, supports
@@ -78,9 +78,9 @@ def quantize_expert_operands(
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
             return weight
-        if is_prequantized_qat_weight(weight):
+        if isinstance(weight, PreQuantizedQatWeight):
             expected_fmt = "mxfp4" if dtype == "fp4" else "mxfp8"
-            if not is_prequantized_qat_weight(weight, fmt=expected_fmt):
+            if weight.fmt != expected_fmt:
                 raise ValueError(
                     f"moe_experts/standard/qat received pre-quantized weight of format {weight.fmt!r}, "
                     f"expected {expected_fmt!r} for dtype={dtype!r}."
@@ -202,12 +202,10 @@ def all_gather_spec(owner, path: str, attr: str, op):
             collect_targets=collect_targets,
             build_hook=build_mxfp4_qat_expert_hook,
             key=("qat_moe", "mxfp4"),
-            reject_unselected_aliases=True,
         )
     return AllGatherSpec(
         dtype="qat_fp32",
         collect_targets=collect_targets,
         build_hook=build_qat_fp32_hook,
         key=("qat_moe", "qat_fp32"),
-        reject_unselected_aliases=True,
     )
