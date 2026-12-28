@@ -53,6 +53,7 @@ from .layout import (
     OPTIMIZER_DIRNAME,
     WEIGHTS_DIRNAME,
     dcp_markers,
+    mark_step_rewrite,
     model_dir,
     optimizer_dir,
     step_dir,
@@ -608,7 +609,13 @@ def _prepare_stage_dir(stage_dir: str, path: str, group: Optional[Any] = None) -
     return stage_path
 
 
-def _promote_staged_checkpoint(stage_path: str, final_path: str, group: Optional[Any] = None) -> None:
+def _promote_staged_checkpoint(
+    stage_path: str,
+    final_path: str,
+    group: Optional[Any] = None,
+    *,
+    step_root: Optional[str] = None,
+) -> None:
     """Copy a staged checkpoint to its destination, then drop the staged copy.
 
     The staging directory is node-local, so one rank per node copies all of it
@@ -639,6 +646,15 @@ def _promote_staged_checkpoint(stage_path: str, final_path: str, group: Optional
     per-rank ``extra_state/`` files are among those files.
     """
     metadata_name = DCP_MARKER_FILENAME
+    if step_root is not None:
+        # A previous async save must not publish a stale marker after the new
+        # overwrite transaction starts. The stage is owned by this promotion.
+        try:
+            DistributedCheckpointer._drain_overlapping_saves(final_path, group=group)
+        except BaseException:
+            if _local_rank() == 0:
+                shutil.rmtree(stage_path, ignore_errors=True)
+            raise
     is_node_leader = _local_rank() == 0
     is_coordinator = (not dist.is_initialized()) or dist.get_rank() == 0
     state = _Promotion()
@@ -677,6 +693,8 @@ def _promote_staged_checkpoint(stage_path: str, final_path: str, group: Optional
         One module's directory. A sibling module of the same job lives beside it,
         is not being written, and keeps everything it has.
         """
+        if step_root is not None:
+            mark_step_rewrite(step_root)
         shutil.rmtree(final_path, ignore_errors=True)
         os.makedirs(final_path, exist_ok=True)
 
@@ -744,16 +762,15 @@ def _promote_staged_checkpoint(stage_path: str, final_path: str, group: Optional
     finally:
         # The markers are copied before the phase that agrees on them, so a
         # failure of the agreement itself -- a peer gone, the group timed out --
-        # would leave them standing over a save that did not finish. The step
-        # keeps the previous run's manifest until the cursor files are rewritten,
-        # and the two together read as a complete checkpoint pairing this run's
-        # model state with that run's cursor.
+        # would leave them standing over a save that did not finish. The
+        # in-progress marker also blocks a previous trainer manifest until the
+        # cursor files have been rewritten.
         #
         # This covers the failures the coordinator itself observes, which is
         # every agreed one. A reduction that fails on a peer alone, or a
         # coordinator that dies between copying the markers and agreeing on
-        # them, still leaves them behind; the next save of that step clears the
-        # destination before writing, so they are stale for one step at most.
+        # them, still leaves them behind; the step's in-progress marker keeps
+        # that partially promoted checkpoint out of automatic/full resume.
         if is_coordinator and not promoted:
             drop_destination_markers()
         # The staged copy is as large as the model plus its optimizer state, and
@@ -785,6 +802,7 @@ class DistributedCheckpointer(CheckpointerBase):
     # the two writes overlap; sharing one would force the second to wait out the
     # first, which is what draining before each save used to do.
     _save_futures: Dict[str, Any] = {}
+    _save_targets: Dict[str, str] = {}
     _async_process_groups: Dict[str, Any] = {}
     # The gloo group a staged save's own collectives run on, created on first use.
     _stage_process_group: Optional[Any] = None
@@ -896,11 +914,18 @@ class DistributedCheckpointer(CheckpointerBase):
             # its destination in ``_promote_staged_checkpoint`` instead, at the
             # point where it is about to overwrite it for real.
             #
-            # The manifest is not ours either way; ``GlobalStateCallback`` clears
-            # the one it writes.
+            # A separate in-progress marker prevents the previous trainer
+            # manifest from certifying the new DCP before cursor commit.
             cls._remove_dcp_markers(checkpoint_dir, module)
 
         cls._create_checkpoint_dir(write_root)
+        if save_async:
+            # The async worker creates its DCP marker later. Publish every
+            # expected slot directory before returning from save so discovery
+            # cannot mistake a pending optimizer for a model-only checkpoint.
+            cls._create_checkpoint_dir(os.path.join(write_root, WEIGHTS_DIRNAME))
+            if "optimizer" in state and state["optimizer"] is not None:
+                cls._create_checkpoint_dir(os.path.join(write_root, OPTIMIZER_DIRNAME))
 
         # The per-rank extra state first, then the DCP directories. Ordering no
         # longer carries the completeness guarantee it used to —
@@ -943,7 +968,7 @@ class DistributedCheckpointer(CheckpointerBase):
             raise
 
         if stage_path is not None:
-            _promote_staged_checkpoint(stage_path, model_root, group=stage_group)
+            _promote_staged_checkpoint(stage_path, model_root, group=stage_group, step_root=checkpoint_dir)
 
         logger.info_rank0(f"Saved checkpoint to {model_root}")
 
@@ -960,16 +985,20 @@ class DistributedCheckpointer(CheckpointerBase):
         is the one that puts them back.
 
         Only this module's. A sibling module is not being rewritten and its
-        markers still hold. The step's ``checkpoint_manifest.json`` is not ours
-        either -- ``GlobalStateCallback`` writes it and clears it.
+        markers still hold. The in-progress marker prevents the old trainer
+        manifest from certifying this module until the cursor is committed.
 
         One rank owns these files, so only that rank deletes them, and the
         reduction turns a failure there into one every rank sees.
         """
+        # Drain writes to this destination before invalidating its markers;
+        # unrelated steps can keep overlapping their existing async saves.
+        cls._drain_overlapping_saves(model_dir(checkpoint_dir, module))
         is_coordinator = (not dist.is_initialized()) or dist.get_rank() == 0
         error: Optional[Exception] = None
         if is_coordinator:
             try:
+                mark_step_rewrite(checkpoint_dir)
                 for marker in dcp_markers(checkpoint_dir, [module]):
                     if os.path.exists(marker):
                         os.remove(marker)
@@ -1130,6 +1159,7 @@ class DistributedCheckpointer(CheckpointerBase):
         rank = dist.get_rank() if dist.is_initialized() else 0
         futures = cls._save_futures
         cls._save_futures = {}
+        cls._save_targets = {}
         errors: Dict[str, BaseException] = {}
         for slot, future in futures.items():
             try:
@@ -1151,6 +1181,52 @@ class DistributedCheckpointer(CheckpointerBase):
             )
 
     @classmethod
+    def _drain_overlapping_saves(cls, model_root: str, group=None) -> None:
+        """Drain only pending slots that could still write this model root."""
+        root, expected = None, []
+
+        def overlaps(target: str) -> bool:
+            if os.path.realpath(os.path.dirname(target)) == root:
+                return True
+            for path in expected:
+                if os.path.realpath(target) == os.path.realpath(path):
+                    return True
+                try:
+                    if os.path.samefile(target, path):
+                        return True
+                except FileNotFoundError:
+                    pass
+            return False
+
+        slots, error = [], None
+        try:
+            root = os.path.realpath(model_root)
+            expected = [os.path.join(model_root, name) for name in (WEIGHTS_DIRNAME, OPTIMIZER_DIRNAME)]
+            slots = [
+                slot
+                for slot in cls._save_futures
+                if slot not in cls._save_targets or overlaps(cls._save_targets[slot])
+            ]
+        except Exception as exc:  # noqa: BLE001 - rank-local path errors must not strand peers
+            error = exc
+        raise_if_any_rank_failed(error, "checking overlapping async DCP targets", group=group)
+        slots.sort()
+        if dist.is_initialized():
+            gathered: list[Any] = [None] * dist.get_world_size(group)
+            dist.all_gather_object(gathered, slots, group=group)
+            if any(item != gathered[0] for item in gathered[1:]):
+                raise RuntimeError("Ranks disagree on overlapping async DCP save slots")
+        first_error = None
+        for slot in slots:
+            try:
+                cls._drain_slot(slot)
+            except BaseException as exc:  # noqa: BLE001 - drain every selected writer before failing
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    @classmethod
     def _drain_slot(cls, slot: str) -> None:
         """Finish this slot's previous save before its process group is reused.
 
@@ -1167,6 +1243,7 @@ class DistributedCheckpointer(CheckpointerBase):
         than in the training backend, whose watchdog aborts the process.
         """
         future = cls._save_futures.pop(slot, None)
+        cls._save_targets.pop(slot, None)
         if future is None:
             return
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -1242,6 +1319,7 @@ class DistributedCheckpointer(CheckpointerBase):
                 process_group=cls._async_process_groups[slot],
                 planner=planner,
             )
+            cls._save_targets[slot] = os.fspath(storage_writer.path)
         else:
             dcp.save(
                 state_dict=save_state,

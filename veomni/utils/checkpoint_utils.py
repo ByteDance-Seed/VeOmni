@@ -62,7 +62,10 @@ def _validate_dcp_checkpoint_entry(checkpoints_dir: str, entry: str):
 
     # Imported here rather than at module scope: ``veomni.checkpoint.layout``
     # imports this module for the step-directory prefix.
-    from ..checkpoint.layout import checkpoint_is_complete
+    from ..checkpoint.layout import checkpoint_is_complete, overwrite_in_progress
+
+    if overwrite_in_progress(checkpoint_path):
+        return None
 
     # Both halves, not just the manifest: the manifest lands as soon as the
     # cursor files do, while the shards of an async save are still streaming.

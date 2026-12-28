@@ -30,12 +30,14 @@ Two blobs, two owners:
   :class:`~veomni.trainer.callbacks.global_state_callback.GlobalStateCallback`.
 """
 
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch.distributed as dist
 
 from ...checkpoint import CheckpointerBase, build_checkpointer, layout
 from ...utils import helper
+from ...utils.dist_utils import raise_if_any_rank_failed
 
 
 if TYPE_CHECKING:
@@ -203,6 +205,19 @@ class ModelCheckpointManager:
             return
 
         self.wait_for_pending_save()
+        error = None
+        try:
+            if layout.overwrite_in_progress(load_dir):
+                raise RuntimeError("Checkpoint overwrite is still in progress or was interrupted")
+            if (
+                self.runtime.optimizer is not None
+                and os.path.exists(layout.manifest_path(load_dir))
+                and not layout.checkpoint_is_complete(load_dir)
+            ):
+                raise RuntimeError("Checkpoint is incomplete; refusing full training resume")
+        except Exception as exc:  # noqa: BLE001 - coordinate rank-local filesystem failures
+            error = exc
+        raise_if_any_rank_failed(error, "validating the checkpoint before model restore")
         state: Dict[str, Any] = {
             "model": self.runtime.model,
             "optimizer": self.runtime.optimizer,
