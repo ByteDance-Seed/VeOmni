@@ -502,7 +502,7 @@ def load_model_weights(
     # pattern so EP-aware ``parallel_plan.shard_tensor`` matches the
     # full PEFT-namespaced ``full_param_name`` it'll see below.
     parallel_plan = None
-    if hasattr(model, "get_parallel_plan") or getattr(model, "base_model_ep_plan", None):
+    if hasattr(model, "get_parallel_plan"):
         from veomni.distributed.parallel_plan import get_runtime_parallel_plan
 
         parallel_plan = get_runtime_parallel_plan(model)
@@ -1459,7 +1459,7 @@ def rank0_load_and_broadcast_weights(
     # Get parallel plan if available -- routed through the runtime helper
     # so PEFT-prefix bridging happens once per call (see ``load_model_weights``).
     parallel_plan = None
-    if hasattr(model, "get_parallel_plan") or getattr(model, "base_model_ep_plan", None):
+    if hasattr(model, "get_parallel_plan"):
         from veomni.distributed.parallel_plan import get_runtime_parallel_plan
 
         parallel_plan = get_runtime_parallel_plan(model)

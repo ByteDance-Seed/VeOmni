@@ -181,8 +181,7 @@ def run_golden_steps(
 
     for step in range(steps_to_run):
         batch = golden_batches[step]
-        opt_tracks_norm = bool(getattr(getattr(trainer, "optimizer", None), "tracks_update_sq_norm", False))
-        before = None if opt_tracks_norm else snapshot_parameters(trainer.model)
+        before = snapshot_parameters(trainer.model)
 
         captured: list[dict[str, Any]] = []
 
@@ -208,21 +207,7 @@ def run_golden_steps(
             if getattr(trainer, "lr_scheduler", None) is not None:
                 trainer.lr_scheduler_step()
 
-        if opt_tracks_norm:
-            sq_sum = float(getattr(trainer.optimizer, "_last_step_update_sq_norm", 0.0))
-            if torch.distributed.is_initialized():
-                reduce_device = (
-                    torch.device("cuda", torch.cuda.current_device())
-                    if torch.cuda.is_available() and torch.distributed.get_backend() == "nccl"
-                    else next(trainer.model.parameters()).device
-                )
-                buf = torch.tensor([sq_sum], dtype=torch.float64, device=reduce_device)
-                torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.SUM)
-                sq_sum = float(buf.item())
-            update_norm = sq_sum**0.5
-        else:
-            assert before is not None
-            update_norm = compute_param_update_norm(trainer.model, before)
+        update_norm = compute_param_update_norm(trainer.model, before)
         mb_out = captured[0]
         loss_val = float(step_result.outputs[0].item())
         grad_norm_val = float(step_result.grad_norm or 0.0)

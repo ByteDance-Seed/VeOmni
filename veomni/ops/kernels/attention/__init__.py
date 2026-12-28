@@ -23,12 +23,7 @@ from collections.abc import Callable
 from typing import Optional
 
 import torch
-
-
-try:
-    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-except ImportError:
-    ALL_ATTENTION_FUNCTIONS = None
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ...platform import (
     NVIDIA_GPU,

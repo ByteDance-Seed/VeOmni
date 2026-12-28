@@ -389,12 +389,9 @@ def get_runtime_parallel_plan(model: nn.Module) -> "ParallelPlan":
     pick up the same prefixed + extended plan via this helper.
     """
     get_plan = getattr(model, "get_parallel_plan", None)
-    if get_plan is not None:
-        parallel_plan = get_plan()
-    elif hasattr(model, "base_model_ep_plan") and model.base_model_ep_plan:
-        parallel_plan = ParallelPlan(extra_parallel_plan={"ep": dict(model.base_model_ep_plan)})
-    else:
+    if get_plan is None:
         return None
+    parallel_plan = get_plan()
     if parallel_plan is None:
         return parallel_plan
 

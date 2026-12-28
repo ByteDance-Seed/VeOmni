@@ -361,31 +361,14 @@ def save_hf_weights_safetensors(
             return shard_path
         return None
 
-    # Sharded save across ranks with bounded-RAM chunked flushing.
-    max_shard_bytes = int(max_shard_size_gb * (1024**3)) if max_shard_size_gb > 0 else 0
-    local_tensors: dict[str, torch.Tensor] = {}
-    local_bytes = 0
-    chunk_idx = 0
-    local_index: dict[str, str] = {}
-    last_shard_path: str | None = None
+    # Decouple collective full_tensor() gathers from disk/FUSE writes so no rank
+    # stalls the collective loop while flushing a shard.
+    from concurrent.futures import ThreadPoolExecutor
 
-    def _flush_chunk(force_single_name: bool = False) -> None:
-        nonlocal local_tensors, local_bytes, chunk_idx, last_shard_path
-        if not local_tensors:
-            return
-        if force_single_name and chunk_idx == 0:
-            shard_name = f"model-{rank + 1:05d}-of-{world_size:05d}.safetensors"
-        else:
-            shard_name = f"model-r{rank:02d}-{chunk_idx:04d}.safetensors"
-        shard_path = os.path.join(output_dir, shard_name)
-        save_file(local_tensors, shard_path)
-        _drop_page_cache(shard_path)
-        for k in local_tensors:
-            local_index[k] = shard_name
-        local_tensors.clear()
-        local_bytes = 0
-        chunk_idx += 1
-        last_shard_path = shard_path
+    max_shard_bytes = int(max_shard_size_gb * (1024**3)) if max_shard_size_gb > 0 else 0
+    chunks: list[dict[str, torch.Tensor]] = []
+    cur_chunk: dict[str, torch.Tensor] = {}
+    cur_bytes = 0
 
     for name, tensor in export_hf_weight_shards(
         model,
@@ -399,16 +382,45 @@ def save_hf_weights_safetensors(
     ):
         t = tensor.contiguous()
         t_bytes = t.numel() * t.element_size()
-        if max_shard_bytes > 0 and local_tensors and (local_bytes + t_bytes) > max_shard_bytes:
-            _flush_chunk(force_single_name=False)
-        local_tensors[name] = t
-        local_bytes += t_bytes
+        if max_shard_bytes > 0 and cur_chunk and (cur_bytes + t_bytes) > max_shard_bytes:
+            chunks.append(cur_chunk)
+            cur_chunk = {}
+            cur_bytes = 0
+        cur_chunk[name] = t
+        cur_bytes += t_bytes
+    if cur_chunk:
+        chunks.append(cur_chunk)
 
-    _flush_chunk(force_single_name=(chunk_idx == 0))
-    if last_shard_path is None:
+    local_index: dict[str, str] = {}
+    write_tasks: list[tuple[str, dict[str, torch.Tensor]]] = []
+    if not chunks:
         shard_name = f"model-{rank + 1:05d}-of-{world_size:05d}.safetensors"
-        last_shard_path = os.path.join(output_dir, shard_name)
-        save_file({}, last_shard_path)
+        write_tasks.append((os.path.join(output_dir, shard_name), {}))
+    elif len(chunks) == 1:
+        shard_name = f"model-{rank + 1:05d}-of-{world_size:05d}.safetensors"
+        for k in chunks[0]:
+            local_index[k] = shard_name
+        write_tasks.append((os.path.join(output_dir, shard_name), chunks[0]))
+    else:
+        for idx, chunk in enumerate(chunks):
+            shard_name = f"model-r{rank:02d}-{idx:04d}.safetensors"
+            for k in chunk:
+                local_index[k] = shard_name
+            write_tasks.append((os.path.join(output_dir, shard_name), chunk))
+
+    def _write_shard(item: tuple[str, dict[str, torch.Tensor]]) -> None:
+        shard_path, shard_tensors = item
+        save_file(shard_tensors, shard_path)
+        _drop_page_cache(shard_path)
+
+    if len(write_tasks) == 1:
+        _write_shard(write_tasks[0])
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(write_tasks))) as pool:
+            list(pool.map(_write_shard, write_tasks))
+    last_shard_path = write_tasks[-1][0]
+    chunks.clear()
+    write_tasks.clear()
 
     if dist.is_initialized():
         all_indices: list[dict[str, str]] = [None] * world_size  # type: ignore[list-item]
