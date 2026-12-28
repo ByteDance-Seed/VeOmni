@@ -50,25 +50,14 @@ when `"ep"` is absent from `extra_parallel_names`, so:
 The build's error message names the dimensions it saw enabled.
 
 
-Children can inherit `fsdp_config.low_precision_all_gather` (e.g. `[fp8]`, `[mxfp8]`,
-`[fp8, mxfp8]`, or `[auto]`) from the global accelerator. Each requested transport
-activates only on modules whose bound ops match it (DeepGEMM `veomni_moe` for `fp8`;
-dense `torchao`/`mxfp8` rows for `mxfp8`). A child without matching ops silently
-skips registration and compatibility checks, including when the child uses DDP,
-FP16 or CPU offload. Selected parameters still undergo all shape, device and FSDP
-checks.
-
-Under `fsdp_scope: module`, a child owns its FSDP2 wrap and may override
-`low_precision_all_gather`. Under `fsdp_scope: model`, the top-level accelerator
-owns the composed wrap, so its setting applies to the whole wrap and conflicting
-child overrides raise an error. See
-[low-precision training](../../usage/low_precision_training.md#optional-fsdp2-allgather)
-and [parallelism features](../../usage/parallelism.md#low-precision-fsdp2-parameter-all-gather-low_precision_all_gather).
-
-During inference, both per-module (`fsdp_scope: module`) and composed
-(`fsdp_scope: model`) FSDP2 wraps disable `low_precision_all_gather` and use
-ordinary AllGather. Per-module wraps also load BF16 weights directly. Selected
-low-precision operators still run.
+Under eager FSDP2 with BF16 mixed precision, low-precision parameter AllGather
+activates automatically on every module whose bound ops declare an AllGather
+provider (QAT, DeepGEMM, and TorchAO) under both `fsdp_scope: module` and
+`fsdp_scope: model`. Modules without matching ops use ordinary BF16 AllGather.
+During inference, mixed precision is disabled so both per-module and composed
+wraps use ordinary AllGather while selected low-precision operators still run.
+See [low-precision training](../../usage/low_precision_training.md#automatic-fsdp2-allgather)
+and [parallelism features](../../usage/parallelism.md#low-precision-fsdp2-parameter-all-gather).
 
 Two per-module properties are not accelerator settings but change how the
 module is wrapped and saved:

@@ -741,56 +741,6 @@ def validate_low_precision_reduce_scatter_comm(
     return True
 
 
-SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8", "mxfp4", "qat_fp32")
-
-
-def normalize_low_precision_all_gather(value) -> tuple[str, ...]:
-    """Validate and normalize ``low_precision_all_gather`` into canonical mode names.
-
-    Returns ``()`` when disabled (standard ``mixed_precision.param_dtype`` all-gather).
-    Accepts ``None``, ``"none"``/``["none"]``, a single mode string (e.g. ``"mxfp8"``), or
-    a sequence of mode strings (e.g. ``["fp8", "mxfp8"]``). Rejects booleans and unknown modes.
-    """
-    if value is None:
-        return ()
-    if isinstance(value, bool):
-        raise ValueError(
-            "low_precision_all_gather must be a mode name or list of mode names "
-            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), not a boolean."
-        )
-    if isinstance(value, str):
-        raw_items = [value]
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        raw_items = list(value)
-    else:
-        raise ValueError(
-            "low_precision_all_gather must be a mode name or list of mode names "
-            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), got {type(value).__name__}."
-        )
-    if not raw_items:
-        return ()
-    modes: list[str] = []
-    for item in raw_items:
-        if not isinstance(item, str):
-            raise ValueError(f"low_precision_all_gather entries must be strings, got {type(item).__name__}.")
-        mode = item.strip().lower()
-        if mode == "none":
-            if len(raw_items) > 1:
-                raise ValueError("low_precision_all_gather cannot combine 'none' with other modes.")
-            return ()
-        if mode not in SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES:
-            raise ValueError(
-                f"Unsupported low_precision_all_gather mode {item!r}; expected one of "
-                f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty to use "
-                "mixed_precision.param_dtype such as bfloat16)."
-            )
-        if mode not in modes:
-            modes.append(mode)
-    if "auto" in modes:
-        return ("auto",)
-    return tuple(sorted(modes))
-
-
 def validate_expert_fsdp_shard_dim(dim, *, fsdp_mode="fsdp2"):
     """Validate an explicit expert FSDP placement independently of its optimizer."""
     if dim is not None and (type(dim) is not int or dim not in (0, 1) or fsdp_mode not in ("fsdp2", "hyper_fsdp2")):
@@ -880,20 +830,6 @@ class FSDPConfig:
             "help": "Override EP expert FSDP sharding: 0 keeps whole experts, 1 splits hidden dimensions. Null preserves existing placement/Muon policy. Dim 0 requires evenly divisible local expert stacks."
         },
     )
-    low_precision_all_gather: List[str] = field(
-        default_factory=lambda: ["auto"],
-        metadata={
-            "help": (
-                "Quantized / FP32-direct FSDP2 parameter all-gather transports applied on top of "
-                "mixed_precision.param_dtype. Defaults to ['auto'] so bound QAT, DeepGEMM, and TorchAO "
-                "weights quantize directly from FP32 master shards without BF16 intermediate rounding. "
-                "Accepts 'auto', 'none' (disable and fall back to mixed_precision.param_dtype), or explicit "
-                "modes: 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
-                "projections), 'mxfp4' (QAT MXFP4 routed experts, supports both Shard(0) and Shard(1)), "
-                "'qat_fp32' (QAT / dense low-precision weights gathered in FP32 without BF16 casting)."
-            )
-        },
-    )
     low_precision_reduce_scatter_comm: bool = field(
         default=False,
         metadata={
@@ -945,7 +881,6 @@ class FSDPConfig:
             )
         if self.fsdp_scope not in ("module", "model"):
             raise ValueError(f"Unsupported fsdp_scope={self.fsdp_scope!r}; expected 'module' or 'model'.")
-        self.low_precision_all_gather = list(normalize_low_precision_all_gather(self.low_precision_all_gather))
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
             self.low_precision_reduce_scatter_comm,

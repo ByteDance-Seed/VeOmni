@@ -318,7 +318,7 @@ def test_shared_tensorwise_weight_rejects_incompatible_consumers(other, error):
     model = nn.Sequential(_linear_target("q_proj", dtype="fp8"), _linear_target("k_proj", **other))
     model[1].k_proj.weight = model[0].q_proj.weight
     with pytest.raises(ValueError, match=error):
-        prepare_low_precision_all_gather(model, ["auto"])
+        prepare_low_precision_all_gather(model)
 
 
 def test_invalid_shard_leaves_all_hooks_uninstalled(mesh):

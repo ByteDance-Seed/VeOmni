@@ -12,7 +12,6 @@ from torch import nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
-from ...arguments.arguments_types import normalize_low_precision_all_gather
 from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 from ...ops.registry import AllGatherSpec, VeomniOp
 from ...ops.torchao import MXFP8_BLOCK_SIZE, _require_mxfp8_runtime
@@ -398,7 +397,7 @@ def _iter_model_all_gather_specs(
     ``dtype`` with distinct hook/payload formats, and a single op row may serve
     multiple dtypes independently.
     """
-    allowed = None if modes is None or tuple(modes) == ("auto",) else frozenset(modes)
+    allowed = None if modes is None else frozenset(modes)
     for path, owner in model.named_modules(remove_duplicate=False):
         for attr, op in vars(owner).items():
             if not isinstance(op, VeomniOp):
@@ -419,8 +418,11 @@ def _collect_selected_params(
     modes: Sequence[str] | None = None,
     *,
     allow_fallback: bool = False,
+    exclude_fqns: Sequence[str] | set[str] = (),
+    skipped_fqns: set[str] | None = None,
 ) -> tuple[dict[int, tuple[str, AllGatherSpec]], dict[str, str]]:
     """Collect unique selected parameters and shared-weight aliases across active op specs."""
+    excluded = set(exclude_fqns)
     selected: dict[int, tuple[str, AllGatherSpec]] = {}
     shared_aliases: dict[str, str] = {}
     selected_names: set[str] = set()
@@ -433,6 +435,8 @@ def _collect_selected_params(
                 continue
             raise
         for fqn, param in targets:
+            if fqn in excluded:
+                continue
             param_id = id(param)
             first_name, first_spec = selected.setdefault(param_id, (fqn, spec))
             first_key = first_spec.key if first_spec.key is not None else first_spec.build_hook
@@ -443,6 +447,8 @@ def _collect_selected_params(
                         f"Skipping automatic low_precision_all_gather on shared weight {first_name}, {fqn} "
                         "with conflicting configs."
                     )
+                    if skipped_fqns is not None:
+                        skipped_fqns.update((first_name, fqn))
                     selected.pop(param_id, None)
                     continue
                 raise ValueError(
@@ -465,6 +471,9 @@ def _collect_selected_params(
                     logger.warning_rank0(
                         f"Skipping automatic {spec.dtype} all-gather on {first_name}: weight is also used by {fqn}."
                     )
+                    if skipped_fqns is not None:
+                        skipped_fqns.add(first_name)
+                        skipped_fqns.update(k for k, v in shared_aliases.items() if v == first_name)
                     selected.pop(pid, None)
                     shared_aliases = {k: v for k, v in shared_aliases.items() if v != first_name}
                     continue
@@ -474,89 +483,51 @@ def _collect_selected_params(
 
 def resolve_low_precision_all_gather(
     model: nn.Module,
-    modes,
     mixed_precision,
     *,
     fsdp_mode: str = "fsdp2",
-    offload: bool = False,
     extra_parallel_only: bool = False,
     compile_enabled: bool = False,
-    sharded: bool = True,
-    tp_enabled: bool = False,
     fsdp_enabled: bool = True,
 ) -> tuple[str, ...]:
-    """Validate and resolve active low-precision all-gather dtypes for ``model``.
+    """Resolve active low-precision all-gather dtypes for ``model``.
 
     Queries every bound ``VeomniOp`` whose ``OpEntry.all_gather`` provider is
-    registered, returning the sorted concrete ``dtype`` names matched by
-    ``modes`` (or ``()`` when disabled or no bound op matches). Under default
-    ``["auto"]``, replica-only FSDP2 with BF16 mixed precision (``fsdp_enabled=True,
-    sharded=False``) still activates hooks so ``wait_for_unshard`` does not cast
-    FP32 master weights to BF16, while unsupported runtimes (TP, ``torch.compile``,
-    non-FSDP2) degrade cleanly with a warning.
+    registered, returning the sorted concrete ``dtype`` names when running under
+    eager native FSDP2 with BF16 mixed precision (or ``()`` otherwise).
     """
-    requested = normalize_low_precision_all_gather(modes)
-    if not requested:
-        return ()
-
-    active = tuple(sorted({spec.dtype for spec in _iter_model_all_gather_specs(model, requested)}))
+    active = tuple(sorted({spec.dtype for spec in _iter_model_all_gather_specs(model)}))
     if not active:
         return ()
 
-    del offload  # FSDP2 CPUOffloadPolicy is supported via _CPUOffloadAllGatherShard.
-    is_auto = requested == ("auto",)
-    if fsdp_mode == "fsdp2" and not sharded:
-        if not (
-            is_auto
-            and fsdp_enabled
-            and not extra_parallel_only
-            and not compile_enabled
-            and not tp_enabled
-            and mixed_precision is not None
-            and mixed_precision.enable
-            and mixed_precision.param_dtype == "bfloat16"
-        ):
-            return ()
-
-    if tp_enabled:
-        if is_auto:
-            logger.warning_rank0(
-                f"Skipping automatic low_precision_all_gather ({', '.join(active)}) because tensor parallel is enabled."
-            )
-            return ()
-        raise ValueError(f"low_precision_all_gather ({', '.join(active)}) does not support tensor parallel.")
-
-    incompatible_policy = (
-        fsdp_mode != "fsdp2"
+    if (
+        not fsdp_enabled
+        or fsdp_mode != "fsdp2"
         or extra_parallel_only
         or mixed_precision is None
         or not mixed_precision.enable
         or mixed_precision.param_dtype != "bfloat16"
-    )
-    if incompatible_policy:
-        if is_auto:
-            return ()
-        raise ValueError(
-            f"low_precision_all_gather ({', '.join(active)}) requires native FSDP2 with BF16 mixed precision."
-        )
+    ):
+        return ()
     if compile_enabled:
-        if is_auto:
-            logger.warning_rank0(
-                f"Skipping automatic low_precision_all_gather ({', '.join(active)}) because torch.compile is enabled."
-            )
-            return ()
-        raise ValueError(f"low_precision_all_gather ({', '.join(active)}) does not support torch.compile.")
+        logger.warning_rank0(
+            f"Skipping low-precision all-gather ({', '.join(active)}) because torch.compile is enabled."
+        )
+        return ()
     return active
 
 
 def prepare_low_precision_all_gather(
     model: nn.Module,
-    modes: Sequence[str],
+    modes: Sequence[str] | None = None,
     *,
     allow_fallback: bool = False,
+    skipped_fqns: set[str] | None = None,
 ) -> dict[str, str]:
     """Validate shared-weight consumers and record selected aliases before FSDP sharding."""
-    _, shared_aliases = _collect_selected_params(model, modes, allow_fallback=allow_fallback)
+    _, shared_aliases = _collect_selected_params(
+        model, modes, allow_fallback=allow_fallback, skipped_fqns=skipped_fqns
+    )
     return shared_aliases
 
 
@@ -600,9 +571,10 @@ def register_low_precision_all_gather(
     modes: Sequence[str] | None = None,
     *,
     allow_fallback: bool = False,
+    exclude_fqns: Sequence[str] | set[str] = (),
 ) -> dict[str, int]:
     """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
-    selected, _ = _collect_selected_params(model, modes, allow_fallback=allow_fallback)
+    selected, _ = _collect_selected_params(model, modes, allow_fallback=allow_fallback, exclude_fqns=exclude_fqns)
     if not selected:
         return {}
 

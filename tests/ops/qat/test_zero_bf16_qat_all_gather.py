@@ -267,7 +267,7 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         model.load_state_dict(ref.state_dict())
 
         active = resolve_low_precision_all_gather(
-            model, ["auto"], MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+            model, MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
         )
         assert active == ("mxfp4", "qat_fp32"), f"Unexpected active modes: {active}"
 
@@ -289,7 +289,7 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         fully_shard(model.shared_mlp, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
         fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
 
-        counts = register_low_precision_all_gather(model, ["auto"])
+        counts = register_low_precision_all_gather(model)
         assert counts == {"mxfp4": 2, "qat_fp32": 7}, f"Unexpected hook counts: {counts}"
 
         observed: dict[str, tuple[type, torch.dtype]] = {}
@@ -446,9 +446,7 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
 
         active = resolve_low_precision_all_gather(
             model,
-            ["auto"],
             MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32"),
-            offload=True,
         )
         assert active == ("mxfp4", "qat_fp32"), f"Unexpected active modes under CPU offload: {active}"
 
@@ -485,7 +483,7 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
             reshard_after_forward=True,
         )
 
-        counts = register_low_precision_all_gather(model, ["auto"])
+        counts = register_low_precision_all_gather(model)
         assert counts == {"mxfp4": 2, "qat_fp32": 7}, f"Unexpected hook counts: {counts}"
         for name, p in model.named_parameters():
             assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}, got {p.to_local().device}"

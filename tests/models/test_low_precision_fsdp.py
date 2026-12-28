@@ -31,7 +31,7 @@ _SELECTED = {
 }
 
 
-def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
+def _build(path, rows, *, enable_gradient_checkpointing, resume=False):
     from torch.distributed.fsdp import FSDPModule
 
     from veomni.arguments import MixedPrecisionConfig
@@ -54,7 +54,6 @@ def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
         enable_reentrant=False,
         broadcast_model_weights_from_rank0=True,
         should_skip_hf_weight_load=resume,
-        low_precision_all_gather=[rows["gated_mlp_implementation"]["kwargs"]["dtype"]] if gather else [],
     ).train()
     names = {id(param): name for name, param in model.named_parameters()}
     hooked = set()
@@ -67,7 +66,7 @@ def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
                 if hasattr(local, "fsdp_pre_all_gather"):
                     assert hasattr(local, "fsdp_post_all_gather"), name
                     hooked.add(name)
-    assert hooked == (_SELECTED if gather else set())
+    assert hooked == _SELECTED
     return model, torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
 
 
@@ -207,7 +206,7 @@ def _worker(root, emulated, dtype):
 
         # Non-checkpointing lifecycle: forward saves the gathered weight, post-forward
         # reshard frees its storage, and backward re-unshards it in place.
-        model, optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False)
+        model, optimizer = _build(base, rows, enable_gradient_checkpointing=False)
         initial = _master_snapshot(model)
         step_results = []
         for step in range(2):
@@ -219,7 +218,7 @@ def _worker(root, emulated, dtype):
                 DistributedCheckpointer.save(str(dcp), {"model": model, "optimizer": optimizer})
 
         expected = _master_snapshot(model)
-        resumed, resumed_optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False, resume=True)
+        resumed, resumed_optimizer = _build(base, rows, enable_gradient_checkpointing=False, resume=True)
         DistributedCheckpointer.load(str(dcp), {"model": resumed, "optimizer": resumed_optimizer})
         torch.testing.assert_close(
             _step(resumed, resumed_optimizer, 1, inspect_payload=True, emulated=emulated, verify_reshard=True),
@@ -233,13 +232,13 @@ def _worker(root, emulated, dtype):
         save_hf_safetensor(
             save_hf_safetensor_path=str(hf), ckpt_manager="dcp", model=resumed, model_assets=[resumed.config]
         )
-        reloaded, _ = _build(hf, rows, gather=True, enable_gradient_checkpointing=False)
+        reloaded, _ = _build(hf, rows, enable_gradient_checkpointing=False)
         torch.testing.assert_close(
             _master_snapshot(reloaded), {n: t.bfloat16().float() for n, t in expected.items()}, **exact
         )
 
         # Gradient-checkpointing lifecycle: recomputation unshards during backward and matches eager bit-for-bit.
-        ckpt_model, ckpt_optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=True)
+        ckpt_model, ckpt_optimizer = _build(base, rows, enable_gradient_checkpointing=True)
         for step in range(2):
             ckpt_result = _step(ckpt_model, ckpt_optimizer, step, inspect_payload=True, emulated=emulated)
             torch.testing.assert_close(ckpt_result, step_results[step], **exact)
@@ -312,8 +311,8 @@ def test_installs_only_the_resolved_llama_projections(gloo_mesh):
 
 
 @_cpu_mesh
-@pytest.mark.parametrize("both_selected, error", [(False, "also used by"), (True, "same FSDP unit")])
-def test_cross_block_shared_projection_weights(gloo_mesh, monkeypatch, both_selected, error):
+@pytest.mark.parametrize("both_selected", [False, True])
+def test_cross_block_shared_projection_weights(gloo_mesh, monkeypatch, both_selected):
     """The Gloo fixture only establishes the process group that the parallel state reuses."""
     pytest.importorskip("torchao")
 
@@ -341,7 +340,11 @@ def test_cross_block_shared_projection_weights(gloo_mesh, monkeypatch, both_sele
     monkeypatch.setattr(torch_parallelize, "get_device_type", lambda: "cpu")
     _init_parallel_state(device_type="cpu")
     try:
-        with pytest.raises(ValueError, match=error):
-            torch_parallelize.parallelize_model_fsdp2(model, init_device="meta", low_precision_all_gather=["mxfp8"])
+        if both_selected:
+            with pytest.raises(ValueError, match="same FSDP unit"):
+                torch_parallelize.parallelize_model_fsdp2(model, init_device="meta")
+        else:
+            wrapped = torch_parallelize.parallelize_model_fsdp2(model, init_device="meta")
+            assert not hasattr(wrapped.model.layers[0].self_attn.q_proj.weight._local_tensor, "fsdp_pre_all_gather")
     finally:
         clear_parallel_state()
