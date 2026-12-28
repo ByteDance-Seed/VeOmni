@@ -35,6 +35,11 @@ Only the split layout above is supported for training resume; pre-split checkpoi
 
 ### Resume constraints
 
+All ranks must use the same checkpoint paths, save schedule and model/parallel
+configuration. The trainer does not compare a copy of that shared configuration
+on every rank. Some rank-local checkpoint and cursor operations coordinate
+failures; this is not a guarantee for every I/O path.
+
 With `train.checkpoint.manager: dcp`, `load_path: auto` discovers the newest
 structurally complete step, including a model-only step without optimizer
 state. Discovery does not prove that the step is valid for training resume.
@@ -62,6 +67,128 @@ externally mapped storage cannot be reliably identified and must not be used
 for model aliases. Quantized, non-strided and meta model tensors are unsupported.
 File-backed optimizer moments are separate and are not restricted here.
 
+For main-process dynamic batching in the text and VLM trainers, exact resume
+requires either a native mapping dataset with an unchanged dataset fingerprint
+and native stateful and batch samplers, or an attested replayable weighted
+multi-source dataset as described below. Both require snapshots at every source
+step, no custom data-loader generator, in-order workers and disabled background prefetch.
+The checkpoint records the data/worker geometry, epoch length, source settings
+and input-parallel settings. A changed or missing cursor, geometry, source
+fingerprint or RNG state is rejected. Worker-mode batching and custom or other
+iterable sources use separate paths and are not qualified by this contract.
+Fixed-batch, worker-mode, custom and other iterable sources do not establish an
+exact continuation guarantee; weighted loaders still enforce their provenance
+and compatibility checks when restoring a cursor. MultiOptimizer recovery
+continues to validate the optimizer generation and warns when the loader has no
+verified exact data-resume contract. A cursor saved under the strict dynamic
+contract cannot be restored through a different data path.
+Custom weighted sources and loaders must implement the
+[exact data-resume extension contract](exact_data_resume.md); merely exposing a
+`state_dict()` does not establish that the data stream is reproducible.
+Exact continuation starts after a completed optimizer step; step-zero cursors
+are rejected because iterator initialization may advance CPU RNG.
+
+When the model checkpoint manager provides strict MultiOptimizer generation
+receipts, the trainer sidecar records that generation and recovery requires it
+to match the optimizer checkpoint and step. Managers without this protocol must
+still provide the standard completion manifest and DCP markers for optimizer
+continuation; custom checkpoint layouts without that evidence are rejected.
+These checks do not establish optimizer-to-cursor identity for such managers.
+
+Set `data.resume_input_contract` to `sha256:<64 lowercase hex characters>`
+before training, and set `data.resume_input_deterministic=true` only when the
+input snapshot, tokenizer, chat template, processor, collator and transforms are
+immutable and deterministic. The digest is a **caller attestation**, not a
+hash that VeOmni independently computes from those inputs. It must identify a
+trusted manifest covering those components and their code/configuration. The
+same digest and settings are required on resume. A missing contract emits a
+startup warning; training and export can proceed, but dynamic SFT trainer-state
+resume is rejected because its cursor cannot be proven exact. This also applies
+to weighted multi-source SFT: set the attestations before training if its
+trainer-state checkpoint must be exactly resumable. For weighted HF streaming,
+Omni trainer-state recovery also requires these fields: configure them before
+the first training run, or recovery is rejected. This source check alone does not
+establish exact recovery of the whole training trajectory. To start a new
+data stream, load the model weights as a new run instead of resuming its trainer
+state. Other trainer paths keep their existing resume contracts, including
+their own strict optimizer and data-codec checks where applicable.
+
+For the attested weighted multi-source streaming path, each worker reconstructs
+the original Hugging Face stream and rereads the rows that its source consumed
+in the saved epoch. This reconstructs the shuffle buffer, which the Hugging Face
+streaming cursor does not persist. It can substantially increase restart time
+and source I/O; it does not add a source replay to each training step. The source
+files and all transforms must be immutable and semantically stateless, including
+no untracked RNG or mutable worker state. The fingerprint cannot independently
+prove file contents: a caller-supplied manifest must identify the actual snapshot.
+The native loader consumes file-backed sources supported by `get_data_files`;
+platform-specific dataset identifiers must first be resolved to immutable files.
+Switching loaders or materializing sources can change sampling and row order.
+A cursor from another loader is not an exact native continuation: initialize a
+new data stream from model weights or use a separately verified migration.
+Saved source order, weights, seed, worker and DP geometry must match. Version-0
+multi-source cursors lack that provenance and are rejected for exact resume; use
+weights-only initialization or a separately verified producer-specific migration.
+
+Distributed replay requires at least one worker on each rank that owns a loader,
+in-order delivery and
+a working Gloo control group. `data.resume_replay_timeout_seconds` limits each
+worker response; rank coordination uses `(num_workers + 1)` times that value
+plus 30 seconds, so the total wait can be much longer than the per-worker timeout.
+The cold-resume and networking behavior must be validated for the exact data,
+torchdata, hardware and multi-node configuration used for training. This SFT
+contract does not establish DPO exact recovery for weighted streaming sources.
+For fresh training, persistent workers support the built-in file-backed HF
+sources. A custom source must explicitly provide the epoch-restart contract;
+otherwise construction fails rather than risk reusing the previous epoch.
+
+At a completed SFT epoch, in-order workers preserve the buffered samples and
+start the next epoch with a fresh sampler. Persistent workers are supported at
+this boundary only for the attested weighted replayable stream; persistent
+mapping workers, stochastic transforms and independent worker RNG state are not
+qualified. Legacy cursors without the saved geometry, source contract and phase
+are rejected. No legacy migration tool is provided here: old releases differed
+in step accounting and batching behavior, so migration requires a separately
+verified producer-specific implementation. Starting a new data stream requires
+a new training run rather than claiming exact continuation from that cursor.
+Exhausted one-shot sources cannot be drained independently by each rank as a
+distributed continuation; use a restartable source or coordinated exhaustion.
+For safety, cursors written by the prior exhausted-source experiment with its
+exhaustion flag set are rejected instead of reopening the source. This does
+not coordinate ordinary input exhaustion across ranks.
+With background prefetch enabled, exact resume of `drop_last=False` flush
+batches assumes consumers do not mutate yielded microbatches; prefetch can
+snapshot the cursor before such a mutation. Prefetching can also advance a
+restarted source's CPU RNG ahead of the consumed cursor, so model RNG may
+diverge after resume even when the text samples are deterministic. Validate
+the loader and prefetch configuration used by a training profile.
+
+When main-process dynamic batching emits padded micro-batches in single-process
+SFT, padding is excluded from loss token counts, channel loss and auxiliary
+metrics, and its model forward/backward is skipped. Distributed main-process
+dynamic batching must use `drop_last=True` until tail step counts can be
+coordinated across ranks. All distributed loaders, including finite native
+worker-based loaders, must coordinate fetch failures and EOF before entering
+the trainer and avoid injecting padded micro-batches. DPO and Omni reject padded
+micro-batches; custom data loaders must not inject padding into those objectives.
+DiT also rejects marked padding.
+The distributed padding guard adds one small collective before step-begin
+callbacks. SFT propagates callback errors in its existing loss-token reduction;
+DPO, Omni and DiT use a separate small error synchronization after callbacks.
+SFT still counts valid loss tokens after step-begin callbacks, so callbacks can
+adjust labels before the loss denominator is computed. Distributed training
+rejects unequal microbatch counts across ranks. Step-begin callbacks must not
+replace or reorder microbatches, or change the microbatch count, target-key
+structure or padding flags. Callback-internal collectives must coordinate their
+own failures; a failure before such a collective can still strand another rank.
+If any rank has auxiliary target keys, their union is synchronized once per
+step; missing targets contribute zero and keys are reduced in sorted order.
+This includes MTP inputs; object-gather overhead on accelerators is unmeasured.
+Environment-meter token and FLOP estimates likewise count useful batches only.
+The main dynamic loader's configured `train_steps` limit is unchanged: a
+normal trainer does not consume extra flush batches beyond that limit, and a
+restartable source can be replayed to fill the requested number of steps.
+
 For a `MultiOptimizer`, a completed checkpoint is not overwritten in place:
 the save fails before changing its manifest or shards. When rewinding to an
 earlier checkpoint, write the new run to a different output directory to avoid
@@ -74,6 +201,16 @@ differs from the restored optimizer stops resume before training. An older
 unversioned sidecar requires a verified migration or a fresh weights-only run;
 it is not silently combined with a restored optimizer and scheduler. Matching
 step and generation alone do not prove exact dataloader or RNG recovery.
+For ordinary optimizers as well, resume fails if any rank is missing trainer
+state or a required RNG state, or if a completed-step checkpoint lacks the
+cursor for an active dataloader. This prevents restoring optimizer state while
+restarting the data, random stream or step counter. Optimizer continuation also
+requires a complete source manifest and matching step and world size, even when
+saving to a different output directory. For ordinary optimizers, a legacy
+manifest without `model_state` retains its documented model-state default; a
+MultiOptimizer requires `model_state: true`. A checkpoint without the required
+proof needs a verified migration. To start from weights only, use a model-only
+load without an optimizer rather than a training checkpoint resume.
 If a restored run has not established a same-step save receipt, an immediate
 export to the already completed step fails rather than overwriting that DCP.
 
@@ -92,6 +229,13 @@ Optimizer class implementations, instance-level `state_dict` wrappers and
 registered hooks are trusted to preserve parameter IDs, group mappings and
 update semantics. A wrapper that changes the serialized mapping needs a
 matching, validated restore implementation for exact continuation.
+
+When resuming a split-layout checkpoint with an ordinary Adam optimizer into
+its original output directory, the trainer reuses an unchanged same-step
+checkpoint only after validating the completed manifest, model and optimizer
+load, RNG state and available data cursor. If those cannot be established, use
+a different output directory. This guard does not prove optimizer group identity
+or claim exact recovery for unproven optimizer formats.
 
 ## Converting DCP to HuggingFace Format
 

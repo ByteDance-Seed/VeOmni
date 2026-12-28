@@ -87,7 +87,7 @@ must also be validated for an offloading implementation.
 
 ## Framework call sites and restore behavior
 
-1. [`MultiOptimizer._sparse_state_dict()`](../../veomni/optim/optimizer.py#L609)
+1. [`MultiOptimizer._sparse_state_dict()`](../../veomni/optim/optimizer.py#L611)
    enters the context around PyTorch's
    optimizer-state serialization. Registered adapter implementations must
    preserve live state and serialize all initialized fields and group options
@@ -98,7 +98,7 @@ must also be validated for an offloading implementation.
    load checks the checkpoint's identity, field names, dtypes and shapes before
    preparing initialized state for the saved owners. Rank-local ownership and
    the supported parallel geometry are not automatically resharded.
-3. [`MultiOptimizer._dcp_load_state_dict()`](../../veomni/optim/optimizer.py#L659)
+3. [`MultiOptimizer._dcp_load_state_dict()`](../../veomni/optim/optimizer.py#L661)
    enters the context again while
    PyTorch applies the optimizer state. The trusted adapter must restore every
    validated field without changing its value or dtype. An optimizer may
@@ -121,18 +121,18 @@ is not an acceptance test.
 ## Optional file-backed state abort hook
 
 An optimizer that owns file-backed state may provide the zero-argument
-`checkpoint_abort_file_backed_state()` hook. If post-DCP restore validation,
-extra-state restoration, generation checking, or the final distributed barrier
-in `ModelCheckpointManager.load()` fails after loading state, the manager
-fences the optimizer and calls this hook on the optimizer and on each
-`MultiOptimizer` leaf that defines it. The hook owns its optimizer's cleanup or
-invalidation: it should make any partially restored file-backed state unusable
-until the optimizer is rebuilt or explicitly recovered. It must not perform
-collectives and should be safe to call more than once. The manager ignores
-ordinary cleanup exceptions so the original failure is propagated; it does not
-report the checkpoint as successfully loaded. Optimizers without file-backed
-state need no hook.
-
-The manager calls this hook only when a post-load validation or barrier failure
-occurs after DCP has restored state; file-backed optimizers and checkpointers
-remain responsible for cleanup at their own earlier failure sites.
+`checkpoint_abort_file_backed_state()` hook.
+[`ModelCheckpointManager.load()`](../../veomni/models/checkpoint/manager.py#L356)
+fences the optimizer and calls the hook on the optimizer and on each
+`MultiOptimizer` leaf that defines it if checkpoint loading, trainer step or
+scheduler restoration, generation validation, or the final distributed barrier
+fails. These failures may occur before, during, or after optimizer state
+restoration, so the hook must tolerate uninitialized, partially restored, and
+fully restored state. The hook owns its optimizer's cleanup or invalidation: it
+should make any partially restored file-backed state unusable until the
+optimizer is rebuilt or explicitly recovered. It must not perform collectives
+and should be safe to call more than once. The manager ignores ordinary cleanup
+exceptions so the original failure is propagated; it does not report the
+checkpoint as successfully loaded. Optimizers without file-backed state need
+no hook. Failures before checkpoint loading starts remain the responsibility of
+their original owners.
