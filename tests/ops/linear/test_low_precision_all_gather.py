@@ -309,7 +309,7 @@ def test_shared_weight_consumers(mesh, shared):
 @pytest.mark.parametrize(
     ("other", "error"),
     [
-        ({"dtype": "fp8", "recipe": "rowwise"}, "also used by"),
+        ({"dtype": "fp8", "recipe": "rowwise"}, "conflicting all-gather configs"),
         ({"dtype": "mxfp8"}, "conflicting all-gather configs"),
     ],
 )

@@ -663,9 +663,8 @@ def parallelize_model_fsdp2(
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
             compile_enabled=compile_config.enable,
-            sharded=_fsdp_shard_axis_enabled(ps) if ps is not None else True,
             tp_enabled=bool(getattr(ps, "tp_enabled", False)) if ps is not None else False,
-            fsdp_enabled=bool(getattr(ps, "fsdp_enabled", True)) if ps is not None else True,
+            fsdp_enabled=True,
         )
         if active_low_precision_all_gather:
             low_precision_all_gather_aliases = prepare_low_precision_all_gather(
