@@ -24,7 +24,14 @@ from torch import Tensor
 from ...optional import optional_tensor
 
 
-_NATIVE_CHUNK_GATED_DELTA_RULE = None
+_CACHED_FLA_ENTRYPOINT = None
+_CACHED_NATIVE_ENTRYPOINT = None
+
+
+def _load_fla_chunk_gated_delta_rule():
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    return chunk_gated_delta_rule
 
 
 def _resolve_native_chunk_gated_delta_rule(entrypoint):
@@ -37,12 +44,12 @@ def _resolve_native_chunk_gated_delta_rule(entrypoint):
 
 @torch.compiler.disable
 def _call_native_chunk_gated_delta_rule(*args, **kwargs):
-    global _NATIVE_CHUNK_GATED_DELTA_RULE
-    if _NATIVE_CHUNK_GATED_DELTA_RULE is None:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-        _NATIVE_CHUNK_GATED_DELTA_RULE = _resolve_native_chunk_gated_delta_rule(chunk_gated_delta_rule)
-    return _NATIVE_CHUNK_GATED_DELTA_RULE(*args, **kwargs)
+    global _CACHED_FLA_ENTRYPOINT, _CACHED_NATIVE_ENTRYPOINT
+    entrypoint = _load_fla_chunk_gated_delta_rule()
+    if entrypoint is not _CACHED_FLA_ENTRYPOINT:
+        _CACHED_NATIVE_ENTRYPOINT = _resolve_native_chunk_gated_delta_rule(entrypoint)
+        _CACHED_FLA_ENTRYPOINT = entrypoint
+    return _CACHED_NATIVE_ENTRYPOINT(*args, **kwargs)
 
 
 def wrapper(

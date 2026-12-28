@@ -1159,8 +1159,8 @@ def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
 
         entrypoint = torch.compiler.disable(dispatch)
 
+    monkeypatch.setattr(chunk_fla, "_load_fla_chunk_gated_delta_rule", lambda: entrypoint)
     resolved = chunk_fla._resolve_native_chunk_gated_delta_rule(entrypoint)
-    monkeypatch.setattr(chunk_fla, "_NATIVE_CHUNK_GATED_DELTA_RULE", resolved)
 
     @torch.compile(backend="eager")
     def run_resolved(q):
