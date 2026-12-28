@@ -27,6 +27,7 @@ usage/ops.md
 usage/parallelism.md
 usage/checkpoint.md
 usage/trainer.md
+usage/rl_trainer.md
 usage/adding_models.md
 usage/multimodal_data_processing.md
 usage/data_packing_and_dyn_bsz.md
