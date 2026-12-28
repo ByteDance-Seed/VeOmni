@@ -30,7 +30,6 @@ through ``VeomniOp`` without backend branching:
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 from .....distributed.moe.moe_utils import generate_weights_idx, permute, unpermute
@@ -62,28 +61,51 @@ def _validate_npu_unpermute_inputs(permuted_tokens: Tensor, row_ids_map: Tensor,
         )
 
 
+def build_routing_map(indices: Tensor, num_experts: int) -> Tensor:
+    """Build the 2-D ``[num_experts, num_tokens]`` routing map without a 3-D one-hot.
+
+    Equivalent to ``F.one_hot(indices, num_classes=num_experts).permute(2, 1, 0).sum(dim=1)``,
+    including repeated expert slots from hash routing, while allocating one 2-D
+    ``int32`` tensor instead of a ``[num_tokens, top_k, num_experts]`` ``int64`` mask.
+    """
+    idx = indices.transpose(0, 1).contiguous()
+    routing_map = torch.zeros((num_experts, indices.shape[0]), dtype=torch.int32, device=indices.device)
+    routing_map.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))
+    return routing_map
+
+
 def permute_eager(
     tokens: Tensor,
     indices: Tensor | None = None,
     *,
     expert_mask: Tensor | None = None,
+    routing_map: Tensor | None = None,
     num_experts: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Permute tokens using the ``routing_map`` path in :mod:`veomni.distributed.moe.moe_utils`."""
-    if expert_mask is None:
+    if expert_mask is not None:
+        if tokens.ndim != 2:
+            raise ValueError(f"moe_token_permute expects 2-D tokens [N, H], got {tuple(tokens.shape)}.")
+        routing_width = expert_mask.shape[1]
+        if routing_map is None:
+            routing_map = expert_mask.sum(dim=1)
+    elif routing_map is not None:
+        if tokens.ndim != 2:
+            raise ValueError(f"moe_token_permute expects 2-D tokens [N, H], got {tuple(tokens.shape)}.")
+        routing_width = indices.shape[1] if indices is not None else routing_map.shape[0]
+    else:
         if indices is None or num_experts is None:
-            raise ValueError("moe_token_permute(eager) requires expert_mask or both indices and num_experts.")
+            raise ValueError(
+                "moe_token_permute(eager) requires expert_mask, routing_map, or both indices and num_experts."
+            )
         _validate_permute_inputs(tokens, indices)
-        expert_mask = F.one_hot(indices, num_classes=num_experts).permute(2, 1, 0)
-    elif tokens.ndim != 2:
-        raise ValueError(f"moe_token_permute expects 2-D tokens [N, H], got {tuple(tokens.shape)}.")
+        routing_map = build_routing_map(indices, num_experts)
+        routing_width = indices.shape[1]
 
-    routing_map = expert_mask.sum(dim=1)
-    # ``expert_mask`` is [experts, top_k, tokens], so dim 1 is the routing width.
-    # Passing ``top_k`` validates that the routed entry count stays within
+    # Passing the routing width validates that the routed entry count stays within
     # ``[num_tokens, num_tokens * top_k]`` (allowing repeated hash-routing slots)
     # before entering the EP all-to-all collectives.
-    permuted_tokens, mapping = permute(tokens, routing_map, expert_mask.shape[1])
+    permuted_tokens, mapping = permute(tokens, routing_map, routing_width)
     return permuted_tokens, mapping, routing_map
 
 
@@ -121,7 +143,7 @@ def unpermute_eager(
     if selected_experts is None or num_experts is None:
         raise ValueError("moe_token_unpermute(eager) requires selected_experts and num_experts.")
     if routing_map is None:
-        routing_map = F.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0).sum(dim=1)
+        routing_map = build_routing_map(selected_experts, num_experts)
 
     weights_idx = generate_weights_idx(probs, selected_experts, num_experts)
     return unpermute(

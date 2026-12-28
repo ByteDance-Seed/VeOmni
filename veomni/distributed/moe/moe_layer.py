@@ -68,8 +68,13 @@ def preprocess(
     ep_group: dist.ProcessGroup,
     *,
     selected_experts: Optional[torch.Tensor] = None,
+    routing_map: Optional[torch.Tensor] = None,
 ) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor]:
-    if expert_mask is not None:
+    if routing_map is not None:
+        # One row per non-zero ``(expert, token)`` entry; ``ne(0)`` deduplicates
+        # repeated top-k/hash slots just as ``expert_mask.any(dim=1)`` did.
+        num_local_tokens_per_expert = routing_map.ne(0).sum(dim=1)
+    elif expert_mask is not None:
         # ``moe_token_permute(eager)`` folds top-k slots with ``expert_mask.sum(dim=1)``
         # and dispatches one row per non-zero ``(expert, token)`` entry while
         # ``moe_token_unpermute(eager)`` sums repeated slot weights via ``weights_idx``.
@@ -82,7 +87,7 @@ def preprocess(
         # the permuted row counts directly and avoids materializing a 3-D ``one_hot``.
         num_local_tokens_per_expert = torch.bincount(selected_experts.reshape(-1), minlength=num_experts)
     else:
-        raise ValueError("preprocess requires either expert_mask or selected_experts.")
+        raise ValueError("preprocess requires either expert_mask, routing_map, or selected_experts.")
 
     return _gather_ep_splits(num_local_tokens_per_expert, num_experts, ep_group)
 
@@ -97,6 +102,7 @@ def token_pre_all2all(
     ep_group: Optional[dist.ProcessGroup] = None,
     *,
     selected_experts: Optional[torch.Tensor] = None,
+    routing_map: Optional[torch.Tensor] = None,
     token_permute_impl: str = "eager",
 ) -> torch.Tensor:
     from ...ops import VeomniOp
@@ -105,9 +111,12 @@ def token_pre_all2all(
     hidden_states = hidden_states.reshape(-1, hidden_dim)
     org_hidden_states_shape = hidden_states.shape
 
+    permute_kwargs = {"expert_mask": expert_mask, "num_experts": num_experts}
+    if token_permute_impl == "eager":
+        permute_kwargs["routing_map"] = routing_map
     local_permuted_hidden_states, local_input_permutation_mapping, routing_map = VeomniOp(
         "moe_token_permute", "standard", token_permute_impl
-    )(hidden_states, selected_experts, expert_mask=expert_mask, num_experts=num_experts)
+    )(hidden_states, selected_experts, **permute_kwargs)
 
     global_permuted_hidden_states = all_to_all(ep_group, local_permuted_hidden_states, output_splits, input_splits)
 
@@ -207,31 +216,31 @@ def dispatch_to_ep_class(
         ``[B, S, H]`` (or ``[N, H]``) — same shape as ``hidden_states``.
     """
     ep_state = get_parallel_state()
-    expert_mask = (
-        torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)
-        if token_permute_impl == "eager"
-        else None
-    )
+    from ...ops.kernels.moe_experts.shared.token_permute import build_routing_map
+
+    routing_map_seed = build_routing_map(selected_experts, num_experts) if token_permute_impl == "eager" else None
     input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
         preprocess(
-            expert_mask=expert_mask,
+            expert_mask=None,
             num_experts=num_experts,
             ep_group=ep_state.ep_group,
             selected_experts=selected_experts,
+            routing_map=routing_map_seed,
         )
     )
     permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
         hidden_states=hidden_states,
-        expert_mask=expert_mask,
+        expert_mask=None,
         num_experts=num_experts,
         input_splits=input_splits,
         output_splits=output_splits,
         num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
         ep_group=ep_state.ep_group,
         selected_experts=selected_experts,
+        routing_map=routing_map_seed,
         token_permute_impl=token_permute_impl,
     )
-    del expert_mask
+    del routing_map_seed
 
     cpu_cumsum = torch.cumsum(num_global_sum_tokens_per_local_expert, dim=0)
     cumsum = cpu_cumsum.to(permute_tokens.device, non_blocking=True)
