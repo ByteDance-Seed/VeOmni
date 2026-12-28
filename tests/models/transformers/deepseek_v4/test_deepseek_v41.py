@@ -259,3 +259,44 @@ def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
     )
     assert "layers.0.engram.embed.weight" not in filtered
     assert "layers.0.engram.embed.scale" not in filtered
+
+
+def test_deepseek_v41_export_weights_quantizes_fp32_directly_on_non_npu(monkeypatch):
+    from veomni.models.transformers.deepseek_v4 import export_quant
+    from veomni.utils.device import IS_NPU_AVAILABLE
+
+    cfg = _tiny_v41_config(enable_vision=False, enable_engram=False)
+    cfg.text_config.quantization_config = {
+        "quant_method": "fp8",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    model = DeepseekV41ForCausalLM(cfg).float()
+    conv = create_deepseek_v41_checkpoint_tensor_converter(model)
+
+    fp4_dtypes: list[torch.dtype] = []
+    fp8_dtypes: list[torch.dtype] = []
+
+    def fake_fp4_act_quant(x, block_size=32, dequant=False):
+        fp4_dtypes.append(x.dtype)
+        return (
+            torch.zeros((x.shape[0], x.shape[1] // 2), dtype=torch.uint8),
+            torch.ones((x.shape[0], x.shape[1] // block_size), dtype=torch.float8_e8m0fnu),
+        )
+
+    def fake_fp8_weight_quant(x, block_size, scale_fmt, scale_dtype):
+        fp8_dtypes.append(x.dtype)
+        return (
+            torch.zeros_like(x, dtype=torch.float8_e4m3fn),
+            torch.ones((x.shape[0] // block_size, x.shape[1] // block_size), dtype=scale_dtype),
+        )
+
+    monkeypatch.setattr(export_quant, "fp4_act_quant", fake_fp4_act_quant)
+    monkeypatch.setattr(export_quant, "fp8_weight_quant", fake_fp8_weight_quant)
+
+    exported = dict(conv.export_weights(model))
+    expected_dtype = torch.bfloat16 if IS_NPU_AVAILABLE else torch.float32
+    assert fp4_dtypes and all(d == expected_dtype for d in fp4_dtypes)
+    assert fp8_dtypes and all(d == expected_dtype for d in fp8_dtypes)
+    assert any(k.endswith(".scale") for k in exported)
