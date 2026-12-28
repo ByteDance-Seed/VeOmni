@@ -62,9 +62,7 @@ def fp8_weight_quant(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 quantization of a 2D weight."""
     backend = _get_backend(x.device)
-    if scale_divisor is not None:
-        return backend.fp8_weight_quant(x, block_size, scale_fmt, scale_dtype, dequant, scale_divisor=scale_divisor)
-    return backend.fp8_weight_quant(x, block_size, scale_fmt, scale_dtype, dequant)
+    return backend.fp8_weight_quant(x, block_size, scale_fmt, scale_dtype, dequant, scale_divisor=scale_divisor)
 
 
 def fp4_act_quant(
@@ -75,6 +73,4 @@ def fp4_act_quant(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise FP4 quantization. ``dequant=True`` fuses quant+dequant back to BF16."""
     backend = _get_backend(x.device)
-    if scale_divisor is not None:
-        return backend.fp4_act_quant(x, block_size, dequant, scale_divisor=scale_divisor)
-    return backend.fp4_act_quant(x, block_size, dequant)
+    return backend.fp4_act_quant(x, block_size, dequant, scale_divisor=scale_divisor)

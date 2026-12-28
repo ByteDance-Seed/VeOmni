@@ -41,7 +41,7 @@ import torch
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
 from ._hardware import fp8_quantizer_backend
-from .scale import FP8_MAX, FP8_SHIFTED_SCALE_DIVISOR, resolve_fp8_scale_divisor
+from .scale import FP8_SHIFTED_SCALE_DIVISOR, resolve_fp8_scale_divisor
 
 
 # DeepSeek-V4 rounds every scale up to a power of two so that it survives
@@ -121,10 +121,9 @@ def fp8_weight_quant(
         raise ValueError(f"weight shape {(rows, cols)} is not divisible by block_size {block_size}")
     backend = _check_operand(x, scale_fmt, "weight", allow_fp32=True)
     div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
-    kwargs = {"dequant": dequant, "backend": backend}
-    if x.dtype != torch.bfloat16 or div != FP8_MAX:
-        kwargs["scale_divisor"] = div
-    return _weight_quant_impl(x, block_size, scale_fmt, scale_dtype, **kwargs)
+    return _weight_quant_impl(
+        x, block_size, scale_fmt, scale_dtype, dequant=dequant, backend=backend, scale_divisor=div
+    )
 
 
 def _local_activation_operand(x: torch.Tensor) -> torch.Tensor:
@@ -204,10 +203,9 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
         orig_shape = src.shape
         if src.ndim == 3:
             src = src.reshape(orig_shape[0] * orig_shape[1], orig_shape[2])
-        kwargs = {"dequant": True, "backend": backend}
-        if src.dtype != torch.bfloat16 or scale_divisor != FP8_MAX:
-            kwargs["scale_divisor"] = scale_divisor
-        out = _weight_quant_impl(src, block_size, scale_fmt, **kwargs)
+        out = _weight_quant_impl(
+            src, block_size, scale_fmt, dequant=True, backend=backend, scale_divisor=scale_divisor
+        )
         return out.view(orig_shape) if len(orig_shape) == 3 else out
 
     @staticmethod

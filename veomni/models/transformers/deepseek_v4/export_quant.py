@@ -52,9 +52,7 @@ def fp4_act_quant(
     require_tilelang_sm90(x.device)
     from veomni.ops.qat.quant import fp4_act_quant as impl
 
-    if scale_divisor is not None:
-        return impl(x, block_size, dequant, scale_divisor=scale_divisor)
-    return impl(x, block_size, dequant)
+    return impl(x, block_size, dequant, scale_divisor=scale_divisor)
 
 
 def fp8_weight_quant(
@@ -70,9 +68,7 @@ def fp8_weight_quant(
     else:
         from veomni.ops.qat.quant import fp8_weight_quant as impl
 
-    if scale_divisor is not None:
-        return impl(x, block_size, scale_fmt, scale_dtype, scale_divisor=scale_divisor)
-    return impl(x, block_size, scale_fmt, scale_dtype)
+    return impl(x, block_size, scale_fmt, scale_dtype, scale_divisor=scale_divisor)
 
 
 __all__ = [

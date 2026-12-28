@@ -37,7 +37,7 @@ from torch.distributed.tensor import DTensor
 
 from ...utils.device import get_torch_device
 from ._hardware import require_tilelang_sm90
-from .scale import FP4_MAX, FP4_SHIFTED_SCALE_DIVISOR, resolve_fp4_scale_divisor
+from .scale import FP4_SHIFTED_SCALE_DIVISOR, resolve_fp4_scale_divisor
 
 
 __all__ = [
@@ -255,10 +255,7 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
 
         ctx.weight_dtype = weight.dtype
         src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
-        kwargs = {"dequant": True}
-        if src.dtype != torch.bfloat16 or scale_divisor != FP4_MAX:
-            kwargs["scale_divisor"] = scale_divisor
-        return fp4_act_quant(src, block_size, **kwargs)
+        return fp4_act_quant(src, block_size, dequant=True, scale_divisor=scale_divisor)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
