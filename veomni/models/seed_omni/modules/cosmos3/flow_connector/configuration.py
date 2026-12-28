@@ -19,6 +19,10 @@ T2V_GENERATION_DEFAULTS = {
     "negative_prompt": "",
 }
 
+# ``(C, T, H, W)`` of the clean latent, written by the flow connector when it turns
+# the latent into generation-tower rows; the MoT reads the patch grid from it.
+LATENT_SHAPE_KEY = "cosmos3_latent_shape"
+
 
 class Cosmos3FlowConnectorConfig(OmniModuleConfig):
     model_type = "cosmos3_flow_connector"
@@ -30,6 +34,7 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         latent_patch_size: int = 2,
         timestep_scale: float = 0.001,
         loss_scale: float = 10.0,
+        action_dim: int = 64,
         num_train_timesteps: int = 1000,
         train_time_video_distribution: str = "waver",
         shift: Optional[dict] = None,
@@ -45,6 +50,10 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         self.latent_patch_size = latent_patch_size
         self.timestep_scale = timestep_scale
         self.loss_scale = loss_scale
+        # Both training noise and inference state use the padded action width.
+        if action_dim < 1:
+            raise ValueError(f"action_dim must be positive, got {action_dim}.")
+        self.action_dim = action_dim
         # The backbone sees ``sigma * num_train_timesteps``.
         self.num_train_timesteps = num_train_timesteps
         self.train_time_video_distribution = train_time_video_distribution

@@ -48,6 +48,7 @@ class DeepseekV41TextEncoderPreprocessor(TextEncoderPreprocessor):
             build_tokenizer(module_path),
             thinking_mode=config.thinking_mode,
             reasoning_effort=config.reasoning_effort,
+            drop_thinking=config.drop_thinking,
         )
 
 

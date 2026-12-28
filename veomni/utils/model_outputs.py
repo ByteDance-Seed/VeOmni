@@ -41,12 +41,26 @@ from transformers.modeling_outputs import (
     MoeModelOutputWithPast,
 )
 
+
 try:
     from transformers.modeling_outputs import (
         MultimodalCausalLMOutputWithPast,
         MultimodalMoeCausalLMOutputWithPast,
     )
 except ImportError:
+    MultimodalCausalLMOutputWithPast = CausalLMOutputWithPast
+    MultimodalMoeCausalLMOutputWithPast = MoeCausalLMOutputWithPast
+
+
+try:
+    from transformers.modeling_outputs import (
+        MultimodalCausalLMOutputWithPast,
+        MultimodalMoeCausalLMOutputWithPast,
+    )
+except ImportError:
+    # transformers < 5.23 (e.g. RL containers pinned to 5.18) does not define the
+    # generic Multimodal*OutputWithPast bases; fall back to the standard bases so
+    # ``model_outputs`` remains importable across environments.
     MultimodalCausalLMOutputWithPast = CausalLMOutputWithPast
     MultimodalMoeCausalLMOutputWithPast = MoeCausalLMOutputWithPast
 

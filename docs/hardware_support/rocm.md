@@ -21,8 +21,8 @@ The image takes its OS layer from `rocm/primus:v26.4` and installs VeOmni's depe
 | triton | `3.7.1+git0263a6a6.rocm7.14.0` |
 | flash-attn | `2.8.3` |
 | aiter | `0.1.12.post2.dev214+gb5e03ed19` |
-| transformers | `5.24.1` |
-| diffusers | `0.37.0` |
+| transformers | `5.27.0` |
+| diffusers | `0.43.0` |
 | python | `3.12` |
 
 flash-attn and aiter have no ROCm wheels, so `docker/rocm/Dockerfile.ROCm7.14` builds them from source at the commits `rocm/primus:v26.4` ships.
@@ -136,7 +136,7 @@ python -c "from importlib.metadata import version; print(version('amd_aiter'))"
 
 Measured against a `flash_attention_2` baseline with the same seed and data,
 on 8×MI308X. These numbers were collected under `transformers==5.16.1` and have
-not been re-measured on 5.24.1:
+not been re-measured on 5.27.0:
 
 | model | run | result |
 |---|---|---|
@@ -146,7 +146,7 @@ not been re-measured on 5.24.1:
 ### Expected speedup
 
 Measured in end-to-end training with the default configs, on 8×MI308X. As
-above, collected under `transformers==5.16.1` and not re-measured on 5.24.1:
+above, collected under `transformers==5.16.1` and not re-measured on 5.27.0:
 
 | model | attention share of kernel time | s/step FA2 → aiter | speedup |
 |---|---|---|---|

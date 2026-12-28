@@ -28,6 +28,7 @@ from .trace_callback import (
     EnvironMeterCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
+    TensorBoardTraceCallback,
     TqdmCallback,
     WandbTraceCallback,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "GlobalStateCallback",
     "EvaluateCallback",
     "WandbTraceCallback",
+    "TensorBoardTraceCallback",
     "ProfileTraceCallback",
     "EnvironMeterCallback",
     "MoERouterMonitorCallback",

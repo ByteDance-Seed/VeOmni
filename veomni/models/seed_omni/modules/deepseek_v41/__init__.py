@@ -18,4 +18,4 @@ altogether, and runs that do can give it its own EP size, optimizer, and FSDP2
 stack.
 """
 
-from . import convert_model, hf_layout, llm, mtp, ngram, text_encoder, vision  # noqa: F401
+from . import hf_layout, llm, mtp, ngram, text_encoder, vision  # noqa: F401

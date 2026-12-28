@@ -167,10 +167,14 @@ class Qwen3OmniVisionPreprocessor(ModulePreprocessorBase):
         del kwargs  # generation_kwargs unused: prep is kwarg-independent
         for sample in conversation_list:
             image_items = [
-                it for it in iter_desired_items([sample], types=["image"], roles=["user"]) if not it.is_dummy
+                it
+                for it in iter_desired_items([sample], types=["image"], exclude_roles=["assistant"])
+                if not it.is_dummy
             ]
             video_items = [
-                it for it in iter_desired_items([sample], types=["video"], roles=["user"]) if not it.is_dummy
+                it
+                for it in iter_desired_items([sample], types=["video"], exclude_roles=["assistant"])
+                if not it.is_dummy
             ]
             if image_items or video_items:
                 if image_items:

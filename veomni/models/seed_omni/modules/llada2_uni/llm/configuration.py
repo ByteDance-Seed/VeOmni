@@ -32,7 +32,7 @@ class LLaDA2UniConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     """LLaDA2.0-Uni config (text MoE backbone + optional GlmImage vision/VQ sub-configs)."""
 
     model_type = "llada2_uni"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["cache"]
     sub_configs = {"vision_config": GlmImageVisionConfig, "vq_config": GlmImageVQVAEConfig}
 
     vocab_size: int = 173568

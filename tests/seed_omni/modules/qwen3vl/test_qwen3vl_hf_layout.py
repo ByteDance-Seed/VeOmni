@@ -145,12 +145,12 @@ def _read_safetensors(root: Path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def test_qwen3_vl_registers_a_layout_beside_its_converter():
-    """The family keeps both: the converter for the offline split, the layout for a direct load."""
+def test_qwen3_vl_registers_hf_layout_without_separate_converter():
+    """Both direct loading and offline splitting go straight through ``QWEN3VL_HF_LAYOUT``."""
     from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY
 
     assert has_hf_layout("qwen3_vl")
-    assert "qwen3_vl" in OMNI_CONVERT_REGISTRY.valid_keys()
+    assert "qwen3_vl" not in OMNI_CONVERT_REGISTRY.valid_keys()
 
 
 def test_layout_routes_each_key_to_the_longest_claiming_prefix_and_back():
@@ -302,6 +302,34 @@ def test_offline_convert_matches_the_runtime_load(hf_root, tmp_path):
         assert expected.keys() == actual.keys()
         for key in expected:
             assert torch.equal(expected[key], actual[key]), (name, key)
+
+
+def test_offline_convert_resolves_hub_id_via_snapshot_download(hf_root, tmp_path, monkeypatch):
+    from transformers import PretrainedConfig
+
+    root, _ = hf_root
+    hub_id = "Qwen/Qwen3-VL-2B-Instruct"
+    snapshot_calls: list[str] = []
+    orig_get_config_dict = PretrainedConfig.get_config_dict
+
+    def fake_get_config_dict(cls, path, *args, **kwargs):
+        if path == hub_id:
+            return json.loads((root / "config.json").read_text(encoding="utf-8")), {}
+        return orig_get_config_dict.__func__(cls, path, *args, **kwargs)
+
+    def fake_snapshot_download(repo_id, *args, **kwargs):
+        snapshot_calls.append(repo_id)
+        return str(root)
+
+    monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(fake_get_config_dict))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+
+    out = tmp_path / "split_hub"
+    convert_checkpoint(hub_id, str(out), attn_implementation="eager")
+    assert snapshot_calls == [hub_id]
+    assert json.loads((out / "config.json").read_text(encoding="utf-8"))["model_type"] == "omni"
+    for name in (VISION, TEXT_ENCODER, LLM):
+        assert (out / name / "config.json").is_file()
 
 
 def test_hf_view_modules_must_all_come_from_the_layout(hf_root):

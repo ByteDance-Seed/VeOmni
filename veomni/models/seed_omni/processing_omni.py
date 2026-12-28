@@ -83,9 +83,11 @@ class OmniProcessor:
         preprocessors: dict[str, ModulePreprocessorBase],
         *,
         infer_type: str | None = None,
+        hook_prefix: str = "carrier",
     ) -> None:
         self._preprocessors: dict[str, ModulePreprocessorBase] = dict(preprocessors)
         self.infer_type: str | None = infer_type
+        self.hook_prefix: str = hook_prefix
 
     def __len__(self) -> int:
         """Number of worker-side preprocessors contributed by active graph modules."""
@@ -117,6 +119,7 @@ class OmniProcessor:
         config: OmniConfig,
         *,
         checkpoint_root: str | os.PathLike | None = None,
+        hook_prefix: str = "carrier",
     ) -> OmniProcessor:
         """Build preprocessors straight off an already-resolved :class:`OmniConfig`.
 
@@ -154,7 +157,7 @@ class OmniProcessor:
             if preprocessor is not None:
                 preprocessors[name] = preprocessor
                 logger.info_rank0(f"OmniProcessor: module '{name}' contributes {type(preprocessor).__name__}.")
-        return cls(preprocessors, infer_type=config.infer_type)
+        return cls(preprocessors, infer_type=config.infer_type, hook_prefix=hook_prefix)
 
     @classmethod
     def from_pretrained(
@@ -256,8 +259,9 @@ class OmniProcessor:
         ``{"conversation_list": [conversation]}`` for per-sample dataset
         transforms and single-request inference.
 
-        Training uses ``inference=False`` (default); single-request inference
-        uses :meth:`__call__` with ``inference=True``.
+        Training uses ``inference=False`` (default) and forwards
+        ``self.hook_prefix`` (e.g. ``"carrier"`` or ``"packed"``) to each
+        module preprocessor; single-request inference uses ``inference=True``.
         """
         if inference and self.infer_type is not None and generation_kwargs.get("infer_type") is None:
             generation_kwargs["infer_type"] = self.infer_type
@@ -265,6 +269,7 @@ class OmniProcessor:
             preprocessor(
                 batch,
                 inference=inference,
+                hook_prefix=self.hook_prefix,
                 generation_kwargs=generation_kwargs or None,
             )
 

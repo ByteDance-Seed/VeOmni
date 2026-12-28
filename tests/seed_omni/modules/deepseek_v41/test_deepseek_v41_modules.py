@@ -51,6 +51,7 @@ from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import (
 from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import image_token_types
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.ops import VeomniOp
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -351,6 +352,74 @@ class TestEndToEndTrainGraph:
         out["loss"].backward()
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[LLM].parameters())
 
+    def test_five_module_graph_trains_with_multimodal_tool_turn(self, monkeypatch):
+        """5-module DAG encodes both role='user' and role='tool' images and runs backward cleanly."""
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True)
+        model = build_toy_omni(modules)
+        model.train()
+
+        user_ids = torch.tensor([7, 8, 9], dtype=torch.long)
+        call_ids = torch.tensor([11, 12, 13], dtype=torch.long)
+        tool_text_ids = torch.tensor([15, 16], dtype=torch.long)
+        ans_ids = torch.tensor([18, 19, 20, 21], dtype=torch.long)
+
+        user_img = ConversationItem(
+            type="image",
+            value=torch.randn(1, 3, 4, 4),
+            role="user",
+            meta={"_omni_vit_grid": [1, 1], "_omni_token_types": image_token_types(1, 1), "_omni_token_len": 4},
+        )
+        tool_img = ConversationItem(
+            type="image",
+            value=torch.randn(1, 3, 4, 4),
+            role="tool",
+            meta={
+                "tool_call_id": "call_0",
+                "_omni_vit_grid": [1, 1],
+                "_omni_token_types": image_token_types(1, 1),
+                "_omni_token_len": 4,
+            },
+        )
+        sample = [
+            user_img,
+            ConversationItem(
+                type="text",
+                value=user_ids,
+                role="user",
+                meta={"input_ids": user_ids.clone(), "labels": torch.full_like(user_ids, -100)},
+            ),
+            ConversationItem(
+                type="text",
+                value=call_ids,
+                role="assistant",
+                meta={"input_ids": call_ids.clone(), "labels": call_ids.clone()},
+            ),
+            ConversationItem(
+                type="text",
+                value=tool_text_ids,
+                role="user",
+                meta={"input_ids": tool_text_ids.clone(), "labels": torch.full_like(tool_text_ids, -100)},
+            ),
+            tool_img,
+            ConversationItem(
+                type="text",
+                value=ans_ids,
+                role="assistant",
+                meta={"input_ids": ans_ids.clone(), "labels": ans_ids.clone()},
+            ),
+        ]
+
+        out = model({"conversation_list": [sample]})
+        loss = out["loss"]
+        assert torch.isfinite(loss) and loss.requires_grad
+        assert {f"{TEXT}.decode.ce_loss", f"{TEXT}.decode.mtp_loss", f"{LLM}.forward.indexer_kl_loss"} <= set(
+            out["losses"]
+        )
+        loss.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[VISION].parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in modules[LLM].parameters())
+
     def test_five_module_graph_token_mean_count_and_grad_accum_step(self, monkeypatch):
         """DeepSeek-V4.1 multi-loss (ce + mtp + indexer_kl) runs OmniTrainer token_mean across 2 unequal micro-batches."""
         from contextlib import nullcontext
@@ -649,7 +718,7 @@ class TestLinearFactoryAndOpsBinding:
         layer0 = llm.model.layers[0]
         assert isinstance(llm.model.veomni_mhc_collapse, VeomniOp) and llm.model.veomni_mhc_collapse.impl == "eager"
         assert isinstance(layer0.attn_hc.veomni_mhc_pre, VeomniOp) and layer0.attn_hc.veomni_mhc_pre.impl == "eager"
-        assert isinstance(layer0.veomni_mhc_collapse, VeomniOp) and layer0.veomni_mhc_collapse.impl == "eager"
+        assert isinstance(layer0.ffn_hc.veomni_mhc_pre, VeomniOp) and layer0.ffn_hc.veomni_mhc_pre.impl == "eager"
         assert isinstance(layer0.veomni_mhc_post, VeomniOp) and layer0.veomni_mhc_post.impl == "eager"
         assert isinstance(layer0.mlp.experts.veomni_moe, VeomniOp) and layer0.mlp.experts.veomni_moe.impl == "eager"
         assert isinstance(layer0.mlp.shared_experts.veomni_gated_mlp, VeomniOp)
@@ -820,6 +889,57 @@ class TestReviewRegressions:
         )
         assert out["grids"] == [grid]
         assert len(vis._visual_output_slots) == 1 and vis._visual_output_slots[0].item is real_item
+
+    def test_llm_get_decoder_exposes_backbone_layers(self):
+        cfg = tiny_llm_config()
+        llm = DeepseekV41Llm(cfg)
+        decoder = llm.get_decoder()
+        assert decoder is llm.model
+        assert len(decoder.layers) == cfg.num_hidden_layers
+
+    def test_attn_sink_follows_default_dtype(self):
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            llm = DeepseekV41Llm(tiny_llm_config())
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        for layer in llm.model.layers:
+            assert layer.self_attn.attn_sink.dtype == torch.bfloat16
+
+    def test_llm_and_mtp_inherit_base_fsdp_cpu_offload_device_resolution(self):
+        from veomni.models.checkpoint.weights import init_empty_weights
+        from veomni.models.modeling_base import set_fsdp_cpu_offload_device
+
+        mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
+        mtp_schedule.pop("kept_layer_ids", None)
+        mtp_cfg = DeepseekV41MtpConfig(
+            **(
+                tiny_llm_config(
+                    dspark_block_size=2,
+                    dspark_markov_rank=16,
+                    dspark_n_routed_experts=4,
+                    dspark_num_experts_per_tok=2,
+                    **mtp_schedule,
+                ).to_dict()
+            )
+        )
+        fake_dev = torch.device("privateuseone", 0)
+
+        for cls, cfg in ((DeepseekV41Llm, tiny_llm_config()), (DeepseekV41Mtp, mtp_cfg)):
+            mod = cls(cfg)
+            assert mod.device == torch.device("cpu")
+
+            set_fsdp_cpu_offload_device(mod, fake_dev)
+            assert mod.device == fake_dev
+
+            with init_empty_weights():
+                empty_mod = cls(cfg)
+            assert empty_mod.device.type == "meta"
+
+            with torch.device("meta"):
+                meta_mod = cls(cfg)
+            assert meta_mod.device.type == "meta"
 
     def test_reentrant_gradient_checkpointing_rejected_on_llm_and_mtp(self):
         llm = DeepseekV41Llm(tiny_llm_config())
@@ -1070,7 +1190,7 @@ class TestReviewRegressions:
         assert not deq_conv.can_handle_tensor("tables.0.weight", torch.zeros(40, 128, dtype=torch.bfloat16))
 
     def test_build_configs_enables_emit_draft_hiddens_when_mtp_present(self):
-        from veomni.models.seed_omni.modules.deepseek_v41.convert_model import _build_configs
+        from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import _build_configs
 
         mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
         mtp_schedule.pop("kept_layer_ids", None)
@@ -1214,3 +1334,74 @@ class TestReviewRegressions:
         if attn.compressor is not None:
             for p in attn.compressor.parameters():
                 assert p.grad is None
+
+    def test_dense_sparse_mqa_target_chunked_matches_reference_and_handles_empty_shapes(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import dense_sparse_mqa_target
+
+        torch.manual_seed(17)
+        batch, seq_len, heads, dim, kv_len, topk = 2, 140, 4, 16, 32, 6
+        q = torch.randn(batch, seq_len, heads, dim)
+        kv = torch.randn(batch, kv_len, dim)
+        topk_idxs = torch.randint(-2, kv_len + 2, (batch, seq_len, topk), dtype=torch.int32)
+        lse = torch.randn(batch, seq_len, heads)
+
+        actual = dense_sparse_mqa_target(q, kv, topk_idxs, lse)
+        expected = eager_sparse_mqa_target_fwd(q, kv, topk_idxs, lse)
+        assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
+
+        # Empty seq_len, kv_len, and topk dimensions all return zero tensors cleanly.
+        empty_seq = dense_sparse_mqa_target(
+            torch.empty(batch, 0, heads, dim),
+            kv,
+            torch.empty(batch, 0, topk, dtype=torch.int32),
+            torch.empty(batch, 0, heads),
+        )
+        assert empty_seq.shape == (batch, 0, topk) and empty_seq.dtype == torch.float32
+
+        empty_kv = dense_sparse_mqa_target(q[:, :4], torch.empty(batch, 0, dim), topk_idxs[:, :4], lse[:, :4])
+        assert empty_kv.shape == (batch, 4, topk) and empty_kv.dtype == torch.float32
+        assert torch.equal(empty_kv, torch.zeros_like(empty_kv))
+
+        empty_topk = dense_sparse_mqa_target(q[:, :4], kv, torch.empty(batch, 4, 0, dtype=torch.int32), lse[:, :4])
+        assert empty_topk.shape == (batch, 4, 0) and empty_topk.dtype == torch.float32
+
+    def test_encode_ue8m0_bits_matches_native_cast(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import _encode_ue8m0_bits
+
+        vals = [2.0**e for e in range(-127, 128)] + [float("inf"), float("nan")]
+        scales = torch.tensor(vals, dtype=torch.float32)
+        expected = scales.to(torch.float8_e8m0fnu).view(torch.uint8)
+        actual = _encode_ue8m0_bits(scales).view(torch.uint8)
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU quantized export round-trip requires Ascend NPU")
+    def test_quant_blockwise_roundtrip_on_npu(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
+            dequant_fp4_blockwise,
+            dequant_fp8_blockwise,
+            quant_fp4_blockwise,
+            quant_fp8_blockwise,
+        )
+
+        torch.manual_seed(37)
+        weight_cpu = torch.randn(32, 64, dtype=torch.bfloat16)
+        weight_npu = weight_cpu.to("npu")
+
+        q8_ref, s8_ref = quant_fp8_blockwise(weight_cpu, (32, 32))
+        q8_npu, s8_npu = quant_fp8_blockwise(weight_npu, (32, 32))
+        assert torch.equal(q8_npu.view(torch.uint8).cpu(), q8_ref.view(torch.uint8))
+        assert torch.equal(s8_npu.view(torch.uint8).cpu(), s8_ref.view(torch.uint8))
+        assert torch.equal(
+            dequant_fp8_blockwise(q8_npu, s8_npu).cpu(),
+            dequant_fp8_blockwise(q8_ref, s8_ref),
+        )
+
+        q4_ref, s4_ref = quant_fp4_blockwise(weight_cpu, block=32)
+        q4_npu, s4_npu = quant_fp4_blockwise(weight_npu, block=32)
+        assert torch.equal(q4_npu.cpu(), q4_ref)
+        assert torch.equal(s4_npu.view(torch.uint8).cpu(), s4_ref.view(torch.uint8))
+        assert torch.equal(
+            dequant_fp4_blockwise(q4_npu, s4_npu).cpu(),
+            dequant_fp4_blockwise(q4_ref, s4_ref),
+        )

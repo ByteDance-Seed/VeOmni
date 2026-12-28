@@ -147,9 +147,11 @@ def test_explicit_eager_is_kept_on_npu(field_name: str, monkeypatch: pytest.Monk
     [
         ("rms_norm_implementation", "torch_npu"),
         ("rotary_pos_emb_implementation", "torch_npu"),
+        ("rotary_pos_emb_implementation", "cann"),
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
         ("moe_implementation", "fused_npu"),
         ("cross_entropy_loss_implementation", "chunk_loss"),
+        ("kv_round_implementation", "triton"),
         ("minimax_sparse_attention_implementation", "torch_npu"),
     ],
 )
@@ -166,7 +168,6 @@ def test_explicit_npu_value_is_kept_on_npu(field_name: str, value: str, monkeypa
         ("rms_norm_implementation", "liger_kernel"),
         ("gated_mlp_implementation", "liger_kernel"),
         ("linear_implementation", "torchao"),
-        ("kv_round_implementation", "triton"),
         ("rotary_pos_emb_implementation", "liger_kernel"),
         ("load_balancing_loss_implementation", "triton"),
     ],
@@ -182,6 +183,7 @@ def test_explicit_gpu_default_raises_on_npu(field_name: str, value: str, monkeyp
     [
         ("rms_norm_implementation", "torch_npu"),
         ("rotary_pos_emb_implementation", "torch_npu"),
+        ("rotary_pos_emb_implementation", "cann"),
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
         ("minimax_sparse_attention_implementation", "torch_npu"),
     ],
@@ -218,7 +220,7 @@ def test_unset_fields_resolve_to_mlu_liger_defaults(monkeypatch: pytest.MonkeyPa
         "rms_norm_implementation": "liger_kernel",
         "gated_mlp_implementation": "liger_kernel",
         "linear_implementation": "eager",
-        # The kv_round triton row is CUDA-only, so MLU keeps the eager reference.
+        # The kv_round triton row is CUDA/NPU-only, so MLU keeps the eager reference.
         "rotary_pos_emb_implementation": "liger_kernel",
         "rotary_pos_emb_vision_implementation": "liger_kernel",
     }

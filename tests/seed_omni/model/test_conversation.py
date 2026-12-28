@@ -9,6 +9,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.utils.media_metadata import AudioMetadata
 from veomni.models.seed_omni.utils.conversation import (
     _IMG_TAG_KEY,
+    VALID_ROLES,
     ConversationItem,
     build_conversation,
     collect_desired_values,
@@ -206,3 +207,15 @@ def test_a_dummy_is_selected_by_the_same_filter_as_the_items_it_stands_in_for():
 
     assert picked == [und, und_dummy]
     assert [item.is_dummy for item in picked] == [False, True]
+
+
+def test_exclude_roles_selects_user_and_tool_input_media_without_assistant():
+    assert set(VALID_ROLES) == {"system", "user", "assistant", "tool"}
+    u_img = ConversationItem(type="image", value=torch.zeros(1), role="user")
+    t_img = ConversationItem(type="image", value=torch.ones(1), role="tool")
+    a_img = ConversationItem(type="image", value=torch.full((1,), 2.0), role="assistant")
+    batch = [[u_img, t_img, a_img]]
+
+    inputs = list(iter_desired_items(batch, types=["image"], exclude_roles=["assistant"]))
+    assert inputs == [u_img, t_img]
+    assert collect_desired_values(batch, types=["image"], exclude_roles=["assistant"]) == [u_img.value, t_img.value]

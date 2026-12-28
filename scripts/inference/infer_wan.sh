@@ -40,7 +40,7 @@ LORA_WEIGHT="${LORA_WEIGHT:-1.0}"
 # (``TRANSFORMERS_VERSION='' bash scripts/inference/infer_wan.sh``) to skip
 # the overlay and use whatever is already in .venv. Bare ``-`` (not ``:-``)
 # distinguishes "unset" from "set to empty".
-TRANSFORMERS_VERSION="${TRANSFORMERS_VERSION-5.24.1}"
+TRANSFORMERS_VERSION="${TRANSFORMERS_VERSION-5.27.0}"
 
 PROMPTS=(
     "Tom, the mischievous gray cat, is sprawled out on a vibrant red pillow, his body relaxed and his eyes half-closed."

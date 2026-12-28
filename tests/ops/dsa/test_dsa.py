@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import eager_attention_forward
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     ATTN_ATOL,
     ATTN_BF16_GRAD_ATOL,
@@ -63,7 +64,7 @@ from veomni.ops.kernels.dsa.mask import (
 )
 from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
 from veomni.ops.kernels.dsa.topk import mask_unselectable_topk_indices
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 # Installed Transformers implementations provide the DeepSeek-V4 and GLM eager references.
@@ -880,6 +881,35 @@ def test_dsa_indexer_glm_eager_underfull_topk_does_not_select_future():
     assert not (first > 0).any()
 
 
+@pytest.mark.parametrize("blocked", (False, float("-inf"), torch.finfo(torch.float16).min), ids=["bool", "inf", "min"])
+def test_dsa_indexer_glm_eager_excludes_masked_keys(blocked):
+    q = torch.ones(1, 2, 1, 1)
+    k = torch.tensor([[[1.0], [8.0], [4.0]]])
+    w = torch.ones(1, 2, 1)
+    # Include a trailing padded KV slot to verify mask slicing to kv_len.
+    mask = torch.tensor([[[True, False, True, True], [False, False, False, True]]])
+    if blocked is not False:
+        dtype = torch.float32 if blocked == float("-inf") else torch.float16
+        mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, blocked)
+
+    indexer = resolve_op("dsa_indexer", "glm", "eager").wrapper
+    indices = indexer(q, k, w, top_k=3, attention_mask=mask)
+
+    assert indices.tolist() == [[[2, 0, -1], [-1, -1, -1]]]
+
+
+def test_dsa_indexer_glm_eager_neginf_mask_blocks_overflowing_score():
+    q = torch.full((1, 1, 1, 1), 1e10)
+    k = torch.tensor([[[1.0], [1e38], [4.0]]])
+    w = torch.ones(1, 1, 1)
+    mask = torch.tensor([[[0.0, float("-inf"), 0.0]]])
+
+    indexer = resolve_op("dsa_indexer", "glm", "eager").wrapper
+    indices = indexer(q, k, w, top_k=2, attention_mask=mask)
+
+    assert indices.tolist() == [[[2, 0]]]
+
+
 def test_dsa_glm_indexer_attention_early_query_has_zero_future_kv_grad():
     """Indexer → attention: first query sees only KV 0, not the later values."""
     seq_len = 4
@@ -957,6 +987,29 @@ def test_dsa_attention_glm_eager_matches_hf_mask_path():
     eager_grads = torch.autograd.grad(ours, (q_pe_e, k_pe_e, kv_e, q_nope_e), grad_outputs=grad_output)
     for actual, expected in zip(eager_grads, hf_grads, strict=True):
         torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.parametrize("blocked", (False, float("-inf"), torch.finfo(torch.float32).min), ids=["bool", "inf", "min"])
+def test_dsa_attention_glm_eager_intersects_topk_with_mask(blocked):
+    q_pe = torch.tensor([[[[0.5]], [[-0.25]]]], requires_grad=True)
+    q_nope = torch.tensor([[[[0.75]], [[1.25]]]], requires_grad=True)
+    k_pe = torch.tensor([[[[0.5]], [[1.5]], [[-0.5]]]], requires_grad=True)
+    kv_cache = torch.tensor([[[[1.0]], [[8.0]], [[4.0]]]], requires_grad=True)
+    indices = torch.tensor([[[0, 1], [0, 1]]], dtype=torch.int32)
+    mask = torch.tensor([[[[True, False, True], [False, False, False]]]])
+    if blocked is not False:
+        mask = torch.zeros_like(mask, dtype=torch.float32).masked_fill(~mask, blocked)
+
+    attention = resolve_op("dsa_attention", "glm", "eager").wrapper
+    out, weights = attention(q_pe, k_pe, kv_cache, q_nope, indices, attention_mask=mask, return_attn_weights=True)
+
+    assert torch.equal(weights, torch.tensor([[[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]]))
+    assert torch.equal(out, torch.tensor([[[[1.0]], [[0.0]]]]))
+    out.sum().backward()
+    assert all(torch.isfinite(tensor.grad).all() for tensor in (q_pe, q_nope, k_pe, kv_cache))
+    assert torch.equal(kv_cache.grad.flatten(), torch.tensor([1.0, 0.0, 0.0]))
+    assert torch.equal(k_pe.grad[:, 1], torch.zeros_like(k_pe.grad[:, 1]))
+    assert all(torch.equal(tensor.grad, torch.zeros_like(tensor)) for tensor in (q_pe, q_nope, k_pe))
 
 
 def test_dsa_attention_glm_eager_training_dropout_zeros_output_and_grads():
@@ -1343,3 +1396,271 @@ def test_dsa_indexer_deepseek_v41_eager_two_stage_and_gradients():
     clamped_idxs, clamped_scores, _ = op(q, k, w, range_starts, range_ends, comp_len + 10, return_scores=True)
     assert clamped_idxs.shape == (batch, seq_len, comp_len)
     assert clamped_scores is not None and clamped_scores.shape == (batch, seq_len, comp_len)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_dsa_indexer_deepseek_v41_bounded_matches_eager_and_handles_empty_seq(monkeypatch):
+    """Chunked ``_bounded_indexer`` matches unchunked eager across query/key chunks and finite masks."""
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as v41_eager
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import helper as v41_helper
+
+    torch.manual_seed(11)
+    monkeypatch.setattr(v41_eager, "INDEXER_QUERY_CHUNK", 5)
+    monkeypatch.setattr(v41_eager, "INDEXER_KEY_CHUNK", 7)
+
+    batch, seq_len, heads, dim, comp_len, topk = 2, 12, 4, 16, 20, 4
+    q = torch.randn(batch, seq_len, heads, dim)
+    k = torch.randn(batch, comp_len, dim)
+    w = torch.randn(batch, seq_len, heads) * 0.2
+    range_starts = torch.zeros(seq_len, dtype=torch.int32)
+    range_ends = torch.arange(1, seq_len + 1, dtype=torch.int32).clamp_max(comp_len)
+
+    # Candidate-source stage: indices, emitted block mask, student scores, and gradients match eager.
+    q_ref, k_ref, w_ref = make_grad_leaves(q, k, w)
+    idxs_ref, scores_ref, cand_ref = v41_eager.wrapper(
+        q_ref,
+        k_ref,
+        w_ref,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    q_chk, k_chk, w_chk = make_grad_leaves(q, k, w)
+    idxs_chk, scores_chk, cand_chk = v41_eager._bounded_indexer(
+        q_chk,
+        k_chk,
+        w_chk,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert torch.equal(idxs_chk, idxs_ref)
+    assert cand_chk is not None and cand_ref is not None and torch.equal(cand_chk, cand_ref)
+    assert scores_chk is not None and scores_ref is not None
+    valid = idxs_ref >= 0
+    assert torch.allclose(scores_chk[valid], scores_ref[valid], atol=1e-5, rtol=1e-5)
+    assert torch.isneginf(scores_chk[~valid]).all()
+    scores_ref[valid].sum().backward()
+    scores_chk[valid].sum().backward()
+    for g_chk, g_ref in zip((q_chk.grad, k_chk.grad, w_chk.grad), (q_ref.grad, k_ref.grad, w_ref.grad)):
+        assert g_chk is not None and g_ref is not None
+        assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)
+
+    # Consumer stage with finite NPU sentinel mask still marks filtered-out slots as -1.
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
+    sparse_cand = torch.zeros_like(cand_ref)
+    sparse_cand[..., 0] = True
+    idxs_cons, scores_cons, emitted = v41_eager._bounded_indexer(
+        q,
+        k,
+        w,
+        range_starts,
+        range_ends,
+        topk=6,
+        return_scores=True,
+        candidate_block_size=4,
+        candidates=sparse_cand,
+    )
+    assert emitted is None and scores_cons is not None
+    # Only block 0 (keys 0..3) is unmasked, so at least 2 of the 6 topk slots must be -1.
+    assert (idxs_cons == -1).sum(dim=-1).ge(2).all()
+    assert (idxs_cons[idxs_cons >= 0] < 4).all()
+
+    # Empty query sequence returns cleanly without triggering empty torch.cat.
+    empty_q = torch.empty(batch, 0, heads, dim)
+    empty_w = torch.empty(batch, 0, heads)
+    empty_bounds = torch.empty(0, dtype=torch.int32)
+    e_idxs, e_scores, e_cand = v41_eager.wrapper(
+        empty_q,
+        k,
+        empty_w,
+        empty_bounds,
+        empty_bounds,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert e_idxs.shape == (batch, 0, topk)
+    assert e_scores is not None and e_scores.shape == (batch, 0, topk)
+    assert e_cand is not None and e_cand.shape == (batch, 0, 5)
+
+    # Zero topk with non-empty query/key returns zero-width emitted mask (no uninitialized bools).
+    z_idxs, z_scores, z_cand = v41_eager.wrapper(
+        q,
+        k,
+        w,
+        range_starts,
+        range_ends,
+        topk=0,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert z_idxs.shape == (batch, seq_len, 0)
+    assert z_scores is not None and z_scores.shape == (batch, seq_len, 0)
+    assert z_cand is not None and z_cand.shape == (batch, seq_len, 0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunked_dense_sparse_attn_matches_dense_sparse_attn_forward_and_backward():
+    """Chunked checkpointed ``_chunked_dense_sparse_attn`` matches ``dense_sparse_attn`` fwd/bwd."""
+    from veomni.ops.kernels.dsa.attention.deepseek_v4.eager import (
+        _chunked_dense_sparse_attn,
+        dense_sparse_attn,
+    )
+
+    torch.manual_seed(13)
+    batch, seq_len, heads, dim, kv_len, topk = 2, 15, 4, 16, 20, 6
+    q = torch.randn(batch, seq_len, heads, dim)
+    kv = torch.randn(batch, kv_len, dim)
+    sink = torch.randn(heads) * 0.2
+    topk_idxs = torch.randint(-1, kv_len, (batch, seq_len, topk), dtype=torch.int32)
+
+    q_ref, kv_ref, sink_ref = make_grad_leaves(q, kv, sink)
+    out_ref, lse_ref = dense_sparse_attn(q_ref, kv_ref, sink_ref, topk_idxs, return_lse=True)
+
+    q_chk, kv_chk, sink_chk = make_grad_leaves(q, kv, sink)
+    out_chk, lse_chk = _chunked_dense_sparse_attn(
+        q_chk, kv_chk, sink_chk, topk_idxs, return_lse=True, query_chunk_size=4
+    )
+
+    assert torch.allclose(out_chk, out_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(lse_chk, lse_ref, atol=1e-5, rtol=1e-5)
+    assert not lse_chk.requires_grad
+
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_chk.backward(grad_out)
+    for g_chk, g_ref in zip((q_chk.grad, kv_chk.grad, sink_chk.grad), (q_ref.grad, kv_ref.grad, sink_ref.grad)):
+        assert g_chk is not None and g_ref is not None
+        assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("return_block_mask", [False, True])
+def test_select_candidate_blocks_npu_finite_sentinel_and_tail_pad_match_reference(monkeypatch, return_block_mask):
+    """NPU finite-sentinel clamping and 2-block tail padding preserve exact candidate masks."""
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import helper as v41_helper
+
+    width, block_size, topk_blocks = 70, 8, 4  # unaligned width (9 blocks)
+    ids = torch.arange(width)
+    # Cover empty row (end=0), sparse tail row, packed boundary row, and full row.
+    starts = torch.tensor([0, 0, width - 5, 16, 0])
+    ends = torch.tensor([0, 3, width, width - 3, width])
+    base = torch.randperm(width, generator=torch.Generator().manual_seed(29)).float() - 10.0
+    scores = base.expand(1, starts.numel(), -1).clone()
+    scores = scores.masked_fill((ids < starts[:, None]) | (ids >= ends[:, None]), -torch.inf)
+
+    expected = v41_helper.select_candidate_blocks(
+        scores, ends, topk_blocks, block_size, return_block_mask=return_block_mask
+    )
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
+    actual = v41_helper.select_candidate_blocks(
+        scores, ends, topk_blocks, block_size, return_block_mask=return_block_mask
+    )
+
+    assert torch.equal(actual, expected)
+    assert not actual[0, 0].any()
+
+    # ``select_topk_from_scores`` also clamps caller-supplied -inf scores on NPU.
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: False)
+    ref_sel, ref_reach, ref_idxs, _ = v41_helper.select_topk_from_scores(
+        scores, starts, ends, topk=4, inplace_mask=False
+    )
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
+    npu_sel, npu_reach, npu_idxs, _ = v41_helper.select_topk_from_scores(
+        scores, starts, ends, topk=4, inplace_mask=False
+    )
+    assert torch.equal(npu_idxs, ref_idxs)
+    assert torch.equal(npu_reach, ref_reach)
+    assert torch.equal(npu_sel[ref_reach], ref_sel[ref_reach])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU DSA device smoke test requires Ascend NPU")
+def test_dsa_deepseek_v41_npu_device_smoke():
+    """Real NPU tensors exercise NPU dispatch in v41 indexer and chunked sparse attention."""
+    from veomni.ops.kernels.dsa.attention.deepseek_v4 import eager as dsa_attn_eager
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as v41_eager
+
+    torch.manual_seed(31)
+    # Use seq_len > SPARSE_QUERY_CHUNK (128) so NPU wrapper enters _chunked_dense_sparse_attn.
+    # Use strictly positive queries/weights and distinct per-key scales so every key and
+    # candidate block has a unique positive score (no ReLU zero ties across CPU vs NPU topk).
+    batch, seq_len, heads, dim, comp_len, topk = 1, 140, 4, 16, 48, 8
+    q_idx = torch.full((batch, seq_len, heads, dim), 0.25)
+    key_ranks = torch.randperm(comp_len, generator=torch.Generator().manual_seed(31)).float() + 1.0
+    k_idx = (key_ranks * 0.1).view(1, comp_len, 1).expand(batch, comp_len, dim).contiguous()
+    w_idx = torch.linspace(0.2, 0.5, heads).view(1, 1, heads).expand(batch, seq_len, heads).contiguous()
+    range_starts = torch.zeros(seq_len, dtype=torch.int32)
+    range_ends = torch.arange(1, seq_len + 1, dtype=torch.int32).clamp_max(comp_len)
+
+    idxs_cpu, scores_cpu, cand_cpu = v41_eager.wrapper(
+        q_idx,
+        k_idx,
+        w_idx,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=8,
+        candidate_topk_blocks=4,
+        is_candidate_source=True,
+    )
+    idxs_npu, scores_npu, cand_npu = v41_eager.wrapper(
+        q_idx.to("npu"),
+        k_idx.to("npu"),
+        w_idx.to("npu"),
+        range_starts.to("npu"),
+        range_ends.to("npu"),
+        topk,
+        return_scores=True,
+        candidate_block_size=8,
+        candidate_topk_blocks=4,
+        is_candidate_source=True,
+    )
+    assert torch.equal(idxs_npu.cpu(), idxs_cpu)
+    assert cand_npu is not None and cand_cpu is not None and torch.equal(cand_npu.cpu(), cand_cpu)
+    valid = idxs_cpu >= 0
+    assert scores_npu is not None and scores_cpu is not None
+    assert torch.allclose(scores_npu.cpu()[valid], scores_cpu[valid], atol=1e-4, rtol=1e-4)
+
+    q_attn = torch.randn(batch, seq_len, heads, dim)
+    kv_attn = torch.randn(batch, comp_len, dim)
+    sink = torch.randn(heads) * 0.2
+    position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(batch, -1)
+    out_cpu, lse_cpu = dsa_attn_eager.wrapper(
+        q_attn,
+        kv_attn,
+        None,
+        sink,
+        position_ids,
+        sliding_window=1,
+        compress_ratio=1,
+        topk_idxs=idxs_cpu,
+        return_lse=True,
+    )
+    out_npu, lse_npu = dsa_attn_eager.wrapper(
+        q_attn.to("npu"),
+        kv_attn.to("npu"),
+        None,
+        sink.to("npu"),
+        position_ids.to("npu"),
+        sliding_window=1,
+        compress_ratio=1,
+        topk_idxs=idxs_npu,
+        return_lse=True,
+    )
+    assert torch.allclose(out_npu.cpu(), out_cpu, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(lse_npu.cpu(), lse_cpu, atol=1e-4, rtol=1e-4)

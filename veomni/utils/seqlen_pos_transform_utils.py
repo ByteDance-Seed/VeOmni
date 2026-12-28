@@ -93,7 +93,9 @@ def prepare_fa_kwargs_from_position_ids(position_ids):
     """
     tensor_kwargs = {"dtype": torch.int32, "device": position_ids.device}
 
-    position_ids = position_ids.view(-1)
+    # ``reshape`` rather than ``view``: callers flatten a ``(batch, dim, seq)``
+    # slice like ``position_ids[:, 0, :]``, which is non-contiguous when batch > 1.
+    position_ids = position_ids.reshape(-1)
     indices_q = (position_ids == 0).nonzero().view(-1)
     if indices_q.numel() == 0 or int(indices_q[0].item()) != 0:
         indices_q = torch.cat((torch.zeros(1, dtype=indices_q.dtype, device=indices_q.device), indices_q))

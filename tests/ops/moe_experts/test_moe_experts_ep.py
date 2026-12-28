@@ -36,7 +36,7 @@ from tests.ops.tol import (
     MOE_FUSED_SWIGLU_GRAD_HIDDEN_RTOL,
     MOE_SPLIT_MERGED_GRAD_HIDDEN_ATOL,
 )
-from tests.ops.utils import assert_close_with_error, assert_reference_signal
+from tests.ops.utils import assert_close_with_error, assert_reference_signal, require_nvidia_cuda
 from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.distributed.moe import EPGroupGemm, EPMergedFc1GroupGemm
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device, is_sm90_or_above
@@ -800,3 +800,24 @@ def test_the_spawned_ep_worker_is_called_with_all_of_its_arguments():
         f"spawn passes {supplied} arguments to a worker that takes {len(parameters)}: {parameters}. "
         f"`args` covers everything between `rank` and `endpoint`."
     )
+
+
+def test_selected_weight_gradients_extend_the_fp32_prefix_in_order():
+    require_nvidia_cuda("triton")
+    from veomni.ops.kernels.moe_experts.shared.group_gemm import group_gemm_weight_grad, weight_grad_tile_size
+
+    # The second expert has a one-row tail. Summing its suffix before
+    # adding the seed would round away the unit. The first expert stays untouched.
+    tile = weight_grad_tile_size()
+    device = get_device_type()
+    a = torch.zeros(2 * tile + 1, 33, device=device, dtype=torch.bfloat16)
+    a[0], a[tile], a[2 * tile] = float(2**60), -float(2**60), 1.0
+    b = torch.ones(len(a), 65, device=device, dtype=a.dtype)
+    output = torch.full((2, 33, 65), 7.0, device=device, dtype=torch.float32)
+    chosen = torch.tensor([1], device=device)
+    for start, end in ((0, tile), (tile, len(a))):
+        ends = torch.tensor([0, end - start], device=device)
+        group_gemm_weight_grad(
+            a[start:end], b[start:end], output, ends, len(a), accumulate=start > 0, group_indices=chosen
+        )
+    assert torch.all(output[0] == 7) and torch.all(output[1] == 1)

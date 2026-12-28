@@ -1,4 +1,5 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates
+# Copyright 2026 verl contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -41,12 +42,18 @@ from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
 )
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
     DeepseekV4CheckpointTensorConverter,
+    _decode_fp8_tensor,
     _dequantize_scaled_weight,
     _extract_quant_config,
     _get_fp4_e2m1_table,
+    _get_fp8_decode_table,
     convert_deepseek_v4_checkpoint_key,
     create_deepseek_v4_checkpoint_tensor_converter,
     validate_deepseek_v4_export_quant_support,
+)
+from veomni.models.transformers.glm5_next.checkpoint_tensor_converter import (
+    Glm5NextCheckpointTensorConverter,
+    create_glm5_next_checkpoint_tensor_converter,
 )
 from veomni.models.transformers.glm_moe_dsa.checkpoint_tensor_converter import (
     GlmMoeDsaCheckpointTensorConverter,
@@ -75,6 +82,7 @@ from veomni.models.transformers.qwen3_vl_moe.checkpoint_tensor_converter import 
     create_qwen3_vl_moe_checkpoint_tensor_converter,
 )
 from veomni.ops import OpsSelection, SiteOverride
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +377,7 @@ _PER_EXPERT_CONVERTERS = pytest.mark.parametrize(
         Qwen3OmniMoeCheckpointTensorConverter,
         DeepseekV3CheckpointTensorConverter,
         GlmMoeDsaCheckpointTensorConverter,
+        Glm5NextCheckpointTensorConverter,
     ],
 )
 
@@ -656,6 +665,84 @@ class TestDeepseekV3ConverterFactory:
         converter = create_deepseek_v3_checkpoint_tensor_converter(model)
         assert isinstance(converter, DeepseekV3CheckpointTensorConverter)
         assert converter.num_experts == 8
+
+
+class TestGlm5NextConverter:
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_factory_reads_routed_expert_count_from_text_or_flat_config(self):
+        flat = SimpleNamespace(config=SimpleNamespace(n_routed_experts=8))
+        converter = create_glm5_next_checkpoint_tensor_converter(flat)
+        assert isinstance(converter, Glm5NextCheckpointTensorConverter)
+        assert converter.num_experts == 8
+
+        nested = SimpleNamespace(config=SimpleNamespace(text_config=SimpleNamespace(n_routed_experts=16)))
+        converter = create_glm5_next_checkpoint_tensor_converter(nested)
+        assert converter.num_experts == 16
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_rejects_fp8_release_scale_before_silent_cast(self):
+        converter = Glm5NextCheckpointTensorConverter(num_experts=2)
+        name = "model.layers.0.self_attn.q_b_proj.weight_scale_inv"
+
+        assert converter.can_handle(name)
+        with pytest.raises(ValueError, match="Convert the checkpoint to BF16"):
+            converter.convert(name, torch.ones(1))
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_per_expert_checkpoint_loads_into_fused_experts(self, tmp_path, monkeypatch):
+        """Released Flash checkpoints may ship per-expert routed experts under language_model."""
+        monkeypatch.setenv("MODELING_BACKEND", "veomni")
+        from safetensors.torch import save_file
+
+        from tests.models.tiny_configs import tiny_glm5_next_config
+        from tests.tools.training_utils import make_eager_ops_config
+        from veomni.models.auto import build_foundation_model
+        from veomni.models.checkpoint.weights import load_model_weights
+
+        model = build_foundation_model(
+            config_path=tiny_glm5_next_config(),
+            weights_path=None,
+            torch_dtype="float32",
+            init_device="cpu",
+            ops_implementation=make_eager_ops_config(),
+        )
+        generator = torch.Generator().manual_seed(0)
+        expected = {name: torch.randn(param.shape, generator=generator) for name, param in model.state_dict().items()}
+
+        on_disk = {}
+        for name, tensor in expected.items():
+            if name.endswith(".mlp.experts.gate_up_proj"):
+                prefix = name.removesuffix(".gate_up_proj")
+                gate, up = tensor.chunk(2, dim=1)
+                for expert in range(tensor.shape[0]):
+                    on_disk[f"{prefix}.{expert}.gate_proj.weight"] = gate[expert].contiguous()
+                    on_disk[f"{prefix}.{expert}.up_proj.weight"] = up[expert].contiguous()
+            elif name.endswith(".mlp.experts.down_proj"):
+                prefix = name.removesuffix(".down_proj")
+                for expert in range(tensor.shape[0]):
+                    on_disk[f"{prefix}.{expert}.down_proj.weight"] = tensor[expert].contiguous()
+            else:
+                on_disk[name] = tensor
+        assert not any(name.endswith((".gate_up_proj", ".experts.down_proj")) for name in on_disk)
+
+        model.config.save_pretrained(tmp_path)
+        save_file(on_disk, str(tmp_path / "model.safetensors"))
+        loaded = build_foundation_model(
+            config_path=str(tmp_path),
+            weights_path=None,
+            torch_dtype="float32",
+            init_device="cpu",
+            ops_implementation=make_eager_ops_config(),
+        )
+        # Standalone post-#1464 modeling lives in one shared module (no _gpu/_npu suffix).
+        assert type(model).__module__ == "veomni.models.transformers.glm5_next.modeling_glm5_next"
+        assert type(loaded).__module__ == type(model).__module__
+        load_model_weights(loaded, str(tmp_path), init_device="cpu")
+
+        loaded_state = loaded.state_dict()
+        assert loaded_state.keys() == expected.keys()
+        mismatched = [name for name, tensor in loaded_state.items() if not torch.equal(tensor, expected[name])]
+        assert mismatched == []
 
 
 class TestGlmMoeDsaConverter:
@@ -1354,6 +1441,52 @@ class TestDeepseekV4ConverterConvert:
             assert first is second
         finally:
             _get_fp4_e2m1_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    @pytest.mark.parametrize(
+        "fp8_dtype",
+        [
+            dtype
+            for dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e8m0fnu", None))
+            if dtype is not None
+        ],
+    )
+    def test_fp8_lookup_table_matches_native_cast_and_reuses_cache(self, fp8_dtype):
+        _get_fp8_decode_table.cache_clear()
+        try:
+            raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(fp8_dtype)
+            # Populate the cache inside inference_mode first to verify the cached
+            # table is never tagged as an inference tensor in later training steps.
+            with torch.inference_mode():
+                first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert not first.is_inference()
+            # Exercise both contiguous inputs and strided non-contiguous slices.
+            for sample in (raw, raw[:, ::2]):
+                decoded = _decode_fp8_tensor(sample)
+                expected = sample.float()
+                assert not decoded.is_inference()
+                assert decoded.shape == expected.shape
+                assert torch.equal(decoded.view(torch.int32), expected.view(torch.int32))
+            second = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert first is second
+            # Downstream training autograd can save the decoded tensor for backward.
+            scale = torch.ones((16, 16), requires_grad=True)
+            (_decode_fp8_tensor(raw).nan_to_num(0.0) * scale).sum().backward()
+            assert scale.grad is not None
+        finally:
+            _get_fp8_decode_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU FP8/UE8M0 dequant integration test requires Ascend NPU")
+    def test_dequantizes_scaled_fp8_weight_on_npu(self):
+        weight_cpu = _to_fp8(torch.arange(16, dtype=torch.float32).reshape(4, 4))
+        scale_cpu = torch.tensor([[1.0, 2.0], [4.0, 8.0]], dtype=torch.float32).to(torch.float8_e8m0fnu)
+        expected = _dequantize_scaled_weight(weight_cpu, scale_cpu)
+
+        weight_npu = weight_cpu.view(torch.uint8).to("npu").view(weight_cpu.dtype)
+        scale_npu = scale_cpu.view(torch.uint8).to("npu").view(scale_cpu.dtype)
+        actual = _dequantize_scaled_weight(weight_npu, scale_npu).cpu()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dequantizes_conventional_int8_weight_without_unpacking(self):
@@ -2371,6 +2504,36 @@ class TestQwen3OmniMoeConverterIntegration:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def minimax_export_config():
+    return SimpleNamespace(
+        text_config=SimpleNamespace(
+            hidden_size=4,
+            intermediate_size=3,
+            dense_intermediate_size=6,
+            shared_intermediate_size=3,
+            num_local_experts=4,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=2,
+            vocab_size=8,
+            index_head_dim=2,
+            index_n_heads=1,
+        ),
+        vision_config=SimpleNamespace(
+            hidden_size=4,
+            intermediate_size=6,
+            num_hidden_layers=1,
+            num_channels=3,
+            temporal_patch_size=2,
+            patch_size=2,
+        ),
+        projector_hidden_size=6,
+        merged_hidden_size=16,
+    )
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 class TestMiniMaxM3VLConverter:
     def test_dense_and_projector_renaming(self):
@@ -2428,7 +2591,7 @@ class TestMiniMaxM3VLConverter:
         assert converted["model.language_model.layers.0.mlp.down_proj.weight"] == 4
         assert converted["model.multi_modal_projector.merge_linear_2.weight"] == 8
 
-    def test_public_checkpoint_index_maps_onto_every_model_parameter(self):
+    def test_public_checkpoint_index_maps_onto_every_model_parameter(self, monkeypatch):
         """Every key of the public MiniMaxAI/MiniMax-M3 index must reach a model key, and vice versa.
 
         A model key that no converted name reaches is silently randomly
@@ -2460,6 +2623,223 @@ class TestMiniMaxM3VLConverter:
         model_keys = set(model.state_dict())
         assert sorted(model_keys - converted) == []
         assert sorted(converted - model_keys) == []
+
+        from veomni.models.checkpoint import convert as loading
+
+        monkeypatch.setattr(loading.parallel_state, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
+        monkeypatch.setattr(loading, "get_device_type", lambda: "cpu")
+        exported = dict(get_checkpoint_tensor_converter(model).export_weights(model))
+        assert exported.keys() == set(public_keys)
+        # The reverse mapping must reproduce every internal key and shape, including ViT and projectors.
+        loader = get_checkpoint_tensor_converter(model)
+        restored = {}
+        for name, tensor in exported.items():
+            result = maybe_convert_checkpoint_tensor(name, tensor, loader)
+            if result is not None:
+                restored[result.name] = result.tensor
+        assert loader.finalize() == []
+        assert restored.keys() == model_keys
+        for name, tensor in model.state_dict().items():
+            assert restored[name].shape == tensor.shape
+            assert restored[name].dtype == tensor.dtype
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+class TestMiniMaxM3VLExport:
+    @pytest.fixture
+    def export(self, monkeypatch, minimax_export_config):
+        from veomni.models.checkpoint import convert as loading
+
+        monkeypatch.setattr(loading, "get_device_type", lambda: "cpu")
+
+        def run(params, state=None):
+            state = state if state is not None else SimpleNamespace(ep_enabled=False)
+            monkeypatch.setattr(loading.parallel_state, "get_parallel_state", lambda: state)
+            model = SimpleNamespace(config=minimax_export_config, state_dict=lambda: params)
+            return create_minimax_m3_vl_checkpoint_tensor_converter(model).export_weights(model)
+
+        return run
+
+    def test_round_trip_preserves_values_dtypes_and_native_state(self, export, minimax_export_config):
+        params = {
+            "model.language_model.layers.1.mlp.experts.gate_up_proj": torch.randn(4, 6, 4),
+            "model.language_model.layers.1.mlp.experts.down_proj": torch.randn(4, 4, 3),
+            "model.language_model.layers.0.mlp.gate_up_proj.weight": torch.randn(12, 4, dtype=torch.bfloat16),
+            "model.language_model.layers.0.mlp.down_proj.weight": torch.randn(4, 6, dtype=torch.bfloat16),
+            "model.language_model.layers.1.mlp.shared_experts.gate_up_proj.weight": torch.randn(6, 4),
+            "model.language_model.layers.1.mlp.shared_experts.down_proj.weight": torch.randn(4, 3),
+            "model.language_model.layers.1.mlp.gate.weight": torch.randn(4, 4),
+            "model.language_model.layers.1.mlp.gate.e_score_correction_bias": torch.randn(4),
+            "model.language_model.layers.1.self_attn.indexer.q_proj.weight": torch.randn(2, 4),
+            "model.vision_tower.layers.0.mlp.fc1.weight": torch.randn(6, 4, dtype=torch.bfloat16),
+            "model.multi_modal_projector.merge_linear_1.weight": torch.randn(6, 16, dtype=torch.bfloat16),
+        }
+        before = {name: tensor.clone() for name, tensor in params.items()}
+        exported = dict(export(params))
+        loader = MiniMaxM3VLCheckpointTensorConverter(minimax_export_config.text_config.num_local_experts)
+        restored = {}
+        for name, tensor in exported.items():
+            result = maybe_convert_checkpoint_tensor(name, tensor, loader)
+            if result is not None:
+                restored[result.name] = result.tensor
+        assert loader.finalize() == []
+        assert restored.keys() == before.keys() == params.keys()
+        for name, expected in before.items():
+            torch.testing.assert_close(restored[name], expected, rtol=0, atol=0)
+            torch.testing.assert_close(params[name], expected, rtol=0, atol=0)
+            # Native VeOmni checkpoints keep their fused keys and bypass the public loader conversion.
+            native = maybe_convert_checkpoint_tensor(name, params[name], loader)
+            assert native.name == name and native.tensor is params[name]
+        native_index = dict.fromkeys(params, 0)
+        assert convert_minimax_m3_vl_fqn_to_index_mapping(native_index) == native_index
+
+    @pytest.mark.parametrize("mlp,inter", [("layers.0.mlp", 6), ("layers.1.mlp.shared_experts", 3)])
+    def test_split_mlp_weights_are_independent(self, export, mlp, inter):
+        fused = torch.ones(2 * inter, 4)
+        values = dict(export({f"model.language_model.{mlp}.gate_up_proj.weight": fused}))
+        fused.zero_()
+        assert len(values) == 2
+        for weight in values.values():
+            torch.testing.assert_close(weight, torch.ones(inter, 4))
+
+    @pytest.mark.parametrize("rank", [0, 1, 2])
+    @pytest.mark.parametrize("proj,shape", [("gate_up_proj", (6, 6, 4)), ("down_proj", (6, 4, 3))])
+    def test_ep_reconstructs_experts_in_order(self, export, minimax_export_config, monkeypatch, rank, proj, shape):
+        minimax_export_config.text_config.num_local_experts = 6
+        full = torch.arange(torch.tensor(shape).prod().item()).reshape(shape)
+        group = object()
+        calls = []
+
+        def broadcast(tensor, group_src, group):
+            calls.append((group_src, group))
+            expected = full[group_src * 2 : (group_src + 1) * 2]
+            if group_src == rank:
+                torch.testing.assert_close(tensor, expected)
+            else:
+                tensor.copy_(expected)
+
+        monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+        name = f"model.language_model.layers.1.mlp.experts.{proj}"
+        params = {name: full[rank * 2 : (rank + 1) * 2].clone()}
+        state = SimpleNamespace(ep_enabled=True, ep_size=3, ep_rank=rank, ep_group=group)
+        # A buffered consumer must retain earlier experts across subsequent broadcasts.
+        values = dict(export(params, state))
+        assert calls == [(index, group) for index in range(3)]
+        assert len(values) == (12 if proj == "gate_up_proj" else 6)
+        for expert in range(6):
+            prefix = f"language_model.model.layers.1.block_sparse_moe.experts.{expert}"
+            if proj == "gate_up_proj":
+                torch.testing.assert_close(values[prefix + ".w1.weight"], full[expert, :3])
+                torch.testing.assert_close(values[prefix + ".w3.weight"], full[expert, 3:])
+            else:
+                torch.testing.assert_close(values[prefix + ".w2.weight"], full[expert])
+
+    def test_global_experts_are_not_broadcast_twice(self, export, monkeypatch):
+        monkeypatch.setattr(torch.distributed, "broadcast", lambda *a, **kw: pytest.fail("already global"))
+        params = {"model.language_model.layers.1.mlp.experts.down_proj": torch.zeros(4, 4, 3)}
+        assert len(list(export(params, SimpleNamespace(ep_enabled=True)))) == 4
+
+    def test_dtensor_is_staged_before_gather(self, export, monkeypatch):
+        from veomni.models.checkpoint import convert as loading
+
+        calls = []
+        tensor = torch.randn(4, 4, 3)
+
+        class Shard:
+            dtype = tensor.dtype
+
+            def to(self, device, non_blocking):
+                calls.append("stage")
+                assert device == torch.device("cpu")
+                return self
+
+            def full_tensor(self):
+                calls.append("gather")
+                return tensor
+
+        monkeypatch.setattr(loading, "DTensor", Shard)
+        values = dict(export({"model.language_model.layers.1.mlp.experts.down_proj": Shard()}))
+        assert calls == ["stage", "gather"]
+        for expert in range(4):
+            torch.testing.assert_close(
+                values[f"language_model.model.layers.1.block_sparse_moe.experts.{expert}.w2.weight"], tensor[expert]
+            )
+
+    @pytest.mark.parametrize(
+        "name,shape,target",
+        [
+            (
+                "model.language_model.layers.1.self_attn.indexer.q_proj.weight",
+                (2, 4),
+                "language_model.model.layers.1.self_attn.index_q_proj.weight",
+            ),
+            (
+                "model.language_model.layers.1.mlp.gate.e_score_correction_bias",
+                (4,),
+                "language_model.model.layers.1.block_sparse_moe.e_score_correction_bias",
+            ),
+            (
+                "model.vision_tower.layers.0.mlp.fc1.weight",
+                (6, 4),
+                "vision_tower.vision_model.encoder.layers.0.mlp.fc1.weight",
+            ),
+            ("model.multi_modal_projector.merge_linear_1.weight", (6, 16), "patch_merge_mlp.linear_1.weight"),
+        ],
+    )
+    def test_nonexpert_names_and_shape_validation(self, export, name, shape, target):
+        assert list(export({name: torch.zeros(shape)}))[0][0] == target
+        with pytest.raises(ValueError, match="expected shape"):
+            list(export({name: torch.zeros(1)}))
+
+    @pytest.mark.parametrize("ep_enabled", [False, True])
+    @pytest.mark.parametrize("shape", [(3, 4, 3), (0, 4, 3), (4, 3)])
+    def test_invalid_expert_stack_fails(self, export, monkeypatch, shape, ep_enabled):
+        monkeypatch.setattr(torch.distributed, "broadcast", lambda *a, **kw: pytest.fail("invalid stack"))
+        with pytest.raises(ValueError, match="cannot reconstruct|expected a 3D expert stack"):
+            list(
+                export(
+                    {"model.language_model.layers.1.mlp.experts.down_proj": torch.zeros(shape)},
+                    SimpleNamespace(ep_enabled=ep_enabled, ep_size=2),
+                )
+            )
+
+    def test_head_dim_none(self, export, minimax_export_config):
+        minimax_export_config.text_config.head_dim = None
+        weight = torch.randn(4, 4)
+        values = dict(export({"model.language_model.layers.0.self_attn.q_proj.weight": weight}))
+        torch.testing.assert_close(values["language_model.model.layers.0.self_attn.q_proj.weight"], weight)
+
+    def test_wrapped_model_export(self, monkeypatch, minimax_export_config):
+        from veomni.models.checkpoint import convert as loading
+
+        class SelfReferencingModel(torch.nn.Module):
+            @property
+            def module(self):
+                return self
+
+        monkeypatch.setattr(loading.parallel_state, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=False))
+        monkeypatch.setattr(loading, "get_device_type", lambda: "cpu")
+        model = SelfReferencingModel()
+        model.config = minimax_export_config
+        weight = torch.randn(4, 3)
+        model.state_dict = lambda: {"model.language_model.layers.1.mlp.shared_experts.down_proj.weight": weight}
+        wrapper = torch.nn.Module()
+        wrapper.module = model
+        model._create_checkpoint_tensor_converter = create_minimax_m3_vl_checkpoint_tensor_converter
+        converter = get_checkpoint_tensor_converter(wrapper)
+        [(key, value)] = converter.export_weights(wrapper)
+        assert key == "language_model.model.layers.1.block_sparse_moe.shared_experts.down_proj.weight"
+        torch.testing.assert_close(value, weight)
+
+    def test_nested_shared_expert_key_fails(self, export):
+        with pytest.raises(ValueError, match="unsupported language parameter"):
+            list(
+                export({"model.language_model.layers.1.mlp.shared_experts.extra.down_proj.weight": torch.zeros(4, 3)})
+            )
+
+    def test_unknown_weight_fails(self, export):
+        with pytest.raises(ValueError, match="unsupported parameter"):
+            list(export({"new.weight": torch.zeros(1)}))
 
 
 @pytest.mark.parametrize(

@@ -17,12 +17,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from ....activation import apply_activation, supports
+
+
+ClampDtype = Literal["fp32", "input"]
+#: Clamp compute dtypes ``swiglu_limit`` may request. ``fp32`` is DeepSeek-V4's
+#: eager shared-expert path; ``input`` keeps the projection dtype (HF GLM-5 /
+#: deployment kernels).
+CLAMP_DTYPES: tuple[ClampDtype, ...] = ("fp32", "input")
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,7 @@ class _Meta:
     has_up_bias: bool
     has_down_bias: bool
     activation: str = "silu"
+    clamp_dtype: ClampDtype = "fp32"
 
 
 def optional_bias(bias: Tensor) -> Tensor | None:
@@ -49,23 +58,45 @@ def linear(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
 
 
 def clamp_gate_up(gate: Tensor, up: Tensor, swiglu_limit: float | None) -> tuple[Tensor, Tensor]:
-    """DeepSeek-V4 clamp, in whatever dtype the caller passes: gate capped, up two-sided."""
+    """DeepSeek-V4-shaped clamp, in whatever dtype the caller passes: gate capped, up two-sided."""
     if swiglu_limit is None:
         return gate, up
     return gate.clamp(max=swiglu_limit), up.clamp(min=-swiglu_limit, max=swiglu_limit)
 
 
 def clamp_gate_up_in_fp32(gate: Tensor, up: Tensor, swiglu_limit: float | None) -> tuple[Tensor, Tensor]:
-    """The same clamp, widened to fp32 first -- official DeepSeek-V4 shared-expert math.
+    """The same clamp, widened to fp32 first -- DeepSeek-V4 eager shared-expert math.
 
     One helper for both of ``eager``'s paths (by weight, and through the projection
-    modules) so a bf16 model clamps identically whichever path runs. It is kept
-    separate from :func:`clamp_gate_up` because the quantizing rows deliberately
-    clamp in the model dtype, matching the deployment kernel they emulate.
+    modules) so a bf16 model clamps identically whichever path runs. Prefer
+    :func:`apply_gate_up_clamp` at call sites so ``clamp_dtype`` selects this or the
+    projection-dtype path.
     """
     if swiglu_limit is None:
         return gate, up
     return clamp_gate_up(gate.float(), up.float(), swiglu_limit)
+
+
+def apply_gate_up_clamp(
+    gate: Tensor,
+    up: Tensor,
+    swiglu_limit: float | None,
+    clamp_dtype: ClampDtype = "fp32",
+) -> tuple[Tensor, Tensor]:
+    """Apply the optional SwiGLU clamp in ``fp32`` or the projection / input dtype.
+
+    ``swiglu_limit is None`` is a no-op for either dtype. ``clamp_dtype`` only
+    chooses the compute width of an active clamp: ``fp32`` matches DeepSeek-V4
+    eager shared experts; ``input`` matches Hugging Face GLM-5 and the
+    quantizing / deployment rows.
+    """
+    if clamp_dtype not in CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {CLAMP_DTYPES}, got {clamp_dtype!r}.")
+    if swiglu_limit is None:
+        return gate, up
+    if clamp_dtype == "fp32":
+        return clamp_gate_up_in_fp32(gate, up, swiglu_limit)
+    return clamp_gate_up(gate, up, swiglu_limit)
 
 
 def unclamp_gate(grad_clamped: Tensor, gate: Tensor, swiglu_limit: float | None) -> Tensor:
@@ -109,17 +140,19 @@ def mlp_hidden(
     *,
     swiglu_limit: float | None,
     activation: str = "silu",
+    clamp_dtype: ClampDtype = "fp32",
 ) -> tuple[Tensor, Tensor, Tensor, torch.dtype]:
     """Project, optional clamp, then ``activation(gate) * up``.
 
-    When *swiglu_limit* is set, clamp and the silu-mul run in fp32, then the
-    hidden state is cast back to ``x.dtype`` before the down projection,
-    matching official DeepSeek-V4 eager shared-expert math.
+    When *swiglu_limit* is set, ``clamp_dtype`` selects whether clamp and the
+    activation-mul run in fp32 (DeepSeek-V4 eager) or in the projection dtype
+    (HF GLM-5 / ``input``). The hidden state is cast back to ``x.dtype`` before
+    the down projection when the clamp widened it.
     """
     gate = linear(x, gate_w, gate_b)
     up = linear(x, up_w, up_b)
     projection_dtype = gate.dtype
-    gate_c, up_c = clamp_gate_up_in_fp32(gate, up, swiglu_limit)
+    gate_c, up_c = apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)
@@ -137,6 +170,7 @@ def wrapper(
     *,
     swiglu_limit: float | None = None,
     activation: str = "silu",
+    clamp_dtype: ClampDtype = "fp32",
 ) -> Tensor:
     """Run the gated MLP as plain PyTorch, letting autograd build the backward.
 
@@ -160,6 +194,10 @@ def wrapper(
     pair for ``silu`` and ``gelu``, with and without the clamp, in bf16 and fp32 --
     so switching the registration does not change any trained numerics.
 
+    ``swiglu_limit`` selects the optional DeepSeek-style gate/up clamp.
+    ``clamp_dtype`` selects its compute width: ``fp32`` (default, DeepSeek-V4
+    eager) or ``input`` (projection dtype, Hugging Face GLM-5).
+
     ``mlp`` may also be a projection the row cannot read (a LoRA wrapper, an
     ``nn.Linear`` subclass) or an activation nothing here evaluates; then the
     projections run as modules, which is the model's own path. See
@@ -170,7 +208,7 @@ def wrapper(
     rendered = render(mlp, impl="eager", activation=activation)
     if rendered.projections is not None:
         gate_proj, up_proj, down_proj = rendered.projections
-        gate, up = clamp_gate_up_in_fp32(gate_proj(x), up_proj(x), swiglu_limit)
+        gate, up = apply_gate_up_clamp(gate_proj(x), up_proj(x), swiglu_limit, clamp_dtype)
         if supports(activation):
             hidden = apply_activation(gate, activation) * up
         else:
@@ -186,5 +224,14 @@ def wrapper(
     # pass for exactly the ranks that hold no tokens. The fused rows keep their own
     # shortcut, because kernels that misbehave on an empty grid need one.
     gate_w, gate_b, up_w, up_b, down_w, down_b = rendered.weights
-    hidden, _, _, _ = mlp_hidden(x, gate_w, gate_b, up_w, up_b, swiglu_limit=swiglu_limit, activation=activation)
+    hidden, _, _, _ = mlp_hidden(
+        x,
+        gate_w,
+        gate_b,
+        up_w,
+        up_b,
+        swiglu_limit=swiglu_limit,
+        activation=activation,
+        clamp_dtype=clamp_dtype,
+    )
     return linear(hidden, down_w, down_b)

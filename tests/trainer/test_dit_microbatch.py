@@ -210,6 +210,52 @@ def test_train_step_matches_equal_sample_adamw_update(monkeypatch, task, micro_b
     torch.testing.assert_close(torch.tensor(trainer.base.on_step_end.call_args.kwargs["loss"]), expected_loss.detach())
 
 
+@pytest.mark.parametrize("task", ["offline_training", "online_training"])
+def test_train_step_matches_equal_sample_update_with_uneven_micro_batches(monkeypatch, task):
+    trainer = _trainer(monkeypatch, task, micro_batch_size=2)
+    trainer.base.args.data.dataloader.drop_last = False
+    model = _Model()
+    reference = copy.deepcopy(model)
+    condition = _Condition()
+    runtime = DiTModelRuntime.__new__(DiTModelRuntime)
+    runtime.model_name = "base"
+    runtime.model = model
+    runtime.condition_model = condition
+    runtime.optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    runtime.lr_scheduler = torch.optim.lr_scheduler.StepLR(runtime.optimizer, step_size=1, gamma=0.5)
+    gradients = []
+
+    def clip():
+        gradients.append(model.weight.grad.clone())
+        return model.weight.grad.norm()
+
+    runtime.clip_grad_norm = clip
+    trainer.base.model = runtime
+    trainer.base.state = SimpleNamespace(global_step=0)
+    trainer.base.model_fwd_context = nullcontext()
+    trainer.base.model_bwd_context = nullcontext()
+    for name in (
+        "on_step_begin",
+        "on_step_end",
+        "sync_before_train_step",
+        "_reset_async_activation_offload_if_enabled",
+        "model_reshard",
+        "_configure_hsdp_allreduce",
+    ):
+        setattr(trainer.base, name, Mock())
+    # Three samples in a batch sized for four split into [2, 1] micro batches.
+    values = [torch.arange(n, dtype=torch.float32) + i for i, n in enumerate((1, 3, 2))]
+    trainer.train_step(_load(trainer, [{"value": x} for x in values]))
+
+    expected_values = [x + 1 for x in values] if task == "online_training" else values
+    expected_loss = reference(value=expected_values).loss["mse"]
+    expected_loss.backward()
+    torch.testing.assert_close(gradients[0], reference.weight.grad)
+    assert condition.processed == [2, 1]
+    assert trainer.micro_batch_loss_weight == pytest.approx(1 / 3)
+    torch.testing.assert_close(torch.tensor(trainer.base.on_step_end.call_args.kwargs["loss"]), expected_loss.detach())
+
+
 @pytest.mark.parametrize("micro_batch_size", [1, 2, 4])
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_embedding_keeps_one_microbatch_and_saves_each_sample(monkeypatch, tmp_path, micro_batch_size, dp_size):

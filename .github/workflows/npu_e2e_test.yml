@@ -161,5 +161,6 @@ jobs:
         run: |
           uv pip list
       - name: Run accelerator case tests
-        run: |
-          uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/accelerator/run_suite.sh npu e2e

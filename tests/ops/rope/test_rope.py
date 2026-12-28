@@ -27,6 +27,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as hf_
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb as hf_partial_rope
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb_vision as hf_vision_rope
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     EAGER_ATOL,
     EAGER_GRAD_ATOL,
@@ -743,7 +744,7 @@ def test_deepseek_v4_eager_matches_hf():
 
     x_h = x.detach().requires_grad_(True)
     x_e = x.detach().requires_grad_(True)
-    out_h = hf_dsv4_rope(x_h, cos, sin, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos.repeat_interleave(2, dim=-1), sin.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_e = resolve_op("rope", "deepseek_v4", "eager").wrapper(x_e, cos, sin, unsqueeze_dim=1)
     assert torch.allclose(out_e, out_h, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
@@ -769,7 +770,7 @@ def test_deepseek_v4_eager_table_gradients_match_hf(cos_requires_grad: bool, sin
     cos_e = cos.detach().clone().requires_grad_(cos_requires_grad)
     sin_h = sin.detach().clone().requires_grad_(sin_requires_grad)
     sin_e = sin.detach().clone().requires_grad_(sin_requires_grad)
-    out_h = hf_dsv4_rope(x_h, cos_h, sin_h, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos_h.repeat_interleave(2, dim=-1), sin_h.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_e = resolve_op("rope", "deepseek_v4", "eager").wrapper(x_e, cos_e, sin_e, unsqueeze_dim=1)
 
     grad = torch.randn_like(out_h)
@@ -925,7 +926,7 @@ def test_deepseek_v4_triton_table_gradient_fallback_matches_hf():
     cos_o = cos.detach().clone().requires_grad_(True)
     sin_h = sin.detach().clone().requires_grad_(True)
     sin_o = sin.detach().clone().requires_grad_(True)
-    out_h = hf_dsv4_rope(x_h, cos_h, sin_h, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos_h.repeat_interleave(2, dim=-1), sin_h.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_o = resolve_op("rope", "deepseek_v4", "triton").wrapper(x_o, cos_o, sin_o, unsqueeze_dim=1)
 
     grad = torch.randn_like(out_h)
@@ -993,6 +994,7 @@ def test_wan_eager_real_pair_matches_complex_reference(seqlen: int):
     assert torch.allclose(x_e.grad.reshape_as(x_h.grad), x_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("seqlen", (1, 16))
 def test_wan_npu_real_pair_backward_stays_real(monkeypatch, seqlen: int):
     from veomni.ops.kernels.rope.wan import torch_npu as wan_npu
@@ -1025,6 +1027,12 @@ def test_wan_npu_real_pair_backward_stays_real(monkeypatch, seqlen: int):
     assert torch.allclose(dx, x_e.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
     empty = torch.empty(2, 0, heads, head_dim)
+    with pytest.raises(ValueError, match="contiguous FP32"):
+        wan_npu.forward(x, (freqs_cos, freqs_sin), head_dim=head_dim, preinterleaved=True)
+    packed = (freqs_cos.float(), freqs_sin.float())
+    empty_out, saved = wan_npu.forward(empty, tuple(t[:, :0] for t in packed), head_dim=head_dim, preinterleaved=True)
+    assert empty_out.shape == empty.shape
+    assert wan_npu.backward(empty_out, saved)[0].shape == empty.shape
     empty_out, saved = wan_npu.forward(empty, (freqs_cos, freqs_sin), head_dim=head_dim)
     assert empty_out.shape == empty.shape
     assert all(not torch.is_complex(tensor) for tensor in saved.tensors)
@@ -1217,3 +1225,10 @@ def test_wan_npu_real_pair_matches_eager():
     out_e.backward(grad_output)
     out_o.backward(grad_output.to("npu"))
     assert torch.allclose(x_o.grad.float().cpu(), x_e.grad.float(), atol=ROPE_NPU_ATOL, rtol=ROPE_NPU_RTOL)
+
+    packed = (freqs_cos.float().to("npu"), freqs_sin.float().to("npu"))
+    x_p = x_o.detach().requires_grad_(True)
+    out_p = other(x_p, packed, head_dim=head_dim, preinterleaved=True)
+    out_p.backward(grad_output.to("npu"))
+    torch.testing.assert_close(out_p, out_o, rtol=0, atol=0)
+    torch.testing.assert_close(x_p.grad, x_o.grad, rtol=0, atol=0)

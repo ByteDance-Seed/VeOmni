@@ -107,6 +107,31 @@ def test_packed_shift_labels_match_hf_loss_and_grads(monkeypatch):
     assert not torch.allclose(expected.detach(), naive, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
+@pytest.mark.parametrize("fused", [False, True], ids=["logits", "hidden_states"])
+def test_causal_loss_with_sliced_next_token_inputs(monkeypatch, fused):
+    monkeypatch.setattr(loss_utils, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=False))
+    torch.manual_seed(0)
+    hidden = torch.randn(2, 5, HIDDEN, requires_grad=True)
+    weight = torch.randn(VOCAB, HIDDEN, requires_grad=True)
+    labels = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, IGNORE_INDEX]])
+
+    if fused:
+        inputs = {"hidden_states": hidden[:, :-1], "weights": weight}
+    else:
+        inputs = {"logits": F.linear(hidden, weight)[:, :-1]}
+    loss, _, _ = ForCausalLMLoss(shift_labels=labels[:, 1:], **inputs)
+
+    logits = F.linear(hidden[:, :-1], weight)
+    expected = F.cross_entropy(logits.transpose(1, 2), labels[:, 1:])
+    torch.testing.assert_close(loss, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, (hidden, weight)),
+        torch.autograd.grad(expected, (hidden, weight)),
+        atol=EAGER_GRAD_ATOL,
+        rtol=EAGER_GRAD_RTOL,
+    )
+
+
 def test_shift_labels_win_when_sp_enabled(monkeypatch):
     monkeypatch.setattr(loss_utils, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True))
     recorded: dict = {}

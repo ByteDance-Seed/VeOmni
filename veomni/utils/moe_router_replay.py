@@ -128,7 +128,10 @@ _SUPPORTED_MOE_MODEL_TYPES: set[str] = {
     "qwen3_moe",
     "qwen3_5_moe",
     "deepseek_v4",
+    "deepseek_v41_llm",
+    "minimax_m3_vl",
     "qwen4_exp",
+    "qwen4_moe",
 }
 SUPPORTED_MOE_MODEL_TYPES: frozenset[str] = frozenset(_SUPPORTED_MOE_MODEL_TYPES)
 

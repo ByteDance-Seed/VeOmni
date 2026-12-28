@@ -67,6 +67,7 @@ from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor
 from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import DeepseekV3CheckpointTensorConverter
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import DeepseekV4CheckpointTensorConverter
+from veomni.models.transformers.glm5_next.checkpoint_tensor_converter import Glm5NextCheckpointTensorConverter
 from veomni.models.transformers.glm_moe_dsa.checkpoint_tensor_converter import GlmMoeDsaCheckpointTensorConverter
 from veomni.models.transformers.qwen3_moe.checkpoint_tensor_converter import Qwen3MoeCheckpointTensorConverter
 from veomni.models.transformers.qwen3_omni_moe.checkpoint_tensor_converter import (
@@ -204,6 +205,31 @@ def _meta_model(converter_cls=Qwen3MoeCheckpointTensorConverter, with_mtp: bool 
     return model
 
 
+def test_dispatch_parameter_rejects_shape_mismatch():
+    from veomni.models.checkpoint.weights import _dispatch_parameter
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(2, 4))
+
+    model = _Model()
+    with pytest.raises(RuntimeError, match="Shape mismatch"):
+        _dispatch_parameter(model, "weight", torch.ones(2, 1))
+    _dispatch_parameter(model, "weight", torch.ones(2, 4))
+    assert torch.equal(model.weight.data, torch.ones(2, 4))
+
+
+def test_duplicate_mapped_checkpoint_keys_are_rejected(monkeypatch, tmp_path):
+    state = _write_checkpoint(tmp_path)
+    state["alias.lm_head.weight"] = state["lm_head.weight"].clone()
+    save_file(state, str(tmp_path / "model.safetensors"))
+    model = _meta_model()
+    model._checkpoint_conversion_mapping = {r"^alias\.": ""}
+    with pytest.raises(ValueError, match="both map"):
+        _load_as_rank(monkeypatch, tmp_path, 0, model)
+
+
 @pytest.mark.parametrize("ep_rank", range(EP_SIZE))
 def test_per_expert_mtp_experts_stream_into_the_local_fused_slice(monkeypatch, tmp_path, ep_rank):
     state = _write_checkpoint(tmp_path)
@@ -335,6 +361,13 @@ class _PerExpertTrunkModel(nn.Module):
         pytest.param(DeepseekV3CheckpointTensorConverter, "model.layers.0", "model.layers.1", id="deepseek_v3"),
         # So does GLM-5 (``model.layers.78``).
         pytest.param(GlmMoeDsaCheckpointTensorConverter, "model.layers.0", "model.layers.1", id="glm_moe_dsa"),
+        # GLM-5.3-Flash uses the same fused expert layout under language_model.
+        pytest.param(
+            Glm5NextCheckpointTensorConverter,
+            "model.language_model.layers.0",
+            "model.language_model.layers.1",
+            id="glm5_next",
+        ),
         # VeOmni builds Qwen3-Omni-MoE with has_talker=False.
         pytest.param(
             Qwen3OmniMoeCheckpointTensorConverter,

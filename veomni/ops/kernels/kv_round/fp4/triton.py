@@ -19,15 +19,9 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from .....utils.device import get_torch_device, is_nvidia_cuda_device
 from ....registry import SavedState
-from ..standard.triton import _row_stride_if_1d_rows
+from ..standard.triton import _is_triton_supported_device, _pow2_block, _row_stride_if_1d_rows
 from . import eager as _eager
-
-
-def _pow2_block(block_size: int) -> bool:
-    """Whether ``block_size`` is a power of two, i.e. usable as a kernel extent."""
-    return block_size > 0 and not (block_size & (block_size - 1))
 
 
 def triton_fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3") -> Tensor:
@@ -63,13 +57,13 @@ def triton_fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3
 
     n_rows = x.numel() // last
     if not (
-        is_nvidia_cuda_device(x.device)
+        _is_triton_supported_device(x.device)
         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and _pow2_block(block_size)
     ):
         return _eager.fp4_roundtrip(x, block_size=block_size, scale_fmt=scale_fmt)
 
-    from .._triton_kernels import _triton_fp4_roundtrip_kernel
+    from .._triton_kernels import launch_fp4_roundtrip
 
     n_blocks = last // block_size
     # A layout ``_row_stride_if_1d_rows`` cannot express -- a transposed 4D tensor
@@ -85,15 +79,7 @@ def triton_fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3
         x_stride = last
     y = torch.empty(z.shape, dtype=z.dtype, device=z.device)
     if n_rows > 0:
-        with get_torch_device().device(z.device):
-            _triton_fp4_roundtrip_kernel[(n_rows, n_blocks)](
-                z,
-                y,
-                x_stride,
-                last,
-                BLOCK_SIZE=block_size,
-                USE_E4M3_SCALE=scale_fmt == "e4m3",
-            )
+        launch_fp4_roundtrip(z, y, n_rows, n_blocks, x_stride, last, block_size, scale_fmt == "e4m3")
     return y
 
 

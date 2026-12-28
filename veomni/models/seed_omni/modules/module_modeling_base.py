@@ -54,6 +54,13 @@ class PretrainedOmniModule(PreTrainedModel):
     #: leaves this ``False``, so the two sides of a handoff can never disagree.
     supports_sp_sharded_handoff: bool = False
 
+    #: Optional explicit opt-in list of training ``hook_prefix`` names supported
+    #: by this module without registering per-method hooks (for pass-through
+    #: modules). Modules that register ``@pre_forward(..., prefix=...)`` or
+    #: ``@post_forward(..., prefix=...)`` hooks (including ``@packed_pre_forward``
+    #: / ``@packed_post_forward``) are recognized automatically per endpoint.
+    supported_hook_prefixes: tuple[str, ...] = ("carrier",)
+
     @classmethod
     def from_pretrained(
         cls,

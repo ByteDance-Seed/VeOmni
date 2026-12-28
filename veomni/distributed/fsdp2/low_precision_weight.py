@@ -7,6 +7,17 @@ import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 
+def is_tensorwise_fp8_weight(tensor: torch.Tensor) -> bool:
+    """Recognize torchao weight views without loading torchao for ordinary tensors."""
+    role = getattr(tensor, "_gemm_input_role", None)
+    if role is None:
+        return False
+
+    from torchao.float8.float8_training_tensor import Float8TrainingTensor, GemmInputRole
+
+    return isinstance(tensor, Float8TrainingTensor) and role is GemmInputRole.WEIGHT
+
+
 class MXFP8GatheredWeight(torch.Tensor):
     """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks.
 

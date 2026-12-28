@@ -522,3 +522,35 @@ def test_qwen3_omni_moe_conversion_mapping_leaves_current_keys_alone(registry):
     config._set_ops_implementation(None)
 
     assert_mapping_preserves_current_spelling(cls(config).eval())
+
+
+def test_qwen3_omni_moe_thinker_cached_decode_without_cache_position():
+    """Cached decode step without ``cache_position`` uses ``cache.get_seq_length()`` for rope deltas."""
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+        Qwen3OmniMoeThinkerForConditionalGeneration,
+    )
+
+    torch.manual_seed(0)
+    config = _tiny_thinker_config()
+    config._set_ops_implementation(eager_ops_config())
+    model = Qwen3OmniMoeThinkerForConditionalGeneration(config).eval()
+    m4 = torch.zeros(1, 4, dtype=torch.bool)
+    m1 = torch.zeros(1, 1, dtype=torch.bool)
+    with torch.no_grad():
+        prefill = model(
+            input_ids=torch.randint(3, 50, (1, 4)),
+            use_cache=True,
+            image_mask=m4,
+            video_mask=m4,
+            audio_mask=m4,
+        )
+        decode = model(
+            input_ids=torch.randint(3, 50, (1, 1)),
+            cache=prefill.cache,
+            use_cache=True,
+            image_mask=m1,
+            video_mask=m1,
+            audio_mask=m1,
+        )
+    assert decode.logits.shape == (1, 1, config.text_config.vocab_size)
+    assert torch.isfinite(decode.logits).all()

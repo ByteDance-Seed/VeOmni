@@ -97,12 +97,25 @@ def _mlp_from_tensors(
     return _mlp_of(*layers)
 
 
-def _reference(mlp: nn.Module, x: Tensor, *, tanh_gelu: bool = False, swiglu_limit: float | None = None):
+def _reference(
+    mlp: nn.Module,
+    x: Tensor,
+    *,
+    tanh_gelu: bool = False,
+    swiglu_limit: float | None = None,
+    clamp_dtype: str = "fp32",
+):
     """The plain-PyTorch MLP the rows are compared against."""
     gate, up = mlp.gate_proj(x), mlp.up_proj(x)
     if swiglu_limit is not None:
-        gate = gate.float().clamp(max=swiglu_limit)
-        up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        if clamp_dtype == "fp32":
+            gate = gate.float().clamp(max=swiglu_limit)
+            up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        elif clamp_dtype == "input":
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+        else:
+            raise ValueError(f"unknown clamp_dtype={clamp_dtype!r}")
     activation = F.gelu(gate, approximate="tanh") if tanh_gelu else F.silu(gate)
     hidden_state = activation * up
     if hidden_state.dtype != x.dtype:
@@ -237,6 +250,32 @@ def test_autocast_forward_backward_matches_pytorch(impl: str, device: str, swigl
             atol=SWIGLU_FUSED_GRAD_ATOL,
             rtol=SWIGLU_FUSED_GRAD_RTOL,
         )
+
+
+@_cpu
+def test_eager_clamp_dtype_input_matches_projection_dtype_math():
+    """``clamp_dtype='input'`` stays in bf16; default ``fp32`` widens and diverges."""
+    torch.manual_seed(3)
+    hidden, intermediate, limit = 32, 64, 0.5
+    mlp = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(dtype=torch.bfloat16)
+    x = torch.randn(2, 8, hidden, dtype=torch.bfloat16)
+    # Force values past the clamp so the dtype choice is observable.
+    with torch.no_grad():
+        mlp.gate_proj.weight.mul_(4)
+        mlp.up_proj.weight.mul_(4)
+
+    wrapper = resolve_op("gated_mlp", "standard", "eager").wrapper
+    out_input = wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+    out_fp32 = wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    expected_input = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+    expected_fp32 = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    assert torch.equal(out_input, expected_input)
+    assert torch.equal(out_fp32, expected_fp32)
+    assert not torch.equal(out_input, out_fp32)
 
 
 def test_eager_matches_swiglu_limit():
@@ -395,6 +434,53 @@ def test_liger_swiglu_limit_matches_fp32_activation_contract():
             expected.grad,
             atol=SWIGLU_FUSED_GRAD_ATOL,
             rtol=SWIGLU_FUSED_GRAD_RTOL,
+        )
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger SwiGLU needs a GPU")
+def test_liger_honors_clamp_dtype_input():
+    """``clamp_dtype='input'`` keeps the liger unclamp masks in the projection dtype."""
+    pytest.importorskip("liger_kernel")
+    torch.manual_seed(5)
+    hidden, intermediate, limit = 64, 128, 0.5
+    mlp = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        mlp.gate_proj.weight.mul_(4)
+        mlp.up_proj.weight.mul_(4)
+    mlp_liger = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    mlp_ref = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    mlp_liger.load_state_dict(mlp.state_dict())
+    mlp_ref.load_state_dict(mlp.state_dict())
+
+    x = torch.randn(2, 16, hidden, device="cuda", dtype=torch.bfloat16)
+    x_liger = x.detach().clone().requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    liger = resolve_op("gated_mlp", "standard", "liger_kernel").wrapper
+    out = liger(mlp_liger, x_liger, swiglu_limit=limit, clamp_dtype="input")
+    expected = _reference(mlp_ref, x_ref, swiglu_limit=limit, clamp_dtype="input")
+    torch.testing.assert_close(out, expected, atol=SWIGLU_FUSED_ATOL, rtol=SWIGLU_FUSED_RTOL)
+
+    go = torch.randn_like(out)
+    out.backward(go)
+    expected.backward(go)
+    leaves = (x_liger, *mlp_liger.parameters())
+    ref_leaves = (x_ref, *mlp_ref.parameters())
+    for actual, reference in zip(leaves, ref_leaves, strict=True):
+        torch.testing.assert_close(
+            actual.grad, reference.grad, atol=SWIGLU_FUSED_GRAD_ATOL, rtol=SWIGLU_FUSED_GRAD_RTOL
         )
 
 
@@ -637,6 +723,10 @@ def test_qat_row_keeps_the_clamp_in_the_model_dtype(monkeypatch):
     # The FP32 clamp disagrees, so the assertion above is not vacuous.
     widened = (F.silu(x.float().clamp(max=limit)) * x.float().clamp(min=-limit, max=limit)).bfloat16()
     assert not torch.equal(expected, widened)
+
+    # Explicit clamp_dtype="fp32" widens the clamp before casting back to x.dtype.
+    actual_fp32 = qat_impl.wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    torch.testing.assert_close(actual_fp32, widened, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1154,6 +1244,83 @@ def test_torchao_fp8_validates_and_dispatches_three_projections(monkeypatch):
     ]
 
 
+@_cpu
+def test_torchao_fp8_honors_explicit_fp32_clamp(monkeypatch):
+    """The TorchAO row widens an explicit FP32 clamp and preserves its gradients."""
+    from veomni.ops.kernels.gated_mlp.standard import torchao as gated_torchao
+
+    def fake_fp8(inp, weight, bias=None, *, recipe, emulated):
+        return F.linear(inp, weight, bias)
+
+    monkeypatch.setattr(gated_torchao, "torchao_fp8_linear", fake_fp8)
+    hidden_dim = 64
+    limit = 10.0
+    eye = torch.eye(hidden_dim, dtype=torch.bfloat16)
+    empty = eye.new_empty(0)
+    mlp = _mlp_from_tensors(eye, empty, eye, empty, eye, empty)
+    torch.manual_seed(0)
+    x = (torch.randn(1, hidden_dim, dtype=torch.bfloat16) * 40).requires_grad_(True)
+
+    actual = gated_torchao.wrapper(
+        mlp,
+        x,
+        dtype="fp8",
+        recipe="rowwise",
+        emulated=True,
+        swiglu_limit=limit,
+        clamp_dtype="fp32",
+    )
+    expected = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    default_width = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, default_width)
+
+    leaves = (x, *mlp.parameters())
+    actual_grads = torch.autograd.grad(actual.sum(), leaves, retain_graph=True)
+    expected_grads = torch.autograd.grad(expected.sum(), leaves)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
+@_cpu
+def test_torchao_mxfp8_honors_explicit_fp32_clamp(monkeypatch):
+    """MXFP8 path casts the FP32-widened activation back to gate.dtype before down-proj."""
+    from veomni.ops.kernels.gated_mlp.standard import torchao as gated_torchao
+
+    def fake_mxfp8(inp, weight, bias=None, *, emulated):
+        return F.linear(inp, weight, bias)
+
+    monkeypatch.setattr(gated_torchao, "_mxfp8_model_projection", fake_mxfp8)
+    hidden_dim = 64
+    limit = 10.0
+    eye = torch.eye(hidden_dim, dtype=torch.bfloat16)
+    empty = eye.new_empty(0)
+    mlp = _mlp_from_tensors(eye, empty, eye, empty, eye, empty)
+    torch.manual_seed(1)
+    x = (torch.randn(1, hidden_dim, dtype=torch.bfloat16) * 40).requires_grad_(True)
+
+    actual = gated_torchao.wrapper(
+        mlp,
+        x,
+        dtype="mxfp8",
+        emulated=True,
+        swiglu_limit=limit,
+        clamp_dtype="fp32",
+    )
+    expected = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    default_width = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, default_width)
+
+    leaves = (x, *mlp.parameters())
+    actual_grads = torch.autograd.grad(actual.sum(), leaves, retain_graph=True)
+    expected_grads = torch.autograd.grad(expected.sum(), leaves)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 @_requires_torchao
 @pytest.mark.parametrize(
     ("activation_dtype", "autocast", "emulated"),
@@ -1233,6 +1400,20 @@ def test_the_deepgemm_row_refuses_a_block_size_it_cannot_honor():
     x = torch.randn(2, 256, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="only block_size=128"):
         deepgemm.wrapper(mlp, x, block_size=64)
+
+
+@_cpu
+def test_the_deepgemm_row_refuses_explicit_fp32_clamp():
+    """``RecomputedSwiGLU`` only clamps in model dtype; refuse a silent fp32 request."""
+    from veomni.ops.kernels.gated_mlp.standard import deepgemm
+
+    mlp = torch.nn.Module()
+    mlp.gate_proj = torch.nn.Linear(256, 384, bias=False, dtype=torch.bfloat16)
+    mlp.up_proj = torch.nn.Linear(256, 384, bias=False, dtype=torch.bfloat16)
+    mlp.down_proj = torch.nn.Linear(384, 256, bias=False, dtype=torch.bfloat16)
+    x = torch.randn(2, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="only supports clamp_dtype='input'"):
+        deepgemm.wrapper(mlp, x, swiglu_limit=1.0, clamp_dtype="fp32")
 
 
 def test_the_deepgemm_row_refuses_a_wrapped_projection():

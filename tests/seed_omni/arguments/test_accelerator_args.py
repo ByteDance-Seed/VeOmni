@@ -635,3 +635,23 @@ def test_skip_sp_gather_between_modules_is_global_and_propagates_to_modules(monk
         assert ps.skip_sp_gather_between_modules is True
     finally:
         clear_parallel_state()
+
+
+def test_extra_parallel_only_disables_fsdp_offload():
+    """``extra_parallel_only`` under ``fsdp2`` disables ``fsdp_config.offload``."""
+    global_args = OmniModuleRuntimeArguments(
+        model_path="/tmp/model",
+        accelerator=AcceleratorConfig(fsdp_config=FSDPConfig(fsdp_mode="fsdp2", offload=True)),
+    )
+    modules = build_omni_module_runtime_args(
+        global_args,
+        "/tmp/model",
+        {
+            "wrapped": {},
+            "ep_only": {"accelerator": {"fsdp_config": {"extra_parallel_only": True}}},
+            "ddp_ignored": {"accelerator": {"fsdp_config": {"fsdp_mode": "ddp", "extra_parallel_only": True}}},
+        },
+    )
+    assert modules["wrapped"].accelerator.fsdp_config.offload is True
+    assert modules["ep_only"].accelerator.fsdp_config.offload is False
+    assert modules["ddp_ignored"].accelerator.fsdp_config.offload is True

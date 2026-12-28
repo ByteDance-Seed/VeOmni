@@ -397,6 +397,7 @@ class EnvironMeter:
         )
         flops_promised = flops_promised * self.world_size
         mfu = flops_achieved / flops_promised if flops_promised else 0
+        tflops_per_gpu = flops_achieved / max(self.world_size, 1)
 
         # calculate average effective len and tokens per second
         avg_effective_len = batch_tokens / self.global_batch_size if self.global_batch_size else 0
@@ -407,8 +408,10 @@ class EnvironMeter:
 
         metrics = {
             "flops_achieved(T)": flops_achieved,
+            "tflops_per_gpu": tflops_per_gpu,
             "flops_promised(T)": flops_promised,
             "mfu": mfu,
+            "step_time(s)": delta_time,
             "training/avg_effective_len": avg_effective_len,
             "training/avg_sample_seq_len": avg_sample_seq_len,
             "tokens_per_second(M)": tokens_per_second / 1e6,

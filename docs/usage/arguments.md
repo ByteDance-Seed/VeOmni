@@ -54,7 +54,7 @@ train:
 
 ## Key Config Sections
 
-- **`model` (`ModelArguments`, `VLMMModelArguments`, `DiTModelArguments`)**: `model_path`, `config_path`, `tokenizer_path`, `chat_template`, `ops_implementation` ([Op Selection](ops.md)), `lora_config`, `optimizer` (`OptimizerConfig`: `adamw`, `adafactor` via `DistributedAdafactor`, `anyprecision_adamw`, `muon`, `hyper_muon`; `state_offload: cpu` streams `adamw` and `muon` optimizer state from host buffers in free-memory-budgeted batches controlled by `state_offload_device_memory_fraction` and `state_offload_pin_memory`), and `accelerator` (`AcceleratorConfig`: `fsdp_config`, `offload_config`, `gradient_checkpointing`, `torch_compile`, `ulysses_size`, `ep_size`, `extra_parallel_names`).
+- **`model` (`ModelArguments`, `VLMMModelArguments`, `DiTModelArguments`)**: `model_path`, `config_path`, `tokenizer_path`, `chat_template`, `ops_implementation` ([Op Selection](ops.md); its `compressor_implementation: eager | cann` selects the DeepSeek-V4.1 compressor), `lora_config`, `optimizer` (`OptimizerConfig`: `adamw`, `adafactor` via `DistributedAdafactor`, `anyprecision_adamw`, `muon`, `hyper_muon`; `state_offload: cpu` streams `adamw` and `muon` optimizer state from host buffers in free-memory-budgeted batches controlled by `state_offload_device_memory_fraction` and `state_offload_pin_memory`), and `accelerator` (`AcceleratorConfig`: `fsdp_config`, `offload_config`, `gradient_checkpointing`, `torch_compile`, `ulysses_size`, `ep_size`, `extra_parallel_names`).
 - **`data` (`DataArguments`, plus subclasses `VLMMDataArguments` in `veomni/trainer/vlm_trainer.py` and `DiTDataArguments` in `veomni/trainer/dit_trainer.py`)**: `train_path`, `eval_path`, `data_type`, `source_name`, `max_seq_len`, `dyn_bsz_buffer_size`, `dataloader` (`num_workers`, `prefetch_factor`), and dataset transforms; `VLMMDataArguments` and `DiTDataArguments` additionally define `mm_configs` (rejected on base text `DataArguments`). SeedOmni jobs use standalone `OmniDataArguments` (`veomni/arguments/omni_arguments_types.py`: `train_path`, `data_type: seedomni | seedomni_cached`, `source_name`, `max_seq_len`, `dataloader`, `mm_configs`; no `eval_path`).
 - **`train` (`TrainingArguments`)**: `global_batch_size`, `micro_batch_size`, `num_train_epochs`, `max_steps`, `dyn_bsz`, `dyn_bsz_count_mode`, `enable_full_determinism`, `seed`, `checkpoint` (`CheckpointConfig`), `profile` (`ProfileConfig`), `wandb` (`WandbConfig`), and `eval` settings.
 
@@ -84,6 +84,16 @@ With mixed precision on and no FSDP2 wrap, the parameters stay float32 in the fo
 | Strict | `train.enable_full_determinism: true` + `VEOMNI_DETERMINISM_STRICT=1` (or `enable_full_determinism(seed, strict=True)`) | Raises or selects a deterministic kernel where one exists |
 
 Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `deterministic=` on attention calls) override environment variables. Strict mode does not narrow the SDPA backend list or eliminate atomic reductions in custom MoE/scatter kernels (`enable_batch_invariant_mode` controls batch-size invariance separately).
+
+### MoEEPBalanceConfig
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| enabled | `bool` | `False` | Enable temporary replicas for supported Qwen3.5-MoE expert-parallel training. |
+| max_replicas_per_rank | `int` | `1` | Bound the number of temporary expert replicas per EP rank. |
+| optimize_memory | `bool` | `False` | Use separate local and replica weights and a layer-local buffer pool. Requires `enabled=true`. |
+
+Set these fields under `train.moe_ep_load_balance`. See the [supported training scope](../key_features/qwen3_5_moe_ep_load_balance.md#usage-and-scope).
 
 ### DPOConfig
 

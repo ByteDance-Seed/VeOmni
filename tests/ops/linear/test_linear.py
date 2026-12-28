@@ -74,15 +74,21 @@ def test_linear_eager_handles_empty_input():
 
 
 def test_linear_qat_rows_use_backend_aware_quantizer_requirement():
+    from veomni.ops.platform import GpuKernelRequirement, NpuKernelRequirement
     from veomni.ops.qat._hardware import FP8_QUANTIZER_REQUIREMENT
 
     for variant in ("standard", "grouped"):
-        entry = next(row for row in OP_REGISTRY.list_entries("linear", variant) if row.impl == "qat")
-        assert entry.requirement is FP8_QUANTIZER_REQUIREMENT
-        assert entry.requires == ()
+        qat_rows = [row for row in OP_REGISTRY.list_entries("linear", variant) if row.impl == "qat"]
+        cuda_entry = next(row for row in qat_rows if isinstance(row.requirement, GpuKernelRequirement))
+        assert cuda_entry.requirement is FP8_QUANTIZER_REQUIREMENT
+        assert cuda_entry.requires == ()
+
+        npu_entry = next(row for row in qat_rows if isinstance(row.requirement, NpuKernelRequirement))
+        assert npu_entry.requires == ("tilelang",)
 
 
 def test_linear_qat_rows_reject_unsupported_rocm_architecture(monkeypatch):
+    from veomni.ops.platform import GpuKernelRequirement
     from veomni.ops.qat import _hardware
 
     monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
@@ -90,7 +96,11 @@ def test_linear_qat_rows_reject_unsupported_rocm_architecture(monkeypatch):
     monkeypatch.setattr("veomni.ops.platform.gpu.get_rocm_gcn_arch", lambda: "gfx90a")
     monkeypatch.setattr(_hardware, "quantizer_backend", lambda device=None: "triton")
     monkeypatch.setattr(_hardware, "is_package_available", lambda package: package == "triton")
-    entry = next(row for row in OP_REGISTRY.list_entries("linear", "standard") if row.impl == "qat")
+    entry = next(
+        row
+        for row in OP_REGISTRY.list_entries("linear", "standard")
+        if row.impl == "qat" and isinstance(row.requirement, GpuKernelRequirement)
+    )
 
     assert not entry.requirement.matches()
 

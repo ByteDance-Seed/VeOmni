@@ -219,6 +219,9 @@ def prepare_exec_cmd(
                 cmd_kwargs["extra_args"] = list(_WAN_BFLOAT16_TRAINING_ARGS)
             elif model_name == "gpt_oss":
                 cmd_kwargs["extra_args"] = list(_GPT_OSS_FA4_QUACK_TRAINING_ARGS)
+            elif model_name == "glm5_next":
+                # KDA/DSA reject packed multi-sample rows at runtime.
+                cmd_kwargs["extra_args"] = ["--train.dyn_bsz=False"]
             command_list.append((task_name, cmd_kwargs))
 
     return command_list

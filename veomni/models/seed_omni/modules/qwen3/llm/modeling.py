@@ -259,13 +259,13 @@ class Qwen3Llm(Qwen3LlmHooks, BaseMixin, MetricMeterMixin, SimpleArGenerationMix
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=past_key_values,
             use_cache=use_cache,
             **kwargs,
         )
         return {
             "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
+            "past_key_values": outputs.cache,
         }
 
     def estimate_flops(self, seqlens: List[int]) -> float:

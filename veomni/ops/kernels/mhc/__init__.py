@@ -22,6 +22,10 @@ modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
 and ``head`` only.
 ``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
+For the V4.1 staggered mHC the ``pre`` kernel is ``mhc_pre_sinkhorn(pre_mix=...)``,
+which fuses the projection, the Sinkhorn normalization and the pre-mix collapse
+(with backward); ``cann_ops_transformer`` builds without that kernel keep the
+eager pre transform.
 """
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
@@ -66,6 +70,16 @@ register_op(
 register_op(
     "mhc",
     "pre",
+    "tilelang",
+    description="TileKernels DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization and optional collapse on Ascend NPU",
+    wrapper=pre_tilelang.wrapper,
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "pre",
     "triton",
     description="Triton DeepSeek-V4 mHC pre transform with Sinkhorn normalization and collapse for AMD ROCm",
     wrapper=pre_triton.wrapper,
@@ -77,7 +91,7 @@ register_op(
     "mhc",
     "pre",
     "cann",
-    description="Ascend CANN DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization",
+    description="Ascend CANN DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization; fuses the V4.1 pre-mix collapse (mhc_pre_sinkhorn)",
     wrapper=pre_cann.wrapper,
     requirement=_CANN,
     requires=("cann_ops_transformer",),
@@ -99,6 +113,17 @@ register_op(
     post_tilelang.backward,
     description="TileKernels DeepSeek-V4 mHC residual post-mix",
     requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "tilelang",
+    post_tilelang.forward,
+    post_tilelang.backward,
+    description="TileKernels DeepSeek-V4/V4.1 mHC residual post-mix on Ascend NPU",
+    requirement=_CANN,
     requires=("tile_kernels",),
 )
 
@@ -143,6 +168,16 @@ register_op(
 register_op(
     "mhc",
     "head",
+    "tilelang",
+    description="TileKernels DeepSeek-V4 final mHC collapse on Ascend NPU",
+    wrapper=head_tilelang.wrapper,
+    requirement=_CANN,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "head",
     "triton",
     description="Triton DeepSeek-V4 final mHC collapse for AMD ROCm",
     wrapper=head_triton.wrapper,
@@ -174,6 +209,16 @@ register_op(
     description="TileKernels DeepSeek-V4.1 mHC multi-stream weighted collapse",
     wrapper=collapse_tilelang.wrapper,
     requirement=_TILELANG,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "tilelang",
+    description="TileKernels DeepSeek-V4.1 mHC multi-stream weighted collapse on Ascend NPU",
+    wrapper=collapse_tilelang.wrapper,
+    requirement=_CANN,
     requires=("tile_kernels",),
 )
 

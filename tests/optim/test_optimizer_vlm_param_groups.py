@@ -1,5 +1,7 @@
 """Regression tests for VLM-style optimizer param groups + DCP resume."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch.distributed.checkpoint.state_dict import (
@@ -7,8 +9,10 @@ from torch.distributed.checkpoint.state_dict import (
     get_optimizer_state_dict,
     set_optimizer_state_dict,
 )
+from torch.distributed.tensor import Shard
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.distributed.parallel_plan import SpecInfo
 from veomni.optim.optimizer import (
     build_optimizer,
     filter_empty_param_groups,
@@ -126,6 +130,33 @@ def test_build_optimizer_param_groups_keep_their_weight_decay():
     assert weight_decay_by_name["visual.weight"] == 0.7
     assert weight_decay_by_name["visual.bias"] == 0.0
     assert weight_decay_by_name["lm_head.weight"] == 0.1
+
+
+@pytest.mark.parametrize("group_decay", [0.0, 0.4])
+def test_extra_parallel_optimizer_preserves_group_weight_decay(monkeypatch, group_decay):
+    ps = SimpleNamespace(dp_mode="fsdp2", any_extra_parallel_enabled=True, extra_parallel_names=("ep",))
+    monkeypatch.setattr("veomni.optim.optimizer.get_parallel_state", lambda: ps)
+    model = torch.nn.Module()
+    model.experts = torch.nn.Parameter(torch.ones(2, 4, 4))
+    model.experts.spec_info = SpecInfo(para_name="ep", placement=Shard(0), fqn="experts", para_fsdp_mesh=None)
+    model.dense = torch.nn.Parameter(torch.ones(4, 4))
+    model.bias = torch.nn.Parameter(torch.ones(4))
+    opt = build_optimizer(
+        model,
+        lr=0.1,
+        weight_decay=0.1,
+        param_groups=[{"params": list(model.parameters()), "weight_decay": group_decay}],
+        no_decay_params=["bias"],
+    )
+
+    # With zero gradients, only decoupled weight decay can change the parameters.
+    for param in model.parameters():
+        param.grad = torch.zeros_like(param)
+    opt.step()
+
+    for weight in (model.experts, model.dense):
+        torch.testing.assert_close(weight, torch.full_like(weight, 1 - 0.1 * group_decay))
+    torch.testing.assert_close(model.bias, torch.ones_like(model.bias))
 
 
 def test_build_optimizer_vlm_param_groups_without_no_decay_keep_groups():

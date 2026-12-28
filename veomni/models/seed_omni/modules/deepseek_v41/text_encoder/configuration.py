@@ -43,6 +43,7 @@ class DeepseekV41TextEncoderConfig(TextEncoderConfig):
         lm_head_bias: bool = False,
         thinking_mode: str = "thinking",
         reasoning_effort: Optional[Union[str, int]] = None,
+        drop_thinking: bool = True,
         image_token_id: int = 129264,
         pad_token_id: int = 2,
         bos_token_id: int = 0,
@@ -65,6 +66,7 @@ class DeepseekV41TextEncoderConfig(TextEncoderConfig):
         self.freeze = freeze
         self.thinking_mode = thinking_mode
         self.reasoning_effort = reasoning_effort
+        self.drop_thinking = bool(drop_thinking)
         self.image_token_id = image_token_id
         # Copied from the backbone config so generate can build the noise-padded
         # draft block without reading a sibling module. 0 disables DSpark.

@@ -1,4 +1,4 @@
-"""Cosmos3-Nano (mixture-of-towers text-to-video DiT) as SeedOmni modules.
+"""Cosmos3-Nano video and action generation as SeedOmni modules.
 
 ``cosmos3_text_encoder`` -> ``cosmos3_mot`` <- ``cosmos3_flow_connector`` <- ``cosmos3_vae``:
 
@@ -8,10 +8,11 @@
   cacheable (``OfflineEncodingMixin``).
 * ``mot`` — every decoder block of both towers. They stay one module because each
   block's two passes share one attention softmax.
-* ``flow_connector`` — ``proj_in`` / ``proj_out`` / ``time_embedder``, the sigma /
-  noise / clean-prefix draws, and the loss.
+* ``flow_connector`` — video projections and loss, shared timestep embedding,
+  noise sampling, and denoising schedules.
+* ``action`` — optional per-embodiment action projections and loss.
 
 ``core/`` is the framework-neutral numeric code, carried over from the DiT port.
 """
 
-from . import flow_connector, hf_layout, mot, text_encoder, vae  # noqa: F401
+from . import action, flow_connector, hf_layout, mot, text_encoder, vae  # noqa: F401
