@@ -142,6 +142,11 @@ class OmniEnvironMeter:
             # Pops `ds_idx` / `source_name` / `cur_token_num` off the batch.
             self.batch_ds_idx.extend(_get_multisource_ds_idx(micro_batch))
 
+    def discard_pending_step(self) -> None:
+        """Drop buffered step observations when preflight rolls back before forward."""
+        self.batch_count = 0
+        self.batch_ds_idx.clear()
+
     def step(
         self,
         delta_time: float,
