@@ -92,7 +92,7 @@ def _ple_empty_owner_worker(rank, endpoint):
         dist.destroy_process_group()
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 def test_ple_zero_incoming_requests_backward():
     from tests.tools.launch_utils import spawn_with_rendezvous
