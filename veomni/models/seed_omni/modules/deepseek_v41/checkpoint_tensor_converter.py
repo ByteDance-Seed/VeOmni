@@ -245,8 +245,6 @@ def _encode_fp8_e4m3(values: torch.Tensor) -> torch.Tensor:
 def quant_fp8_blockwise(
     weight: torch.Tensor,
     block: tuple[int, int] = (32, 32),
-    *,
-    scale_divisor: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[out, in]`` -> fp8 e4m3 weight and its ``[out/bo, in/bi]`` ue8m0 block scale."""
     from .....ops.qat.scale import resolve_fp8_scale_divisor
@@ -256,7 +254,7 @@ def quant_fp8_blockwise(
     out_block, in_block = block
     if weight.size(0) % out_block or weight.size(1) % in_block:
         raise ValueError(f"weight {tuple(weight.shape)} is not an integer number of {block} blocks")
-    div = resolve_fp8_scale_divisor(weight.dtype, "ue8m0", scale_divisor)
+    div = resolve_fp8_scale_divisor(weight.dtype, "ue8m0")
     blocked = weight.float().unflatten(0, (-1, out_block)).unflatten(-1, (-1, in_block))
     scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=(1, 3)), div)
     values = (blocked * inv_scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
@@ -267,8 +265,6 @@ def quant_fp8_blockwise(
 def quant_fp4_blockwise(
     weight: torch.Tensor,
     block: int = 32,
-    *,
-    scale_divisor: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[out, in]`` -> packed e2m1 ``[out, in/2]`` int8 and its ``[out, in/block]`` ue8m0 scale."""
     from .....ops.qat.scale import resolve_fp4_scale_divisor
@@ -277,7 +273,7 @@ def quant_fp4_blockwise(
         raise ValueError(f"expected a 2-D weight, got {tuple(weight.shape)}")
     if weight.size(1) % block or block % 2:
         raise ValueError(f"weight {tuple(weight.shape)} does not split into blocks of {block} columns")
-    div = resolve_fp4_scale_divisor(weight.dtype, scale_divisor)
+    div = resolve_fp4_scale_divisor(weight.dtype)
     blocked = weight.float().unflatten(-1, (-1, block))
     min_amax = max(FP4_E2M1_MAX, div) * (2.0**-126)
     scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), div, min_amax=min_amax)

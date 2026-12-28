@@ -39,25 +39,13 @@ FP4_SHIFTED_SCALE_DIVISOR = 7.0
 FP8_SHIFTED_SCALE_DIVISOR = 464.0
 
 
-def resolve_fp4_scale_divisor(dtype: torch.dtype, scale_divisor: float | None = None) -> float:
+def resolve_fp4_scale_divisor(dtype: torch.dtype) -> float:
     """Resolve the UE8M0 scale divisor for MXFP4 weight quantization."""
-    if scale_divisor is not None:
-        if scale_divisor <= 0:
-            raise ValueError(f"scale_divisor must be positive, got {scale_divisor!r}")
-        return float(scale_divisor)
     return FP4_SHIFTED_SCALE_DIVISOR if dtype == torch.float32 else FP4_MAX
 
 
-def resolve_fp8_scale_divisor(
-    dtype: torch.dtype,
-    scale_fmt: str | None,
-    scale_divisor: float | None = None,
-) -> float:
+def resolve_fp8_scale_divisor(dtype: torch.dtype, scale_fmt: str | None) -> float:
     """Resolve the scale divisor for blockwise FP8 weight quantization."""
-    if scale_divisor is not None:
-        if scale_divisor <= 0:
-            raise ValueError(f"scale_divisor must be positive, got {scale_divisor!r}")
-        return float(scale_divisor)
     if dtype == torch.float32 and scale_fmt == "ue8m0":
         return FP8_SHIFTED_SCALE_DIVISOR
     return FP8_MAX

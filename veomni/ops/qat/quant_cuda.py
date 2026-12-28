@@ -264,7 +264,6 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     dequant: bool = False,
-    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 quantization of a 2D weight on CUDA."""
     if x.dim() != 2:
@@ -277,7 +276,7 @@ def fp8_weight_quant(
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
     in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
     scale_tl_dtype = FE8M0 if scale_dtype == torch.float8_e8m0fnu else FP32
-    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
+    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt)
     z = x.contiguous()
     y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)
@@ -372,7 +371,6 @@ def fp4_act_quant(
     x: torch.Tensor,
     block_size: int = 32,
     dequant: bool = False,
-    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise FP4 quantization on CUDA. dequant=True does fused quant+dequant back to BF16."""
     if x.dtype not in (torch.bfloat16, torch.float32):
@@ -380,7 +378,7 @@ def fp4_act_quant(
     N = x.size(-1)
     assert N % block_size == 0
     in_tl_dtype = FP32 if x.dtype == torch.float32 else BF16
-    div = resolve_fp4_scale_divisor(x.dtype, scale_divisor)
+    div = resolve_fp4_scale_divisor(x.dtype)
     z = x.contiguous()
     y = (
         z.new_empty(z.shape, dtype=torch.bfloat16)

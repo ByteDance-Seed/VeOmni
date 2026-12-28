@@ -138,35 +138,25 @@ def test_shifted_ue8m0_divisor_step0_lossless_pareto_even_and_zero_deadband():
             f"Scale flipped at eps={eps}"
         )
 
-    # Verify Pareto dominance of 7.0 over 6.5 on (6.5, 7.0]: peak 6.8 still quantizes to 6.0 under both,
-    # while 7.0 keeps scale=1 and preserves exact 0.5 / 1.5 on sibling elements.
+    # Verify Even/RTNE divisor 7.0 on (6.0, 7.0]: peak 6.8 keeps scale=1 and preserves exact 0.5 / 1.5
+    # on sibling elements (whereas BF16 legacy divisor 6.0 doubles the scale to 2.0).
     blk = torch.zeros(32, 32, device=device, dtype=torch.float32)
     blk[:, 0] = 6.8
     blk[:, 1] = 0.5
     blk[:, 2] = 1.5
-    q_70 = fp4_fake_quant_weight(blk)
-    q_65 = fp4_fake_quant_weight(blk, scale_divisor=6.5)
-    assert float(q_70[0, 0]) == 6.0 and float(q_65[0, 0]) == 6.0
-    assert float(q_70[0, 1]) == 0.5 and float(q_70[0, 2]) == 1.5
-    # Under D=6.5, scale doubles to 2.0: 0.5/2=0.25 -> 0.0 (even), 1.5/2=0.75 -> 1.0 (even) -> 2.0.
-    assert float(q_65[0, 1]) == 0.0 and float(q_65[0, 2]) == 2.0
+    q_fp32 = fp4_fake_quant_weight(blk)
+    q_bf16 = fp4_fake_quant_weight(blk.bfloat16())
+    assert float(q_fp32[0, 0]) == 6.0 and float(q_bf16[0, 0]) == 6.0
+    assert float(q_fp32[0, 1]) == 0.5 and float(q_fp32[0, 2]) == 1.5
+    assert float(q_bf16[0, 1]) == 0.0 and float(q_bf16[0, 2]) == 2.0
 
-    # Verify explicit legacy scale_divisor=6.0 / 448.0 on FP32 is honored (never silently overwritten to 7.0 / 464.0).
-    edge4 = torch.zeros(32, 32, device=device, dtype=torch.float32)
-    edge4[:, 0] = 6.0 + 1e-3
-    edge4[:, 1] = 0.5
-    q4_explicit_6 = fp4_fake_quant_weight(edge4, scale_divisor=6.0)
-    q4_default_7 = fp4_fake_quant_weight(edge4)
-    assert float(q4_explicit_6[0, 1]) == 0.0 and float(q4_default_7[0, 1]) == 0.5
-
+    # Verify FP8 UE8M0 anti-cliff divisor 464.0 on FP32 vs 448.0 on BF16.
     edge8 = torch.zeros(32, 32, device=device, dtype=torch.float32)
     edge8[0, 0] = 448.0 + 1.0
-    _, s8_explicit_448 = fp8_weight_quant(
-        edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu, scale_divisor=448.0
-    )
-    _, s8_default_464 = fp8_weight_quant(edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
-    assert int(s8_explicit_448.view(torch.uint8).item()) == 128  # scale = 2.0
-    assert int(s8_default_464.view(torch.uint8).item()) == 127  # scale = 1.0
+    _, s8_bf16 = fp8_weight_quant(edge8.bfloat16(), block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    _, s8_fp32 = fp8_weight_quant(edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    assert int(s8_bf16.view(torch.uint8).item()) == 128  # scale = 2.0
+    assert int(s8_fp32.view(torch.uint8).item()) == 127  # scale = 1.0
 
     # Verify zero BF16 deadband: a +2e-6 FP32 step across the 1.25 midpoint changes FP4 immediately.
     anchor = torch.full((32, 32), 1.0, device=device, dtype=torch.float32)

@@ -89,21 +89,15 @@ class _MXFP4ExpertAllGather:
       PyTorch FSDP2 ``Shard(1)`` copy-out works without patching PyTorch.
     """
 
-    def __init__(self, shape: tuple[int, ...], shard_dim: int, scale_divisor: float):
+    def __init__(self, shape: tuple[int, ...], shard_dim: int):
         self.shape = tuple(shape)
         self.shard_dim = shard_dim
         self.unpacked = shard_dim != 0
-        self.scale_divisor = float(scale_divisor)
 
     def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
         from ...ops.qat import FP4_BLOCK_SIZE, fp4_act_quant, fp4_unpack_nibbles
 
-        qdata, scale = fp4_act_quant(
-            local,
-            block_size=FP4_BLOCK_SIZE,
-            dequant=False,
-            scale_divisor=self.scale_divisor,
-        )
+        qdata, scale = fp4_act_quant(local, block_size=FP4_BLOCK_SIZE, dequant=False)
         payload_u8 = fp4_unpack_nibbles(qdata) if self.unpacked else qdata.view(torch.uint8)
         scale_u8 = scale.view(torch.uint8)
         if mesh.size() > 1:
@@ -151,7 +145,6 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
     """Build FSDP2 MXFP4 pre-all-gather hook for a 3D QAT expert weight."""
     from ...ops.qat import FP4_BLOCK_SIZE
     from ...ops.qat._hardware import require_tilelang_sm90
-    from ...ops.qat.scale import resolve_fp4_scale_divisor
 
     require_tilelang_sm90()
     local = param._sharded_local_tensor
@@ -167,7 +160,7 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
             f"MXFP4 expert all-gather needs contiguous FP32/BF16 Shard(0/1) weights with even shards "
             f"and width divisible by {FP4_BLOCK_SIZE}: {fqn}, {tuple(local.shape)}."
         )
-    return _MXFP4ExpertAllGather(shape, dim, scale_divisor=resolve_fp4_scale_divisor(local.dtype))
+    return _MXFP4ExpertAllGather(shape, dim)
 
 
 class _QatFP32AllGather:

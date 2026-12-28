@@ -37,7 +37,7 @@ from torch.distributed.tensor import DTensor
 
 from ...utils.device import get_torch_device
 from ._hardware import require_tilelang_sm90
-from .scale import FP4_SHIFTED_SCALE_DIVISOR, resolve_fp4_scale_divisor
+from .scale import FP4_SHIFTED_SCALE_DIVISOR
 
 
 __all__ = [
@@ -247,7 +247,7 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
     """Straight-through FP4 weight fake quantization."""
 
     @staticmethod
-    def forward(ctx, weight: torch.Tensor, block_size: int, scale_divisor: float) -> torch.Tensor:
+    def forward(ctx, weight: torch.Tensor, block_size: int) -> torch.Tensor:
         """Return the quantize-dequantize round trip for ``weight`` as BF16."""
         require_tilelang_sm90()
         from ...distributed.fsdp2.low_precision_weight import FP32QatWeight
@@ -255,20 +255,18 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
 
         ctx.weight_dtype = weight.dtype
         src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
-        return fp4_act_quant(src, block_size, dequant=True, scale_divisor=scale_divisor)
+        return fp4_act_quant(src, block_size, dequant=True)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Pass the output gradient straight through to the master weight."""
         grad = grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
-        return grad, None, None
+        return grad, None
 
 
 def fp4_fake_quant_weight(
     weight: torch.Tensor,
     block_size: int = FP4_BLOCK_SIZE,
-    *,
-    scale_divisor: float | None = None,
 ) -> torch.Tensor:
     """Quantize-dequantize a weight over ``1 x block_size`` groups of input channels.
 
@@ -279,9 +277,6 @@ def fp4_fake_quant_weight(
             the E separate matrices would be, because a group never spans two
             rows and therefore never spans two experts.
         block_size: Number of input channels sharing a scale.
-        scale_divisor: Optional UE8M0 scale divisor. Defaults to ``7.0`` for
-            direct FP32 master-weight quantization (anti-cliff, lossless on
-            Step-0 checkpoints) and ``6.0`` for legacy BF16 inputs.
 
     Returns:
         A BF16 tensor holding the dequantized weight, differentiable into
@@ -297,8 +292,4 @@ def fp4_fake_quant_weight(
         raise ValueError(f"FP4 weight fake quantization expects at least 2 dimensions, got {tuple(weight.shape)}")
     if weight.shape[-1] % block_size:
         raise ValueError(f"weight of {weight.shape[-1]} input channels is not divisible by block_size {block_size}")
-    from ...distributed.fsdp2.low_precision_weight import FP32QatWeight
-
-    src_dtype = torch.float32 if isinstance(weight, FP32QatWeight) else weight.dtype
-    div = resolve_fp4_scale_divisor(src_dtype, scale_divisor)
-    return _Fp4FakeQuantWeight.apply(weight, block_size, div)
+    return _Fp4FakeQuantWeight.apply(weight, block_size)

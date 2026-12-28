@@ -221,7 +221,6 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     dequant: bool = False,
-    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Block-wise ``block_size x block_size`` FP8 quantization of a 2D weight.
 
@@ -237,7 +236,7 @@ def fp8_weight_quant(
     M, N = x.shape
     if M % block_size or N % block_size:
         raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
-    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt, scale_divisor)
+    div = resolve_fp8_scale_divisor(x.dtype, scale_fmt)
     z = x.contiguous()
     y = z.new_empty(z.shape, dtype=torch.bfloat16 if dequant else torch.float8_e4m3fn)
     s = z if dequant else z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)

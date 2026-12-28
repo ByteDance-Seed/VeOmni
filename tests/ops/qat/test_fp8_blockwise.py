@@ -134,10 +134,7 @@ def reference_quantizers(monkeypatch):
     def act_quant_impl(x, block_size, scale_fmt, scale_dtype=torch.float32, dequant=False, backend=None):
         return reference_act_quant(x, block_size, scale_fmt, scale_dtype, dequant)
 
-    def weight_quant_impl(
-        x, block_size, scale_fmt, scale_dtype=torch.float32, dequant=False, backend=None, scale_divisor=None
-    ):
-        del backend, scale_divisor
+    def weight_quant_impl(x, block_size, scale_fmt, scale_dtype=torch.float32, dequant=False, backend=None):
         return reference_fp8_weight_quant(x, block_size, scale_fmt, scale_dtype, dequant)
 
     monkeypatch.setattr(fp8_blockwise, "_act_quant_impl", act_quant_impl)

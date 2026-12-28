@@ -74,8 +74,6 @@ def reference_fp4_act_quant(
     x: Tensor,
     block_size: int = 32,
     dequant: bool = False,
-    *,
-    scale_divisor: float | None = None,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Reproduce row-wise MXFP4 E2M1 quantization and packed-nibble layout.
 
