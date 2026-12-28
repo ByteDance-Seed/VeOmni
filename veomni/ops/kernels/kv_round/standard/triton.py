@@ -60,19 +60,24 @@ def triton_fp8_roundtrip(
     because a group may not straddle it.
     """
     last = x.shape[-1]
-    if block_size <= 0 or last % block_size != 0:
+    if block_size <= 0:
+        raise ValueError(f"FP8 block size must be positive, got {block_size}")
+    if quant_features != -1:
+        if not (0 < quant_features <= last and quant_features % block_size == 0):
+            raise ValueError(
+                f"quant_features must fall in (0, {last}] and be divisible by block_size {block_size}, "
+                f"got {quant_features}"
+            )
+    elif last % block_size != 0:
         raise ValueError(f"last dim {last} is not divisible by FP8 block size {block_size}")
-    if quant_features != -1 and not (0 < quant_features <= last and quant_features % block_size == 0):
-        raise ValueError(
-            f"quant_features must fall in (0, {last}] and be divisible by block_size {block_size}, "
-            f"got {quant_features}"
-        )
     if x.numel() == 0:
         if out is not None:
             return out
         return x if inplace else x.clone()
     if quant_features != -1 and quant_features < last:
-        quantized = triton_fp8_roundtrip(x[..., :quant_features].contiguous(), block_size, inplace=inplace)
+        quantized = triton_fp8_roundtrip(
+            x[..., :quant_features].contiguous(), block_size, inplace=inplace and out is None
+        )
         res = torch.cat([quantized, x[..., quant_features:]], dim=-1)
         if out is not None:
             out.copy_(res)

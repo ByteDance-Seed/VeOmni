@@ -29,12 +29,17 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable, Generator
 
 import torch
 
+from ....utils import logging
 from ...checkpoint.convert import (
     ConvertedCheckpointTensor,
     maybe_convert_checkpoint_tensor,
+)
+from ...checkpoint.convert import (
+    export_weights as _export_weights,
 )
 from ...seed_omni.modules.deepseek_v41 import hf_layout
 from ...seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import DeepseekV41LlmConverter
@@ -42,11 +47,50 @@ from ...seed_omni.modules.deepseek_v41.llm.configuration import RELEASED_ENGRAM_
 from ...seed_omni.modules.deepseek_v41.ngram.modeling import create_ngram_table_converter
 
 
+logger = logging.get_logger(__name__)
+
 _MODEL_PREFIX = "model."
 _BARE_LAYER_NORMALIZED_RE = re.compile(
     r"^layers\.\d+\.(?:self_attn|input_layernorm|post_attention_layernorm|mlp|attn_hc|ffn_hc)\."
 )
 _BARE_ENGRAM_CONN_RE = re.compile(r"^layers\.(\d+)\.engram\.(?:q_weight|k_weight|wkv\.weight)$")
+_EXPERT_PROJ_TO_W: dict[str, str] = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+_RELEASE_FP8_DENSE_SUFFIXES: tuple[str, ...] = (
+    ".attn.wq_a.weight",
+    ".attn.wq_b.weight",
+    ".attn.wkv.weight",
+    ".attn.wo_a.weight",
+    ".attn.wo_b.weight",
+    ".attn.indexer.wq_b.weight",
+    ".engram.wkv.weight",
+    ".ffn.shared_experts.w1.weight",
+    ".ffn.shared_experts.w2.weight",
+    ".ffn.shared_experts.w3.weight",
+)
+_RELEASE_FP32_SUFFIXES: tuple[str, ...] = (
+    ".attn.attn_sink",
+    ".ffn.gate.bias",
+    ".ffn.gate.bias_vl",
+    ".hc_attn_fn",
+    ".hc_attn_base",
+    ".hc_attn_scale",
+    ".hc_ffn_fn",
+    ".hc_ffn_base",
+    ".hc_ffn_scale",
+)
+
+
+def _extract_v41_quant_config(config) -> tuple[bool, int, str, str | None]:
+    """Return ``(has_quant, fp8_block_size, scale_fmt, expert_dtype)`` from a V4.1 config."""
+    text_cfg = getattr(config, "text_config", None)
+    qcfg = getattr(config, "quantization_config", None) or getattr(text_cfg, "quantization_config", None)
+    if not isinstance(qcfg, dict) or str(qcfg.get("quant_method", "")).lower() != "fp8":
+        return False, 32, "ue8m0", None
+    wbs = qcfg.get("weight_block_size") or [32, 32]
+    fp8_block_size = int(wbs[0]) if isinstance(wbs, (list, tuple)) else int(wbs)
+    scale_fmt = str(qcfg.get("scale_fmt") or "ue8m0")
+    expert_dtype = qcfg.get("expert_dtype")
+    return True, fp8_block_size, scale_fmt, (str(expert_dtype) if expert_dtype is not None else None)
 
 
 def _strip_model_prefix(name: str) -> str:
@@ -249,6 +293,10 @@ class _DeepseekV41CompositeInnerConverter:
 class DeepseekV41ReleaseSourceConverter:
     """Streaming release-to-module converter supporting both dense and EP/EMB-sharded load."""
 
+    # HF saves keep native normalized FQNs (including frozen Engram tables);
+    # export_weights() targets rollout engines in DeepSeek-V4.1 release layout.
+    use_export_weights_for_hf_save = False
+
     def __init__(
         self,
         config,
@@ -433,6 +481,145 @@ class DeepseekV41ReleaseSourceConverter:
             source_path=self._source_path,
             expert_scoped=True,
         )
+
+    def export_weights(
+        self,
+        model: torch.nn.Module,
+        *,
+        should_quantize: Callable[[str], bool] | None = None,
+        skip_frozen_engram: bool = True,
+    ) -> Generator[tuple[str, torch.Tensor]]:
+        """Export ``DeepseekV41ForCausalLM`` / ``DeepseekV41Model`` in release format with FP8/FP4 quantization.
+
+        Skips frozen Engram n-gram tables (``[model.]ngram.*``) before unsharding their EMB-sharded
+        ``DTensor``s when ``skip_frozen_engram=True`` (the rollout weight-sync default, since the
+        91.6 GiB/table Engram embeddings are frozen and loaded directly from safetensors on rollout).
+        """
+        unwrapped = model
+        while isinstance(getattr(unwrapped, "module", None), torch.nn.Module):
+            next_model = unwrapped.module
+            if next_model is unwrapped:
+                break
+            unwrapped = next_model
+
+        skip_names: set[str] = set()
+        if skip_frozen_engram:
+            for pname, param in unwrapped.named_parameters():
+                if pname.startswith(self._ngram_prefix) and not param.requires_grad:
+                    skip_names.add(pname)
+            for bname, _ in unwrapped.named_buffers():
+                if bname.startswith(self._ngram_prefix):
+                    skip_names.add(bname)
+
+        config = getattr(unwrapped, "root_config", getattr(unwrapped, "config", self.config))
+        has_quant, fp8_block_size, scale_fmt, expert_dtype = _extract_v41_quant_config(config)
+        if has_quant:
+            from ..deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
+
+        reverse_dense_map: dict[str, str] = {
+            target: released for released, target in self._exact_map.items() if not released.endswith(".scale")
+        }
+        reverse_ngram_scale_map: dict[str, tuple[str, str]] = {
+            hf_layout.module_scale_name(target): (released, hf_layout.released_scale_name(released))
+            for released, target in self._exact_map.items()
+            if not released.endswith(".scale") and target.startswith(self._ngram_prefix)
+        }
+        reverse_expert_prefixes = tuple((dst, src) for src, dst in self._expert_prefixes)
+        ngram_keep: dict[str, bool] = {}
+        pending_ngram_scales: dict[str, tuple[str, torch.Tensor]] = {}
+
+        for name, param in _export_weights(model, skip_names=skip_names or None):
+            # 1. Vision tower keys (BF16, unquantized)
+            if name.startswith(self._vision_prefix):
+                origin = name[len(self._vision_prefix) :]
+                if should_quantize is not None and not should_quantize(origin):
+                    continue
+                if param.dtype == torch.float32:
+                    param = param.to(torch.bfloat16)
+                yield origin, param
+                continue
+
+            # Stored quantized Engram n-gram table scales (paired with their base weight).
+            ngram_scale_entry = reverse_ngram_scale_map.get(name)
+            if ngram_scale_entry is not None:
+                base_origin, scale_origin = ngram_scale_entry
+                if base_origin in ngram_keep:
+                    if ngram_keep.pop(base_origin):
+                        yield scale_origin, param
+                else:
+                    pending_ngram_scales[base_origin] = (scale_origin, param)
+                continue
+
+            # 2. Dense LLM & per-layer Engram connection keys (plus n-gram table weights when not skipped)
+            origin = reverse_dense_map.get(name)
+            if origin is not None:
+                keep = should_quantize is None or should_quantize(origin)
+                pending_scale: tuple[str, torch.Tensor] | None = None
+                if name.startswith(self._ngram_prefix):
+                    pending_scale = pending_ngram_scales.pop(origin, None)
+                    if pending_scale is None:
+                        ngram_keep[origin] = keep
+                if not keep:
+                    continue
+                if has_quant and origin.endswith(_RELEASE_FP8_DENSE_SUFFIXES):
+                    scale_name = hf_layout.released_scale_name(origin)
+                    weight, scale = fp8_weight_quant(
+                        param.to(torch.bfloat16),
+                        block_size=fp8_block_size,
+                        scale_fmt=scale_fmt,
+                        scale_dtype=torch.float8_e8m0fnu,
+                    )
+                    yield origin, weight
+                    yield scale_name, scale
+                else:
+                    if param.dtype == torch.float32 and not origin.endswith(_RELEASE_FP32_SUFFIXES):
+                        param = param.to(torch.bfloat16)
+                    yield origin, param
+                    if pending_scale is not None:
+                        yield pending_scale
+                continue
+
+            # 3. Routed MoE expert keys (already split per-expert by _export_weights)
+            expert_origin: str | None = None
+            for dst_prefix, src_prefix in reverse_expert_prefixes:
+                if name.startswith(dst_prefix):
+                    rest = name[len(dst_prefix) :]
+                    fields = rest.split(".")
+                    if len(fields) >= 2 and fields[-2] in _EXPERT_PROJ_TO_W:
+                        fields[-2] = _EXPERT_PROJ_TO_W[fields[-2]]
+                        expert_origin = src_prefix + ".".join(fields)
+                    break
+
+            if expert_origin is not None:
+                if should_quantize is not None and not should_quantize(expert_origin):
+                    continue
+                if has_quant and expert_dtype == "fp4":
+                    scale_name = hf_layout.released_scale_name(expert_origin)
+                    weight, scale = fp4_act_quant(param.to(torch.bfloat16), block_size=32)
+                    weight = weight.view(torch.int8)
+                    yield expert_origin, weight
+                    yield scale_name, scale
+                elif has_quant:
+                    scale_name = hf_layout.released_scale_name(expert_origin)
+                    weight, scale = fp8_weight_quant(
+                        param.to(torch.bfloat16),
+                        block_size=fp8_block_size,
+                        scale_fmt=scale_fmt,
+                        scale_dtype=torch.float8_e8m0fnu,
+                    )
+                    yield expert_origin, weight
+                    yield scale_name, scale
+                else:
+                    # Clone out of _export_weights' reused EP broadcast buffer.
+                    out = param.to(torch.bfloat16) if param.dtype == torch.float32 else param
+                    yield expert_origin, out.contiguous().clone()
+                continue
+
+            logger.warning_rank0(f"Skipping DeepSeek-V4.1 exported tensor with no release mapping: {name}")
+
+        for base_origin, (scale_origin, scale_param) in pending_ngram_scales.items():
+            if should_quantize is None or should_quantize(base_origin):
+                yield scale_origin, scale_param
 
 
 def create_deepseek_v41_checkpoint_tensor_converter(model) -> DeepseekV41ReleaseSourceConverter:

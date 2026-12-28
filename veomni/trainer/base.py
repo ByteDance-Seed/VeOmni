@@ -492,6 +492,9 @@ class BaseTrainer(Stateful, ABC):
             seed=args.train.seed,
             collate_fn=self.collate_fn,
             save_steps=args.train.checkpoint.save_steps,
+            hf_save_steps=args.train.checkpoint.hf_save_steps,
+            save_hf_weights=args.train.checkpoint.save_hf_weights,
+            save_epochs=args.train.checkpoint.save_epochs,
             **dataloader_kwargs,
         )
 

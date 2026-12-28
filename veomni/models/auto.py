@@ -66,6 +66,7 @@ CONTEXT_PARALLEL_MODEL_TYPES = frozenset(
         "deepseek_v41_ngram",
         "deepseek_v41_text_encoder",
         "qwen4_exp",
+        "qwen4_moe",
     }
 )
 

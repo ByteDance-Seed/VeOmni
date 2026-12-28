@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor
+from veomni.models.checkpoint.weights import rename_checkpoint_keys
 from veomni.utils import logging
 
 
@@ -153,11 +154,15 @@ def create_qwen4_exp_checkpoint_tensor_converter(model):
     )
 
 
-def convert_qwen4_exp_fqn_to_index_mapping(fqn_to_index_mapping: Dict[str, int]) -> Dict[str, int]:
+def convert_qwen4_exp_fqn_to_index_mapping(
+    fqn_to_index_mapping: Dict[str, int], *, model: Optional[torch.nn.Module] = None
+) -> Dict[str, int]:
     """Map sharded PLE index entries to the runtime key and omit MTP entries."""
     converted: Dict[str, int] = {}
     for name, shard_index in fqn_to_index_mapping.items():
         if _MTP_PATTERN.search(name) is not None:
             continue
         converted[name] = shard_index
-    return converted
+    # Use the same consolidated PLE rename as the loader before HF export
+    # filters the state dict. Already-sharded keys retain their shard index.
+    return rename_checkpoint_keys(converted, model)
