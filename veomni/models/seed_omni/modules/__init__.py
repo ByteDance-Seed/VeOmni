@@ -148,8 +148,9 @@ for _optional_family in (
 ):
     try:
         importlib.import_module(f"{__name__}.{_optional_family}")
-    except ImportError:
-        pass
+    except ImportError as exc:
+        if not exc.name or exc.name == "veomni" or exc.name.startswith("veomni."):
+            raise
 
 
 __all__ = [

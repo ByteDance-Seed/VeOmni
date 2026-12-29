@@ -25,7 +25,7 @@ from ...utils import logging
 
 logger = logging.get_logger(__name__)
 
-__all__ = [
+_MODEL_PACKAGES = (
     "deepseek_v3",
     "deepseek_v4",
     "deepseek_v41",
@@ -53,10 +53,16 @@ __all__ = [
     "qwen4_exp",
     "seed_oss",
     "wan",
-]
+)
 
-for _model_pkg in __all__:
+__all__: list[str] = []
+
+for _model_pkg in _MODEL_PACKAGES:
     try:
         globals()[_model_pkg] = importlib.import_module(f".{_model_pkg}", __name__)
     except ImportError as exc:
+        if not exc.name or exc.name == "veomni" or exc.name.startswith("veomni."):
+            raise
         logger.debug(f"Skipping optional model package veomni.models.transformers.{_model_pkg}: {exc}")
+    else:
+        __all__.append(_model_pkg)

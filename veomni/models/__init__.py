@@ -79,7 +79,8 @@ __all__ = [
 if is_diffusers_available():
     try:
         from . import diffusers
-    except ImportError:
-        pass
+    except ImportError as exc:
+        if not exc.name or exc.name == "veomni" or exc.name.startswith("veomni."):
+            raise
     else:
         __all__.append("diffusers")
