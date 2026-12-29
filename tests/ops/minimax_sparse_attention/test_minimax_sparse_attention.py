@@ -28,7 +28,7 @@ from veomni.ops.kernels.minimax_sparse_attention import (
     minimax_sparse_indexer_eager,
 )
 from veomni.ops.kernels.minimax_sparse_attention._common import (
-    _expand_selected_blocks,
+    _block_causal_keep,
     _pack,
     _packed_to_padded_indices,
     _unpack,
@@ -278,18 +278,21 @@ def test_rejects_block_indices_not_grouped_by_kv_head():
 
 @pytest.mark.parametrize(("seq_len", "block_size"), [(9, 2), (8, 4), (5, 8)], ids=["ragged", "exact", "one-block"])
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_bfloat16_block_expansion_matches_boolean_expansion(seq_len, block_size):
-    """The NPU-only bfloat16 expansion path must build exactly the boolean mask."""
+def test_block_mask_matches_token_selection(seq_len, block_size):
+    """Check causal masking, tail blocks and padded rows against direct token membership."""
     torch.manual_seed(0)
-    num_key_blocks = -(-seq_len // block_size)
-    selected = torch.rand(2, _NUM_GROUPS, seq_len, num_key_blocks) > 0.5
-    kwargs = dict(block_size=block_size, seq_len=seq_len)
+    positions = torch.arange(seq_len)
+    padding = positions[None, :] >= torch.tensor([seq_len, seq_len - 2])[:, None]
+    indices = torch.randint(-1, -(-seq_len // block_size), (2, _NUM_GROUPS, seq_len, 3))
+    indices[..., 0] = positions // block_size
+    indices.masked_fill_(padding[:, None, :, None], -1)
 
-    expected = _expand_selected_blocks(selected, via_bfloat16=False, **kwargs)
-    actual = _expand_selected_blocks(selected, via_bfloat16=True, **kwargs)
-
-    assert actual.dtype == torch.bool
-    assert actual.shape == (2, _NUM_GROUPS, seq_len, seq_len)
+    expected = (indices[..., None] == positions // block_size).any(dim=-2)
+    expected &= positions[None, :] <= positions[:, None]
+    expected &= ~padding[:, None, None, :]
+    expected |= padding[:, None, :, None]
+    actual = _block_causal_keep(indices, padding, block_size=block_size)
+    assert actual.dtype == torch.bool and actual.is_contiguous()
     assert torch.equal(actual, expected)
 
 

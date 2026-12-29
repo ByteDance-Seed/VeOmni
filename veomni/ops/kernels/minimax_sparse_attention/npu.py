@@ -87,5 +87,4 @@ def minimax_sparse_attention_npu(
         scale=scale,
         dropout_p=dropout_p,
         attend=_npu_fusion_attention,
-        via_bfloat16=True,
     )

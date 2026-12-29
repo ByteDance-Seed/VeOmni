@@ -137,5 +137,4 @@ def minimax_sparse_attention_eager(
         scale=scale,
         dropout_p=dropout_p,
         attend=_eager_attention,
-        via_bfloat16=False,
     )
