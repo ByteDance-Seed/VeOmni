@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import inspect
 import types
 from collections.abc import Collection, Mapping, Sequence
 from functools import partial
@@ -1020,7 +1021,17 @@ def parallelize_model_fsdp2(
     else:
         transport_reduction_scales = None
 
+    skipped_fsdp_params: set[nn.Parameter] = set()
+    for _sub_mod in model.modules():
+        if getattr(_sub_mod, "_veomni_skip_fsdp", False):
+            for _p in _sub_mod.parameters():
+                skipped_fsdp_params.add(_p)
+
     for layer_fqn, (layer_mod, extra_parallel_mod) in layer_pairs_list:
+        if getattr(layer_mod, "_veomni_skip_fsdp", False):
+            layer_mod._fsdp_modules = []
+            continue
+
         # register all the FSDPModule inside this decoder layer for the convenience of manual prefetching configuration
         layer_mod._fsdp_modules = []
 
@@ -1112,6 +1123,8 @@ def parallelize_model_fsdp2(
     # to a freed buffer. Decoder layers reshard normally (their calls
     # above pass `reshard_after_forward` explicitly).
     root_fsdp_kwargs = {k: v for k, v in fsdp_kwargs.items() if k != "reshard_after_forward"}
+    if skipped_fsdp_params and "ignored_params" in inspect.signature(fully_shard).parameters:
+        root_fsdp_kwargs["ignored_params"] = skipped_fsdp_params
     fully_shard(model, **root_fsdp_kwargs)
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import validate_low_precision_all_gather_after_shard
@@ -1156,6 +1169,8 @@ def parallelize_model_fsdp2(
         # experts before layer L's own AC recomputation and expert backward have run.
         groups_by_prefix: Dict[str, List[nn.Module]] = {}
         for fqn, (layer_mod, _) in layer_pairs_list:
+            if not getattr(layer_mod, "_fsdp_modules", None) or not isinstance(layer_mod, FSDPModule):
+                continue
             prefix = fqn.rsplit(".", 1)[0] if "." in fqn else ""
             groups_by_prefix.setdefault(prefix, []).append(layer_mod)
 
@@ -1164,7 +1179,7 @@ def parallelize_model_fsdp2(
                 continue
             next_blocks = blocks[1:] + [None]
             for current_block, next_block in zip(blocks, next_blocks):
-                if next_block is not None:
+                if next_block is not None and hasattr(current_block, "set_modules_to_forward_prefetch"):
                     prefetch_modules = next_block._fsdp_modules
                     # prefetch in order of attn, gate, experts
                     current_block.set_modules_to_forward_prefetch(list(reversed(prefetch_modules)))
@@ -1181,11 +1196,15 @@ def parallelize_model_fsdp2(
                     # next layer's weights are prefetched during current_block's
                     # backward rather than before current_block's recompute.
                     trigger_mod = current_block._fsdp_modules[0] if current_block._fsdp_modules else current_block
-                    trigger_mod.set_modules_to_backward_prefetch(list(reversed(prefetch_modules)))
+                    if hasattr(trigger_mod, "set_modules_to_backward_prefetch"):
+                        trigger_mod.set_modules_to_backward_prefetch(list(reversed(prefetch_modules)))
 
     # Handle meta initialization for FSDP2 (fallback if pre-load not done)
     assert kwargs.get("init_device") == "meta", "Please use init_device: meta for FSDP2"
     materialize_device = "cpu" if enable_fsdp_cpu_offload else get_device_type()
+
+    if hasattr(model, "shard_ignored_fsdp_params") and callable(model.shard_ignored_fsdp_params):
+        model.shard_ignored_fsdp_params(dp_mesh=parallel_state.fsdp_mesh, device=materialize_device)
 
     _materialize_and_load_weights(
         model,
