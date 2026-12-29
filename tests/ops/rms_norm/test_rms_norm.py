@@ -386,7 +386,7 @@ def test_triton_fused_backward_edge_cases():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
-@pytest.mark.parametrize("variant", ["standard", "offset"])
+@pytest.mark.parametrize("variant", ["standard", "offset", "deepseek_v4"])
 def test_npu_matches_eager(variant: str):
     _fused_matches_eager(
         variant,
@@ -397,8 +397,59 @@ def test_npu_matches_eager(variant: str):
         rtol=RMS_NPU_RTOL,
         grad_atol=RMS_NPU_GRAD_ATOL,
         grad_rtol=RMS_NPU_GRAD_RTOL,
-        cast_fp32=variant == "offset",
+        cast_fp32=variant in {"offset", "deepseek_v4"},
     )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU RMSNorm needs NPU")
+@pytest.mark.parametrize(
+    ("x_dtype", "w_dtype"),
+    [
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+    ],
+    ids=["fp32x_bf16w", "bf16x_fp32w", "fp16x_fp32w"],
+)
+def test_npu_deepseek_v4_mixed_precision_dtype_matrix(x_dtype: torch.dtype, w_dtype: torch.dtype):
+    """Mixed activation/weight pairs match eager with correct gradient dtypes.
+
+    The fp32 activation with bf16 weight pair is the FSDP2 mixed-precision regression
+    and also covers a non-contiguous activation; the other rows cover the native
+    bf16/fp16 combinations. The adapter casts ``weight`` to fp32 before calling
+    ``npu_rms_norm``, matching the eager fp32-affine contract, and returns gradients
+    in the original activation/weight dtypes.
+    """
+    torch.manual_seed(11)
+    eps = 1e-6
+    base_x = torch.randn(2, 16, 128, device="npu", dtype=x_dtype)
+    if x_dtype == torch.float32:
+        base_x = base_x.transpose(0, 1)
+        assert not base_x.is_contiguous()
+    base_w = torch.randn(128, device="npu", dtype=w_dtype) * 0.1 + 1.0
+    eager = resolve_op("rms_norm", "deepseek_v4", "eager").wrapper
+    other = resolve_op("rms_norm", "deepseek_v4", "torch_npu").wrapper
+
+    x_e, w_e = make_grad_leaves(base_x, base_w)
+    x_o, w_o = make_grad_leaves(base_x, base_w)
+    out_e = eager(x_e, w_e, eps=eps)
+    out_o = other(x_o, w_o, eps=eps)
+    assert out_o.dtype == x_dtype
+    assert out_o.shape == out_e.shape
+    atol, rtol = (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if x_dtype == torch.float32 else (RMS_NPU_ATOL, RMS_NPU_RTOL)
+    torch.testing.assert_close(out_o.float(), out_e.float(), atol=atol, rtol=rtol)
+
+    go = torch.randn_like(out_e)
+    out_e.backward(go)
+    out_o.backward(go)
+    grad_atol, grad_rtol = (
+        (RMS_NPU_FP32_ATOL, RMS_NPU_FP32_RTOL) if x_dtype == torch.float32 else (RMS_NPU_GRAD_ATOL, RMS_NPU_GRAD_RTOL)
+    )
+    torch.testing.assert_close(x_o.grad.float(), x_e.grad.float(), atol=grad_atol, rtol=grad_rtol)
+    assert x_o.grad.dtype == x_dtype
+    assert w_o.grad.dtype == w_dtype
+    torch.testing.assert_close(w_o.grad.float(), w_e.grad.float(), atol=grad_atol, rtol=grad_rtol)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
@@ -656,7 +707,7 @@ def test_liger_grouped_delegates_to_eager(variant: str):
 @pytest.mark.skipif(
     not (IS_NPU_AVAILABLE and torch.npu.is_available()), reason="Frozen-weight fused RMSNorm requires a visible NPU"
 )
-@pytest.mark.parametrize("variant", ["standard", "offset"])
+@pytest.mark.parametrize("variant", ["standard", "offset", "deepseek_v4"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("strided_grad", [False, True], ids=["contiguous-grad", "strided-grad"])
 def test_npu_frozen_weight_backward(variant: str, dtype: torch.dtype, strided_grad: bool, monkeypatch):
@@ -677,6 +728,8 @@ def test_npu_frozen_weight_backward(variant: str, dtype: torch.dtype, strided_gr
     normalized = x_ref.float() * torch.rsqrt(x_ref.float().square().mean(-1, keepdim=True) + eps)
     if variant == "standard":
         expected = weight * normalized.to(dtype)
+    elif variant == "deepseek_v4":
+        expected = (weight.float() * normalized).to(dtype)
     else:
         expected = ((1.0 + weight.float()) * normalized).to(dtype)
 
