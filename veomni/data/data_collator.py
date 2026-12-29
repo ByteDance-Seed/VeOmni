@@ -234,11 +234,26 @@ class MakeMicroBatchCollator(DataCollator):
 @dataclass
 class PrecomputePositionIDsCollator(DataCollator):
     def __call__(self, features: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+        # Never add derived keys to source dataset mappings shared across epochs.
+        features = [feature.copy() for feature in features]
         for feature in features:
             if "position_ids" not in feature:
                 # default position_ids is 0 ~ seq_len - 1 for text models
                 feature["position_ids"] = torch.arange(feature["input_ids"].size(-1), dtype=torch.int64)
         return features
+
+
+def _clone_fallback_tensors(value):
+    """Separate fallback containers from cached tensor storage without changing values."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, dict):
+        return {key: _clone_fallback_tensors(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_fallback_tensors(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_fallback_tensors(item) for item in value)
+    return value
 
 
 @dataclass
@@ -251,6 +266,7 @@ class PackingCollator(DataCollator):
     # Model-provided hook (see ``MetadataCollateFunc``). ``None`` for text
     # models / pipelines without multimodal metadata — then this is a no-op.
     metadata_collate_func: Optional[MetadataCollateFunc] = None
+    clone_fallback_tensors: bool = False
 
     def __post_init__(self):
         self.sp_enabled = get_parallel_state().sp_enabled
@@ -306,16 +322,34 @@ class PackingCollator(DataCollator):
                         batch[key] = default_collate(batch[key])
                 except Exception:
                     # use List of tensor, for example: num, height, width, c in different resolution
-                    pass
+                    if self.clone_fallback_tensors:
+                        batch[key] = _clone_fallback_tensors(batch[key])
             else:
                 pack_dim = collate_info.pack_dim
 
                 # first token of packed sequence must be IGNORE_INDEX
+                label_boundaries = None
                 if key == "labels" and not self.seq_classification:
-                    for i in range(1, len(batch[key])):
-                        batch[key][i][0] = IGNORE_INDEX
+                    if pack_dim in (-1, 0) and all(label.ndim == 1 for label in batch[key]):
+                        # Mask the concatenated output, preserving source labels
+                        # without allocating a full clone of every sample.
+                        label_boundaries = []
+                        offset = 0
+                        for i, label in enumerate(batch[key]):
+                            if i:
+                                if label.numel() == 0:
+                                    raise IndexError("Cannot mask the first token of an empty label")
+                                label_boundaries.append(offset)
+                            offset += label.numel()
+                    else:
+                        # Preserve custom non-1D/pack-dimension semantics.
+                        for i in range(1, len(batch[key])):
+                            batch[key][i] = batch[key][i].clone()
+                            batch[key][i][0] = IGNORE_INDEX
 
                 batch[key] = torch.cat(batch[key], dim=pack_dim)
+                if label_boundaries:
+                    batch[key][label_boundaries] = IGNORE_INDEX
                 if pack_dim == -1:
                     batch[key] = batch[key].unsqueeze(0)
 

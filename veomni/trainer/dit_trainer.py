@@ -15,6 +15,7 @@
 import math
 import os
 import pickle as pk
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, Sequence
@@ -40,6 +41,7 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
+from ..utils.loss_utils import contains_padding, reject_objective_padding, synchronize_step_begin_error
 from .base import BaseTrainer, VeOmniIter
 
 
@@ -47,7 +49,17 @@ logger = helper.create_logger(__name__)
 
 
 class OfflineEmbeddingSaver:
-    def __init__(self, save_path: str, dataset_length: int = 0, shard_num: int = 1, max_shard=1000):
+    def __init__(
+        self,
+        save_path: str,
+        dataset_length: int = 0,
+        shard_num: int = 1,
+        max_shard=1000,
+        *,
+        train_steps: Optional[int] = None,
+        micro_batch_size: Optional[int] = None,
+        dataloader_batch_size: Optional[int] = None,
+    ):
         from ..distributed.parallel_state import get_parallel_state
 
         self.dp_rank = get_parallel_state().dp_rank
@@ -59,9 +71,13 @@ class OfflineEmbeddingSaver:
         self.max_shard = max_shard
         self.index = 0
         self.buffer = []
+        self._staged_shards: list[tuple[str, str, list[Any]]] = []
 
         self.save_path = save_path
         self.dataset_length = dataset_length
+        self.train_steps = train_steps
+        self.micro_batch_size = micro_batch_size
+        self.dataloader_batch_size = dataloader_batch_size
         self.batch_len = math.ceil(dataset_length / self.shard_num)
         logger.info(f"Rank [{self.dp_rank}] save to [{self.save_path}] each batch_len [{self.batch_len}].")
         os.makedirs(self.save_path, exist_ok=True)
@@ -104,6 +120,106 @@ class OfflineEmbeddingSaver:
             ds.to_parquet(os.path.join(self.save_path, f"rank_{self.dp_rank}_shard_{self.index}.parquet"))
             self.buffer = []
             self.index += 1
+
+    def _state_payload(self):
+        return {
+            "version": 1,
+            "save_path": os.path.realpath(self.save_path),
+            "dp_rank": self.dp_rank,
+            "dataset_length": self.dataset_length,
+            "shard_num": self.shard_num,
+            "train_steps": self.train_steps,
+            "micro_batch_size": self.micro_batch_size,
+            "dataloader_batch_size": self.dataloader_batch_size,
+            "index": self.index,
+            "rest_len": self.rest_len,
+        }
+
+    def prepare_checkpoint_state(self):
+        """Stage buffered rows so a failed checkpoint save does not publish an extra shard."""
+        if len(self.buffer) > 0:
+            rows = self.buffer
+            staged_path = os.path.join(self.save_path, f".pending_rank_{self.dp_rank}_shard_{self.index}.parquet")
+            final_path = os.path.join(self.save_path, f"rank_{self.dp_rank}_shard_{self.index}.parquet")
+            ds = Dataset.from_list(rows)
+            ds.to_parquet(staged_path)
+            self._staged_shards.append((staged_path, final_path, rows))
+            self.buffer = []
+            self.index += 1
+        return self._state_payload()
+
+    def commit_checkpoint_shards(self):
+        """Publish shards staged during ``prepare_checkpoint_state`` once cursor files succeed."""
+        while self._staged_shards:
+            staged_path, final_path, _ = self._staged_shards.pop(0)
+            os.replace(staged_path, final_path)
+
+    def abort_checkpoint_shards(self):
+        """Discard unpublished staged shards and restore the writer buffer on save failure."""
+        restored: list[Any] = []
+        while self._staged_shards:
+            staged_path, _, rows = self._staged_shards.pop()
+            self.index -= 1
+            restored = rows + restored
+            try:
+                if os.path.exists(staged_path):
+                    os.remove(staged_path)
+            except OSError:
+                pass
+        if restored:
+            self.buffer = restored + self.buffer
+
+    def state_dict(self):
+        """Flush rows before recording the corresponding data cursor."""
+        self.save_last()
+        return self._state_payload()
+
+    def validate_state_dict(self, state):
+        """Reject missing or extra output shards before restoring a cursor."""
+        if not isinstance(state, dict) or state.get("version") != 1:
+            raise ValueError("Offline embedding checkpoint has no supported writer state")
+        expected = {
+            "save_path": os.path.realpath(self.save_path),
+            "dp_rank": self.dp_rank,
+            "dataset_length": self.dataset_length,
+            "shard_num": self.shard_num,
+        }
+        for key in ("train_steps", "micro_batch_size", "dataloader_batch_size"):
+            current = getattr(self, key)
+            if current is not None or state.get(key) is not None:
+                expected[key] = current
+        if any(state.get(key) != value for key, value in expected.items()):
+            raise ValueError("Offline embedding output or writer geometry differs from the checkpoint")
+        index, rest_len = state.get("index"), state.get("rest_len")
+        if (
+            type(index) is not int
+            or index < 0
+            or type(rest_len) is not int
+            or not 0 <= rest_len <= self.dataset_length
+            or self.buffer
+        ):
+            raise ValueError("Offline embedding writer state is invalid")
+
+        prefix, suffix = f"rank_{self.dp_rank}_shard_", ".parquet"
+        shard_files = {}
+        for name in os.listdir(self.save_path):
+            if name.startswith(prefix) and name.endswith(suffix):
+                number = name[len(prefix) : -len(suffix)]
+                if not number.isdecimal() or str(int(number)) != number or int(number) in shard_files:
+                    raise ValueError("Offline embedding output contains an unexpected shard name")
+                shard_files[int(number)] = os.path.join(self.save_path, name)
+        if set(shard_files) != set(range(index)):
+            raise ValueError("Offline embedding output shards differ from the saved writer position")
+
+        import pyarrow.parquet as parquet
+
+        rows = sum(parquet.read_metadata(shard_files[number]).num_rows for number in range(index))
+        if rows != self.dataset_length - rest_len:
+            raise ValueError("Offline embedding output row count differs from the saved writer position")
+
+    def load_state_dict(self, state):
+        self.validate_state_dict(state)
+        self.index, self.rest_len = state["index"], state["rest_len"]
 
 
 @dataclass
@@ -183,6 +299,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
     """
 
     condition_model: PreTrainedModel = None
+    _veomni_offline_condition_runtime = True
 
     def _build_model(self):
         logger.info_rank0("Build model")
@@ -257,6 +374,48 @@ class DiTModelRuntime(VeOmniModelRuntime):
         else:
             loader(condition_model_rng_state)
 
+    def offline_condition_state(self) -> dict[str, Any]:
+        """Capture condition-model RNG for a cursor-only embedding checkpoint."""
+        condition = self.condition_model
+        if condition is None:
+            raise RuntimeError("Offline embedding requires a condition model")
+        getter = getattr(condition, "rng_state_dict", None)
+        setter = getattr(condition, "load_rng_state_dict", None)
+        if callable(getter) != callable(setter) or (
+            getattr(condition, "generator", None) is not None and not callable(getter)
+        ):
+            raise RuntimeError("Offline condition model cannot save and restore its private RNG")
+        rng_state = getter() if callable(getter) else None
+        if callable(getter) and not isinstance(rng_state, dict):
+            raise RuntimeError("Offline condition model returned an invalid private RNG state")
+        return {
+            "version": 1,
+            "condition_type": f"{type(condition).__module__}.{type(condition).__qualname__}",
+            "rng_state": rng_state,
+        }
+
+    def validate_offline_condition_state(self, state: dict[str, Any]) -> None:
+        condition = self.condition_model
+        getter = getattr(condition, "rng_state_dict", None)
+        setter = getattr(condition, "load_rng_state_dict", None)
+        expected_type = f"{type(condition).__module__}.{type(condition).__qualname__}"
+        if (
+            not isinstance(state, dict)
+            or state.get("version") != 1
+            or state.get("condition_type") != expected_type
+            or "rng_state" not in state
+            or callable(getter) != callable(setter)
+            or (getattr(condition, "generator", None) is not None and not callable(getter))
+            or (state["rng_state"] is None) == callable(getter)
+            or (callable(getter) and not isinstance(state["rng_state"], dict))
+        ):
+            raise ValueError("Offline condition-model RNG state cannot be safely restored")
+
+    def load_offline_condition_state(self, state: dict[str, Any]) -> None:
+        self.validate_offline_condition_state(state)
+        if state["rng_state"] is not None:
+            self.condition_model.load_rng_state_dict(state["rng_state"])
+
     def _build_parallelized_model(self) -> None:
         """``offline_embedding`` builds no DiT, so there is nothing to wrap."""
         if self.train_args.training_task != "offline_embedding":
@@ -323,6 +482,7 @@ class DiTTrainer:
         # Builds the condition model and, unless this is an embedding-only run,
         # the DiT itself along with its optimizer.
         self.base.model = self._build_model_runtime()
+        self.base.offline_embedding_runtime = self.base.model if self.training_task == "offline_embedding" else None
         self.base.LOG_SAMPLE = args.data.log_sample
 
         with use_parallel_state(self.base.model.parallel_state):
@@ -330,6 +490,7 @@ class DiTTrainer:
             self._build_data_transform()
             # rewrite _build_dataset, init offline_embedding_saver after build_dataset
             self._build_dataset()
+            self.base.offline_cache_writer = self.offline_embedding_saver
             # Do not use maincollator in dit training
             # self.base._build_collate_fn()
             # rewrite _build_dataloader, build dataloader only on sp_rank_0 to save memory
@@ -378,6 +539,7 @@ class DiTTrainer:
             args.train.num_train_epochs = 1
 
         self.training_task = args.train.training_task
+        self.base.saves_model_state = self.training_task != "offline_embedding"
 
     def _build_data_transform(self):
         args: VeOmniDiTArguments = self.base.args
@@ -405,10 +567,6 @@ class DiTTrainer:
                 extra = dataset_len % dp_size
                 valid_data_length = base_count + (1 if dp_rank < extra else 0)
                 logger.info(f"Rank {args.train.global_rank} data length to save: {valid_data_length}")
-                self.offline_embedding_saver = OfflineEmbeddingSaver(
-                    save_path=self.offline_embedding_save_dir,
-                    dataset_length=valid_data_length,
-                )
                 padded_len = (
                     math.ceil(self.base.train_dataset.data_len / args.train.global_batch_size)
                     * args.train.global_batch_size
@@ -417,6 +575,13 @@ class DiTTrainer:
                 self.base.train_dataset = torch.utils.data.Subset(self.base.train_dataset, range(padded_len))
                 args._train_steps = padded_len // dp_size // args.train.dataloader_batch_size
                 self.base.train_steps = args.train_steps
+                self.offline_embedding_saver = OfflineEmbeddingSaver(
+                    save_path=self.offline_embedding_save_dir,
+                    dataset_length=valid_data_length,
+                    train_steps=args.train_steps,
+                    micro_batch_size=args.train.micro_batch_size,
+                    dataloader_batch_size=args.train.dataloader_batch_size,
+                )
             else:
                 self.offline_embedding_saver = None
 
@@ -438,6 +603,9 @@ class DiTTrainer:
         """Build dataloader with dyn_bsz=False for DiT (fixed batch)."""
         args = self.base.args
         if not get_parallel_state().sp_enabled or get_parallel_state().sp_rank == 0:
+            resume_kwargs = {}
+            if args.data.dataloader.type == "native":
+                resume_kwargs["resume_replay_timeout_seconds"] = args.data.resume_replay_timeout_seconds
             self.base.train_dataloader = build_dataloader(
                 dataloader_type=args.data.dataloader.type,
                 dataset=self.base.train_dataset,
@@ -466,6 +634,7 @@ class DiTTrainer:
                 hf_save_steps=args.train.checkpoint.hf_save_steps,
                 save_hf_weights=args.train.checkpoint.save_hf_weights,
                 save_epochs=args.train.checkpoint.save_epochs,
+                **resume_kwargs,
             )
         else:
             self.base.train_dataloader = None
@@ -529,6 +698,8 @@ class DiTTrainer:
         return [{k: batch[k][idx] for k in keys} for idx in range(num_items)]
 
     def forward_backward_step(self, micro_batch: Dict[str, torch.Tensor]) -> tuple:
+        if contains_padding(micro_batch):
+            raise ValueError("DiT does not support padded micro-batches")
         micro_batch = self.preforward(micro_batch)
         if self.training_task == "online_training" or self.training_task == "offline_embedding":
             with torch.no_grad():
@@ -577,10 +748,21 @@ class DiTTrainer:
             else:
                 micro_batches = next(data_iterator)
 
+        self.base._step_preflight_start_time = time.time()
+        reject_objective_padding(micro_batches, "DiT")
+        previous_step = self.base.state.global_step
         self.base.state.global_step += 1
-
-        self.base._reset_async_activation_offload_if_enabled(self.base.model)
-        self.on_step_begin(micro_batches=micro_batches)
+        try:
+            error = None
+            try:
+                self.base._reset_async_activation_offload_if_enabled(self.base.model)
+                self.on_step_begin(micro_batches=micro_batches)
+            except Exception as exc:  # noqa: BLE001 - synchronize before distributed model collectives
+                error = exc
+            synchronize_step_begin_error(error, "DiT")
+        except BaseException:
+            self.base.state.global_step = previous_step
+            raise
 
         self.base.sync_before_train_step()
 
