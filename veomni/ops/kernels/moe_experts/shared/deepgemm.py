@@ -141,7 +141,7 @@ class GroupedLayout:
         if flat:
             # Stage metadata, ks, and optional psum into one stream-safe pinned
             # host buffer so a single async H2D replaces multiple sync copies.
-            pinned = torch.empty(len(flat), dtype=torch.int32, pin_memory=True)
+            pinned = torch.empty(len(flat), dtype=torch.int32, device="cpu", pin_memory=True)
             pinned.copy_(torch.frombuffer(flat, dtype=torch.int32))
             dev_buf = pinned.to(device, non_blocking=True)
             metadata = dev_buf[:meta_elems].view(num_blocks, 6)
@@ -244,7 +244,7 @@ def _row_quant_kernel(
 ):
     # Long-context routed payloads can exceed 2^31 elements on one Hopper GPU.
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
-    cols = tl.program_id(1) * BK + tl.arange(0, BK)
+    cols = (tl.program_id(1) * BK + tl.arange(0, BK)).to(tl.int64)
     source = tl.load(Rows + rows, mask=rows < P, other=-1).to(tl.int64)
     x = tl.load(
         X + source[:, None] * SX0 + cols[None, :] * SX1, mask=(source[:, None] >= 0) & (cols[None, :] < H), other=0
@@ -276,7 +276,7 @@ def _row_quant_packed_ue8m0_kernel(
     for sub in tl.static_range(4):
         col0 = (k_pack * 4 + sub) * 128
         if col0 < H:
-            cols = col0 + offs_k
+            cols = (col0 + offs_k).to(tl.int64)
             x = tl.load(
                 X + source[:, None] * SX0 + cols[None, :] * SX1,
                 mask=valid_row[:, None] & (cols[None, :] < H),
@@ -511,7 +511,7 @@ def _column_quant_kernel(
     group_size = tl.load(Meta + block * 6 + 4)
     group_offset = tl.load(Meta + block * 6 + 5)
     r = tl.arange(0, BK)
-    c = cb * BN + tl.arange(0, BN)
+    c = (cb * BN + tl.arange(0, BN)).to(tl.int64)
     x = tl.load(
         X + (source + r[:, None]) * SX0 + c[None, :] * SX1, mask=(r[:, None] < count) & (c[None, :] < H), other=0
     ).to(tl.float32)
