@@ -88,10 +88,3 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() > 0:
         out_2d = out_2d + bias.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], out_features)
-
-
-def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
-    """Declare FSDP2 FP32 pass-through all-gather for ``linear/standard/deepgemm``."""
-    from .qat import all_gather_spec as _qat_all_gather_spec
-
-    return _qat_all_gather_spec(owner, path, attr, op)

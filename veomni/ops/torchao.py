@@ -490,26 +490,6 @@ def _check_fp4_operand(x: Tensor, dtype: str, block_size: int) -> None:
         )
 
 
-class _TorchaoFp4FakeQuant(torch.autograd.Function):
-    """Straight-through TorchAO FP4 fake quantization (supports ``FP32QatWeight``)."""
-
-    @staticmethod
-    def forward(ctx, x: Tensor, dtype: str, width: int) -> Tensor:
-        """Quantize-dequantize ``x`` (reading raw FP32 when wrapped in ``FP32QatWeight``)."""
-        from ..distributed.fsdp2.low_precision_weight import FP32QatWeight
-
-        ctx.out_dtype = x.dtype
-        src = x.fp32_data if isinstance(x, FP32QatWeight) else x.detach()
-        rounded = _nvfp4_roundtrip(src, width) if dtype == "nvfp4" else _mxfp4_roundtrip(src, width)
-        return rounded if rounded.dtype == ctx.out_dtype else rounded.to(ctx.out_dtype)
-
-    @staticmethod
-    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
-        """Pass the output gradient straight through in the operand's facing dtype."""
-        grad = grad_output if grad_output.dtype == ctx.out_dtype else grad_output.to(ctx.out_dtype)
-        return grad, None, None
-
-
 def torchao_fake_quant(dtype: str):
     """Return ``(x, block_size=None) -> x`` fake-quantizing to ``dtype`` (``nvfp4`` or ``mxfp4``)."""
     if dtype not in _FP4_BLOCK_SIZES:
@@ -524,7 +504,13 @@ def torchao_fake_quant(dtype: str):
         if x.numel() == 0:
             return x
         _check_fp4_operand(x, dtype, width)
-        return _TorchaoFp4FakeQuant.apply(x, dtype, width)
+        from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+
+        out_dtype = x.dtype
+        x_val = unwrap_fp32_qat_weight(x)
+        with torch.no_grad():
+            rounded = _nvfp4_roundtrip(x_val, width) if dtype == "nvfp4" else _mxfp4_roundtrip(x_val, width)
+        return (rounded.detach() + (x_val - x_val.detach())).to(out_dtype)
 
     return quantize
 
@@ -558,12 +544,15 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
 
     from ..distributed.fsdp2.low_precision_all_gather import (
         build_mxfp8_dense_hook,
-        build_qat_fp32_hook,
         build_tensorwise_fp8_dense_hook,
+        make_fp32_all_gather_spec,
     )
     from .registry import AllGatherSpec
 
-    label = "Tensorwise FP8" if tensorwise else ("TorchAO FP32" if fp32_passthrough else "MXFP8")
+    if fp32_passthrough:
+        return make_fp32_all_gather_spec(owner, path, get_child_names(path, attr))
+
+    label = "Tensorwise FP8" if tensorwise else "MXFP8"
 
     def collect_targets():
         targets = []
@@ -579,14 +568,6 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
                 )
             targets.append((fqn, layer.weight))
         return tuple(targets)
-
-    if fp32_passthrough:
-        return AllGatherSpec(
-            dtype="qat_fp32",
-            collect_targets=collect_targets,
-            build_hook=build_qat_fp32_hook,
-            key=("qat_linear", "qat_fp32"),
-        )
 
     builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
     emulated = op.kwargs.get("emulated")

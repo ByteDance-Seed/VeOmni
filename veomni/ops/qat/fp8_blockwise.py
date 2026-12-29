@@ -32,8 +32,8 @@ divisor ``464.0``), elements in ``(448 * 2^k, 464 * 2^k]`` clamp to ``448 * 2^k`
 the block peak back to ``448 * 2^k``) while STE passes gradients straight through.
 
 Activation quantizing paths require BF16 operands; weight quantizing paths
-accept BF16 or FP32 operands (on NVIDIA SM90+ CUDA and AMD gfx942/gfx950; BF16
-on Ascend NPU) so QAT can quantize directly from FP32 master weights without a
+accept BF16 or FP32 operands (on NVIDIA SM90+ CUDA, AMD gfx942/gfx950, and
+Ascend NPU) so QAT can quantize directly from FP32 master weights without a
 BF16 intermediate rounding step.
 """
 
@@ -203,8 +203,7 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
         """Pass the output gradient straight through to the master weight."""
-        grad = grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
-        return grad, None, None, None
+        return grad_output.to(ctx.weight_dtype), None, None, None
 
 
 def fp8_fake_quant_act(

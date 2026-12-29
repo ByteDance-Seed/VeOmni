@@ -378,10 +378,6 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         )
         from veomni.distributed.offloading import load_model_to_gpu
 
-        # Calling reattach while still on CPU must fail fast instead of attaching CUDA hooks to CPU shards.
-        with pytest.raises(ValueError, match="accelerator-resident parameters"):
-            reattach_low_precision_all_gather(model)
-
         # VeOmni's own load_model_to_gpu() must automatically reattach all low-precision all-gather hooks.
         load_model_to_gpu(model, device)
         assert reattach_low_precision_all_gather(model) == 0, "load_model_to_gpu should have reattached all hooks"

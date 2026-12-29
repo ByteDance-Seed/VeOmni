@@ -160,11 +160,9 @@ def load_model_to_gpu(model: "torch.nn.Module", device: Optional[Union[str, "tor
     if device is None:
         device = get_device_id() if get_device_type() != "cpu" else "cpu"
     model.to(device)
-    target_device = torch.device(f"{get_device_type()}:{device}") if isinstance(device, int) else torch.device(device)
-    if target_device.type != "cpu":
-        from .fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
+    from .fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
 
-        reattach_low_precision_all_gather(model)
+    reattach_low_precision_all_gather(model)
 
 
 def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torch.optim.Optimizer]":

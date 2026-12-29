@@ -186,7 +186,6 @@ _FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 #: Smallest block amax a scale is derived from, matching the TileLang QAT kernels.
 _MIN_AMAX = 1e-4
-_FP4_MIN_AMAX = 6.0 * (2.0**-126)
 
 
 def _ue8m0_scale_and_inv(

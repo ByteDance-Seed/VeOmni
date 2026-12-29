@@ -79,12 +79,6 @@ def quantize_expert_operands(
         if weight.numel() == 0:
             return weight
         if isinstance(weight, PreQuantizedQatWeight):
-            expected_fmt = "mxfp4" if dtype == "fp4" else "mxfp8"
-            if weight.fmt != expected_fmt:
-                raise ValueError(
-                    f"moe_experts/standard/qat received pre-quantized weight of format {weight.fmt!r}, "
-                    f"expected {expected_fmt!r} for dtype={dtype!r}."
-                )
             return unwrap_prequantized_qat_weight(weight)
         if dtype == "fp4":
             # FP4 group width is fixed by the checkpoint's scale layout, which is

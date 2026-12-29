@@ -25,7 +25,7 @@ Scales are always ``float8_e8m0fnu``, i.e. powers of two by construction, so
 unlike FP8 there is no ``scale_fmt`` to choose.
 
 The quantization path accepts BF16 or FP32 weights on an NVIDIA SM90 or later
-GPU (and BF16 weights on an Ascend NPU). Direct FP32 quantization eliminates
+GPU or an Ascend NPU. Direct FP32 quantization eliminates
 the BF16 intermediate rounding deadband and defaults to the anti-cliff UE8M0
 divisor ``7.0`` (Even/RTNE midpoint between ``6.0`` and ``8.0``) so Step-0
 checkpoints remain bit-identical while small AdamW updates do not trigger mass
@@ -260,8 +260,7 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Pass the output gradient straight through to the master weight."""
-        grad = grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
-        return grad, None
+        return grad_output.to(ctx.weight_dtype), None
 
 
 def fp4_fake_quant_weight(

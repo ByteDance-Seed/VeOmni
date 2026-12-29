@@ -66,10 +66,3 @@ def module_wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_si
         n_groups=linear.n_groups,
         block_size=block_size,
     )
-
-
-def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
-    """Declare FSDP2 FP32 pass-through all-gather for ``linear/grouped/qat``."""
-    from ..standard.qat import all_gather_spec as _standard_all_gather_spec
-
-    return _standard_all_gather_spec(owner, path, attr, op, allow_linear_subclass=True)

@@ -100,41 +100,35 @@ class _MXFP4ExpertAllGather:
         qdata, scale = fp4_act_quant(local, block_size=FP4_BLOCK_SIZE, dequant=False)
         payload_u8 = fp4_unpack_nibbles(qdata) if self.unpacked else qdata.view(torch.uint8)
         scale_u8 = scale.view(torch.uint8)
-        if mesh.size() > 1:
-            gathered = scale_u8.new_empty((mesh.size(), *scale_u8.shape))
-            work = dist.all_gather_into_tensor(
-                gathered.flatten(),
-                scale_u8.flatten(),
-                group=mesh.get_group(),
-                async_op=True,
-            )
-            return (payload_u8,), (gathered, scale_u8, work)
-        return (payload_u8,), (None, scale_u8, None)
+        gathered = scale_u8.new_empty((mesh.size(), *scale_u8.shape))
+        work = dist.all_gather_into_tensor(
+            gathered.flatten(),
+            scale_u8.flatten(),
+            group=mesh.get_group(),
+            async_op=True,
+        )
+        return (payload_u8,), (gathered, scale_u8, work)
 
     def post(self, local, outputs, metadata, param_dtype, *, out=None):
         from ...ops.qat import FP4_BLOCK_SIZE, fp4_dequant_weight
 
         gathered, local_scale, work = metadata
+        work.wait()
+        stream = get_torch_device().current_stream(gathered.device)
+        gathered.record_stream(stream)
+        local_scale.record_stream(stream)
         scale_shape = (*self.shape[:-1], self.shape[-1] // FP4_BLOCK_SIZE)
-        if work is not None:
-            work.wait()
-            stream = get_torch_device().current_stream(gathered.device)
-            gathered.record_stream(stream)
-            local_scale.record_stream(stream)
-            scale = (
-                gathered.view(scale_shape)
-                if self.shard_dim == 0
-                else torch.cat(gathered.unbind(0), dim=self.shard_dim).view(scale_shape)
-            )
-        else:
-            scale = local_scale.view(scale_shape)
+        scale = (
+            gathered.view(scale_shape)
+            if self.shard_dim == 0
+            else torch.cat(gathered.unbind(0), dim=self.shard_dim).view(scale_shape)
+        )
 
         data_shape = self.shape if self.unpacked else (*self.shape[:-1], self.shape[-1] // 2)
         qdata = outputs[0].view(torch.uint8).view(data_shape)
 
         if out is not None:
-            target = out.to_local() if isinstance(out, DTensor) else out
-            fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE, out=target.data_tensor, unpacked=self.unpacked)
+            fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE, out=out.data_tensor, unpacked=self.unpacked)
             return None
 
         w_bf16 = fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE, unpacked=self.unpacked)
@@ -185,9 +179,8 @@ class _QatFP32AllGather:
             src = src.narrow(0, 0, self.shape[0])
         src = src.view(self.shape)
         if out is not None:
-            target = out.to_local() if isinstance(out, DTensor) else out
-            if target.fp32_data.data_ptr() != src.data_ptr():
-                target.fp32_data.copy_(src)
+            if out.fp32_data.data_ptr() != src.data_ptr():
+                out.fp32_data.copy_(src)
             return None
         return FP32QatWeight(src), ()
 
@@ -520,14 +513,6 @@ def register_low_precision_all_gather(
 
     pending = []
     skipped = 0
-
-    def _skip_or_raise(msg: str) -> None:
-        nonlocal skipped
-        if not allow_fallback:
-            raise ValueError(msg)
-        logger.warning_rank0(f"Skipping automatic low-precision all-gather: {msg}")
-        skipped += 1
-
     for module in model.modules():
         if not isinstance(module, FSDPModule):
             continue
@@ -540,14 +525,12 @@ def register_low_precision_all_gather(
             fqn, spec = selected[id(param.sharded_param)]
             if group._reset_sharded_params or hasattr(param, "_unsharded_param"):
                 raise ValueError(f"Install {spec.dtype} all-gather before the first FSDP unshard of {fqn}.")
-            if param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info:
-                _skip_or_raise(f"{spec.dtype} all-gather requires full or no resharding: {fqn}.")
-                continue
             if param.mp_policy.param_dtype != torch.bfloat16:
-                _skip_or_raise(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
+                if not allow_fallback:
+                    raise ValueError(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
+                skipped += 1
                 continue
-            if not param._sharded_local_tensor.is_meta:
-                param.reset_sharded_param()
+            param.reset_sharded_param()
             local = param._sharded_local_tensor
             if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
                 raise ValueError(f"An FSDP all-gather hook is already installed on {fqn}.")
@@ -557,22 +540,19 @@ def register_low_precision_all_gather(
             except ValueError as exc:
                 if not allow_fallback:
                     raise
-                # Fall back from pre-AG quantized transport to FP32 pass-through when shard alignment fails.
-                if spec.dtype != "qat_fp32":
-                    try:
-                        hook = build_qat_fp32_hook(param, fqn)
-                        resolved_dtype = "qat_fp32"
-                        logger.info_rank0(f"Falling back from {spec.dtype} to qat_fp32 all-gather on {fqn}: {exc}")
-                    except ValueError as fallback_exc:
-                        _skip_or_raise(f"{fqn}: {fallback_exc}")
-                        continue
-                else:
-                    _skip_or_raise(f"{fqn}: {exc}")
+                # Fall back to FP32 pass-through when local shard alignment precludes pre-AG quantization.
+                try:
+                    hook = build_qat_fp32_hook(param, fqn)
+                    resolved_dtype = "qat_fp32"
+                    logger.info_rank0(f"Falling back from {spec.dtype} to qat_fp32 all-gather on {fqn}: {exc}")
+                except ValueError as fallback_exc:
+                    logger.warning_rank0(f"Skipping automatic low-precision all-gather on {fqn}: {fallback_exc}")
+                    skipped += 1
                     continue
             pending.append((param, hook, resolved_dtype))
 
-    if len(pending) + skipped != len(selected):
-        _skip_or_raise("Every selected low-precision parameter must be managed by native FSDP2.")
+    if not allow_fallback and len(pending) != len(selected):
+        raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
     counts: dict[str, int] = {}
     for param, hook, dtype in pending:
         param._veomni_lp_ag_hook = hook
@@ -582,15 +562,7 @@ def register_low_precision_all_gather(
 
 
 def reattach_low_precision_all_gather(model: nn.Module) -> int:
-    """Re-bind saved FSDP2 all-gather hooks onto replacement ``_sharded_local_tensor`` objects.
-
-    Operations such as ``model.cpu()`` / ``model.to(device)`` (used during RL
-    offload/reload) replace each sharded DTensor's ``_local_tensor`` with a new
-    ``torch.Tensor`` instance while keeping the owning ``FSDPParam`` intact.
-    Calling this helper after moving a model back to its accelerator restores
-    all registered hooks idempotently.
-    """
-    accel_device_type = get_device_type()
+    """Re-bind saved FSDP2 all-gather hooks after ``model.cpu()`` / ``model.to(device)``."""
     reattached = 0
     for module in model.modules():
         if not isinstance(module, FSDPModule):
@@ -603,16 +575,8 @@ def reattach_low_precision_all_gather(model: nn.Module) -> int:
             if hook is None:
                 continue
             local = param._sharded_local_tensor
-            expected_device_type = "cpu" if param.offload_to_cpu else accel_device_type
-            if local.device.type != expected_device_type:
-                raise ValueError(
-                    f"reattach_low_precision_all_gather expects "
-                    f"{'CPU-offloaded' if param.offload_to_cpu else 'accelerator-resident'} parameters "
-                    f"({expected_device_type}), got {local.device}."
-                )
-            if not hasattr(local, "fsdp_pre_all_gather") or not hasattr(local, "fsdp_post_all_gather"):
-                if not local.is_meta:
-                    param.reset_sharded_param()
+            if not hasattr(local, "fsdp_pre_all_gather"):
+                param.reset_sharded_param()
                 _bind_param_all_gather_hooks(param, hook)
                 reattached += 1
     return reattached

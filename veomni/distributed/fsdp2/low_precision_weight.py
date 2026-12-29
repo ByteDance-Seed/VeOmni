@@ -137,7 +137,7 @@ class _UnwrapFP32Weight(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        return grad_output if grad_output.dtype == ctx.weight_dtype else grad_output.to(ctx.weight_dtype)
+        return grad_output.to(ctx.weight_dtype)
 
 
 def unwrap_fp32_qat_weight(weight: torch.Tensor) -> torch.Tensor:

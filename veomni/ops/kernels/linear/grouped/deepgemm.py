@@ -90,10 +90,3 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() > 0:
         out = out + bias.to(out.dtype).view(n_groups, out_per_group)
     return out
-
-
-def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
-    """Declare FSDP2 FP32 pass-through all-gather for ``linear/grouped/deepgemm``."""
-    from ..standard.qat import all_gather_spec as _standard_all_gather_spec
-
-    return _standard_all_gather_spec(owner, path, attr, op, allow_linear_subclass=True)

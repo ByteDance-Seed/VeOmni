@@ -148,10 +148,3 @@ def wrapper(
     if down_b.numel() > 0:
         out_2d = out_2d + down_b.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], hidden)
-
-
-def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
-    """Declare FSDP2 FP32 pass-through all-gather for ``gated_mlp/standard/deepgemm``."""
-    from .qat import all_gather_spec as _qat_all_gather_spec
-
-    return _qat_all_gather_spec(owner, path, attr, op)

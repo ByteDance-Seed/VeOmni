@@ -122,7 +122,7 @@ register_op(
     wrapper=standard_deepgemm.wrapper,
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
-    all_gather=standard_deepgemm.all_gather_spec,
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
