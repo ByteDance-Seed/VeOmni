@@ -11,6 +11,10 @@ from typing import Mapping
 # Level Zero treats an empty ZE_AFFINITY_MASK as unset and drops indices it does
 # not have, so an out-of-range index is what hides every XPU from a CPU worker.
 XPU_HIDDEN_MASK = "2147483647"
+# The Level Zero GPU driver segfaults in zeInit when the mask leaves it no
+# device, and the first CPU backward() reaches zeInit through SYCL. A path that
+# does not exist makes Unified Runtime load no adapter, so zeInit is never called.
+XPU_NO_ADAPTER = "/nonexistent"
 
 
 class ResourcePlanError(RuntimeError):

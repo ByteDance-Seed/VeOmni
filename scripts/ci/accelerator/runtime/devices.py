@@ -6,7 +6,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from scripts.ci.accelerator.launch_plan import XPU_HIDDEN_MASK, ResourcePlanError, RunnerCapabilities
+from scripts.ci.accelerator.launch_plan import XPU_HIDDEN_MASK, XPU_NO_ADAPTER, ResourcePlanError, RunnerCapabilities
 
 
 def child_environment(capabilities, assigned, *, cpu=False, environ=None):
@@ -21,6 +21,7 @@ def child_environment(capabilities, assigned, *, cpu=False, environ=None):
             ASCEND_VISIBLE_DEVICES="",
             ASCEND_RT_VISIBLE_DEVICES="",
             ZE_AFFINITY_MASK=XPU_HIDDEN_MASK,
+            UR_ADAPTERS_FORCE_LOAD=XPU_NO_ADAPTER,
             TORCH_DEVICE_BACKEND_AUTOLOAD="0",
             PYTORCH_HAL_BASED_NPU_CHECK="1",
         )
