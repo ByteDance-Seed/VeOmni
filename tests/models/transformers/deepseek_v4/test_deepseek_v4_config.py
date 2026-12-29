@@ -102,11 +102,23 @@ def test_qat_recipe_rejects_conflicting_expert_dtype():
         config.validate_build_prerequisites()
 
 
-def test_qat_recipe_rejects_export_block_geometry_drift():
-    config = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+def test_qat_recipe_inherits_and_rejects_conflicting_export_block_geometry():
+    # Omitted block_size automatically inherits checkpoint weight_block_size.
+    inherited = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+    inherited.validate_build_prerequisites()
+    assert inherited.ops_config.linear_implementation.kwargs["block_size"] == 32
 
+    # Explicit conflicting user block_size still fails validation.
+    conflicting = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+    conflicting._set_ops_implementation(
+        {
+            "linear_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+            "gated_mlp_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+            "moe_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+        }
+    )
     with pytest.raises(ValueError, match="weight tiles"):
-        config.validate_build_prerequisites()
+        conflicting.validate_build_prerequisites()
 
 
 def test_qat_recipe_rejects_explicit_empty_metadata():
@@ -121,7 +133,7 @@ def test_qat_recipe_rejects_site_override_with_different_default_geometry():
     config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
     config.ops_config.linear_implementation = OpsSelection(
         name="eager",
-        overrides=[SiteOverride(site=r"layers\.0\.q_a_proj", name="qat")],
+        overrides=[SiteOverride(site=r"layers\.0\.q_a_proj", name="qat", kwargs={"block_size": 128})],
     )
     config.ops_config.gated_mlp_implementation = "eager"
 

@@ -48,11 +48,8 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
             f"linear/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "
             "DeepGEMM ships blockwise FP8 kernels only."
         )
-    if block_size is not None and block_size != _BLOCK:
-        raise ValueError(
-            f"linear/standard/deepgemm supports only block_size={_BLOCK}, got {block_size}. "
-            "The block width is part of DeepGEMM's blockwise FP8 recipe, not a per-call choice."
-        )
+    if block_size is not None and (type(block_size) is not int or block_size not in (32, 128)):
+        raise ValueError(f"linear/standard/deepgemm supports block_size in (32, 128), got {block_size!r}.")
     weight, shortcut = resolve_projection("deepgemm", linear, x)
     assert shortcut is None
     bias = getattr(linear, "bias", None)
@@ -61,6 +58,10 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
 
     if not is_nvidia_cuda_device(x.device) or get_gpu_compute_capability(x.device) not in (90, 100):
         raise RuntimeError("deepgemm requires NVIDIA Hopper SM90 or Blackwell SM100.")
+    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+    from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout, validate_deepgemm_block_size
+
+    width = validate_deepgemm_block_size(block_size, x.device)
     if x.ndim < 2 or x.dtype != torch.bfloat16:
         raise ValueError("deepgemm requires BF16 input with at least 2 dimensions.")
     if weight.ndim != 2 or weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != x.device:
@@ -68,13 +69,10 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     out_features, in_features = weight.shape
     if x.shape[-1] != in_features:
         raise ValueError(f"Input last dimension {x.shape[-1]} does not match weight in_features {in_features}.")
-    if min(out_features, in_features) == 0 or out_features % _BLOCK or in_features % _BLOCK:
-        raise ValueError("FP8 dense linear requires positive dimensions and in/out multiples of 128.")
+    if min(out_features, in_features) == 0 or out_features % width or in_features % width:
+        raise ValueError(f"FP8 dense linear requires positive dimensions and in/out multiples of {width}.")
     if bias.numel() != 0 and (bias.shape != (out_features,) or bias.device != x.device):
         raise ValueError("Non-empty bias must have shape [out_features] on the same device as input.")
-
-    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
-    from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
 
     w = unwrap_gathered_weight(weight)
     x_2d = x.reshape(-1, in_features)
@@ -84,7 +82,7 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     # which is the largest temporary this row can create.
     recompute_weight = isinstance(w, torch.nn.Parameter) and w.is_contiguous()
     w_3d = w.contiguous().unsqueeze(0)
-    out_2d = GroupedLinear.apply(x_2d, w_3d, layout, recompute_weight)
+    out_2d = GroupedLinear.apply(x_2d, w_3d, layout, recompute_weight, False, width)
     if bias.numel() > 0:
         out_2d = out_2d + bias.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], out_features)

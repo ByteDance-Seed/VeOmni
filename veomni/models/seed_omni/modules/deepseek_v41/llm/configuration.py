@@ -61,6 +61,7 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
     """
 
     model_type = "deepseek_v41_llm"
+    _default_quant_config = {"weight_block_size": [32, 32], "scale_fmt": "ue8m0"}
 
     def __init__(
         self,

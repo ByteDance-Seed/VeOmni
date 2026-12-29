@@ -181,7 +181,7 @@ class VeOmniPretrainedConfig(PretrainedConfig):
 
         def collect(config, incoming):
             merged = dict(incoming) if replace and not _is_post_init else {**config.ops_implementation, **incoming}
-            proposed = dict(merged)
+            proposed = _apply_ckpt_quant_defaults(config, dict(merged))
             if proposed.get("attn_implementation") is not None:
                 proposed["attn_implementation"] = OpsImplementationConfig.normalize_attention_backend(
                     proposed["attn_implementation"]
@@ -278,6 +278,81 @@ def _ops_dict(value):
     if isinstance(value, SimpleNamespace):
         return {key: selection for key, selection in vars(value).items() if selection is not None}
     return dict(value or {})
+
+
+_QUANT_OP_FIELDS = frozenset({"linear_implementation", "gated_mlp_implementation", "moe_implementation"})
+
+
+def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any]) -> dict[str, Any]:
+    """Fill omitted QAT / DeepGEMM kwargs from checkpoint quantization metadata.
+
+    Priority: explicit user kwargs > checkpoint config > op defaults.
+    """
+    raw_qcfg = (
+        getattr(config, "quantization_config", None)
+        or getattr(config, "weight_quantization", None)
+        or getattr(config, "_default_quant_config", None)
+    )
+    if raw_qcfg is None:
+        qcfg: dict[str, Any] = {}
+    elif isinstance(raw_qcfg, Mapping):
+        qcfg = dict(raw_qcfg)
+    elif hasattr(raw_qcfg, "to_dict"):
+        qcfg = raw_qcfg.to_dict()
+    else:
+        qcfg = vars(raw_qcfg)
+
+    wbs = qcfg.get("weight_block_size")
+    block_size = (
+        int(wbs[0])
+        if isinstance(wbs, (list, tuple)) and len(wbs) == 2 and all(isinstance(v, int) and v > 0 for v in wbs)
+        else None
+    )
+    has_scale_fmt = "scale_fmt" in qcfg
+    expert_dtype = qcfg.get("expert_dtype") or getattr(config, "expert_dtype", None)
+    if block_size is None and not has_scale_fmt and not expert_dtype:
+        return proposed
+
+    def _defaults_for(backend: str | None, field: str) -> dict[str, Any]:
+        if backend == "qat":
+            d: dict[str, Any] = {}
+            if block_size is not None:
+                d["block_size"] = block_size
+            if has_scale_fmt:
+                d["scale_fmt"] = qcfg["scale_fmt"]
+            if field == "moe_implementation" and expert_dtype:
+                d["dtype"] = expert_dtype
+            return d
+        if backend == "deepgemm" and block_size in (32, 128):
+            return {"block_size": block_size}
+        return {}
+
+    from ..ops.registry import OpsSelection
+
+    updated = dict(proposed)
+    for field in _QUANT_OP_FIELDS:
+        val = updated.get(field)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            d = _defaults_for(val, field)
+            if d:
+                updated[field] = {"name": val, "kwargs": d}
+        elif isinstance(val, (Mapping, OpsSelection)):
+            sel = val if isinstance(val, OpsSelection) else OpsSelection.from_config_value(val)
+            base_d = _defaults_for(sel.name, field)
+            new_kwargs = {**base_d, **sel.kwargs}
+            new_overrides = []
+            changed = new_kwargs != sel.kwargs
+            for ov in sel.overrides:
+                ov_d = _defaults_for(ov.name or sel.name, field)
+                ov_kwargs = {**ov_d, **ov.kwargs}
+                changed = changed or (ov_kwargs != ov.kwargs)
+                new_overrides.append(type(ov)(site=ov.site, name=ov.name, kwargs=ov_kwargs))
+            if changed:
+                merged_sel = OpsSelection(name=sel.name, kwargs=new_kwargs, overrides=new_overrides)
+                updated[field] = merged_sel if isinstance(val, OpsSelection) else merged_sel.to_config_value()
+    return updated
 
 
 def _resolve_ops(selections):

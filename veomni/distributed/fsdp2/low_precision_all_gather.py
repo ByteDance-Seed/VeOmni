@@ -230,14 +230,17 @@ def make_fp32_all_gather_spec(
 
 
 class _ExpertAllGather:
-    def __init__(self, shape, shard_dim):
+    def __init__(self, shape, shard_dim, block_size: int = 128):
         self.shape = tuple(shape)
         self.shard_dim = shard_dim
+        self.block_size = block_size
 
     def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
         from ...ops.kernels.moe_experts.shared.deepgemm import quantize_weights
 
-        qdata, scale, _, _ = quantize_weights(local, store_transpose=False, round_bf16=False)
+        qdata, scale, _, _ = quantize_weights(
+            local, store_transpose=False, round_bf16=False, block_size=self.block_size
+        )
         gathered = scale.new_empty((mesh.size(), *scale.shape))
         work = dist.all_gather_into_tensor(gathered.flatten(), scale.flatten(), group=mesh.get_group(), async_op=True)
         # Keep both buffers alive until completion. Compact scales cannot be a
@@ -268,29 +271,33 @@ class _ExpertAllGather:
         return weight, (scale,)
 
 
-def build_deepgemm_fp8_expert_hook(param, fqn: str) -> _ExpertAllGather:
+def build_deepgemm_fp8_expert_hook(param, fqn: str, *, block_size: int = 128) -> _ExpertAllGather:
     """Validate one FSDP2-managed DeepGEMM 3D expert weight and build its FP8 hook."""
     local = param._sharded_local_tensor
     compute_device = _param_compute_device(param)
     expected_local_device = "cpu" if param.offload_to_cpu else get_device_type()
     shape, dim, world = param._orig_size, param.fsdp_placement.dim, param.shard_mesh_from_root.size()
+    cc = get_torch_device().get_device_capability(compute_device) if IS_CUDA_AVAILABLE else None
+    allowed_blocks = (32, 128) if cc == (10, 0) else (128,)
     if (
         not IS_CUDA_AVAILABLE
         or compute_device.type != get_device_type()
         or local.device.type != expected_local_device
         or torch.version.hip is not None
-        or get_torch_device().get_device_capability(compute_device) not in ((9, 0), (10, 0))
+        or cc not in ((9, 0), (10, 0))
+        or block_size not in allowed_blocks
         or local.dtype not in (torch.float32, torch.bfloat16)
         or not local.is_contiguous()
         or min(local.shape) == 0
-        or local.shape[1] % 128
-        or local.shape[2] % 128
+        or local.shape[1] % block_size
+        or local.shape[2] % block_size
         or shape[dim] % world
     ):
         raise ValueError(
-            f"FP8 all-gather needs contiguous CUDA BF16/FP32, even shards and full 128x128 blocks: {fqn}, {tuple(local.shape)}."
+            f"FP8 all-gather needs contiguous CUDA BF16/FP32, even shards and full {block_size}x{block_size} blocks: "
+            f"{fqn}, {tuple(local.shape)}."
         )
-    return _ExpertAllGather(shape, dim)
+    return _ExpertAllGather(shape, dim, block_size=block_size)
 
 
 def _validate_dense_param(param, fqn: str, *, tensorwise: bool) -> None:
