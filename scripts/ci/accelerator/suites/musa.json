@@ -10,7 +10,7 @@
       "tests/utils/test_get_compute_units.py",
       "tests/optim/test_optimizer_vlm_param_groups.py",
       "tests/models/test_model_runtime.py",
-      "tests/ops/attention/test_sdpa_attention.py::test_musa_packed_sdpa",
+      "tests/ops/attention/test_sdpa_attention.py::test_sdpa_attention_matches_math_reference_on_accelerator",
       "tests/checkpoints/test_dcp_checkpointer.py::TestMultiOptimizerState::test_fsdp2_multi_optimizer_roundtrip"
     ]
   },
