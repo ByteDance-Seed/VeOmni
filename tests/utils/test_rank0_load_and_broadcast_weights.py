@@ -699,6 +699,90 @@ def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -
         assert "Duplicate checkpoint key" in results[rank][2]
 
 
+def _rank0_chunked_broadcast_worker(rank: int, world_size: int, weights_root: str, port: int, queue) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        with use_parallel_state(_init_parallel_state(dp_size=world_size, dp_mode="fsdp2")):
+
+            class _ChunkedModel(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.sharded = nn.Parameter(distribute_tensor(torch.zeros(16, 8), mesh, [Shard(0)]))
+                    self.replicated = nn.Parameter(torch.zeros(16, 8))
+
+            model = _ChunkedModel()
+            rank0_load_and_broadcast_weights(
+                model, os.path.join(weights_root, "ok"), init_device="cpu", max_load_broadcast_size=64
+            )
+            sharded_local = model.sharded.data._local_tensor.clone()
+            replicated_local = model.replicated.data.clone()
+
+            bad_model = _ChunkedModel()
+            try:
+                rank0_load_and_broadcast_weights(
+                    bad_model, os.path.join(weights_root, "bad"), init_device="cpu", max_load_broadcast_size=64
+                )
+                err = "no-error"
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+            queue.put((rank, sharded_local, replicated_local, err))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_rank0_chunked_broadcast_streams_sharded_and_replicated_weights(tmp_path: Path) -> None:
+    import torch.multiprocessing as torch_mp
+
+    expected_sharded = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+    expected_rep = expected_sharded * 2.0 + 1.0
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    save_file({"sharded": expected_sharded, "replicated": expected_rep}, str(ok_dir / "model.safetensors"))
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    save_file({"sharded": torch.ones(20, 8), "replicated": expected_rep}, str(bad_dir / "model.safetensors"))
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    ctx = torch_mp.get_context("spawn")
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_rank0_chunked_broadcast_worker, args=(rank, 2, str(tmp_path), port, queue))
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    try:
+        out = {}
+        for _ in procs:
+            rank, sharded_local, replicated_local, err = queue.get(timeout=60)
+            out[rank] = (sharded_local, replicated_local, err)
+        for proc in procs:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+
+    for rank in range(2):
+        sharded_local, replicated_local, err = out[rank]
+        torch.testing.assert_close(sharded_local, expected_sharded[rank * 8 : (rank + 1) * 8])
+        torch.testing.assert_close(replicated_local, expected_rep)
+        assert err.startswith("ValueError:") and "shape mismatch" in err
+
+
 if __name__ == "__main__":
     args = parse_args(Arguments)
     mode = getattr(args.test, "mode", "broadcast")
