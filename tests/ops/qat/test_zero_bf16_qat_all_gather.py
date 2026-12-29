@@ -281,11 +281,11 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         counts = register_low_precision_all_gather(model)
         assert counts == {"mxfp4": 2, "fp32": 7}, f"Unexpected hook counts: {counts}"
 
-        observed: dict[str, tuple[type, str | None, bool | None, torch.dtype]] = {}
+        observed: dict[str, tuple[type, str | None, torch.dtype]] = {}
 
         def _snap(p):
             d = p.data
-            return (type(d), getattr(d, "fmt", None), getattr(d, "quantized", None), p.dtype)
+            return (type(d), getattr(d, "fmt", None), p.dtype)
 
         def _obs_fp4(m, _a):
             observed["experts_fp4"] = _snap(m.gate_up_proj)
@@ -333,11 +333,11 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         y_ref = _run_ref_step()
         with fwd_ctx:
             y = model(x, top_k_index, top_k_weights)
-        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", True, torch.bfloat16)
-        assert observed["experts_fp8"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-        assert observed["proj"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-        assert observed["grouped"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-        assert observed["plain"] == (torch.Tensor, None, None, torch.bfloat16)
+        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16)
+        assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16)
+        assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16)
+        assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16)
+        assert observed["plain"] == (torch.Tensor, None, torch.bfloat16)
         assert torch.equal(y, y_ref), f"Step 1 forward mismatch (shard_dim={expert_shard_dim})!"
 
         with bwd_ctx:
@@ -387,10 +387,10 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
 
         y_ref2 = _run_ref_step()
         y2 = model(x, top_k_index, top_k_weights)
-        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", True, torch.bfloat16), "MXFP4 hook lost!"
-        assert observed["experts_fp8"] == (GatheredWeight, "fp32", False, torch.bfloat16), "FP8 expert hook lost!"
-        assert observed["proj"] == (GatheredWeight, "fp32", False, torch.bfloat16), "QAT FP32 hook lost!"
-        assert observed["grouped"] == (GatheredWeight, "fp32", False, torch.bfloat16), "Grouped QAT FP32 hook lost!"
+        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16), "MXFP4 hook lost!"
+        assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16), "FP8 expert hook lost!"
+        assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16), "QAT FP32 hook lost!"
+        assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16), "Grouped QAT FP32 hook lost!"
         assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
         assert torch.equal(y2, y_ref2), f"Step 2 post-reload forward mismatch (shard_dim={expert_shard_dim})!"
 
@@ -477,11 +477,11 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
         for name, p in model.named_parameters():
             assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}, got {p.to_local().device}"
 
-        observed: dict[str, tuple[type, str | None, bool | None, torch.dtype]] = {}
+        observed: dict[str, tuple[type, str | None, torch.dtype]] = {}
 
         def _snap(p):
             d = p.data
-            return (type(d), getattr(d, "fmt", None), getattr(d, "quantized", None), p.dtype)
+            return (type(d), getattr(d, "fmt", None), p.dtype)
 
         def _obs_fp4(m, _a):
             observed["experts_fp4"] = _snap(m.gate_up_proj)
@@ -524,11 +524,11 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
             observed.clear()
             y_ref = _run_ref_step()
             y = model(x, top_k_index, top_k_weights)
-            assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", True, torch.bfloat16)
-            assert observed["experts_fp8"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-            assert observed["proj"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-            assert observed["grouped"] == (GatheredWeight, "fp32", False, torch.bfloat16)
-            assert observed["plain"] == (torch.Tensor, None, None, torch.bfloat16)
+            assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16)
+            assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16)
+            assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16)
+            assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16)
+            assert observed["plain"] == (torch.Tensor, None, torch.bfloat16)
             assert torch.equal(y, y_ref), f"CPU-offload Step {step} forward mismatch (shard_dim={expert_shard_dim})!"
 
             (y.float().pow(2).mean()).backward()
@@ -604,7 +604,7 @@ def test_unwrap_prequantized_weight_exempted_from_activation_offload():
 
     device = torch.device(get_device_type())
     raw = torch.randn(4, 32, 32, device=device, dtype=torch.bfloat16)
-    wrapped = nn.Parameter(GatheredWeight(raw, fmt="mxfp4", quantized=True), requires_grad=True)
+    wrapped = nn.Parameter(GatheredWeight(raw, fmt="mxfp4"), requires_grad=True)
     unwrapped = unwrap_gathered_weight(wrapped)
     assert unwrapped.data_ptr() == raw.data_ptr()
     assert is_low_precision_gathered_weight(wrapped)

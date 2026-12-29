@@ -19,8 +19,10 @@ def test_activation_offload_leaves_fsdp_fp8_storage_owned_by_fsdp():
     weight = GatheredWeight(
         torch.empty(2, 128, 128, device="meta", dtype=torch.float8_e4m3fn),
         fmt="fp8",
-        quantized=True,
-        scale=torch.empty(2, 1, 1, device="meta"),
+        payload=(
+            torch.empty(2, 128, 128, device="meta", dtype=torch.float8_e4m3fn),
+            torch.empty(2, 1, 1, device="meta"),
+        ),
     )
     offload = custom_save_on_cpu(pin_memory=True)
     packed = offload.pack_hook(weight)

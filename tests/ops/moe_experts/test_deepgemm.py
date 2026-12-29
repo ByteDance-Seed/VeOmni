@@ -650,7 +650,7 @@ def test_grouped_linear_activation_offload_preserves_output_and_gradients(fp8_we
         wi = weight.clone()
         if fp8_weight:
             qdata, scale, _, _ = quantize_weights(wi, store_transpose=False)
-            wi = GatheredWeight(qdata, fmt="fp8", quantized=True, scale=scale)
+            wi = GatheredWeight(qdata, fmt="fp8", payload=(qdata, scale))
         wi = torch.nn.Parameter(wi)
         with custom_save_on_cpu(pin_memory=True) if offload else nullcontext():
             y = GroupedLinear.apply(xi, wi, layout)

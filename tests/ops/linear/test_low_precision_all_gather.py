@@ -250,13 +250,10 @@ def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
         return torch.empty((rows, cols), device="meta", dtype=torch.uint8)
 
     mxfp8_payload = (payload(64, 96), payload(64, 3), payload(64, 96), payload(2, 96))
-    mxfp8_weight = GatheredWeight(mxfp8_payload[0], fmt="mxfp8", quantized=True, payload=mxfp8_payload)
-    fp8_weight = GatheredWeight(
-        torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn),
-        fmt="fp8",
-        quantized=True,
-        scale=torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
-    )
+    mxfp8_weight = GatheredWeight(mxfp8_payload[0], fmt="mxfp8", payload=mxfp8_payload)
+    fp8_q = torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn)
+    fp8_s = torch.empty((2, 1, 1), device="meta", dtype=torch.float32)
+    fp8_weight = GatheredWeight(fp8_q, fmt="fp8", payload=(fp8_q, fp8_s))
     _check_activation_offload(mxfp8_weight, fp8_weight)
 
 
@@ -495,7 +492,7 @@ def test_gathered_weight_repr_and_unsupported_op_messages():
     """``print(model)`` must work, and unsupported ops must point at the master weights."""
     pytest.importorskip("torchao")
     payload = (torch.zeros(8, 4), torch.zeros(8, 1), torch.zeros(8, 4), torch.zeros(1, 4))
-    weight = GatheredWeight(payload[0], fmt="mxfp8", quantized=True, payload=payload)
+    weight = GatheredWeight(payload[0], fmt="mxfp8", payload=payload)
 
     text = repr(weight)
     assert "GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text

@@ -599,7 +599,8 @@ class GroupedLinear(torch.autograd.Function):
             from .....distributed.fsdp2.low_precision_weight import GatheredWeight
 
             if isinstance(weight, GatheredWeight) and weight.fmt == "fp8":
-                qw, sw, qwt, swt = weight.data_tensor, weight.scale, None, None
+                qw, sw = weight.payload
+                qwt, swt = None, None
                 recompute_weight = True
             else:
                 qw, sw, qwt, swt = quantize_weights(
@@ -678,7 +679,7 @@ class GroupedLinear(torch.autograd.Function):
 
                     if isinstance(source_weight, GatheredWeight) and source_weight.fmt == "fp8":
                         # Square blocks preserve the exact quantization under transpose.
-                        qwt, swt = transpose_fp8_weight(source_weight.data_tensor, source_weight.scale)
+                        qwt, swt = transpose_fp8_weight(*source_weight.payload)
                     else:
                         _, _, qwt, swt = quantize_weights(source_weight, store_normal=False)
                 padded_dx = torch.empty(

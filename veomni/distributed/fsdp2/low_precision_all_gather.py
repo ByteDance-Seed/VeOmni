@@ -131,7 +131,7 @@ class _MXFP4ExpertAllGather:
             return None
 
         w_bf16 = fp4_dequant_weight(qdata, scale, block_size=FP4_BLOCK_SIZE, unpacked=self.unpacked)
-        return GatheredWeight(w_bf16, fmt="mxfp4", quantized=True), (w_bf16,)
+        return GatheredWeight(w_bf16, fmt="mxfp4"), (w_bf16,)
 
 
 def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
@@ -181,7 +181,7 @@ class _FP32AllGather:
             if out.data_tensor.data_ptr() != src.data_ptr():
                 out.data_tensor.copy_(src)
             return None
-        return GatheredWeight(src, fmt="fp32", quantized=False), ()
+        return GatheredWeight(src, fmt="fp32"), ()
 
 
 def build_fp32_all_gather_hook(param, fqn: str) -> _FP32AllGather:
@@ -259,10 +259,10 @@ class _ExpertAllGather:
         qdata = outputs[0].view(torch.float8_e4m3fn).view(self.shape)
         if out is not None:
             target = out.to_local() if isinstance(out, DTensor) else out
-            target.data_tensor.view(torch.uint8).copy_(qdata.view(torch.uint8))
-            target.scale.copy_(scale)
+            target.payload[0].view(torch.uint8).copy_(qdata.view(torch.uint8))
+            target.payload[1].copy_(scale)
             return None
-        weight = GatheredWeight(qdata, fmt="fp8", quantized=True, scale=scale)
+        weight = GatheredWeight(qdata, fmt="fp8", payload=(qdata, scale))
         # Native FSDP owns the qdata all-gather buffer; ask it to allocate/free
         # scales on the same unshard/reshard lifecycle too.
         return weight, (scale,)

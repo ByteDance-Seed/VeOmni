@@ -75,7 +75,7 @@ def quantize_expert_operands(
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
             return weight
-        if isinstance(weight, GatheredWeight) and weight.quantized:
+        if isinstance(weight, GatheredWeight) and weight.fmt != "fp32":
             return unwrap_gathered_weight(weight)
         if dtype == "fp4":
             # FP4 group width is fixed by the checkpoint's scale layout, which is

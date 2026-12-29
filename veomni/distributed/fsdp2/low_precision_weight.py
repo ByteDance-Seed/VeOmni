@@ -32,11 +32,10 @@ class GatheredWeight(torch.Tensor):
     Exposes ``dtype=bfloat16`` so FSDP2 ``foreach_reduce`` keeps uniform gradient
     dtypes across mixed blocks while carrying the transport-specific payload:
 
-    * ``fmt="fp32", quantized=False``: untruncated FP32 master weight in ``data_tensor``.
-    * ``fmt="mxfp4", quantized=True`` (and future pre-AG QAT formats): lossless
-      dequantized BF16 weight in ``data_tensor`` so QAT ops skip redundant quantization.
-    * ``fmt="fp8", quantized=True, scale=...``: DeepGEMM FP8 ``data_tensor`` + block ``scale``.
-    * ``fmt="mxfp8", quantized=True, payload=(row_d, row_s, col_d, col_s)``: TorchAO MXFP8.
+    * ``fmt="fp32"`` (``payload=None``): raw untruncated FP32 master weight in ``data_tensor``.
+    * ``fmt="mxfp4"`` (``payload=None``): pre-quantized lossless BF16 weight in ``data_tensor``.
+    * ``fmt="fp8"`` (``payload=(qdata, scale)``): DeepGEMM FP8 data + block scale.
+    * ``fmt="mxfp8"`` (``payload=(row_d, row_s, col_d, col_s)``): TorchAO MXFP8 row/col blocks.
     """
 
     @staticmethod
@@ -45,8 +44,6 @@ class GatheredWeight(torch.Tensor):
         data_tensor: torch.Tensor,
         *,
         fmt: str,
-        quantized: bool,
-        scale: torch.Tensor | None = None,
         payload: tuple[torch.Tensor, ...] | None = None,
     ):
         result = torch.Tensor._make_wrapper_subclass(
@@ -58,8 +55,6 @@ class GatheredWeight(torch.Tensor):
         )
         result.data_tensor = data_tensor
         result.fmt = fmt
-        result.quantized = quantized
-        result.scale = scale
         result.payload = payload
         return result
 
@@ -67,11 +62,11 @@ class GatheredWeight(torch.Tensor):
         if self.payload is not None and len(self.payload) == 4:
             row_data, row_scale, col_data, col_scale = self.payload
             return (
-                f"GatheredWeight(shape={tuple(self.shape)}, fmt={self.fmt!r}, quantized={self.quantized}, "
+                f"GatheredWeight(shape={tuple(self.shape)}, fmt={self.fmt!r}, "
                 f"row={tuple(row_data.shape)}/scale{tuple(row_scale.shape)}, "
                 f"col={tuple(col_data.shape)}/scale{tuple(col_scale.shape)})"
             )
-        return f"GatheredWeight(shape={tuple(self.shape)}, fmt={self.fmt!r}, quantized={self.quantized})"
+        return f"GatheredWeight(shape={tuple(self.shape)}, fmt={self.fmt!r})"
 
     def mx(self, *, transposed: bool, emulated: bool):
         from torchao.prototype.mx_formats.mx_tensor import MXTensor
@@ -91,13 +86,7 @@ class GatheredWeight(torch.Tensor):
 
     @classmethod
     def _wrap_clone(cls, weight: "GatheredWeight") -> "GatheredWeight":
-        return cls(
-            weight.data_tensor,
-            fmt=weight.fmt,
-            quantized=weight.quantized,
-            scale=weight.scale,
-            payload=weight.payload,
-        )
+        return cls(weight.data_tensor, fmt=weight.fmt, payload=weight.payload)
 
     @classmethod
     def __torch_dispatch__(cls, func, types, args, kwargs=None):
@@ -134,7 +123,7 @@ class _UnwrapGatheredWeight(torch.autograd.Function):
 
 def unwrap_gathered_weight(weight: torch.Tensor) -> torch.Tensor:
     """Return a plain differentiable tensor for a single-tensor :class:`GatheredWeight`."""
-    if isinstance(weight, GatheredWeight) and weight.scale is None and weight.payload is None:
+    if isinstance(weight, GatheredWeight) and weight.payload is None:
         return _UnwrapGatheredWeight.apply(weight)
     return weight
 
@@ -171,6 +160,6 @@ class MXFP8AllGather:
                     dst.copy_(src)
             return None
         return (
-            GatheredWeight(payload[0], fmt="mxfp8", quantized=True, payload=tuple(payload)),
+            GatheredWeight(payload[0], fmt="mxfp8", payload=tuple(payload)),
             tuple(payload) if metadata else (),
         )

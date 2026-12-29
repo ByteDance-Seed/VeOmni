@@ -116,8 +116,8 @@ def _worker(
             def check_gathered_weights(mod, args):
                 for weight, (qdata, scale, _, _) in zip((mod.fc1, mod.fc2), expected_weights):
                     assert isinstance(weight, GatheredWeight) and weight.fmt == "fp8"
-                    torch.testing.assert_close(weight.data_tensor.float(), qdata.float(), rtol=0, atol=0)
-                    torch.testing.assert_close(weight.scale, scale, rtol=0, atol=0)
+                    torch.testing.assert_close(weight.payload[0].float(), qdata.float(), rtol=0, atol=0)
+                    torch.testing.assert_close(weight.payload[1], scale, rtol=0, atol=0)
 
             module.register_forward_pre_hook(check_gathered_weights)
         opt = torch.optim.SGD(module.parameters(), lr=0.01)
