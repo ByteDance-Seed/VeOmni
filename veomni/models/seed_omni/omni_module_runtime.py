@@ -181,6 +181,18 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         self.lr_scheduler = None
         self._global_accelerator = global_accelerator
 
+        offload_tables = (
+            getattr(type(module_config), "_supports_cpu_table_offload", False) and module_config.cpu_offload
+        )
+        if offload_tables:
+            if not module_config.freeze or args.accelerator.init_device != "meta":
+                raise ValueError(f"{module_name}.cpu_offload requires freeze=True and init_device='meta'.")
+            fsdp = args.accelerator.fsdp_config
+            if self.wrap_omni_model or fsdp.fsdp_mode != "fsdp2" or not fsdp.extra_parallel_only:
+                raise ValueError(
+                    f"{module_name}.cpu_offload requires module-scoped FSDP2 with extra_parallel_only=True."
+                )
+
         if for_inference:
             if self.is_eager:
                 self._init_eager_inference()
@@ -200,6 +212,8 @@ class OmniModuleRuntime(VeOmniModelRuntime):
                 with self._scoped():
                     self._build_model()
                     self._build_model_assets()
+                    if offload_tables:
+                        self.model.freeze_model()
                     # The weight load maps keys onto the PEFT layout whenever
                     # ``lora_config`` is set, so the model must already be wrapped.
                     self._setup_lora()
