@@ -633,7 +633,7 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
         "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["total_K"])
 def group_gemm_same_mn_ptr_kernel(
     a_ptr,
     b_ptr,
@@ -758,10 +758,19 @@ _FALLBACK_TIMING_TRIALS = 3
 _FALLBACK_TIMING_REPS = 5
 
 
-def _fallback_kernels(transpose_a: bool, transpose_b: bool) -> list:
-    """Fallback kernels that can serve this layout; the descriptor kernel only implements the common one."""
+def _descriptor_compatible(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, M: int, N: int) -> bool:
+    """Descriptor loads need 16-byte aligned bases and row strides (TMA on CUDA); the pointer kernel has no such limit.
+
+    A rank-4 bf16 LoRA projection has an 8-byte row stride, so this must be checked per call, not per shape.
+    """
+    row_bytes = (M * a.element_size(), N * b.element_size(), N * c.element_size())
+    return all(t.data_ptr() % 16 == 0 for t in (a, b, c)) and all(r % 16 == 0 for r in row_bytes)
+
+
+def _fallback_kernels(transpose_a: bool, transpose_b: bool, descriptor_ok: bool = True) -> list:
+    """Fallback kernels that can serve this call; the descriptor kernel only implements the common layout."""
     kernels = [group_gemm_same_mn_ptr_kernel]
-    if hasattr(tl, "make_tensor_descriptor") and transpose_a and not transpose_b:
+    if descriptor_ok and hasattr(tl, "make_tensor_descriptor") and transpose_a and not transpose_b:
         kernels.append(group_gemm_same_mn_td_kernel)
     return kernels
 
@@ -770,17 +779,22 @@ def _pick_fallback(candidates: list, launch, synchronize=None):
     """Return the fastest candidate that compiles for this call.
 
     Each candidate is compiled (and autotuned) by its first launch, outside the timed region. The launches overwrite
-    the same output, so repeating them is safe. If none compiles, the last error is raised.
+    the same output, so repeating them is safe. Only an error raised while launching (compilation, unsupported
+    backend) rejects a candidate, and it is logged; out-of-memory and any failure surfaced by ``synchronize`` (which may
+    belong to earlier queued work) propagate. If no candidate compiles, the last error is raised.
     """
     synchronize = synchronize or get_torch_device().synchronize
     timings, error = {}, None
     for kernel in candidates:
         try:
             launch(kernel)
-            synchronize()
+        except torch.OutOfMemoryError:
+            raise
         except Exception as exc:
+            logger.warning_rank0(f"MoE wgrad fallback {_FALLBACK_NAMES[kernel]} kernel rejected: {exc!r}")
             error = exc
             continue
+        synchronize()
         best = float("inf")
         for _ in range(_FALLBACK_TIMING_TRIALS):
             start = time.perf_counter()
@@ -851,11 +865,12 @@ def _launch_fallback_same_mn(a, b, c, cumsum_K, G, M, N, transpose_a, transpose_
 
     Kept out of ``group_gemm_same_mn`` so the closure below does not turn that function's locals into cells.
     """
-    key = (a.device.type, M, N, transpose_a, transpose_b)
+    descriptor_ok = _descriptor_compatible(a, b, c, M, N)
+    key = (a.device.type, M, N, transpose_a, transpose_b, descriptor_ok)
     kernel = _FALLBACK_CHOICE.get(key)
     if kernel is None:
         kernel = _pick_fallback(
-            _fallback_kernels(transpose_a, transpose_b),
+            _fallback_kernels(transpose_a, transpose_b, descriptor_ok),
             lambda k: _launch_same_mn(k, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b),
         )
         _FALLBACK_CHOICE[key] = kernel

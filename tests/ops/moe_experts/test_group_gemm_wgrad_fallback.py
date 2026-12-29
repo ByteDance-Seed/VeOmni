@@ -22,6 +22,10 @@ from tests.ops.utils import require_nvidia_cuda
 from veomni.utils.device import IS_XPU_AVAILABLE, get_device_type
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+ACCELERATOR = pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+
+
 @pytest.fixture
 def fresh_fallback_state(monkeypatch):
     """Start from 'block pointers not yet known to be removed' and no remembered choices."""
@@ -33,7 +37,6 @@ def fresh_fallback_state(monkeypatch):
     return gemm
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_the_fastest_fallback_is_chosen_by_timing(fresh_fallback_state):
     """The choice follows the measurement, not the kernel's identity or the order it is offered in."""
     gemm = fresh_fallback_state
@@ -49,7 +52,6 @@ def test_the_fastest_fallback_is_chosen_by_timing(fresh_fallback_state):
     assert gemm._pick_fallback([first, second], launch, synchronize=lambda: None) is first
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_a_fallback_that_does_not_compile_is_skipped(fresh_fallback_state):
     gemm = fresh_fallback_state
     broken, working = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
@@ -62,8 +64,13 @@ def test_a_fallback_that_does_not_compile_is_skipped(fresh_fallback_state):
     with pytest.raises(RuntimeError, match="does not compile"):
         gemm._pick_fallback([broken], launch, synchronize=lambda: None)
 
+    def out_of_memory(kernel):
+        raise torch.OutOfMemoryError("out of memory")
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    with pytest.raises(torch.OutOfMemoryError):  # a runtime failure is not a reason to drop a candidate
+        gemm._pick_fallback([broken, working], out_of_memory, synchronize=lambda: None)
+
+
 def test_fallback_candidates_follow_the_layout_not_the_device(fresh_fallback_state):
     import triton.language as tl
 
@@ -108,23 +115,30 @@ def _rel_err(c, ref):
     return ((c.float() - ref).norm() / ref.norm().clamp_min(1e-9)).item()
 
 
+@ACCELERATOR
 @pytest.mark.parametrize("kernel_name", ["group_gemm_same_mn_ptr_kernel", "group_gemm_same_mn_td_kernel"])
-def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state, monkeypatch):
-    """Both fallback kernels reproduce the per-expert ``a_g.T @ b_g`` reference."""
+def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state):
+    """Both fallback kernels, launched directly, reproduce the per-expert ``a_g.T @ b_g`` reference."""
     _require_triton_gpu()
     gemm = fresh_fallback_state
+    if kernel_name.endswith("td_kernel"):
+        import triton.language as tl
+
+        if not hasattr(tl, "make_tensor_descriptor"):
+            pytest.skip("Triton without tensor descriptors")
+        if not IS_XPU_AVAILABLE:
+            require_nvidia_cuda(min_cc=90)  # TMA descriptors need SM90+
     kernel = getattr(gemm, kernel_name)
-    monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", True)
-    monkeypatch.setattr(gemm, "_pick_fallback", lambda candidates, launch, synchronize=None: kernel)
 
     device = get_device_type()
-    a, b, cumsum_k, g, m, n, max_k = _inputs(device)
+    a, b, cumsum_k, g, m, n, _ = _inputs(device)
+    assert gemm._descriptor_compatible(a, b, a.new_empty(g, m, n), m, n)
     c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
-    gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
-    assert list(gemm._FALLBACK_CHOICE.values()) == [kernel]  # the requested kernel ran
+    gemm._launch_same_mn(kernel, a, b, c, cumsum_k, g, m, n, True, False)
     assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
 
 
+@ACCELERATOR
 def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback_state, monkeypatch):
     """A 'Block pointers have been removed' compile error marks them removed and picks a working fallback."""
     _require_triton_gpu()
@@ -152,6 +166,7 @@ def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback
     assert chosen in gemm._fallback_kernels(True, False)
 
 
+@ACCELERATOR
 @pytest.mark.parametrize("block_ptr_removed", [False, True])
 def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, fresh_fallback_state, monkeypatch):
     """The EP load-balancing launcher extends selected FP32 prefixes, with or without block pointers."""
