@@ -73,8 +73,8 @@ gpu = [
   # below, so it needs no source build and no dependency-metadata override.
   "flash-qla==0.1.2",
   "liger-kernel",
-  # Pinned so the rocm extra's newer FLA does not pull this environment along.
-  "flash-linear-attention==0.4.1",
+  # Includes the corrected Hopper GDN backward used with the pinned Triton stack.
+  "flash-linear-attention==0.5.1",
   "quack-kernels[cu13]==0.5.0",
   "deep-gemm==2.8.2+5081f85; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
   # Dao-AILab Gram Newton-Schulz (default muon_ns_implementation=gram_quack).
