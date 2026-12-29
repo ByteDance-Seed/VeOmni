@@ -1185,7 +1185,6 @@ def parallelize_model_fsdp2(
         model,
         mixed_precision,
         extra_parallel_only=extra_parallel_only,
-        compile_enabled=compile_config.enable,
         fsdp_enabled=True,
     ):
         counts = register_low_precision_all_gather(model, allow_fallback=True)

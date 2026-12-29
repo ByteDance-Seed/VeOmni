@@ -164,13 +164,36 @@ def _validate_block_size(block_size: int) -> None:
         raise ValueError(f"block_size must be a positive power of two, got {block_size}")
 
 
+@torch.library.custom_op("veomni::qat_fp8_act_fake_quant", mutates_args=())
+def _qat_fp8_act_fake_quant_op(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return _act_quant_impl(x, block_size, scale_fmt or None, dequant=True, backend=backend)
+
+
+@_qat_fp8_act_fake_quant_op.register_fake
+def _(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("veomni::qat_fp8_weight_fake_quant", mutates_args=())
+def _qat_fp8_weight_fake_quant_op(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    orig_shape = x.shape
+    src = x.reshape(orig_shape[0] * orig_shape[1], orig_shape[2]) if x.ndim == 3 else x
+    out = _weight_quant_impl(src, block_size, scale_fmt or None, dequant=True, backend=backend)
+    return out.view(orig_shape) if len(orig_shape) == 3 else out
+
+
+@_qat_fp8_weight_fake_quant_op.register_fake
+def _(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
 class _Fp8FakeQuantAct(torch.autograd.Function):
     """Straight-through FP8 activation fake quantization."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, block_size: int, scale_fmt: str | None, backend: str) -> torch.Tensor:
         """Return the activation quantize-dequantize round trip."""
-        return _act_quant_impl(x.detach(), block_size, scale_fmt, dequant=True, backend=backend)
+        return _qat_fp8_act_fake_quant_op(x.detach(), block_size, scale_fmt or "", backend)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
@@ -194,11 +217,7 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
 
         ctx.weight_dtype = weight.dtype
         src = weight.data_tensor if isinstance(weight, GatheredWeight) else weight.detach()
-        orig_shape = src.shape
-        if src.ndim == 3:
-            src = src.reshape(orig_shape[0] * orig_shape[1], orig_shape[2])
-        out = _weight_quant_impl(src, block_size, scale_fmt, dequant=True, backend=backend)
-        return out.view(orig_shape) if len(orig_shape) == 3 else out
+        return _qat_fp8_weight_fake_quant_op(src, block_size, scale_fmt or "", backend)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:

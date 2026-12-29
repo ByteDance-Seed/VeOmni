@@ -135,7 +135,6 @@ def test_low_precision_all_gather_auto_discovery(monkeypatch):
     assert resolve_low_precision_all_gather(hybrid, mp) == ("fp32", "fp8", "mxfp8")
     assert resolve_low_precision_all_gather(hybrid, mp, fsdp_mode="ddp") == ()
     assert resolve_low_precision_all_gather(hybrid, mp, extra_parallel_only=True) == ()
-    assert resolve_low_precision_all_gather(hybrid, mp, compile_enabled=True) == ()
     assert resolve_low_precision_all_gather(hybrid, mp, fsdp_enabled=False) == ()
     assert resolve_low_precision_all_gather(hybrid, MixedPrecisionConfig(enable=False)) == ()
     assert resolve_low_precision_all_gather(hybrid, MixedPrecisionConfig(param_dtype="float16")) == ()
@@ -164,7 +163,7 @@ def test_low_precision_all_gather_auto_discovery(monkeypatch):
     assert resolve_low_precision_all_gather(non_fp8_moe, mp) == ()
 
     plain = nn.Linear(64, 64)
-    assert resolve_low_precision_all_gather(plain, mp, fsdp_mode="ddp", compile_enabled=True) == ()
+    assert resolve_low_precision_all_gather(plain, mp, fsdp_mode="ddp") == ()
 
 
 def test_low_precision_all_gather_op_entry_supports_multi_dtype_and_multi_op_same_dtype(monkeypatch):

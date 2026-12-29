@@ -88,6 +88,22 @@ class GatheredWeight(torch.Tensor):
     def _wrap_clone(cls, weight: "GatheredWeight") -> "GatheredWeight":
         return cls(weight.data_tensor, fmt=weight.fmt, payload=weight.payload)
 
+    def __tensor_flatten__(self):
+        if self.payload is None:
+            return ["data_tensor"], (self.fmt, False)
+        names = [f"_p{i}" for i in range(len(self.payload))]
+        for name, tensor in zip(names, self.payload, strict=True):
+            setattr(self, name, tensor)
+        return names, (self.fmt, True)
+
+    @classmethod
+    def __tensor_unflatten__(cls, inner_tensors, meta, outer_size, outer_stride):
+        fmt, has_payload = meta
+        if not has_payload:
+            return cls(inner_tensors["data_tensor"], fmt=fmt)
+        tensors = tuple(inner_tensors[f"_p{i}"] for i in range(len(inner_tensors)))
+        return cls(tensors[0], fmt=fmt, payload=tensors)
+
     @classmethod
     def __torch_dispatch__(cls, func, types, args, kwargs=None):
         weight = args[0]
@@ -103,6 +119,8 @@ class GatheredWeight(torch.Tensor):
             return torch.empty(
                 args[1], device=kwargs.get("device", weight.device), dtype=kwargs.get("dtype", weight.dtype)
             )
+        if func == torch.ops.aten.is_same_size.default:
+            return args[0].shape == args[1].shape
         raise NotImplementedError(
             f"Unsupported operation {func} on GatheredWeight ({weight.fmt}); read the FP32 master parameter instead."
         )

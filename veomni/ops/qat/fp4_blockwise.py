@@ -243,6 +243,18 @@ def fp4_dequant_weight(
     return out
 
 
+@torch.library.custom_op("veomni::qat_fp4_weight_fake_quant", mutates_args=())
+def _qat_fp4_weight_fake_quant_op(x: torch.Tensor, block_size: int) -> torch.Tensor:
+    from .quant import fp4_act_quant
+
+    return fp4_act_quant(x, block_size, dequant=True)
+
+
+@_qat_fp4_weight_fake_quant_op.register_fake
+def _(x: torch.Tensor, block_size: int) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
 class _Fp4FakeQuantWeight(torch.autograd.Function):
     """Straight-through FP4 weight fake quantization."""
 
@@ -251,11 +263,10 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
         """Return the quantize-dequantize round trip for ``weight`` as BF16."""
         require_tilelang_sm90()
         from ...distributed.fsdp2.low_precision_weight import GatheredWeight
-        from .quant import fp4_act_quant
 
         ctx.weight_dtype = weight.dtype
         src = weight.data_tensor if isinstance(weight, GatheredWeight) else weight.detach()
-        return fp4_act_quant(src, block_size, dequant=True)
+        return _qat_fp4_weight_fake_quant_op(src, block_size)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:

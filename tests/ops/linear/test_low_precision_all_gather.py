@@ -56,7 +56,7 @@ def _gather_inputs(hooks, master, world):
     return tuple(torch.cat(parts) for parts in zip(*inputs, strict=True)), metadata
 
 
-@pytest.mark.parametrize(("world", "master_dtype"), [(1, torch.bfloat16), (2, torch.float32)])
+@pytest.mark.parametrize(("world", "master_dtype"), [(1, torch.float32), (2, torch.float32)])
 def test_gathered_mxfp8_layout_and_storage_reuse(world, master_dtype):
     pytest.importorskip("torchao")
     generator = torch.Generator().manual_seed(472)

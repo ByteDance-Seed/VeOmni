@@ -441,14 +441,13 @@ def resolve_low_precision_all_gather(
     *,
     fsdp_mode: str = "fsdp2",
     extra_parallel_only: bool = False,
-    compile_enabled: bool = False,
     fsdp_enabled: bool = True,
 ) -> tuple[str, ...]:
     """Resolve active low-precision all-gather dtypes for ``model``.
 
     Queries every bound ``VeomniOp`` whose ``OpEntry.all_gather`` provider is
     registered, returning the sorted concrete ``dtype`` names when running under
-    eager native FSDP2 with BF16 mixed precision (or ``()`` otherwise).
+    native FSDP2 with BF16 mixed precision (or ``()`` otherwise).
     """
     active = tuple(sorted({spec.dtype for spec in _iter_model_all_gather_specs(model)}))
     if not active:
@@ -462,11 +461,6 @@ def resolve_low_precision_all_gather(
         or not mixed_precision.enable
         or mixed_precision.param_dtype != "bfloat16"
     ):
-        return ()
-    if compile_enabled:
-        logger.warning_rank0(
-            f"Skipping low-precision all-gather ({', '.join(active)}) because torch.compile is enabled."
-        )
         return ()
     return active
 

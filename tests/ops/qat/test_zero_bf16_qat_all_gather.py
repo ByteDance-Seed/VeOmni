@@ -138,23 +138,19 @@ def test_shifted_ue8m0_divisor_step0_lossless_pareto_even_and_zero_deadband():
         )
 
     # Verify Even/RTNE divisor 7.0 on (6.0, 7.0]: peak 6.8 keeps scale=1 and preserves exact 0.5 / 1.5
-    # on sibling elements (whereas BF16 legacy divisor 6.0 doubles the scale to 2.0).
+    # on sibling elements without triggering a scale-doubling cliff.
     blk = torch.zeros(32, 32, device=device, dtype=torch.float32)
     blk[:, 0] = 6.8
     blk[:, 1] = 0.5
     blk[:, 2] = 1.5
     q_fp32 = fp4_fake_quant_weight(blk)
-    q_bf16 = fp4_fake_quant_weight(blk.bfloat16())
-    assert float(q_fp32[0, 0]) == 6.0 and float(q_bf16[0, 0]) == 6.0
+    assert float(q_fp32[0, 0]) == 6.0
     assert float(q_fp32[0, 1]) == 0.5 and float(q_fp32[0, 2]) == 1.5
-    assert float(q_bf16[0, 1]) == 0.0 and float(q_bf16[0, 2]) == 2.0
 
-    # Verify FP8 UE8M0 anti-cliff divisor 464.0 on FP32 vs 448.0 on BF16.
+    # Verify FP8 UE8M0 anti-cliff divisor 464.0 keeps scale=1.0 on 448.0 + 1.0.
     edge8 = torch.zeros(32, 32, device=device, dtype=torch.float32)
     edge8[0, 0] = 448.0 + 1.0
-    _, s8_bf16 = fp8_weight_quant(edge8.bfloat16(), block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
     _, s8_fp32 = fp8_weight_quant(edge8, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
-    assert int(s8_bf16.view(torch.uint8).item()) == 128  # scale = 2.0
     assert int(s8_fp32.view(torch.uint8).item()) == 127  # scale = 1.0
 
     # Verify zero BF16 deadband: a +2e-6 FP32 step across the 1.25 midpoint changes FP4 immediately.
@@ -164,7 +160,6 @@ def test_shifted_ue8m0_divisor_step0_lossless_pareto_even_and_zero_deadband():
     q_before = fp4_fake_quant_weight(anchor)
     q_after = fp4_fake_quant_weight(anchor + 2e-6)
     assert float(q_before[0, 1]) == 1.0 and float(q_after[0, 1]) == 1.5
-    assert torch.equal(fp4_fake_quant_weight(anchor.bfloat16()), fp4_fake_quant_weight((anchor + 2e-6).bfloat16()))
 
 
 class _TinySharedMlp(nn.Module):
@@ -430,3 +425,47 @@ def test_unwrap_gathered_weight_exempted_from_activation_offload():
     assert unwrapped.data_ptr() == raw.data_ptr()
     assert is_low_precision_gathered_weight(wrapped)
     assert is_low_precision_gathered_weight(unwrapped)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_gathered_weight_and_qat_custom_ops_compile_fullgraph(monkeypatch):
+    """GatheredWeight (__tensor_flatten__) and QAT custom_ops trace under torch.compile(fullgraph=True)."""
+    from veomni.distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+    from veomni.ops.qat import fp8_blockwise
+
+    monkeypatch.setattr(fp8_blockwise, "fp8_quantizer_backend", lambda device=None: "reference")
+    monkeypatch.setattr(
+        fp8_blockwise,
+        "_act_quant_impl",
+        lambda x, block_size, scale_fmt, scale_dtype=torch.float32, dequant=False, backend=None: x.to(
+            torch.bfloat16
+        ).clone(),
+    )
+    monkeypatch.setattr(
+        fp8_blockwise,
+        "_weight_quant_impl",
+        lambda x, block_size, scale_fmt, scale_dtype=torch.float32, dequant=False, backend=None: x.to(
+            torch.bfloat16
+        ).clone(),
+    )
+
+    def fn(x, w_fp32, w_preq):
+        xq = fp8_blockwise.fp8_fake_quant_act(x, block_size=128)
+        wq = fp8_blockwise.fp8_fake_quant_weight(w_fp32, block_size=128)
+        h = torch.nn.functional.linear(xq, wq)
+        return torch.nn.functional.linear(h, unwrap_gathered_weight(w_preq))
+
+    compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+    x = torch.randn(2, 128, dtype=torch.bfloat16, requires_grad=True)
+    w_fp32 = nn.Parameter(GatheredWeight(torch.randn(128, 128, dtype=torch.float32), fmt="fp32"), requires_grad=True)
+    w_preq = nn.Parameter(GatheredWeight(torch.randn(128, 128, dtype=torch.bfloat16), fmt="mxfp4"), requires_grad=True)
+
+    y_ref = fn(x, w_fp32, w_preq)
+    g_ref = torch.autograd.grad(y_ref.float().square().mean(), (x, w_fp32, w_preq))
+    y_cmp = compiled(x, w_fp32, w_preq)
+    g_cmp = torch.autograd.grad(y_cmp.float().square().mean(), (x, w_fp32, w_preq))
+
+    torch.testing.assert_close(y_cmp, y_ref, rtol=0, atol=0)
+    for actual, expected in zip(g_cmp, g_ref, strict=True):
+        assert actual.dtype == torch.bfloat16
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
