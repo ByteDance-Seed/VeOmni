@@ -1487,15 +1487,22 @@ def rank0_load_and_broadcast_weights(
         start_time = time.perf_counter()
         module, local_name = _find_submodule(model, name)
         orig_tensor = module._parameters[local_name].data
+        if tuple(shape) != tuple(orig_tensor.shape):
+            raise ValueError(
+                f"Checkpoint tensor shape mismatch for {name}: "
+                f"checkpoint has {tuple(shape)}, model expects {tuple(orig_tensor.shape)}"
+            )
         world_size = dist.get_world_size()
 
+        is_dtensor = hasattr(orig_tensor, "device_mesh") and hasattr(orig_tensor, "placements")
         is_1d_shard0 = (
-            hasattr(orig_tensor, "device_mesh")
+            is_dtensor
             and len(orig_tensor.placements) == 1
             and orig_tensor.placements[0].is_shard(0)
             and orig_tensor.device_mesh.ndim == 1
             and len(shape) >= 1
         )
+        is_all_replicated = is_dtensor and all(p.is_replicate() for p in orig_tensor.placements)
         chunk_budget_bytes = 256 * 1024 * 1024
         row_elems = math.prod(shape[1:]) if len(shape) > 1 else 1
         chunk_rows = max(1, chunk_budget_bytes // max(1, row_elems * orig_tensor.dtype.itemsize))
@@ -1526,14 +1533,14 @@ def rank0_load_and_broadcast_weights(
                 row_start, row_end = offsets[mr], offsets[mr + 1]
                 if row_end <= row_start:
                     continue
-                if dst_rank == 0:
-                    if global_rank == 0:
-                        local_tensor.copy_(
-                            tensor[row_start:row_end].to(dtype=orig_tensor.dtype, device=local_tensor.device)
-                        )
-                    continue
                 for off in range(row_start, row_end, chunk_rows):
                     n = min(chunk_rows, row_end - off)
+                    if dst_rank == 0:
+                        if global_rank == 0:
+                            chunk = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=local_tensor.device)
+                            local_tensor[off - row_start : off - row_start + n].copy_(chunk)
+                            del chunk
+                        continue
                     if global_rank == 0:
                         chunk = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=torch_device).contiguous()
                         dist.send(chunk, dst=dst_rank)
@@ -1543,6 +1550,18 @@ def rank0_load_and_broadcast_weights(
                         dist.recv(buf, src=0)
                         local_tensor[off - row_start : off - row_start + n].copy_(buf.to(local_tensor.device))
                         del buf
+            parameter_names_to_load.discard(name)
+        elif (not is_dtensor or is_all_replicated) and len(shape) >= 1:
+            dst_tensor = orig_tensor._local_tensor if is_all_replicated else orig_tensor
+            for off in range(0, shape[0], chunk_rows):
+                n = min(chunk_rows, shape[0] - off)
+                if global_rank == 0:
+                    buf = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=torch_device).contiguous()
+                else:
+                    buf = torch.empty((n, *shape[1:]), dtype=orig_tensor.dtype, device=torch_device)
+                dist.broadcast(buf, src=0)
+                dst_tensor[off : off + n].copy_(buf.to(dst_tensor.device))
+                del buf
             parameter_names_to_load.discard(name)
         else:
             full_cpu = (
