@@ -285,7 +285,7 @@ _QUANT_OP_FIELDS = frozenset({"linear_implementation", "gated_mlp_implementation
 
 
 def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any]) -> dict[str, Any]:
-    """Fill omitted QAT / DeepGEMM kwargs from checkpoint quantization metadata.
+    """Fill omitted QAT kwargs from checkpoint quantization metadata.
 
     Priority: explicit user kwargs > checkpoint config > op defaults.
     """
@@ -325,8 +325,6 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
             if field == "moe_implementation" and expert_dtype:
                 d["dtype"] = expert_dtype
             return d
-        if backend == "deepgemm" and block_size in (32, 128):
-            return {"block_size": block_size}
         return {}
 
     from ..ops.registry import OpsSelection
