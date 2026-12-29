@@ -30,6 +30,30 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 >
 > **DeepSeek-V4 / V4.1 CANN RoPE (`rotary_pos_emb_implementation: cann`)**: Requires the optional `cann_ops_transformer` package, which is not covered by default CI. Explicit selection requires Ascend 910C (A3) and fails at resolution on other devices, including 910B and 950PR/DT. Select `eager` on those devices. Inputs and both tables must share a device. On 910C this dispatches to `cann_ops_transformer.ops.inplace_partial_rotary_mul` for non-empty 4-D `bfloat16`/`float16` NPU inputs with 3-D non-trainable `cos`/`sin` (`cos.shape == sin.shape`, batch size `1` or matching `x.shape[0]`, `cos.shape[1] == x.shape[seq_dim]`), `unsqueeze_dim in (-3, -2, 1, 2)`, even `head_dim <= 1024`, and `0 < 2 * cos.shape[-1] <= head_dim`; other inputs fall back to `eager`. For the CANN fast path, fixed tables use FP16, BF16 or FP32. The decoder shares half-width FP32 cosine, sine and negated sine across layers per rotary schedule and forward pass. Only kernel calls expand the coefficients. V4 and V4.1 keep the shared tables in FP32 during training and evaluation across all RoPE backends, including during FSDP2 input casting and checkpoint recomputation. Direct callers must keep table values and dtypes identical across checkpoint passes, including on eager fallback. Only the CANN fast path restores first-pass precision in backward if FSDP2 casts the tables. This cannot correct downstream operations recomputed with different inputs.
 
+## Opt-in Hopper BF16 MoE Tiles
+
+The default `fused_triton` MoE implementation keeps its original tile selection.
+To try the ETAP-style operand swap for standard merged experts, opt in through
+`moe_implementation.kwargs`:
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation:
+      name: fused_triton
+      kwargs:
+        use_etap: true
+```
+
+This option uses the narrow token tile for eligible eager NVIDIA SM90 BF16
+merged, non-EP experts with aligned dimensions, at least 64 experts, and at
+most 96 routed rows per expert on average. The token axis moves to the narrower
+Tensor Core N axis without adding an output transpose kernel. Other shapes,
+FP16, split experts, EP, compilation, and CUDA Graph capture use the original
+tile. This option is for the standard `fused_triton` row, not DeepGEMM or the
+separate LoRA expert rows. Omitting `use_etap` or setting it to `false` retains
+the original path.
+
 ## DeepSeek-V4 Lightning Indexer Training
 
 Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.

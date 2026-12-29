@@ -399,6 +399,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         assume_distinct_experts=False,
         activation="silu",
         swiglu_alpha=None,
+        use_etap=False,
     ):
         """Scatter, merged fc1 GEMM, gated activation, fc2, gather."""
         from ..shared.dispatch import expert_histogram, moe_scatter, moe_weighted_gather
@@ -416,7 +417,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
 
         # Single fc1 gemm: output shape [T, 2I]
         total_rows = scatter_output.shape[0]
-        swap_ab = _use_hopper_narrow_same_nk(scatter_output, fc1_1_2_weight, fc2_weight, num_experts)
+        swap_ab = use_etap and _use_hopper_narrow_same_nk(scatter_output, fc1_1_2_weight, fc2_weight, num_experts)
         tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum_t, total_rows, swap_ab=swap_ab)
         ctx.swap_ab = swap_ab and tile_cumsum is not None
         fc1_output = group_gemm_same_nk(
@@ -623,6 +624,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             None,  # assume_distinct_experts
             None,  # activation
             None,  # swiglu_alpha
+            None,  # use_etap
         )
 
 
@@ -655,6 +657,7 @@ def group_gemm_fused_moe_forward(
     swiglu_alpha: float | None = None,
     *,
     load_balancer=None,
+    use_etap: bool = False,
 ):
     """Triton grouped-gemm fused MoE forward pass.
 
@@ -682,6 +685,9 @@ def group_gemm_fused_moe_forward(
     ``False`` uses ``T * top_k``. Eligible eager split/merged execution uses a
     device tile prefix without a host scalar read, including EP-local GEMMs.
     This flag does not change EP's original fallback row bounds.
+
+    ``use_etap`` opts eligible non-EP merged calls into a swapped-operand tile.
+    Split experts, expert parallelism and unsupported configurations keep the original tile.
     """
     if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
         raise ValueError(
@@ -759,6 +765,7 @@ def group_gemm_fused_moe_forward(
                 assume_distinct_experts,
                 activation,
                 swiglu_alpha,
+                use_etap,
             )
         else:
             if fc1_1_weight is None or fc1_2_weight is None:
@@ -794,6 +801,7 @@ def wrapper(
     dtype: str = "fp8",
     activation: str = "silu",
     load_balancer=None,
+    use_etap: bool = False,
 ) -> Tensor:
     """Call the Triton fused MoE Function. Empty weights are ``None``.
 
@@ -801,6 +809,8 @@ def wrapper(
     first; the activation is evaluated from its name alone, through ATen for the served
     set and ``ACT2FN`` otherwise.
     """
+    if not isinstance(use_etap, bool):
+        raise TypeError("use_etap must be a boolean")
     del block_size, dtype
     # Empty tensor = unused layout. Registry args stay tensors.
     return group_gemm_fused_moe_forward(
@@ -816,4 +826,5 @@ def wrapper(
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
         load_balancer=load_balancer,
+        use_etap=use_etap,
     )
