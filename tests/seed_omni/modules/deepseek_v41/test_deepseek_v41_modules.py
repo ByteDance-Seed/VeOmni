@@ -1503,3 +1503,40 @@ def test_cann_two_stage_indexer_modules_on_npu():
     for topk_idxs in cann_out[1:]:
         valid = topk_idxs[0] >= 0
         assert expanded.gather(-1, topk_idxs[0].clamp_min(0).long())[valid].all()
+
+
+def test_packed_pre_forward_keeps_cann_runs_across_cp_padding(monkeypatch):
+    """CP padding keeps the per-sample run flag on the padded position ids; irregular positions never get it."""
+    from types import SimpleNamespace
+
+    from veomni.models.seed_omni.modules.deepseek_v41.llm import modeling as llm_modeling
+
+    sched = shrink_layer_schedule(2, n_draft=0)
+    sched.pop("kept_layer_ids", None)
+    cfg = tiny_llm_config(**sched)
+    llm = DeepseekV41Llm(cfg)
+    lengths = [2047, 2048]
+    pos = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0)
+    cu_seqlens = torch.tensor([0, 2047, 4095], dtype=torch.int32)
+    monkeypatch.setattr(
+        llm_modeling,
+        "get_parallel_state",
+        lambda: SimpleNamespace(cp_size=2, cp_rank=0, cp_group=None, skip_sp_gather_between_modules=True),
+    )
+    out = llm.packed_forward_pre(
+        inputs_embeds=torch.randn(1, 4095, cfg.hidden_size), position_ids=pos, cu_seqlens=cu_seqlens
+    )
+    padded = out["sequence_shard"].position_ids
+    assert padded.shape == (1, 4096) and padded[0, -1] == 0
+    assert padded._sequence_slices == ((0, 2047), (2047, 4095), (4095, 4096))
+    assert getattr(padded, "_unit_stride_slices", False)
+
+    # Repeated query positions are not unit stride, so the CANN runs stay off and the eager path runs.
+    irregular = torch.tensor([[0, 1, 2, 3, 3, 3, 3, 4, 5, 6, 7, 8]])
+    monkeypatch.setattr(
+        llm_modeling,
+        "get_parallel_state",
+        lambda: SimpleNamespace(cp_size=1, cp_rank=0, cp_group=None, skip_sp_gather_between_modules=True),
+    )
+    out = llm.packed_forward_pre(inputs_embeds=torch.randn(1, 12, cfg.hidden_size), position_ids=irregular)
+    assert not getattr(out["position_ids"], "_unit_stride_slices", False)

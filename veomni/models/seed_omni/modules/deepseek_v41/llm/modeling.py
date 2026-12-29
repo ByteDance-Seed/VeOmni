@@ -2157,9 +2157,10 @@ class TrainingMixin(TrainingModuleMixin):
             ]
         self.metric_meter_set_seqlens("forward", sample_seqlens)
         pos._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
-        # Collator position ids restart at 0 per sample and advance by one, so CompressionPlan may
-        # precompute the per-document causal runs the CANN indexer kernels consume.
-        pos._unit_stride_slices = True
+        # The CANN indexer counts visible keys from the sample lengths, so its runs may only be
+        # precomputed when every sample's positions restart at 0 and advance by one.
+        if _positions_are_unit_stride(pos, sample_seqlens):
+            pos._unit_stride_slices = True
 
         ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
 
@@ -2168,9 +2169,12 @@ class TrainingMixin(TrainingModuleMixin):
             if pad:
                 tail = torch.arange(pad, device=pos.device, dtype=pos.dtype)
                 seq_slices = getattr(pos, "_sequence_slices", None)
+                unit_stride = getattr(pos, "_unit_stride_slices", False)
                 pos = torch.cat([pos, tail.expand(pos.shape[0], -1)], dim=1)
                 if seq_slices is not None:
                     pos._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+                if unit_stride:
+                    pos._unit_stride_slices = True
             shard = SequenceShard(
                 group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=pos, valid_len=valid_len
             )
@@ -2514,6 +2518,20 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return_draft_hiddens=return_draft_hiddens,
             shard=sequence_shard,
         )
+
+
+def _positions_are_unit_stride(pos: torch.Tensor, sample_seqlens: Sequence[int]) -> bool:
+    """True when every sample's positions restart at 0 and advance by one.
+
+    The CANN indexer derives each run's visible keys from the sample lengths, which only agrees
+    with the position-based ranges under this layout; anything else keeps the eager path.
+    """
+    lengths = torch.tensor(sample_seqlens, device=pos.device, dtype=torch.int64)
+    starts = torch.cumsum(lengths, 0) - lengths
+    expected = torch.arange(sum(int(s) for s in sample_seqlens), device=pos.device) - torch.repeat_interleave(
+        starts, lengths
+    )
+    return bool(torch.equal(pos[0], expected.to(pos.dtype)))
 
 
 def _seq_slices_from_lengths(sample_seqlens: Sequence[int]) -> tuple[tuple[int, int], ...]:

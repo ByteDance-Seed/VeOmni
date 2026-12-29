@@ -23,6 +23,10 @@ latest visible block) and every consumer layer runs ``sparse_lightning_indexer``
 those blocks (stage 2). Each kernel call covers one document like the reference
 implementation, so candidate block ids are document-local while the published
 ``shared.candidates`` stays the packed-grid bool block mask the eager consumers read.
+The kernels number blocks from each document's first compressed key, so a source
+document whose compressed offset is not block-aligned stays on the eager grid in both
+stages and publishes no kernel ids; eager and kernel consumers therefore always share
+the same packed-grid candidate set.
 Supports single-document, packed multi-document, CP sharded query layouts using
 host-precomputed ``_cann_causal_runs`` metadata from ``CompressionPlan``, and Zigzag layouts via
 CPU range tensors without issuing synchronous device-to-host copies in forward.
@@ -30,8 +34,9 @@ CPU range tensors without issuing synchronous device-to-host copies in forward.
 Falls back cleanly to ``eager.wrapper`` for the whole call when the paired kernels are absent (before
 CANN 9.3.0-beta.2), for differentiable student scoring (``return_scores=True``), non-NPU / non-BF16
 inputs or device ranges without host-precomputed run metadata, and per document for runs shorter
-than ``topk`` or consumer rows whose source ran eager. Candidate geometry outside the kernel limits
-raises instead, since the eager fallback would otherwise silently run every two-stage layer.
+than ``topk``, candidate-source documents that are not block-aligned, or consumer rows whose source
+ran eager. Candidate geometry outside the kernel limits raises instead, since the eager fallback
+would otherwise silently run every two-stage layer.
 """
 
 from __future__ import annotations
@@ -135,18 +140,14 @@ def _scatter_candidate_blocks(
 ) -> None:
     """Mark on ``target`` ``[rows, num_blocks + 1]`` the packed blocks covered by ``block_ids``.
 
-    The kernels number candidate blocks from the first compressed key of each document while
-    the eager helper and every consumer layer address blocks of the packed compressed row, so a
-    document whose compressed offset ``k0`` is not block-aligned spreads each candidate over the
-    one or two packed blocks it touches. The trailing column absorbs invalid slots.
+    The kernels number candidate blocks from the first compressed key of each document. The wrapper
+    only routes block-aligned documents to them (``k0`` a multiple of ``block_size``), so a
+    document-local id is also the packed block of the compressed row. The trailing column absorbs
+    invalid slots.
     """
-    starts = k0 + block_ids.clamp_min(0).long() * block_size
-    first = starts // block_size
-    last = (starts + block_size - 1) // block_size
-    valid = (block_ids >= 0) & (first < num_blocks)
-    target.scatter_(-1, first.masked_fill(~valid, num_blocks), valid)
-    spread = valid & (last != first)
-    target.scatter_(-1, last.masked_fill(~spread, num_blocks), spread)
+    packed = k0 // block_size + block_ids.clamp_min(0).long()
+    valid = (block_ids >= 0) & (packed < num_blocks)
+    target.scatter_(-1, packed.masked_fill(~valid, num_blocks), valid)
 
 
 def parse_cann_causal_runs(
@@ -327,7 +328,10 @@ def wrapper(
         ids = None
         if use_cann and candidates is not None:
             ids = next((span_ids[q0 - a : q1 - a] for a, b, span_ids in native if a <= q0 and q1 <= b), None)
-        if not use_cann or (candidates is not None and ids is None):
+        # Kernel candidate blocks start at the document's first compressed key while every consumer
+        # addresses packed blocks, so a source document whose offset is not block-aligned stays eager.
+        aligned = not is_candidate_source or k0 % candidate_block_size == 0
+        if not use_cann or not aligned or (candidates is not None and ids is None):
             sub_idx, _, sub_emitted = _eager.wrapper(
                 query[:, q0:q1],
                 index_k,
