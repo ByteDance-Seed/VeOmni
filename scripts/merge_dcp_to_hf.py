@@ -12,6 +12,7 @@ from transformers import AutoConfig, AutoProcessor
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, WEIGHTS_INDEX_NAME, WEIGHTS_NAME
 
 from veomni.checkpoint.dcp_checkpointer import _get_sharding_plan, _process_shard
+from veomni.checkpoint.layout import weights_dir
 from veomni.utils import helper
 
 
@@ -54,8 +55,16 @@ def save_lora_adapter_weights(
     are intentionally dropped: at inference time they must come from the original
     base model path the LoRA was trained against.
     """
-    os.makedirs(output_dir, exist_ok=True)
-    logger.info(f"Saving LoRA adapter to {output_dir}")
+    config_dest = os.path.join(output_dir, "adapter_config.json")
+    if adapter_config_path is not None:
+        adapter_config_path = str(adapter_config_path)
+        if os.path.isdir(adapter_config_path):
+            raise IsADirectoryError(f"--adapter-config-path is a directory: {adapter_config_path}")
+        if not os.path.isfile(adapter_config_path):
+            raise FileNotFoundError(f"--adapter-config-path does not exist: {adapter_config_path}")
+    reuse_config = os.path.isfile(config_dest) and (
+        adapter_config_path is None or os.path.samefile(adapter_config_path, config_dest)
+    )
 
     # ``shard_size=None`` forces a single shard so we get ``adapter_model.safetensors`` directly.
     all_keys, _total_size, _all_dcp_keys = _get_sharding_plan(checkpoint_path, shard_size=None, save_dtype=save_dtype)
@@ -68,6 +77,8 @@ def save_lora_adapter_weights(
     logger.info(f"Found {len(lora_keys)} LoRA tensors; loading and re-saving as adapter_model.safetensors")
     processed_dict = _process_shard(lora_keys, checkpoint_path, save_dtype)
 
+    os.makedirs(output_dir, exist_ok=True)
+    logger.info(f"Saving LoRA adapter to {output_dir}")
     save_path = os.path.join(output_dir, "adapter_model.safetensors")
     save_file(processed_dict, save_path, metadata={"format": "pt"})
     del processed_dict
@@ -75,16 +86,16 @@ def save_lora_adapter_weights(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    if adapter_config_path is not None:
-        adapter_config_path = str(adapter_config_path)
-        if not os.path.isfile(adapter_config_path):
-            raise FileNotFoundError(f"--adapter-config-path does not exist: {adapter_config_path}")
-        shutil.copyfile(adapter_config_path, os.path.join(output_dir, "adapter_config.json"))
+    if reuse_config:
+        logger.info(f"Reusing {config_dest} without copying it")
+    elif adapter_config_path is not None:
+        shutil.copyfile(adapter_config_path, config_dest)
         logger.info(f"Copied adapter_config.json from {adapter_config_path}")
     else:
         logger.warning(
             "No --adapter-config-path provided. ``adapter_model.safetensors`` was written, but you must drop "
-            "``adapter_config.json`` (from the matching training run's ``output_dir/global_step_*/``) next to it "
+            "``adapter_config.json`` (from the matching training run's "
+            "``output_dir/checkpoints/global_step_*/lora_ckpt/``) next to it "
             "before the adapter can be loaded by peft / diffusers."
         )
 
@@ -204,7 +215,16 @@ def main():
         description="Merge DCP checkpoint to HuggingFace format (streaming optimized)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--load-dir", type=str, required=True, help="Directory containing DCP checkpoint")
+    parser.add_argument(
+        "--load-dir",
+        type=str,
+        required=True,
+        help=(
+            "A checkpoint step directory (checkpoints/global_step_N) or a DCP directory. "
+            "Given a step directory, the weights are read from its model/ckpt subdirectory; "
+            "the optimizer state sitting beside them is never read."
+        ),
+    )
     parser.add_argument(
         "--save-dir",
         type=str,
@@ -239,14 +259,21 @@ def main():
         default=None,
         help=(
             "Path to the matching adapter_config.json produced during LoRA training "
-            "(usually under <output_dir>/global_step_*/adapter_config.json). Only used in 'lora' mode; "
+            "(usually under <output_dir>/checkpoints/global_step_*/lora_ckpt/adapter_config.json). "
+            "Only used in 'lora' mode; "
             "copied next to adapter_model.safetensors so the adapter is loadable as-is."
         ),
     )
     args = parser.parse_args()
 
-    load_dir = args.load_dir
-    save_dir = os.path.join(load_dir, "hf_ckpt") if args.save_dir is None else args.save_dir
+    # A step directory is not itself a DCP directory: it holds model/ckpt and
+    # model/optimizer. Resolve to the weights, but keep the export next to the
+    # rest of the step rather than burying it under model/.
+    save_root = args.load_dir
+    load_dir = weights_dir(args.load_dir)
+    if not os.path.exists(os.path.join(load_dir, ".metadata")):
+        load_dir = args.load_dir
+    save_dir = os.path.join(save_root, "hf_ckpt") if args.save_dir is None else args.save_dir
     model_assets_dir = args.model_assets_dir
     shard_size = args.shard_size
 

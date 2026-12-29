@@ -15,6 +15,7 @@
 
 from .arguments_types import (
     AcceleratorConfig,
+    BaseModelArguments,
     CheckpointConfig,
     DataArguments,
     DataloaderConfig,
@@ -27,6 +28,7 @@ from .arguments_types import (
     OpsImplementationConfig,
     OptimizerConfig,
     ProfileConfig,
+    TensorBoardConfig,
     TorchCompileConfig,
     TrainingArguments,
     VeOmniArguments,

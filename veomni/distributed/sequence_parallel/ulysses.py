@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed import ProcessGroup
 
-from ...utils.device import get_device_id
+from ...utils.device import get_device_id, is_nccl_backend
 from .comm import (
     get_ulysses_sequence_parallel_group,
     get_ulysses_sequence_parallel_world_size,
@@ -71,26 +71,26 @@ def _all_gather_into_tensor(
     return output
 
 
-def _all_to_all(
-    local_input: Tensor,
-    scatter_dim: int,
-    gather_dim: int,
-    group: Optional[dist.ProcessGroup] = None,
-    async_op: bool = False,
-):
-    group = get_ulysses_sequence_parallel_group() if group is None else group
-    seq_world_size = dist.get_world_size(group)
-    input_list = [t.contiguous() for t in torch.tensor_split(local_input, seq_world_size, scatter_dim)]
-    output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
-    comm = dist.all_to_all(output_list, input_list, group=group, async_op=async_op)
-    if async_op:
+def _normalize_dim(dim: int, rank: int) -> int:
+    """Return a positive dimension index."""
+    resolved = dim + rank if dim < 0 else dim
+    if resolved < 0 or resolved >= rank:
+        raise IndexError(f"Dimension {dim} is out of range for rank {rank}")
+    return resolved
 
-        def wait():
-            comm.wait()
-            return torch.cat(output_list, dim=gather_dim).contiguous()
 
-        return wait
-    return torch.cat(output_list, dim=gather_dim).contiguous()
+def _permute_scatter_gather_to_front(x: Tensor, scatter_dim: int, gather_dim: int) -> tuple[Tensor, tuple[int, ...]]:
+    """Move ``scatter_dim`` to 0 and ``gather_dim`` to 1.
+
+    The returned inverse permutation restores the original dimension order.
+    """
+    if scatter_dim == gather_dim:
+        raise ValueError(f"scatter_dim and gather_dim must differ, got {scatter_dim}")
+    order = [scatter_dim, gather_dim, *(dim for dim in range(x.ndim) if dim not in (scatter_dim, gather_dim))]
+    inverse = [0] * x.ndim
+    for new_dim, old_dim in enumerate(order):
+        inverse[old_dim] = new_dim
+    return x.permute(order), tuple(inverse)
 
 
 def _all_to_all_single(
@@ -135,6 +135,30 @@ def _all_to_all_single(
     return output
 
 
+class _AsyncA2A(torch.autograd.Function):
+    """Wait on an async all-to-all started by ``_all_to_all_single(async_op=True)``.
+
+    ``x`` only anchors the gradient graph: backward performs the inverse
+    exchange on the incoming gradient, matching the exchange that ``x`` went
+    through, so gradients reach the pre-exchange tensor.
+    """
+
+    @staticmethod
+    def forward(ctx, wait_fn, x, scatter_dim, gather_dim, group):
+        ctx.group, ctx.scatter_dim, ctx.gather_dim = group, scatter_dim, gather_dim
+        return wait_fn()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            None,
+            _all_to_all_single(grad_output, ctx.gather_dim, ctx.scatter_dim, ctx.group),
+            None,
+            None,
+            None,
+        )
+
+
 def all_to_all_tensor(
     x: Tensor,
     scatter_dim: int,
@@ -142,10 +166,26 @@ def all_to_all_tensor(
     group: dist.ProcessGroup,
     async_op: bool = False,
 ):
+    """Exchange ``scatter_dim`` and concatenate the received chunks on ``gather_dim``.
+
+    Dimensions outside the first two axes are permuted onto them so the exchange
+    uses ``all_to_all_single``. Gloo builds that lack the list all-to-all API
+    can then run the same call.
+    """
+    scatter_dim = _normalize_dim(scatter_dim, x.ndim)
+    gather_dim = _normalize_dim(gather_dim, x.ndim)
     if scatter_dim <= 1 and gather_dim <= 1:
         return _all_to_all_single(x, scatter_dim, gather_dim, group, async_op)
-    else:
-        return _all_to_all(x, scatter_dim, gather_dim, group, async_op)
+
+    front, inverse = _permute_scatter_gather_to_front(x, scatter_dim, gather_dim)
+    exchanged = _all_to_all_single(front, 0, 1, group, async_op)
+    if async_op:
+
+        def wait():
+            return exchanged().permute(inverse).contiguous()
+
+        return wait
+    return exchanged.permute(inverse).contiguous()
 
 
 class _SeqAllToAll(torch.autograd.Function):
@@ -200,13 +240,15 @@ class _Gather(torch.autograd.Function):
     full-sequence grad back to this rank's local segment.
 
     ``sum_grad`` selects the backward semantics:
-    - True (default): all-reduce the grad first. After a mid-model gather each
+    - True (default): sum the grad across ranks. After a mid-model gather each
       rank consumed a DIFFERENT segment of the full sequence downstream, so its
       grads only cover its own rows — summing reconstructs the full grad.
-    - False: no all-reduce. Used at the model output, where the downstream loss
+    - False: no all-reduce. At the model output, where the downstream loss
       (e.g. the MiniMaxH3 wrapper's MSE over the full output) is identical on
-      every SP rank, so the incoming grad is already the true full grad and a
-      sum would multiply it by the SP world size.
+      every SP rank, the incoming grad is already the true full grad. The
+      data-parallel gradient reduction (FSDP2 over dp_shard_sp, DDP over
+      dp_sp) still averages over the SP ranks, so pair it with
+      ``grad_scale=True``; otherwise every gradient is scaled by 1/sp_size.
     """
 
     @staticmethod
@@ -231,35 +273,30 @@ class _Gather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: Tensor) -> Tuple[None, Tensor, None, None, None]:
+        """Reduce across the SP group when ``sum_grad`` is enabled, slice this rank's shard, and optionally scale."""
+        if not ctx.sum_grad:
+            grad_input = grad_output.split(ctx.dim_size_list, dim=ctx.dim)[ctx.rank].contiguous()
+        elif is_nccl_backend(dist.get_backend(ctx.group)) and not grad_output.is_complex():
+            dim = ctx.dim % grad_output.ndim
+            shape = list(grad_output.shape)
+            shape[dim] = ctx.dim_size_list[ctx.rank]
+            grad_input = torch.empty(shape, dtype=grad_output.dtype, device=grad_output.device)
+            if len(set(ctx.dim_size_list)) == 1:
+                packed = (
+                    grad_output.unflatten(dim, (ctx.seq_world_size, ctx.dim_size_list[0])).movedim(dim, 0).contiguous()
+                )
+                dist.reduce_scatter_tensor(grad_input, packed, group=ctx.group)
+            else:
+                chunks = [chunk.contiguous() for chunk in grad_output.split(ctx.dim_size_list, dim=dim)]
+                dist.reduce_scatter(grad_input, chunks, group=ctx.group)
+        else:
+            grad_output = grad_output.clone(memory_format=torch.contiguous_format)
+            dist.all_reduce(grad_output, group=ctx.group)
+            grad_input = grad_output.split(ctx.dim_size_list, dim=ctx.dim)[ctx.rank].contiguous()
+
         if ctx.grad_scale:
-            grad_output = grad_output * ctx.seq_world_size
-
-        # ``grad_output`` arrives as whatever view the gathered tensor's consumer
-        # produced, and the in-place all_reduce below rejects a non-contiguous one
-        # with "Tensors must be contiguous". Two callers reach that: one reducing
-        # the gathered output with a bare ``.sum()`` (no elementwise op in between
-        # to materialise a real buffer), which hands back a stride-0 broadcast
-        # view; and DeepSeek-V4's context-parallel attention, which gathers ``kv``
-        # ``[B, 1, S, D]`` straight into ``torch.cat([kv, compressed_kv], dim=2)``
-        # and so passes that cat's gradient narrowed on dim 2 -- a row range of a
-        # wider buffer, contiguous only while the leading dims collapse at batch 1
-        # and not at batch 2. This buys contiguity and nothing else: an
-        # already-contiguous gradient is returned unchanged, so the reduce still
-        # writes into autograd's own buffer, which is also why it protects against
-        # scribbling in place on a tensor autograd may still own.
-        # ``_GatherConcatSP.backward`` adds a ``.clone()`` for that; reconciling
-        # the two is out of scope here.
-        grad_output = grad_output.contiguous()
-        if ctx.sum_grad:
-            dist.all_reduce(grad_output, op=dist.ReduceOp.SUM, group=ctx.group)
-
-        return (
-            None,
-            grad_output.split(ctx.dim_size_list, dim=ctx.dim)[ctx.rank].contiguous(),
-            None,
-            None,
-            None,
-        )
+            grad_input = grad_input * ctx.seq_world_size
+        return None, grad_input, None, None, None
 
 
 def gather_heads_scatter_seq(x: Tensor, head_dim: int, seq_dim: int, group: ProcessGroup = None) -> Tensor:

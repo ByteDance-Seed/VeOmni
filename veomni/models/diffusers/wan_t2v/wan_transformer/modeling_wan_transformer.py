@@ -1,7 +1,8 @@
+"""Adapted from https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_wan.py"""
+
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -14,13 +15,17 @@ from diffusers.models.transformers.transformer_wan import (
     _get_added_kv_projections,
     _get_qkv_projections,
 )
-from transformers import PreTrainedModel
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
+from veomni.ops import VeomniOp
+from veomni.ops.layout.confusion_transpose import confusion_transpose
 
 from .....distributed.parallel_state import get_parallel_state
 from .....distributed.sequence_parallel import (
+    gather_heads_scatter_seq,
     gather_outputs,
+    gather_seq_scatter_heads,
     slice_input_tensor,
 )
 from .....utils import logging
@@ -30,31 +35,9 @@ from .configuration_wan_transformer import WanTransformer3DModelConfig
 logger = logging.get_logger(__name__)
 
 
-# ================================================================
-# Eager attention forward for WanTransformer (SDPA fallback).
-# Inputs/output follow the ALL_ATTENTION_FUNCTIONS convention:
-#   input : (B, heads, seq, head_dim)
-#   output: (B, seq,   heads, head_dim), None
-# ================================================================
-def wan_eager_attention_forward(
-    module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask=None,
-    scaling: float | None = None,
-    dropout: float = 0.0,
-    **kwargs,
-) -> tuple[torch.Tensor, None]:
-    attn_output = F.scaled_dot_product_attention(
-        query, key, value, attn_mask=attention_mask, dropout_p=dropout, scale=scaling, is_causal=False
-    )
-    return attn_output.transpose(1, 2), None
-
-
 class WanAttentionKernelModule:
     def __init__(self, config: SimpleNamespace, attn: WanAttention):
-        target_dtype = attn.to_q.weight.dtype
+        target_dtype = _get_weight_dtype(attn.to_q)
         if target_dtype == torch.float32:
             target_dtype = torch.bfloat16
         self.config = SimpleNamespace(
@@ -76,9 +59,6 @@ def _get_wan_full_sequence_varlen_kwargs(
     query_length: int | None = None,
     key_length: int | None = None,
 ) -> dict[str, torch.Tensor | int]:
-    # Wan DiT batches are already full per-sample sequences, not packed
-    # text-style ragged inputs. Still pass explicit varlen metadata so FA2 uses
-    # the same unpadded kernel path without inventing a padding mask.
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError("Wan flash-attention expects Q/K/V tensors with shape (batch, seq, heads, head_dim).")
     if query.shape[0] != key.shape[0] or query.shape[0] != value.shape[0]:
@@ -112,23 +92,32 @@ def _get_wan_full_sequence_varlen_kwargs(
     }
 
 
+_WAN_FLASH_IMPLS = frozenset({"flash_attention_2", "veomni_flash_attention_2", "veomni_flash_attention_aiter"})
+
+
+def _get_weight_dtype(module):
+    if hasattr(module, "weight"):
+        return module.weight.dtype
+    if hasattr(module, "base_layer"):
+        return module.base_layer.weight.dtype
+    raise AttributeError(f"Cannot determine weight dtype for {type(module)}")
+
+
 def _assert_wan_flash_attention_bf16(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     attn: WanAttention,
 ) -> None:
-    # Wan's production FA2 coverage is bf16 mixed precision. Falling back to
-    # eager for fp32 would hide the path this PR is meant to validate.
     tensor_dtypes = {
         "query": query.dtype,
         "key": key.dtype,
         "value": value.dtype,
     }
     weight_dtypes = {
-        "to_q.weight": attn.to_q.weight.dtype,
-        "to_k.weight": attn.to_k.weight.dtype,
-        "to_v.weight": attn.to_v.weight.dtype,
+        "to_q.weight": _get_weight_dtype(attn.to_q),
+        "to_k.weight": _get_weight_dtype(attn.to_k),
+        "to_v.weight": _get_weight_dtype(attn.to_v),
     }
     assert all(dtype == torch.bfloat16 for dtype in tensor_dtypes.values()), (
         f"Wan flash-attention expects bf16 Q/K/V tensors, got {tensor_dtypes}."
@@ -139,11 +128,47 @@ def _assert_wan_flash_attention_bf16(
 
 
 class WanSPAttnProcessor(WanAttnProcessor):
-    def __init__(self, attn_implementation: str):
-        self.attn_implementation = attn_implementation
-        # build config for veomni_flash_attention_forward
-        self.config = SimpleNamespace(_attn_implementation=attn_implementation)
+    """Video self-attn / text cross-attn through the interned ``attention`` kernel."""
+
+    def __init__(self, config=None):
+        impl = config.ops_config.attn_implementation if config is not None else "veomni_sdpa"
+        rms_impl = config.ops_config.rms_norm_implementation if config is not None else "eager"
+        rope_impl = config.ops_config.rotary_pos_emb_implementation if config is not None else "eager"
+        self.veomni_attn = VeomniOp("attention", "standard", impl)
+        self.veomni_rms_norm = VeomniOp("rms_norm", "standard", rms_impl)
+        self.veomni_rope = VeomniOp("rope", "wan", rope_impl)
+        self._use_flash = impl in _WAN_FLASH_IMPLS
+        self.config = SimpleNamespace(_attn_implementation=impl)
         super().__init__()
+
+    def _run_attention(
+        self,
+        module: WanAttentionKernelModule,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        skip_ulysses: bool,
+        query_length: int | None = None,
+        key_length: int | None = None,
+    ) -> torch.Tensor:
+        kwargs = {}
+        if self._use_flash:
+            kwargs = _get_wan_full_sequence_varlen_kwargs(
+                query, key, value, query_length=query_length, key_length=key_length
+            )
+        return self.veomni_attn(
+            module,
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            attention_mask=attention_mask,
+            dropout=0.0,
+            is_causal=False,
+            skip_ulysses=skip_ulysses,
+            **kwargs,
+        )[0]
 
     def __call__(
         self,
@@ -154,6 +179,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        """Project, rope, then run the interned kernel. Cross-attn and image tokens skip Ulysses."""
         is_cross_attention = encoder_hidden_states is not None
 
         # I2V: the first part of encoder_hidden_states holds image context.
@@ -164,127 +190,144 @@ class WanSPAttnProcessor(WanAttnProcessor):
             encoder_hidden_states = encoder_hidden_states[:, image_context_length:]
         query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
 
-        query = attn.norm_q(query)
-        key = attn.norm_k(key)
+        # ``nn.RMSNorm`` returns the activation dtype. Eager RMSNorm follows the
+        # Qwen formula ``weight * normalized``, which promotes when the norm
+        # weight is FP32 and the projection is BF16.
+        query = self.veomni_rms_norm(query, attn.norm_q.weight, eps=attn.norm_q.eps).to(dtype=query.dtype)
+        key = self.veomni_rms_norm(key, attn.norm_k.weight, eps=attn.norm_k.eps).to(dtype=key.dtype)
 
         query = query.unflatten(2, (attn.heads, -1))
         key = key.unflatten(2, (attn.heads, -1))
         value = value.unflatten(2, (attn.heads, -1))
 
         use_sp = get_parallel_state().sp_enabled and not is_cross_attention
+        padded_seq_len = None
+        if use_sp:
+            group = get_parallel_state().ulysses_group
+            query, key, value = (
+                gather_seq_scatter_heads(tensor, seq_dim=1, head_dim=2, group=group) for tensor in (query, key, value)
+            )
+            if rotary_emb is None:
+                raise ValueError("Wan sequence parallel self-attention requires full rotary position tables.")
+            sequence_length = rotary_emb[0].shape[1]
+            padded_seq_len = query.shape[1]
+            # Padding is only for communication; it must not enter softmax.
+            query, key, value = (tensor[:, :sequence_length] for tensor in (query, key, value))
 
         if rotary_emb is not None:
+            head_dim = query.shape[-1]
+            query = self.veomni_rope(query, rotary_emb, head_dim=head_dim).reshape(query.shape)
+            key = self.veomni_rope(key, rotary_emb, head_dim=head_dim).reshape(key.shape)
 
-            def apply_rotary_emb(
-                hidden_states: torch.Tensor,
-                freqs_cos: torch.Tensor,
-                freqs_sin: torch.Tensor,
-            ):
-                x1, x2 = hidden_states.unflatten(-1, (-1, 2)).unbind(-1)
-                cos = freqs_cos[..., 0::2]
-                sin = freqs_sin[..., 1::2]
-                out = torch.empty_like(hidden_states)
-                out[..., 0::2] = x1 * cos - x2 * sin
-                out[..., 1::2] = x1 * sin + x2 * cos
-                return out.type_as(hidden_states)
-
-            query = apply_rotary_emb(query, *rotary_emb)
-            key = apply_rotary_emb(key, *rotary_emb)
-
-        # DiT trainer feeds full per-sample sequences. Passing explicit sequence
-        # boundaries selects HF's varlen FA2 path without changing attention
-        # semantics or relying on a synthetic padding mask.
-        attention_interface: Callable = wan_eager_attention_forward
-        use_flash_attention = self.attn_implementation in {"flash_attention_2", "veomni_flash_attention_2_with_sp"}
-        if use_flash_attention:
+        if self._use_flash:
             _assert_wan_flash_attention_bf16(query, key, value, attn)
-        if self.attn_implementation != "eager":
-            attention_interface = ALL_ATTENTION_FUNCTIONS[self.attn_implementation]
 
         kernel_module = WanAttentionKernelModule(self.config, attn)
 
-        # I2V: additional cross-attention over image tokens (no Ulysses SP needed).
         hidden_states_img = None
         if encoder_hidden_states_img is not None:
             key_img, value_img = _get_added_kv_projections(attn, encoder_hidden_states_img)
             key_img = attn.norm_added_k(key_img)
-
             key_img = key_img.unflatten(2, (attn.heads, -1))
             value_img = value_img.unflatten(2, (attn.heads, -1))
-            if use_flash_attention:
+            if self._use_flash:
                 assert key_img.dtype == torch.bfloat16 and value_img.dtype == torch.bfloat16, (
                     "Wan image flash-attention expects bf16 added K/V tensors, "
                     f"got key={key_img.dtype}, value={value_img.dtype}."
                 )
-            image_attention_kwargs = (
-                _get_wan_full_sequence_varlen_kwargs(query, key_img, value_img) if use_flash_attention else {}
+            hidden_states_img = (
+                self._run_attention(
+                    kernel_module,
+                    query,
+                    key_img,
+                    value_img,
+                    skip_ulysses=True,
+                )
+                .flatten(2, 3)
+                .type_as(query)
             )
-            hidden_states_img = attention_interface(
-                kernel_module,
-                query.transpose(1, 2),
-                key_img.transpose(1, 2),
-                value_img.transpose(1, 2),
-                attention_mask=None,
-                dropout=0.0,
-                is_causal=False,
-                skip_ulysses=True,
-                **image_attention_kwargs,
-            )[0]
-            hidden_states_img = hidden_states_img.flatten(2, 3).type_as(query)
 
-        query_length = query.shape[1]
-        key_length = key.shape[1]
-        if use_sp:
-            # Wan forward slices hidden_states/rotary_emb before the blocks.
-            # The shared VeOmni FA wrapper gathers those local slices back to
-            # the full sequence before calling FA2, so cu_seqlens must describe
-            # the post-gather length rather than this rank's local length.
-            query_length *= get_parallel_state().ulysses_size
-            key_length *= get_parallel_state().ulysses_size
-        attention_kwargs = (
-            _get_wan_full_sequence_varlen_kwargs(query, key, value, query_length=query_length, key_length=key_length)
-            if use_flash_attention
-            else {}
-        )
-        hidden_states_out = attention_interface(
+        hidden_states_out = self._run_attention(
             kernel_module,
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
+            query,
+            key,
+            value,
             attention_mask=attention_mask,
-            dropout=0.0,
-            is_causal=False,
-            skip_ulysses=is_cross_attention,
-            **attention_kwargs,
-        )[0]
-
+            skip_ulysses=True,
+        )
+        if use_sp:
+            hidden_states_out = F.pad(hidden_states_out, (0, 0, 0, 0, 0, padded_seq_len - hidden_states_out.shape[1]))
+            hidden_states_out = gather_heads_scatter_seq(
+                hidden_states_out, head_dim=2, seq_dim=1, group=get_parallel_state().ulysses_group
+            )
         hidden_states_out = hidden_states_out.flatten(2, 3)
-        hidden_states = hidden_states.type_as(query)
+        hidden_states_out = hidden_states_out.type_as(query)
 
         if hidden_states_img is not None:
             hidden_states_out = hidden_states_out + hidden_states_img
 
-        hidden_states_out = hidden_states_out.type_as(attn.to_out[0].weight)
+        hidden_states_out = hidden_states_out.to(_get_weight_dtype(attn.to_out[0]))
         hidden_states_out = attn.to_out[0](hidden_states_out)
         hidden_states_out = attn.to_out[1](hidden_states_out)
         return hidden_states_out
 
 
-# ================================================================
-# Patch: WanTransformer3DModel.forward
-# 1. Slice the patchified sequence across Ulysses SP ranks before the
-#    transformer blocks, and gather it back before the output head.
-# ================================================================
+def _wan_block_ckpt_wrapper(block):
+    """Return a callable compatible with VeOmni's gradient checkpointing.
+
+    VeOmni's ``_gradient_checkpointing_func`` passes an ``early_stop`` kwarg that
+    diffusers' ``WanTransformerBlock.forward()`` does not accept; this wrapper
+    absorbs and ignores it.
+    """
+
+    def custom_forward(*args, early_stop=None, **kwargs):
+        return block(*args, **kwargs)
+
+    return custom_forward
+
+
 def WanTransformer3DModel_forward(
     self: _WanTransformer3DModel,
     hidden_states: torch.Tensor,
     timestep: torch.Tensor,
     encoder_hidden_states: torch.Tensor,
     encoder_hidden_states_image: torch.Tensor | None = None,
+    image_latents: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
     **kwargs,
 ):
+    parallel_state = get_parallel_state()
+    if parallel_state.cp_enabled:
+        raise NotImplementedError(
+            "WanTransformer3DModel supports Ulysses sequence parallelism, but not context parallelism; "
+            "set model.accelerator.cp_size=1."
+        )
+
     batch_size, num_channels, num_frames, height, width = hidden_states.shape
+
+    if num_channels != self.config.in_channels:
+        mask_channels = self.config.in_channels - 2 * num_channels
+        if num_channels != self.config.out_channels or mask_channels <= 0:
+            raise ValueError("Wan noisy latent channels do not match the transformer configuration.")
+        if image_latents is None or mask is None:
+            raise ValueError("Wan I2V requires full image_latents and mask from the condition model.")
+        if image_latents.shape != hidden_states.shape:
+            raise ValueError(
+                "Wan I2V image_latents must match the full noisy video shape; first-frame repetition is invalid."
+            )
+        expected_mask = (batch_size, mask_channels, num_frames, height, width)
+        if tuple(mask.shape) != expected_mask:
+            raise ValueError(f"Wan I2V mask shape must be {expected_mask}, got {tuple(mask.shape)}.")
+        # Match WanImageToVideoPipeline: noisy latents, temporal mask, VAE condition.
+        hidden_states = torch.cat([hidden_states, mask.to(hidden_states), image_latents.to(hidden_states)], dim=1)
+        num_channels = hidden_states.shape[1]
+
     p_t, p_h, p_w = self.config.patch_size
+    if num_frames % p_t or height % p_h or width % p_w:
+        raise ValueError(
+            f"Wan latent dimensions must be divisible by patch_size {self.config.patch_size}, "
+            f"got {(num_frames, height, width)}."
+        )
     post_patch_num_frames = num_frames // p_t
     post_patch_height = height // p_h
     post_patch_width = width // p_w
@@ -293,7 +336,7 @@ def WanTransformer3DModel_forward(
     rotary_emb = self.rope(hidden_states)
     # 2. Patch embedding: (B, C, F, H, W) → (B, seq, inner_dim)
     hidden_states = self.patch_embedding(hidden_states)
-    hidden_states = hidden_states.flatten(2).transpose(1, 2)
+    hidden_states = confusion_transpose(hidden_states, flatten_dim=2, transpose_dims=(1, 2))
 
     # 3. Condition embedding
     if timestep.ndim == 2:
@@ -313,23 +356,34 @@ def WanTransformer3DModel_forward(
     if encoder_hidden_states_image is not None:
         encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
-    if get_parallel_state().sp_enabled:
-        hidden_states = slice_input_tensor(hidden_states, dim=1, group=get_parallel_state().sp_group)
+    if parallel_state.sp_enabled:
+        hidden_states = slice_input_tensor(hidden_states, dim=1, group=parallel_state.sp_group)
 
-        # Slice rotary embeddings to the local rank's positions (no gradient).
-        freqs_cos, freqs_sin = rotary_emb
-        ulysses_size = get_parallel_state().ulysses_size
-        ulysses_rank = get_parallel_state().ulysses_rank
-        seq_len = freqs_cos.shape[1]
-        chunk = seq_len // ulysses_size
-        freqs_cos = freqs_cos[:, ulysses_rank * chunk : (ulysses_rank + 1) * chunk]
-        freqs_sin = freqs_sin[:, ulysses_rank * chunk : (ulysses_rank + 1) * chunk]
-        rotary_emb = (freqs_cos, freqs_sin)
+        if ts_seq_len is not None:
+            timestep_proj = slice_input_tensor(timestep_proj, dim=1, group=parallel_state.sp_group)
+
+        # Keep full positions: self-attention gathers the sequence and discards
+        # communication padding before applying RoPE and computing attention.
+
+    # Cast rotary_emb to compute dtype for checkpoint dtype consistency.
+    # WanRotaryPosEmbed stores frequencies in float64/float32, but FSDP2
+    # cast_forward_inputs casts checkpoint args to param_dtype during the
+    # first forward while recomputation uses the original high-precision
+    # tensors, causing CheckpointError with use_reentrant=False.
+    rotary_emb = tuple(f.to(hidden_states.dtype) for f in rotary_emb)
+
     # 4. Transformer blocks
     if torch.is_grad_enabled() and self.gradient_checkpointing:
         for block in self.blocks:
+            # Wrap the block to absorb VeOmni's `early_stop` kwarg that
+            # _gradient_checkpointing_func injects but diffusers blocks
+            # do not accept.
             hidden_states = self._gradient_checkpointing_func(
-                block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb
+                _wan_block_ckpt_wrapper(block),
+                hidden_states,
+                encoder_hidden_states,
+                timestep_proj,
+                rotary_emb,
             )
     else:
         for block in self.blocks:
@@ -337,8 +391,14 @@ def WanTransformer3DModel_forward(
 
     # SP: gather before output head – every rank holds the full sequence so
     # that the loss is identical across SP ranks.
-    if get_parallel_state().sp_enabled:
-        hidden_states = gather_outputs(hidden_states, gather_dim=1)
+    if parallel_state.sp_enabled:
+        hidden_states = gather_outputs(
+            hidden_states,
+            gather_dim=1,
+            padding_dim=1,
+            unpad_dim_size=post_patch_num_frames * post_patch_height * post_patch_width,
+            group=parallel_state.sp_group,
+        )
 
     # 5. Output: norm → projection → unpatchify
     if temb.ndim == 3:
@@ -386,19 +446,23 @@ class _WanTransformerInitShim(_WanTransformer3DModel):
 class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
     config_class = WanTransformer3DModelConfig
     supports_gradient_checkpointing = True
+    _supports_sdpa = True
     _supports_flash_attn = True
+    _no_split_modules = ["WanTransformerBlock"]
 
     def __init__(self, config: WanTransformer3DModelConfig, **kwargs):
+        attn_implementation = kwargs.pop("attn_implementation", None)
+        if attn_implementation is not None:
+            config._attn_implementation = attn_implementation
         PreTrainedModel.__init__(self, config, **kwargs)
         del self._internal_dict
         # Remove VeOmni-specific kwargs before passing to the diffusers init.
-        kwargs.pop("attn_implementation", None)
         kwargs.pop("torch_dtype", None)
         _WanTransformer3DModel.__init__(self, **config.to_diffuser_dict())
         self.config: WanTransformer3DModelConfig = config
         self.config.tie_word_embeddings = False
 
-        sp_processor = WanSPAttnProcessor(attn_implementation=config._attn_implementation)
+        sp_processor = WanSPAttnProcessor(config)
         for block in self.blocks:
             block.attn1.set_processor(sp_processor)
             block.attn2.set_processor(sp_processor)
@@ -413,31 +477,77 @@ class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
 
     def forward(
         self,
-        latents: torch.Tensor,
-        hidden_states: torch.Tensor,
-        timestep: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
-        training_target: torch.Tensor,
+        latents: torch.Tensor | list[torch.Tensor],
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        timestep: torch.Tensor | list[torch.Tensor],
+        encoder_hidden_states: torch.Tensor | list[torch.Tensor],
+        training_target: torch.Tensor | list[torch.Tensor],
+        encoder_hidden_states_image: torch.Tensor | None = None,
+        image_latents: torch.Tensor | list[torch.Tensor] | None = None,
+        mask: torch.Tensor | list[torch.Tensor] | None = None,
+        loss_start_frame: int | list[int] = 0,
     ):
+        if not isinstance(hidden_states, list):
+            latents = [latents]
+            hidden_states = [hidden_states]
+            timestep = [timestep]
+            encoder_hidden_states = [encoder_hidden_states]
+            training_target = [training_target]
+            if image_latents is not None:
+                image_latents = [image_latents]
+            if mask is not None:
+                mask = [mask]
+
+        if not isinstance(loss_start_frame, list):
+            loss_start_frame = [loss_start_frame] * len(hidden_states)
+        if len(loss_start_frame) != len(hidden_states):
+            raise ValueError("loss_start_frame must have one value per sample.")
+
         per_sample_losses = []
         predictions = []
-        for hidden_state, ts, enc_hs, target in zip(hidden_states, timestep, encoder_hidden_states, training_target):
+        for i, (hs, ts, enc_hs, target) in enumerate(
+            zip(hidden_states, timestep, encoder_hidden_states, training_target)
+        ):
+            # Per-sample I2V kwargs
+            img_lat = image_latents[i] if image_latents is not None else None
+            msk = mask[i] if mask is not None else None
+
             # Call the SP-patched diffusers forward for each sample.
             prediction = _WanTransformer3DModel.forward(
-                self, hidden_states=hidden_state, timestep=ts, encoder_hidden_states=enc_hs
+                self,
+                hidden_states=hs,
+                timestep=ts,
+                encoder_hidden_states=enc_hs,
+                encoder_hidden_states_image=encoder_hidden_states_image,
+                image_latents=img_lat,
+                mask=msk,
             )
             predictions.append(prediction)
-            per_sample_loss = F.mse_loss(prediction.float(), target.float(), reduction="none")
-            per_sample_loss = per_sample_loss.view(per_sample_loss.shape[0], -1).mean(dim=1)
+
+            if prediction.shape != target.shape:
+                raise ValueError(
+                    f"Wan prediction and target shapes must match, got {prediction.shape} and {target.shape}."
+                )
+
+            start = loss_start_frame[i]
+            if not 0 <= start < prediction.shape[2]:
+                raise ValueError("loss_start_frame must leave at least one target frame.")
+            per_sample_loss = F.mse_loss(
+                prediction[:, :, start:].float(), target[:, :, start:].float(), reduction="none"
+            )
+            per_sample_loss = per_sample_loss.reshape(per_sample_loss.shape[0], -1).mean(dim=1)
             per_sample_losses.append(per_sample_loss)
-        loss = torch.stack(per_sample_losses).mean()
+
+        loss = torch.cat(per_sample_losses).mean()
         return WanModelOutput(loss={"mse_loss": loss}, predictions=predictions)
 
     def save_pretrained(self, path, **kwargs):
         hf_config = copy.deepcopy(self.config)
-        self.config = self.config.to_diffuser_dict()
-        _WanTransformer3DModel.save_pretrained(self, path, **kwargs)
-        self.config = hf_config
+        self.config = {**self.config.to_diffuser_dict(), "ops_implementation": dict(self.config.ops_implementation)}
+        try:
+            _WanTransformer3DModel.save_pretrained(self, path, **kwargs)
+        finally:
+            self.config = hf_config
 
     @classmethod
     def from_pretrained(cls, path, **kwargs):
@@ -455,22 +565,10 @@ def apply_veomni_wan_transformer_patch() -> None:
     2. **Sequence gather** before the output head – all ranks see the full output
        so that the loss is identical across SP ranks.
 
-    Slicing only takes effect when BOTH ``ulysses_enabled`` is True AND an SP-aware
-    attention implementation (``veomni_flash_attention_*_with_sp``) is configured.
-    Without the SP attention processor the required AllToAll in self-attention
-    would be absent, making sequence slicing incorrect.
+    Slicing only takes effect when ``sp_enabled``. Self-attn gathers inside the
+    interned attention kernel. Cross-attn and image tokens pass ``skip_ulysses``.
     """
     _WanTransformer3DModel.forward = WanTransformer3DModel_forward
-    # Newer diffusers (resolved under transformers v5) gate FA2 with a strict
-    # ``_supports_flash_attn_2 = False`` on WanTransformer3DModel and raise on
-    # init when callers request the FA2 attention path. VeOmni's training
-    # already exercises FA2 (via our SP-aware attention processor) and goes
-    # through the WanAttention forward we control — opt in to FA2 here so the
-    # diffusers gate doesn't refuse on our behalf.
     _WanTransformer3DModel._supports_flash_attn = True
     _WanTransformer3DModel._supports_flash_attn_2 = True
     logger.info_rank0("Applied VeOmni SP patch to WanTransformer3DModel.forward.")
-
-    from veomni.models.transformers.wan.device_patch import apply_veomni_wan_device_patch
-
-    apply_veomni_wan_device_patch()

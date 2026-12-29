@@ -63,13 +63,46 @@ model:
 
   # LTX-2.3 has non-standard RoPE, pin to eager until a dedicated kernel exists
   ops_implementation:
-    attn_implementation: eager
+    attn_implementation: sdpa  # flash_attention_3 selects FA3 (docs/examples/ltx-2.3.md)
     rotary_pos_emb_implementation: eager
     rms_norm_implementation: eager
-    swiglu_mlp_implementation: eager
+    gated_mlp_implementation: eager
     cross_entropy_loss_implementation: eager
     moe_implementation: eager
     load_balancing_loss_implementation: eager
+  optimizer:
+    # NOTE: "adamw8bit" is not a supported OptimizerConfig.type in VeOmni.
+    # VeOmni supports: "adamw", "anyprecision_adamw", "muon".
+    # For memory-efficient training, consider "anyprecision_adamw",
+    # model.optimizer.state_offload: cpu, or reduce global_batch_size / use
+    # gradient checkpointing.
+    # NOTE: state_offload: cpu requires model.accelerator.fsdp_config.offload:
+    # false, and THIS config enables that offload below, so the two cannot be
+    # combined here (the combination is rejected at config parse time because
+    # both move training state to host). Set fsdp_config.offload: false first if
+    # you want to try state_offload: cpu.
+    type: adamw
+    lr: 1.0e-4
+    lr_decay_style: linear
+    lr_min: 1.0e-5
+    lr_warmup_ratio: 0.0
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+  accelerator:
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    ulysses_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      offload: true
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        cast_forward_inputs: false
+    offload_config:
+      enable_activation: true
+      activation_gpu_limit: 2.0
 
 # -----------------------------------------------------------------------------
 # Data Configuration
@@ -99,40 +132,12 @@ train:
   micro_batch_size: 1
   dyn_bsz: false
 
-  init_device: meta
   seed: 42
 
   num_train_epochs: 1
   max_steps: 2000
 
-  gradient_checkpointing:
-    enable: true
 
-  optimizer:
-    # NOTE: "adamw8bit" is not a supported OptimizerConfig.type in VeOmni.
-    # VeOmni supports: "adamw", "anyprecision_adamw", "muon".
-    # For memory-efficient training, consider "anyprecision_adamw" or reduce
-    # global_batch_size / use gradient checkpointing.
-    type: adamw
-    lr: 1.0e-4
-    lr_decay_style: linear
-    lr_min: 1.0e-5
-    lr_warmup_ratio: 0.0
-    weight_decay: 0.01
-    max_grad_norm: 1.0
-
-  accelerator:
-    ulysses_size: 1
-    fsdp_config:
-      fsdp_mode: fsdp2
-      offload: true
-      mixed_precision:
-        enable: true
-        param_dtype: bfloat16
-        cast_forward_inputs: false
-    offload_config:
-      enable_activation: true
-      activation_gpu_limit: 2.0
 
   checkpoint:
     output_dir: "outputs/ltx2_av_lora_low_vram"

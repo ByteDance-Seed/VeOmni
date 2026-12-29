@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from collections import defaultdict
 from typing import Any, Dict, List
 
@@ -19,13 +20,10 @@ import torch
 
 from ..arguments import VeOmniArguments
 from ..data import (
-    build_chat_template,
     build_data_transform,
 )
-from ..distributed.clip_grad_norm import veomni_clip_grad_norm
 from ..distributed.parallel_state import use_parallel_state
 from ..distributed.torch_compile import mark_compile_step_begin
-from ..models import build_tokenizer
 from ..utils import helper
 from ..utils.device import synchronize
 from ..utils.loss_utils import count_loss_token, reduce_global_loss_token
@@ -39,53 +37,44 @@ class TextTrainer:
     base: BaseTrainer
 
     def __init__(self, args: VeOmniArguments):
+        if (
+            args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
+            or args.model.optimizer.type == "hyper_muon"
+            or sys.modules.get("hyper_parallel.integration.veomni") is not None
+        ):
+            try:
+                from hyper_parallel.integration.veomni import apply_hyper_parallel_patch
+            except ModuleNotFoundError as exc:
+                if exc.name != "hyper_parallel":
+                    raise
+                raise ImportError(
+                    "HyperParallel is required for the selected backend. Add `--extra hyper` to your uv sync command."
+                ) from exc
+            apply_hyper_parallel_patch(args.model)
         # BaseTrainer.__init__ is NOT called here; we call its private
         # helpers one-by-one so the sequence is explicit.
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.args = args
 
-        self.base._setup()  # registers ParallelState("base") before seed
-        # All build steps read the current ParallelState via ``get_parallel_state()``
-        # (meta-init, FSDP2/EP wrap + weight load, optimizer, SP data pipeline), so
-        # scope the whole build under this trainer's own state. No-op for the
-        # single-model case; keeps each module building over its own mesh once
-        # multiple modules build separately.
-        with use_parallel_state("base"):
-            self.base._build_model()
-            self.base._freeze_model_module()
+        self.base.device = self.base._setup(args)  # registers ParallelState("base") before seed
+        self.base.model = self.base._build_model_runtime()
 
-            # rewrite build_model_assets to support chat_template for conversation dataset
-            self._build_model_assets()
-
+        with use_parallel_state(self.base.model.parallel_state):
             # rewrite build_data_transform to support conversation dataset
             self._build_data_transform()
-
             self.base._build_dataset()
             self.base._build_collate_fn()
             self.base._build_dataloader()
-            self.base._build_parallelized_model()
-            self.base._build_optimizer()
-            self.base._build_lr_scheduler()
-            self.base._build_training_context()
-            self.base._init_callbacks()
-
-    def _build_model_assets(self):
-        args: VeOmniArguments = self.base.args
-        model_config = self.base.model_config
-        self.base.tokenizer = build_tokenizer(args.model.tokenizer_path)
-        if args.data.data_type == "plaintext":
-            self.base.model_assets = [model_config, self.base.tokenizer]
-            self.base.chat_template = None
-        else:
-            self.base.chat_template = build_chat_template(args.data.chat_template, self.base.tokenizer)
-            self.base.model_assets = [model_config, self.base.chat_template]
+        self.base._build_lr_scheduler()
+        self.base._build_training_context(self.base.model)
+        self.base._init_callbacks()
 
     def _build_data_transform(self):
         args: VeOmniArguments = self.base.args
         self.base.data_transform = build_data_transform(
             args.data.data_type,
-            tokenizer=self.base.tokenizer,
-            chat_template=self.base.chat_template,
+            tokenizer=self.base.model.tokenizer,
+            chat_template=self.base.model.chat_template,
             max_seq_len=args.data.max_seq_len,
             text_keys=args.data.text_keys,
         )
@@ -112,12 +101,10 @@ class TextTrainer:
         self,
         data_iterator: Any,
     ) -> Dict[str, float]:
-        args: VeOmniArguments = self.base.args
+        micro_batches: List[Dict[str, Any]] = next(data_iterator)
         self.base.state.global_step += 1
 
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
-
-        self.base._reset_async_activation_offload_if_enabled()
+        self.base._reset_async_activation_offload_if_enabled(self.base.model)
         self.on_step_begin(micro_batches=micro_batches)
 
         # Forward and backward for each micro batch
@@ -150,13 +137,12 @@ class TextTrainer:
                 total_aux_metrics[k] += v.item()
 
         # Gradient clipping (reads FSDP/EP groups from current ParallelState)
-        with use_parallel_state("base"):
-            grad_norm = veomni_clip_grad_norm(self.base.model, args.train.optimizer.max_grad_norm)
+        grad_norm = self.base.model.clip_grad_norm()
 
         # Optimizer and scheduler step
-        self.base.optimizer.step()
-        self.base.lr_scheduler.step()
-        self.base.optimizer.zero_grad()
+        self.base.model.optimizer.step()
+        self.base.model.lr_scheduler.step()
+        self.base.model.optimizer.zero_grad()
 
         self.on_step_end(
             loss=total_loss,
