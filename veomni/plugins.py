@@ -20,7 +20,8 @@ adapter overlays) register themselves via standard Python entry points::
     [project.entry-points."veomni.plugins"]
     my_plugin = "my_pkg:register_plugin"
 
-Alternatively, plugins may call the registration APIs here explicitly.
+Plugins register custom ops directly through ``veomni.ops.register_op`` and
+custom modeling adapters through ``register_modeling_resolver``.
 Set ``VEOMNI_DISABLE_PLUGINS=1`` to disable entry-point discovery (used by
 OSS purity checks and isolated tests).
 """
@@ -41,9 +42,6 @@ PLUGIN_ENTRY_POINT_GROUP = "veomni.plugins"
 
 _plugins_loaded: bool = False
 _loaded_plugin_names: list[str] = []
-
-_ops_hooks: dict[str, Callable[[Any], None]] = {}
-_ops_resolvers: dict[tuple[str, str], Callable[[], Any]] = {}
 
 
 @dataclass(frozen=True)
@@ -73,12 +71,7 @@ def load_plugins(*, force: bool = False) -> list[str]:
     if _plugins_loaded and not force:
         return list(_loaded_plugin_names)
 
-    _plugins_loaded = True
-    try:
-        eps = importlib.metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP)
-    except Exception as exc:
-        logger.warning_rank0(f"Failed to enumerate {PLUGIN_ENTRY_POINT_GROUP!r} entry points: {exc}")
-        return list(_loaded_plugin_names)
+    eps = importlib.metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP)
 
     for ep in eps:
         if ep.name in _loaded_plugin_names and not force:
@@ -87,51 +80,19 @@ def load_plugins(*, force: bool = False) -> list[str]:
             register_fn = ep.load()
             if callable(register_fn):
                 register_fn()
-            _loaded_plugin_names.append(ep.name)
-            logger.info_rank0(f"Loaded VeOmni plugin entry point: {ep.name}")
         except Exception as exc:
-            logger.warning_rank0(f"Failed to load VeOmni plugin {ep.name!r}: {exc}")
+            raise RuntimeError(f"Failed to load VeOmni plugin {ep.name!r}: {exc}") from exc
+        if ep.name not in _loaded_plugin_names:
+            _loaded_plugin_names.append(ep.name)
+        logger.info_rank0(f"Loaded VeOmni plugin entry point: {ep.name}")
 
+    _plugins_loaded = True
     return list(_loaded_plugin_names)
 
 
 def get_loaded_plugins() -> list[str]:
     """Return names of loaded entry-point plugins."""
     return list(_loaded_plugin_names)
-
-
-def register_ops_hook(name: str, hook: Callable[[Any], None]) -> None:
-    """Register a callback invoked at the end of ``apply_ops_config(ops_config)``."""
-    _ops_hooks[name] = hook
-
-
-def unregister_ops_hook(name: str) -> None:
-    """Remove a previously registered ops hook."""
-    _ops_hooks.pop(name, None)
-
-
-def run_ops_hooks(ops_config: Any) -> None:
-    """Invoke all registered ops hooks in registration order."""
-    for _name, hook in list(_ops_hooks.items()):
-        hook(ops_config)
-
-
-def register_ops_resolver(op_name: str, backend_name: str, resolver: Callable[[], Any]) -> None:
-    """Register a lazy backend resolver for ``(op_name, backend_name)``."""
-    _ops_resolvers[(op_name, backend_name)] = resolver
-
-
-def resolve_custom_ops_backend(op_name: str, backend_name: str) -> Any | None:
-    """Resolve a plugin-registered backend for ``(op_name, backend_name)``, or ``None``."""
-    resolver = _ops_resolvers.get((op_name, backend_name))
-    if resolver is None:
-        return None
-    return resolver()
-
-
-def list_custom_ops_backends(op_name: str) -> list[str]:
-    """List plugin-registered backend names for ``op_name``."""
-    return sorted(backend for (op, backend) in _ops_resolvers if op == op_name)
 
 
 def register_modeling_resolver(
@@ -144,7 +105,9 @@ def register_modeling_resolver(
 ) -> None:
     """Register a custom modeling resolver for ``veomni.models.loader``.
 
-    Higher ``priority`` values are consulted first.
+    Higher ``priority`` values are consulted first. If ``build_config`` is
+    provided, it must return a VeOmni-compatible config exposing ``ops_config``
+    (or ``None`` to fall through to default config resolution).
     """
     _modeling_resolvers[name] = ModelingResolverSpec(
         name=name,
