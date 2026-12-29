@@ -15,7 +15,6 @@
 """Triton grouped GEMM used by standard MoE Triton experts."""
 
 import math
-import time
 from enum import Enum
 from typing import Optional
 
@@ -602,10 +601,8 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
     """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes.
 
     Needs ``accumulate`` and ``group_indices``, which the tensor-descriptor kernel does not implement, so once block
-    pointers are known to be removed this uses the pointer-arithmetic kernel on every device. Where block pointers
-    work, this is the original launch: one flag check, no closure, no extra work per call.
+    pointers are known to be removed this uses the pointer-arithmetic kernel on every device.
     """
-    global _BLOCK_PTR_REMOVED
     groups, m, n = c.shape
     launch_groups = groups if group_indices is None else group_indices.numel()
     if launch_groups == 0:
@@ -620,7 +617,7 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
         except Exception as exc:
             if not _block_ptr_removed(exc):
                 raise
-            _BLOCK_PTR_REMOVED = True
+            _mark_block_ptr_removed()
     _launch_weight_grad(
         group_gemm_same_mn_ptr_kernel,
         a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups,
@@ -745,73 +742,42 @@ def group_gemm_same_mn_td_kernel(
 
 #: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
 #: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
-#: it compiles. The first time compilation reports that error, block pointers are marked removed for the process and,
-#: for each (device type, M, N, layout), the fastest fallback that compiles is chosen by timing both and then kept.
-#: Nothing here depends on the device: a backend that gains faster tensor-descriptor support is picked up on its own.
+#: it compiles. The first time compilation reports that error, block pointers are marked removed for the process and
+#: the fallback kernel chosen by ``_fallback_kernel`` takes over.
 _BLOCK_PTR_REMOVED = False
-_FALLBACK_CHOICE: dict = {}
-_FALLBACK_NAMES = {
-    group_gemm_same_mn_td_kernel: "tensor-descriptor",
-    group_gemm_same_mn_ptr_kernel: "pointer-arithmetic",
-}
-_FALLBACK_TIMING_TRIALS = 3
-_FALLBACK_TIMING_REPS = 5
 
 
 def _descriptor_compatible(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, M: int, N: int) -> bool:
     """Descriptor loads need 16-byte aligned bases and row strides (TMA on CUDA); the pointer kernel has no such limit.
 
-    A rank-4 bf16 LoRA projection has an 8-byte row stride, so this must be checked per call, not per shape.
+    A rank-4 bf16 LoRA projection has an 8-byte row stride, so this is checked on every call.
     """
     row_bytes = (M * a.element_size(), N * b.element_size(), N * c.element_size())
     return all(t.data_ptr() % 16 == 0 for t in (a, b, c)) and all(r % 16 == 0 for r in row_bytes)
 
 
-def _fallback_kernels(transpose_a: bool, transpose_b: bool, descriptor_ok: bool = True) -> list:
-    """Fallback kernels that can serve this call; the descriptor kernel only implements the common layout."""
-    kernels = [group_gemm_same_mn_ptr_kernel]
-    if descriptor_ok and hasattr(tl, "make_tensor_descriptor") and transpose_a and not transpose_b:
-        kernels.append(group_gemm_same_mn_td_kernel)
-    return kernels
+def _fallback_kernel(a, b, c, M, N, transpose_a, transpose_b):
+    """Fallback kernel for one call: tensor-descriptor on Intel XPU, pointer arithmetic on every other device.
 
-
-def _pick_fallback(candidates: list, launch, synchronize=None):
-    """Return the fastest candidate that compiles for this call.
-
-    Each candidate is compiled (and autotuned) by its first launch, outside the timed region. The launches overwrite
-    the same output, so repeating them is safe. Only an error raised while launching (compilation, unsupported
-    backend) rejects a candidate, and it is logged; out-of-memory and any failure surfaced by ``synchronize`` (which may
-    belong to earlier queued work) propagate. If no candidate compiles, the last error is raised.
+    The choice is static, so every rank launches the same kernel. The descriptor kernel needs the
+    ``transpose_a=True, transpose_b=False`` layout, ``tl.make_tensor_descriptor`` and aligned operands; any call that
+    cannot use it takes the pointer kernel, which serves every layout.
     """
-    synchronize = synchronize or get_torch_device().synchronize
-    timings, error = {}, None
-    for kernel in candidates:
-        try:
-            launch(kernel)
-        except torch.OutOfMemoryError:
-            raise
-        except Exception as exc:
-            logger.warning_rank0(f"MoE wgrad fallback {_FALLBACK_NAMES[kernel]} kernel rejected: {exc!r}")
-            error = exc
-            continue
-        synchronize()
-        best = float("inf")
-        for _ in range(_FALLBACK_TIMING_TRIALS):
-            start = time.perf_counter()
-            for _ in range(_FALLBACK_TIMING_REPS):
-                launch(kernel)
-            synchronize()
-            best = min(best, (time.perf_counter() - start) / _FALLBACK_TIMING_REPS)
-        timings[kernel] = best
-    if not timings:
-        raise error
-    chosen = min(timings, key=timings.get)
-    logger.info_rank0(
-        "MoE wgrad grouped GEMM fallback: "
-        + ", ".join(f"{_FALLBACK_NAMES[k]} {t * 1e3:.3f} ms" for k, t in timings.items())
-        + f" -> {_FALLBACK_NAMES[chosen]}"
-    )
-    return chosen
+    if (
+        a.device.type == "xpu"
+        and hasattr(tl, "make_tensor_descriptor")
+        and transpose_a
+        and not transpose_b
+        and _descriptor_compatible(a, b, c, M, N)
+    ):
+        return group_gemm_same_mn_td_kernel
+    return group_gemm_same_mn_ptr_kernel
+
+
+def _mark_block_ptr_removed() -> None:
+    global _BLOCK_PTR_REMOVED
+    _BLOCK_PTR_REMOVED = True
+    logger.warning_rank0("MoE grouped GEMM: this Triton build has no block pointers; using the fallback kernels.")
 
 
 def _block_ptr_removed(exc: Exception) -> bool:
@@ -821,7 +787,7 @@ def _block_ptr_removed(exc: Exception) -> bool:
 def _ensure_triton_allocator() -> None:
     """Device-side tensor descriptors need scratch memory from a Triton allocator.
 
-    The allocator is process-global, so only install ours when nobody has installed one.
+    Triton keeps the allocator in a context variable, so only install ours when none is set.
     """
     try:
         from triton.runtime import _allocation
@@ -860,23 +826,6 @@ def _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b
     )
 
 
-def _launch_fallback_same_mn(a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b):
-    """Launch the remembered fallback for this shape, choosing it by timing on first use.
-
-    Kept out of ``group_gemm_same_mn`` so the closure below does not turn that function's locals into cells.
-    """
-    descriptor_ok = _descriptor_compatible(a, b, c, M, N)
-    key = (a.device.type, M, N, transpose_a, transpose_b, descriptor_ok)
-    kernel = _FALLBACK_CHOICE.get(key)
-    if kernel is None:
-        kernel = _pick_fallback(
-            _fallback_kernels(transpose_a, transpose_b, descriptor_ok),
-            lambda k: _launch_same_mn(k, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b),
-        )
-        _FALLBACK_CHOICE[key] = kernel
-    _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
-
-
 def group_gemm_same_mn(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -888,10 +837,9 @@ def group_gemm_same_mn(
 ):
     """Python launch for ``group_gemm_same_mn_kernel``.
 
-    Where block pointers work this is the original launch plus one flag check per call. The fallback kernels are
-    reached only after the one-time "Block pointers have been removed" error.
+    Uses the block-pointer kernel while Triton compiles it; after the one-time "Block pointers have been removed"
+    error it uses ``_fallback_kernel``.
     """
-    global _BLOCK_PTR_REMOVED
     G, M, N = c.shape
 
     assert a.dtype in [torch.bfloat16, torch.float16], a.dtype
@@ -914,9 +862,6 @@ def group_gemm_same_mn(
                 # Only the one-time block-pointer removal switches kernels; any other error propagates.
                 if not _block_ptr_removed(exc):
                     raise
-                _BLOCK_PTR_REMOVED = True
-                logger.warning_rank0(
-                    "MoE wgrad grouped GEMM: this Triton build has no block pointers; "
-                    "using the fastest fallback kernel for each shape."
-                )
-        _launch_fallback_same_mn(a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
+                _mark_block_ptr_removed()
+        kernel = _fallback_kernel(a, b, c, M, N, transpose_a, transpose_b)
+        _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)

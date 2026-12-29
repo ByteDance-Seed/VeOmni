@@ -12,8 +12,6 @@
 
 """MoE wgrad grouped GEMM: kernel fallback order and numerics once Triton drops block pointers."""
 
-import time
-
 import pytest
 import torch
 
@@ -28,59 +26,27 @@ ACCELERATOR = pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 
 @pytest.fixture
 def fresh_fallback_state(monkeypatch):
-    """Start from 'block pointers not yet known to be removed' and no remembered choices."""
+    """Start from 'block pointers not yet known to be removed'."""
     pytest.importorskip("triton")
     from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
 
     monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", False)
-    monkeypatch.setattr(gemm, "_FALLBACK_CHOICE", {})
     return gemm
 
 
-def test_the_fastest_fallback_is_chosen_by_timing(fresh_fallback_state):
-    """The choice follows the measurement, not the kernel's identity or the order it is offered in."""
+def test_the_fallback_kernel_follows_device_layout_and_alignment(fresh_fallback_state):
+    """Only Intel XPU takes the descriptor kernel; every other device, a misaligned or an unusual layout takes pointers."""
     gemm = fresh_fallback_state
-    first, second = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
-    cost = {first: 0.004, second: 0.001}
+    a, b = torch.empty(64, 256, dtype=torch.bfloat16), torch.empty(64, 192, dtype=torch.bfloat16)
+    c = torch.empty(4, 256, 192, dtype=torch.bfloat16)
+    for transpose_a, transpose_b in ((True, False), (False, False), (True, True)):
+        kernel = gemm._fallback_kernel(a, b, c, 256, 192, transpose_a, transpose_b)
+        assert kernel is gemm.group_gemm_same_mn_ptr_kernel  # a CPU tensor is not on XPU
 
-    def launch(kernel):
-        time.sleep(cost[kernel])
-
-    for order in ([first, second], [second, first]):
-        assert gemm._pick_fallback(order, launch, synchronize=lambda: None) is second
-    cost.update({first: 0.001, second: 0.004})
-    assert gemm._pick_fallback([first, second], launch, synchronize=lambda: None) is first
-
-
-def test_a_fallback_that_does_not_compile_is_skipped(fresh_fallback_state):
-    gemm = fresh_fallback_state
-    broken, working = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
-
-    def launch(kernel):
-        if kernel is broken:
-            raise RuntimeError("does not compile")
-
-    assert gemm._pick_fallback([broken, working], launch, synchronize=lambda: None) is working
-    with pytest.raises(RuntimeError, match="does not compile"):
-        gemm._pick_fallback([broken], launch, synchronize=lambda: None)
-
-    def out_of_memory(kernel):
-        raise torch.OutOfMemoryError("out of memory")
-
-    with pytest.raises(torch.OutOfMemoryError):  # a runtime failure is not a reason to drop a candidate
-        gemm._pick_fallback([broken, working], out_of_memory, synchronize=lambda: None)
-
-
-def test_fallback_candidates_follow_the_layout_not_the_device(fresh_fallback_state):
-    import triton.language as tl
-
-    gemm = fresh_fallback_state
-    assert gemm._fallback_kernels(False, False) == [gemm.group_gemm_same_mn_ptr_kernel]
-    if hasattr(tl, "make_tensor_descriptor"):
-        assert gemm._fallback_kernels(True, False) == [
-            gemm.group_gemm_same_mn_ptr_kernel,
-            gemm.group_gemm_same_mn_td_kernel,
-        ]
+    assert gemm._descriptor_compatible(a, b, c, 256, 192)
+    assert not gemm._descriptor_compatible(a, b, c, 256, 4)  # rank-4 bf16: 8-byte row stride
+    shifted = torch.empty(64 * 256 + 1, dtype=torch.bfloat16)[1:].view(64, 256)  # base 2 bytes off 16-byte alignment
+    assert not gemm._descriptor_compatible(shifted, b, c, 256, 192)
 
 
 def _reference(a, b, cumsum_k, g, m, n):
@@ -124,10 +90,8 @@ def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state):
     if kernel_name.endswith("td_kernel"):
         import triton.language as tl
 
-        if not hasattr(tl, "make_tensor_descriptor"):
-            pytest.skip("Triton without tensor descriptors")
-        if not IS_XPU_AVAILABLE:
-            require_nvidia_cuda(min_cc=90)  # TMA descriptors need SM90+
+        if not IS_XPU_AVAILABLE or not hasattr(tl, "make_tensor_descriptor"):
+            pytest.skip("the descriptor kernel is only used on Intel XPU with tensor-descriptor Triton")
     kernel = getattr(gemm, kernel_name)
 
     device = get_device_type()
@@ -162,8 +126,8 @@ def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback
         assert _rel_err(c, reference) < 1e-2
 
     assert gemm._BLOCK_PTR_REMOVED
-    (chosen,) = gemm._FALLBACK_CHOICE.values()
-    assert chosen in gemm._fallback_kernels(True, False)
+    expected = gemm.group_gemm_same_mn_td_kernel if IS_XPU_AVAILABLE else gemm.group_gemm_same_mn_ptr_kernel
+    assert gemm._fallback_kernel(a, b, c, m, n, True, False) is expected
 
 
 @ACCELERATOR
