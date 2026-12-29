@@ -624,12 +624,6 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
     )  # fmt: skip
 
 
-@triton.heuristics(
-    values={
-        "M_ALIGNED": lambda args: args["M"] % args["BLOCK_M"] == 0,
-        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
-    }
-)
 @triton.jit(do_not_specialize=["total_K"])
 def group_gemm_same_mn_ptr_kernel(
     a_ptr,
@@ -647,8 +641,6 @@ def group_gemm_same_mn_ptr_kernel(
     TRANSPOSE_B: tl.constexpr,
     ACCUMULATE_TO_C: tl.constexpr,
     GROUP: tl.constexpr,
-    M_ALIGNED: tl.constexpr,
-    N_ALIGNED: tl.constexpr,
     group_indices_ptr=None,
     HAS_GROUP_INDICES: tl.constexpr = False,
 ):
@@ -759,7 +751,8 @@ def _descriptor_compatible(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, M:
 def _fallback_kernel(a, b, c, M, N, transpose_a, transpose_b):
     """Fallback kernel for one call: tensor-descriptor on Intel XPU, pointer arithmetic on every other device.
 
-    The choice is static, so every rank launches the same kernel. The descriptor kernel needs the
+    The kernel choice is static, so every rank launches the same kernel (the descriptor kernel then autotunes only
+    ``num_warps``, where 4 is several times slower than 8 on some Intel GPUs). The descriptor kernel needs the
     ``transpose_a=True, transpose_b=False`` layout, ``tl.make_tensor_descriptor`` and aligned operands; any call that
     cannot use it takes the pointer kernel, which serves every layout.
     """

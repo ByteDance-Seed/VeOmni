@@ -269,7 +269,10 @@
       "-s",
       "-x",
       "tests/ops/moe_experts/test_moe_experts_ep.py"
-    ]
+    ],
+    "env": {
+      "CCL_BUFFER_CACHE": "0"
+    }
   },
   {
     "name": "xpu-unit-31",

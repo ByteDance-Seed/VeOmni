@@ -1,3 +1,5 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -47,6 +49,16 @@ def test_the_fallback_kernel_follows_device_layout_and_alignment(fresh_fallback_
     assert not gemm._descriptor_compatible(a, b, c, 256, 4)  # rank-4 bf16: 8-byte row stride
     shifted = torch.empty(64 * 256 + 1, dtype=torch.bfloat16)[1:].view(64, 256)  # base 2 bytes off 16-byte alignment
     assert not gemm._descriptor_compatible(shifted, b, c, 256, 192)
+
+
+class RemovedBlockPtrKernel:
+    """Stands in for ``group_gemm_same_mn_kernel`` on a Triton whose ``tl.make_block_ptr`` was removed."""
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
+
+        return launch
 
 
 def _reference(a, b, cumsum_k, g, m, n):
@@ -108,19 +120,12 @@ def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback
     _require_triton_gpu()
     gemm = fresh_fallback_state
 
-    class RemovedBlockPtrKernel:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
-
-            return launch
-
     monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, max_k = _inputs(device)
     reference = _reference(a, b, cumsum_k, g, m, n)
-    for _ in range(2):  # the second call reuses the remembered choice
+    for _ in range(2):  # the second call skips the failing block-pointer launch
         c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
         gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
         assert _rel_err(c, reference) < 1e-2
@@ -138,16 +143,7 @@ def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, fresh_
     gemm = fresh_fallback_state
 
     if block_ptr_removed:
-
-        class RemovedBlockPtrKernel:
-            def __getitem__(self, grid):
-                def launch(*args, **kwargs):
-                    raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
-
-                return launch
-
-        fake = RemovedBlockPtrKernel()
-        monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", fake)
+        monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, _ = _inputs(device)
