@@ -1,0 +1,197 @@
+name: Coverage & Dead-Branch Audit (GPU + NPU)
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "scripts/coverage_audit/**"
+      - ".github/workflows/coverage_audit.yml"
+  schedule:
+    # Weekly Sunday 03:00 UTC full cross-platform audit
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_HTTP_TIMEOUT: "300"
+
+jobs:
+  lint:
+    uses: ./.github/workflows/check_pr_lint.yml
+
+  gpu_coverage_scan:
+    if: github.repository_owner == 'ByteDance-Seed'
+    needs: lint
+    runs-on: [self-hosted, l20-8]
+    timeout-minutes: 45
+    container:
+      image: verl-ci-cn-beijing.cr.volces.com/veomni/open_veomni-gpu:v0.1.11_cu130
+      volumes:
+        - /mnt/veomni_ci:/mnt/veomni_ci:ro
+      options: >-
+        --gpus all
+        --ipc host
+        --shm-size 32g
+    env:
+      NO_PROXY: "localhost,127.0.0.1,hf-mirror.com"
+      HF_ENDPOINT: "https://hf-mirror.com"
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      NCCL_DEBUG: "WARN"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      UCX_HANDLE_ERRORS: "none"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Free shared L20 GPU
+        run: |
+          nvidia-smi || true
+          pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | sort -u | tr '\n' ' ')
+          if [ -n "$pids" ]; then
+            kill -9 $pids 2>/dev/null || true
+            sleep 3
+          fi
+      - name: Sync dependencies
+        run: uv sync --frozen --extra gpu --group dev
+      - name: Run GPU L1+L2+L3 + Unit-Test Coverage Audit
+        run: |
+          uv run --frozen python -m scripts.coverage_audit.run_scan \
+            --out-dir coverage_out/gpu \
+            --max-cards 8 \
+            --run-unit-tests
+      - name: Upload GPU coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-gpu
+          path: |
+            coverage_out/gpu/prod_cov.json
+            coverage_out/gpu/test_cov.json
+            coverage_out/gpu/meta.json
+            coverage_out/gpu/reports/*.md
+          if-no-files-found: warn
+          retention-days: 14
+
+  npu_coverage_scan:
+    if: github.repository_owner == 'ByteDance-Seed'
+    needs: lint
+    runs-on: [self-hosted, 910b-8]
+    timeout-minutes: 60
+    container:
+      image: quay.io/ascend/veomni:v0.1.11-cann9.1.0-torch_npu2.10.0.post2-910b-ubuntu22.04-py3.12-veomni
+      volumes:
+        - /usr/local/dcmi:/usr/local/dcmi
+        - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+        - /usr/local/Ascend/driver:/usr/local/Ascend/driver
+        - /etc/ascend_install.info:/etc/ascend_install.info:ro
+        - /data00/tiger/actions-runner_veomni/proxy/latest_proxy:/tmp/latest_proxy:ro
+        - /mnt/veomni_ci:/mnt/veomni_ci:ro
+      options: >-
+        --cap-add=ALL
+        --device /dev/davinci_manager
+        --device /dev/devmm_svm
+        --device /dev/hisi_hdc
+        --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3
+        --device /dev/davinci4 --device /dev/davinci5 --device /dev/davinci6 --device /dev/davinci7
+        --device /dev/davinci8 --device /dev/davinci9 --device /dev/davinci10 --device /dev/davinci11
+        --device /dev/davinci12 --device /dev/davinci13 --device /dev/davinci14 --device /dev/davinci15
+        --shm-size 16g
+    env:
+      NO_PROXY: "localhost,127.0.0.1,hf-mirror.com"
+      HF_ENDPOINT: "https://hf-mirror.com"
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      HCCL_HOST_SOCKET_PORT_RANGE: "auto"
+      HCCL_NPU_SOCKET_PORT_RANGE: "auto"
+    steps:
+      - name: Set ASCEND_VISIBLE_DEVICES from runner slice
+        shell: bash
+        run: |
+          set -u
+          name="${RUNNER_NAME:-${HOSTNAME:-}}"
+          cards="0,1,2,3,4,5,6,7"
+          if [[ "$name" =~ ^910b-([0-9]+)$ ]]; then
+            slice_num="${BASH_REMATCH[1]}"
+            if (( slice_num % 2 != 0 )); then
+              cards="8,9,10,11,12,13,14,15"
+            fi
+            echo "Detected slice $slice_num -> cards $cards"
+          fi
+          echo "ASCEND_VISIBLE_DEVICES=$cards" | tee -a "$GITHUB_ENV"
+          echo "ASCEND_RT_VISIBLE_DEVICES=$cards" | tee -a "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+      - name: Sync NPU dependencies
+        run: |
+          uv sync --frozen --python "$(command -v python3)" --extra npu --extra hyper --group dev
+          uv pip install --python .venv/bin/python ninja
+          uv run --frozen python -c "import cann_ops_transformer"
+      - name: Install triton-ascend
+        run: |
+          uv pip install --python .venv/bin/python triton==3.2.0
+          uv pip install --python .venv/bin/python triton-ascend==3.2.1 \
+            --index=https://mirrors.huaweicloud.com/ascend/repos/pypi
+          uv run --frozen python -c "from triton._C.libtriton import ascend"
+      - name: Run NPU L1+L2+L3 + Unit-Test Coverage Audit
+        run: |
+          uv run --frozen python -m scripts.coverage_audit.run_scan \
+            --out-dir coverage_out/npu \
+            --max-cards 8 \
+            --run-unit-tests
+      - name: Upload NPU coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-npu
+          path: |
+            coverage_out/npu/prod_cov.json
+            coverage_out/npu/test_cov.json
+            coverage_out/npu/meta.json
+            coverage_out/npu/reports/*.md
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge_and_report:
+    if: always() && (needs.gpu_coverage_scan.result == 'success' || needs.npu_coverage_scan.result == 'success')
+    needs: [gpu_coverage_scan, npu_coverage_scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download GPU coverage artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-gpu
+          path: merged_in/gpu
+      - name: Download NPU coverage artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-npu
+          path: merged_in/npu
+      - name: Merge GPU + NPU Coverage and Generate Unified Reports
+        run: |
+          python3 -m scripts.coverage_audit.diff_unit_tests \
+            --merge-and-report \
+            --prod-cov merged_in/gpu/prod_cov.json merged_in/npu/prod_cov.json \
+            --test-cov merged_in/gpu/test_cov.json merged_in/npu/test_cov.json \
+            --meta merged_in/gpu/meta.json merged_in/npu/meta.json \
+            --report-dir unified_report
+          cat unified_report/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Unified GPU + NPU Coverage Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-unified-report
+          path: unified_report/*.md
+          retention-days: 30
