@@ -358,21 +358,15 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         )
 
 
-def _use_hopper_narrow_same_nk(rows: Tensor, gate_up: Tensor, down: Tensor, experts: int) -> bool:
-    """Select the narrow token tile for Hopper's small, high-expert-count BF16 GEMMs."""
+def _use_hopper_etap_tail(rows: Tensor, gate_up: Tensor, down: Tensor) -> bool:
+    """Allow per-tile ETAP for the aligned NVIDIA Hopper BF16 projections."""
     from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
-    from ..shared import scheduling
 
-    # Around 128 routed rows per expert, balanced batches have little padding to save.
-    # Gate on the mean from shape metadata without reading the histogram.
     return (
         rows.dtype == gate_up.dtype == down.dtype == torch.bfloat16
-        and experts >= 64
+        and rows.shape[-1] % 128 == 0
+        and down.shape[-1] % 128 == 0
         and is_nvidia_cuda_device(rows.device)
-        and not scheduling.must_use_shape_derived_bound()
-        and rows.shape[0] <= experts * 96
-        and rows.shape[-1] % 64 == 0
-        and down.shape[-1] % 64 == 0
         and get_gpu_compute_capability(rows.device) == 90
     )
 
@@ -399,7 +393,6 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         assume_distinct_experts=False,
         activation="silu",
         swiglu_alpha=None,
-        use_etap=False,
     ):
         """Scatter, merged fc1 GEMM, gated activation, fc2, gather."""
         from ..shared.dispatch import expert_histogram, moe_scatter, moe_weighted_gather
@@ -416,10 +409,8 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         max_expert_tokens = compute_max_expert_tokens(expert_index, expert_index.shape[1], assume_distinct_experts)
 
         # Single fc1 gemm: output shape [T, 2I]
-        total_rows = scatter_output.shape[0]
-        swap_ab = use_etap and _use_hopper_narrow_same_nk(scatter_output, fc1_1_2_weight, fc2_weight, num_experts)
-        tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum_t, total_rows, swap_ab=swap_ab)
-        ctx.swap_ab = swap_ab and tile_cumsum is not None
+        tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum_t, scatter_output.shape[0])
+        ctx.etap_tail = tile_cumsum is not None and _use_hopper_etap_tail(scatter_output, fc1_1_2_weight, fc2_weight)
         fc1_output = group_gemm_same_nk(
             a=scatter_output,
             b=fc1_1_2_weight,
@@ -429,7 +420,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             transpose_a=False,
             transpose_b=True,
             tile_total_M=tile_total_M,
-            swap_ab=ctx.swap_ab,
+            etap_tail=ctx.etap_tail,
         )
 
         # chunk is a view, no copy
@@ -460,7 +451,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             transpose_a=False,
             transpose_b=True,
             tile_total_M=tile_total_M,
-            swap_ab=ctx.swap_ab,
+            etap_tail=ctx.etap_tail,
         )
         expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
@@ -538,7 +529,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             transpose_b=False,
             tile_total_M=tile_total_M,
-            swap_ab=ctx.swap_ab,
+            etap_tail=ctx.etap_tail,
         )
 
         if is_silu(ctx.activation):
@@ -588,7 +579,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             transpose_b=False,
             tile_total_M=tile_total_M,
-            swap_ab=ctx.swap_ab,
+            etap_tail=ctx.etap_tail,
         )
 
         # MOE Step 4 - single wgrad for merged fc1
@@ -624,7 +615,6 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             None,  # assume_distinct_experts
             None,  # activation
             None,  # swiglu_alpha
-            None,  # use_etap
         )
 
 
@@ -657,7 +647,6 @@ def group_gemm_fused_moe_forward(
     swiglu_alpha: float | None = None,
     *,
     load_balancer=None,
-    use_etap: bool = False,
 ):
     """Triton grouped-gemm fused MoE forward pass.
 
@@ -685,9 +674,6 @@ def group_gemm_fused_moe_forward(
     ``False`` uses ``T * top_k``. Eligible eager split/merged execution uses a
     device tile prefix without a host scalar read, including EP-local GEMMs.
     This flag does not change EP's original fallback row bounds.
-
-    ``use_etap`` opts eligible non-EP merged calls into a swapped-operand tile.
-    Split experts, expert parallelism and unsupported configurations keep the original tile.
     """
     if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
         raise ValueError(
@@ -765,7 +751,6 @@ def group_gemm_fused_moe_forward(
                 assume_distinct_experts,
                 activation,
                 swiglu_alpha,
-                use_etap,
             )
         else:
             if fc1_1_weight is None or fc1_2_weight is None:
@@ -801,7 +786,6 @@ def wrapper(
     dtype: str = "fp8",
     activation: str = "silu",
     load_balancer=None,
-    use_etap: bool = False,
 ) -> Tensor:
     """Call the Triton fused MoE Function. Empty weights are ``None``.
 
@@ -809,8 +793,6 @@ def wrapper(
     first; the activation is evaluated from its name alone, through ATen for the served
     set and ``ACT2FN`` otherwise.
     """
-    if not isinstance(use_etap, bool):
-        raise TypeError("use_etap must be a boolean")
     del block_size, dtype
     # Empty tensor = unused layout. Registry args stay tensors.
     return group_gemm_fused_moe_forward(
@@ -826,5 +808,4 @@ def wrapper(
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
         load_balancer=load_balancer,
-        use_etap=use_etap,
     )
