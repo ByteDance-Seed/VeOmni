@@ -169,7 +169,7 @@ class MoERouterReplay:
         self._targets: list[torch.Tensor] = []
         self._recorded: list[torch.Tensor] = []
         self._module_to_slot: dict[int, int] = {}
-        self._mismatch_rates: dict[int, float] = {}
+        self._mismatch_counts: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._num_fired: int = 0
         self._prev_manager: Any | None = None
 
@@ -215,7 +215,7 @@ class MoERouterReplay:
         """
         self._recorded = []
         self._module_to_slot = {}
-        self._mismatch_rates = {}
+        self._mismatch_counts = {}
         self._num_fired = 0
         self._targets = list(targets) if targets is not None else []
 
@@ -225,7 +225,7 @@ class MoERouterReplay:
         self._targets = []
         self._recorded = []
         self._module_to_slot = {}
-        self._mismatch_rates = {}
+        self._mismatch_counts = {}
         self._num_fired = 0
 
     def on_router_forward(
@@ -282,13 +282,10 @@ class MoERouterReplay:
         if self.monitor_mismatch and not is_recompute:
             with torch.no_grad():
                 valid_tokens = valid_mask.all(dim=-1)
-                if valid_tokens.any():
-                    native_sorted = torch.sort(top_indices[valid_tokens], dim=-1).values
-                    target_sorted = torch.sort(replayed[valid_tokens], dim=-1).values
-                    mismatch = (native_sorted != target_sorted).any(dim=-1).float().mean().item()
-                else:
-                    mismatch = 0.0
-                self._mismatch_rates[slot] = float(mismatch)
+                native_sorted = torch.sort(top_indices, dim=-1).values
+                target_sorted = torch.sort(replayed, dim=-1).values
+                mismatched = (native_sorted != target_sorted).any(dim=-1) & valid_tokens
+                self._mismatch_counts[slot] = (mismatched.sum(), valid_tokens.sum())
 
         return replayed
 
@@ -302,10 +299,15 @@ class MoERouterReplay:
 
     def take_expert_mismatch(self) -> dict[str, float]:
         """Return per-layer and mean mismatch rates collected during REPLAY."""
-        if not self._mismatch_rates:
+        if not self._mismatch_counts:
             return {"expert_mismatch_mean": 0.0}
-        values = list(self._mismatch_rates.values())
-        metrics = {f"expert_mismatch_layer_{slot}": rate for slot, rate in sorted(self._mismatch_rates.items())}
+        metrics: dict[str, float] = {}
+        values: list[float] = []
+        for slot, (mm_count, valid_count) in sorted(self._mismatch_counts.items()):
+            valid_n = int(valid_count.item())
+            rate = float(mm_count.item()) / valid_n if valid_n > 0 else 0.0
+            metrics[f"expert_mismatch_layer_{slot}"] = rate
+            values.append(rate)
         metrics["expert_mismatch_mean"] = float(sum(values) / len(values))
         return metrics
 
