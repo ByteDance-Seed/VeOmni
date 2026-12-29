@@ -522,3 +522,45 @@ def test_explicit_shift_labels_overrides_internal_shift():
 
     _assert_bitwise_equal(log_probs, expected_lp, "log_probs (explicit shift_labels)")
     _assert_bitwise_equal(entropy, expected_ent, "entropy (explicit shift_labels)")
+
+
+def test_sampling_mask_ignore_index_all_false_and_bf16_temperature_parity():
+    """Verify sampling_mask handles ignore_index + mask[..., 0]=False, all-False rows, and BF16 temp parity."""
+    torch.manual_seed(17)
+    B, L, H, V = 2, 8, 16, 24
+    dev = _device()
+
+    # 1. ignore_index with sampling_mask[..., 0]=False & all-False row must never produce NaN in fwd/bwd.
+    hidden = torch.randn(B, L, H, dtype=torch.float32, device=dev, requires_grad=True)
+    weights = torch.randn(V, H, dtype=torch.float32, device=dev, requires_grad=True)
+    labels = torch.randint(1, V, (B, L), dtype=torch.long, device=dev)
+    labels[0, 1] = IGNORE_INDEX
+    labels[1, 3] = IGNORE_INDEX
+    mask = torch.ones(B, L, V, dtype=torch.bool, device=dev)
+    mask[:, :, 0] = False  # slot 0 masked out on ignored rows
+    mask[0, 2, :] = False  # completely empty row
+
+    lp, ent = cl.chunk_logprobs_function(hidden, weights, labels, chunk_size=4, sampling_mask=mask)
+    assert torch.isfinite(lp).all() and torch.isfinite(ent).all()
+    assert lp[0, 0].item() == 0.0 and ent[0, 0].item() == 0.0  # shifted from labels[0, 1] == IGNORE_INDEX
+    assert lp[0, 1].item() == 0.0 and ent[0, 1].item() == 0.0  # shifted from all-False mask[0, 2]
+    (lp.sum() + ent.sum()).backward()
+    assert torch.isfinite(hidden.grad).all() and torch.isfinite(weights.grad).all()
+
+    # 2. All-True sampling_mask must match unmasked path for BF16 + non-unit temperature (fwd & bwd).
+    h_ref = torch.randn(B, L, H, dtype=torch.bfloat16, device=dev, requires_grad=True)
+    w_ref = torch.randn(V, H, dtype=torch.bfloat16, device=dev, requires_grad=True)
+    h_msk = h_ref.detach().clone().requires_grad_(True)
+    w_msk = w_ref.detach().clone().requires_grad_(True)
+    all_true = torch.ones(B, L, V, dtype=torch.bool, device=dev)
+
+    lp_ref, ent_ref = cl.chunk_logprobs_function(h_ref, w_ref, labels, chunk_size=4, temperature=0.7)
+    lp_msk, ent_msk = cl.chunk_logprobs_function(
+        h_msk, w_msk, labels, chunk_size=4, temperature=0.7, sampling_mask=all_true
+    )
+    torch.testing.assert_close(lp_msk, lp_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ent_msk, ent_ref, atol=1e-5, rtol=1e-5)
+    (lp_ref.sum() + 0.5 * ent_ref.sum()).backward()
+    (lp_msk.sum() + 0.5 * ent_msk.sum()).backward()
+    torch.testing.assert_close(h_msk.grad, h_ref.grad, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(w_msk.grad, w_ref.grad, atol=1e-2, rtol=1e-2)
