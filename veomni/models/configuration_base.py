@@ -288,11 +288,7 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
 
     Priority: explicit user kwargs > checkpoint config > op defaults.
     """
-    raw_qcfg = (
-        getattr(config, "quantization_config", None)
-        or getattr(config, "weight_quantization", None)
-        or getattr(config, "_default_quant_config", None)
-    )
+    raw_qcfg = getattr(config, "quantization_config", None) or getattr(config, "weight_quantization", None)
     if raw_qcfg is None:
         qcfg: dict[str, Any] = {}
     elif isinstance(raw_qcfg, Mapping):
