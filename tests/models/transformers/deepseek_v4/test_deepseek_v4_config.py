@@ -80,7 +80,6 @@ def _qat_config(*, expert_dtype=None, quantization_config=None, moe_qat=True):
     if quantization_config is not None:
         kwargs["quantization_config"] = quantization_config
     config = DeepseekV4Config(**kwargs)
-    config._ops_config_cache = (dict(config.ops_implementation), ops)
     return config
 
 

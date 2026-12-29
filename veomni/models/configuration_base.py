@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from collections.abc import Mapping
 from functools import cache
 from types import SimpleNamespace
@@ -305,7 +306,12 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
         else None
     )
     has_scale_fmt = "scale_fmt" in qcfg
-    expert_dtype = qcfg.get("expert_dtype") or getattr(config, "expert_dtype", None)
+    top_expert_dtype = getattr(config, "expert_dtype", None)
+    meta_expert_dtype = qcfg.get("expert_dtype")
+    if top_expert_dtype is not None and meta_expert_dtype is not None and top_expert_dtype != meta_expert_dtype:
+        expert_dtype = None
+    else:
+        expert_dtype = meta_expert_dtype or top_expert_dtype
     if block_size is None and not has_scale_fmt and not expert_dtype:
         return proposed
 
@@ -347,7 +353,7 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
                 new_overrides.append(type(ov)(site=ov.site, name=ov.name, kwargs=ov_kwargs))
             if changed:
                 merged_sel = OpsSelection(name=sel.name, kwargs=new_kwargs, overrides=new_overrides)
-                updated[field] = merged_sel if isinstance(val, OpsSelection) else merged_sel.to_config_value()
+                updated[field] = merged_sel if isinstance(val, OpsSelection) else dataclasses.asdict(merged_sel)
     return updated
 
 
