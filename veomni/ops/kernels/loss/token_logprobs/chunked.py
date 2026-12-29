@@ -110,6 +110,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
         chunk_size: int,
         ignore_index: int,
         token_logprobs_fn: Callable[..., Tensor] | None = None,
+        sampling_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Stream the lm_head projection chunk-by-chunk to compute log-probs and entropy."""
         ctx.set_materialize_grads(False)
@@ -124,6 +125,11 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
         out_requires_grad = hidden_states.requires_grad or weight.requires_grad
         h_2d = hidden_states.reshape(-1, hidden_states.size(-1))
         l_1d = labels.reshape(-1)
+        m_2d = (
+            sampling_mask.reshape(-1, weight.shape[0]).to(device=h_2d.device, dtype=torch.bool)
+            if sampling_mask is not None
+            else None
+        )
         T = l_1d.shape[0]
 
         log_probs = torch.zeros(T, device=h_2d.device, dtype=torch.float32, requires_grad=out_requires_grad)
@@ -149,17 +155,35 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
                 logits = logits / temperature
             logits = logits.float()
 
-            log_probs[chunk_start:chunk_end] = token_logprobs_fn(logits, l_chunk, ignore_index=ignore_index)
-            chunk_entropy = token_entropy_from_logits(logits)
-            # Mask entropy at IGN positions (mirrors log_probs masking).
-            # Entropy is well-defined at every position (it depends only on
-            # the softmax distribution, not the label), but downstream
-            # consumers expect IGN slots to be exactly 0 so they can sum
-            # without applying a separate mask.
-            mask = l_chunk != ignore_index
-            entropy[chunk_start:chunk_end] = torch.where(mask, chunk_entropy, torch.zeros_like(chunk_entropy))
+            if m_2d is not None:
+                m_chunk = m_2d[chunk_start:chunk_end]
+                row_has_valid = m_chunk.any(dim=-1, keepdim=True)
+                dummy_col = torch.zeros_like(m_chunk)
+                dummy_col[:, 0] = True
+                safe_m = torch.where(row_has_valid, m_chunk, dummy_col)
+                logits = logits.masked_fill(~safe_m, float("-inf"))
+                log_sm = logits.log_softmax(dim=-1)
+                valid = (l_chunk != ignore_index) & row_has_valid.squeeze(-1)
+                safe_l = l_chunk.masked_fill(~valid, 0).long()
+                gathered = log_sm.gather(dim=-1, index=safe_l.unsqueeze(-1)).squeeze(-1)
+                zeros = torch.zeros_like(gathered)
+                log_probs[chunk_start:chunk_end] = torch.where(valid, gathered, zeros)
+                probs = log_sm.exp()
+                safe_log_sm = torch.where(safe_m, log_sm, torch.zeros_like(log_sm))
+                chunk_entropy = -(probs * safe_log_sm).sum(dim=-1)
+                entropy[chunk_start:chunk_end] = torch.where(valid, chunk_entropy, zeros)
+            else:
+                log_probs[chunk_start:chunk_end] = token_logprobs_fn(logits, l_chunk, ignore_index=ignore_index)
+                chunk_entropy = token_entropy_from_logits(logits)
+                # Mask entropy at IGN positions (mirrors log_probs masking).
+                # Entropy is well-defined at every position (it depends only on
+                # the softmax distribution, not the label), but downstream
+                # consumers expect IGN slots to be exactly 0 so they can sum
+                # without applying a separate mask.
+                mask = l_chunk != ignore_index
+                entropy[chunk_start:chunk_end] = torch.where(mask, chunk_entropy, torch.zeros_like(chunk_entropy))
 
-        ctx.save_for_backward(h_2d, weight, l_1d)
+        ctx.save_for_backward(h_2d, weight, l_1d, m_2d)
         ctx.temperature = temperature
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
@@ -171,9 +195,9 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
     def backward(ctx, dlog_probs: Tensor | None, dentropy: Tensor | None):
         """Recompute chunked logits and accumulate gradients into ``hidden_states`` and ``weight``."""
         if dlog_probs is None and dentropy is None:
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
 
-        h_2d, weight, l_1d = ctx.saved_tensors
+        h_2d, weight, l_1d, m_2d = ctx.saved_tensors
         T = l_1d.shape[0]
         dlog_probs_1d = dlog_probs.reshape(-1).float() if dlog_probs is not None else None
         dentropy_1d = dentropy.reshape(-1).float() if dentropy is not None else None
@@ -199,9 +223,18 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
                 logits = logits / ctx.temperature
             logits = logits.float()
 
-            probs = logits.softmax(dim=-1)
+            safe_m = None
             mask = l_chunk != ctx.ignore_index
+            if m_2d is not None:
+                m_chunk = m_2d[chunk_start:chunk_end]
+                row_has_valid = m_chunk.any(dim=-1, keepdim=True)
+                dummy_col = torch.zeros_like(m_chunk)
+                dummy_col[:, 0] = True
+                safe_m = torch.where(row_has_valid, m_chunk, dummy_col)
+                logits = logits.masked_fill(~safe_m, float("-inf"))
+                mask = mask & row_has_valid.squeeze(-1)
 
+            probs = logits.softmax(dim=-1)
             dlogits = torch.zeros_like(probs)
 
             # ── log_probs gradient path ──────────────────────────────────
@@ -211,7 +244,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             if dlp_chunk is not None:
                 safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
-                masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
+                masked_dlp = torch.where(mask, dlp_chunk, torch.zeros_like(dlp_chunk)).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
 
             # ── entropy gradient path (mirrors verl exactly) ─────────────
@@ -221,9 +254,18 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             # multiplier (matches verl's expression).
             if dent_chunk is not None:
                 log_probs_full = logits.log_softmax(dim=-1)
-                entropy_full = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
-                masked_dent = (dent_chunk * mask).unsqueeze(-1)
-                dlogits = dlogits + probs * (log_probs_full + entropy_full.unsqueeze(-1)) * (-masked_dent)
+                if safe_m is not None:
+                    safe_log_p = torch.where(safe_m, log_probs_full, torch.zeros_like(log_probs_full))
+                    entropy_full = -(probs * safe_log_p).sum(dim=-1)
+                    log_term = safe_log_p
+                else:
+                    entropy_full = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
+                    log_term = log_probs_full
+                masked_dent = torch.where(mask, dent_chunk, torch.zeros_like(dent_chunk)).unsqueeze(-1)
+                dlogits = dlogits + probs * (log_term + entropy_full.unsqueeze(-1)) * (-masked_dent)
+
+            if safe_m is not None:
+                dlogits = dlogits.masked_fill(~safe_m, 0.0)
 
             # Op order mirrors verl's ``_fused_linear_for_ppo_bwd``:
             # cast back to the input dtype first, then divide by
@@ -242,7 +284,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
         if dhidden is not None:
             dhidden = dhidden.view(ctx.orig_hidden_shape)
 
-        return dhidden, dweight, None, None, None, None, None
+        return dhidden, dweight, None, None, None, None, None, None
 
 
 class _ChunkedLinearTopkDistill(torch.autograd.Function):
@@ -493,6 +535,7 @@ def chunk_linear_logprobs(
     chunk_size: int = 1024,
     ignore_index: int = -100,
     token_logprobs_fn: Callable[..., Tensor] | None = None,
+    sampling_mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Run the tensor-level chunked linear log-probs and entropy autograd Function.
 
@@ -507,6 +550,7 @@ def chunk_linear_logprobs(
         int(chunk_size),
         int(ignore_index),
         token_logprobs_fn,
+        sampling_mask,
     )
 
 

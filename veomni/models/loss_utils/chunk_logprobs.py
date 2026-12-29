@@ -133,6 +133,11 @@ def chunk_logprobs_function(
             matches the input ``labels``.
         temperature: divides logits before log_softmax (PPO actor
             path). Defaults to 1.0 (no-op).
+        sampling_mask: optional boolean tensor with shape ``labels.shape + (V,)``
+            indicating allowed vocabulary tokens per position (e.g. constrained
+            or structured decoding). Disallowed entries are masked to ``-inf``
+            before ``log_softmax`` inside each chunk. All-``False`` rows and
+            ``ignore_index`` positions output ``0.0`` with zero gradient.
         op: optional ``VeomniOp("token_logprobs", "standard", ...)`` handle
             owned by the consuming model.
         impl: optional ``token_logprobs`` implementation name override
@@ -163,43 +168,19 @@ def chunk_logprobs_function(
     )
     shifted_mask = aligned_out[0] if aligned_out else None
 
-    if shifted_mask is not None:
-        orig_shape = labels_shifted.shape
-        flat_h = hidden_states.reshape(-1, hidden_states.shape[-1])
-        flat_y = labels_shifted.reshape(-1)
-        flat_m = shifted_mask.reshape(-1, weights.shape[0]).to(device=flat_h.device, dtype=torch.bool)
-        lp_chunks: list[torch.Tensor] = []
-        ent_chunks: list[torch.Tensor] = []
-        for start in range(0, flat_h.shape[0], chunk_size):
-            end = min(start + chunk_size, flat_h.shape[0])
-            logits = torch.nn.functional.linear(flat_h[start:end], weights).float()
-            if temperature != 1.0:
-                logits = logits / float(temperature)
-            logits = logits.masked_fill(~flat_m[start:end], float("-inf"))
-            log_sm = torch.nn.functional.log_softmax(logits, dim=-1)
-            y_chunk = flat_y[start:end]
-            safe_y = y_chunk.clamp(min=0).long()
-            valid = (y_chunk != ignore_index).to(dtype=log_sm.dtype)
-            lp = torch.gather(log_sm, dim=-1, index=safe_y.unsqueeze(-1)).squeeze(-1) * valid
-            probs = torch.exp(log_sm)
-            ent = -(probs * torch.where(probs > 0, log_sm, torch.zeros_like(log_sm))).sum(dim=-1) * valid
-            lp_chunks.append(lp)
-            ent_chunks.append(ent)
-        log_probs = torch.cat(lp_chunks, dim=0).view(orig_shape)
-        entropy = torch.cat(ent_chunks, dim=0).view(orig_shape)
-    else:
-        token_logprobs_fn = (
-            op if op is not None else resolve_token_logprobs_op(impl, device_type=hidden_states.device.type)
-        )
-        log_probs, entropy = chunk_linear_logprobs(
-            hidden_states,
-            weights,
-            labels_shifted,
-            temperature=temperature,
-            chunk_size=chunk_size,
-            ignore_index=ignore_index,
-            token_logprobs_fn=token_logprobs_fn,
-        )
+    token_logprobs_fn = (
+        op if op is not None else resolve_token_logprobs_op(impl, device_type=hidden_states.device.type)
+    )
+    log_probs, entropy = chunk_linear_logprobs(
+        hidden_states,
+        weights,
+        labels_shifted,
+        temperature=temperature,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        token_logprobs_fn=token_logprobs_fn,
+        sampling_mask=shifted_mask,
+    )
 
     log_probs, entropy = _pad_causal_chunk_outputs(
         (log_probs, entropy),
