@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from torch import Tensor, nn
 
-from ....qat import fp8_fake_quant_act, fp8_fake_quant_weight
+from ....qat import DEFAULT_SCALE_FMT, fp8_fake_quant_act, fp8_fake_quant_weight
 from .._module import resolve_projection
 from . import eager as grouped_eager
 
@@ -30,6 +30,7 @@ def wrapper(
     *,
     n_groups: int,
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
 ) -> Tensor:
     """Run block-diagonal grouped linear with blockwise FP8 fake-quantized operands.
 
@@ -44,12 +45,19 @@ def wrapper(
         return grouped_eager.wrapper(
             x, unwrap_gathered_weight(weight).to(x.dtype), bias, n_groups=n_groups, block_size=block_size
         )
-    x_q = fp8_fake_quant_act(x, block_size=block_size)
-    w_q = fp8_fake_quant_weight(weight, block_size=block_size)
+    x_q = fp8_fake_quant_act(x, block_size=block_size, scale_fmt=scale_fmt)
+    w_q = fp8_fake_quant_weight(weight, block_size=block_size, scale_fmt=scale_fmt)
     return grouped_eager.wrapper(x_q, w_q, bias, n_groups=n_groups, block_size=block_size)
 
 
-def module_wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int = 128) -> Tensor:
+def module_wrapper(
+    linear: nn.Module,
+    x: Tensor,
+    *,
+    dtype: str = "fp8",
+    block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
+) -> Tensor:
     """Row entry point: take the projection module and dispatch to :func:`wrapper`."""
     if dtype != "fp8":
         raise ValueError(f"linear/grouped/qat only supports dtype='fp8', got {dtype!r}.")
@@ -65,4 +73,5 @@ def module_wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_si
         bias if bias is not None else weight.new_empty(0, dtype=x.dtype),
         n_groups=linear.n_groups,
         block_size=block_size,
+        scale_fmt=scale_fmt,
     )

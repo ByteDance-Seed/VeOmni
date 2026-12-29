@@ -93,6 +93,39 @@ from .configuration import DeepseekV41LlmConfig
 # ---------------------------------------------------------------------------
 
 
+_QAT_OP_FIELDS = frozenset({"linear_implementation", "gated_mlp_implementation", "moe_implementation"})
+
+
+def _bind_v41_qat_defaults(config: Any, field: str, impl: str | OpsSelection) -> str | OpsSelection:
+    """Bind DeepSeek-V4.1 checkpoint quantization geometry onto QAT selections when omitted."""
+    if field not in _QAT_OP_FIELDS:
+        return impl
+    qcfg = getattr(config, "weight_quantization", None) or getattr(config, "quantization_config", None) or {}
+    wbs = qcfg.get("weight_block_size")
+    block_size = int(wbs[0]) if isinstance(wbs, (list, tuple)) and wbs else QUANT_BLOCK_SIZE
+    scale_fmt = qcfg.get("scale_fmt", SCALE_FMT)
+    defaults: dict[str, Any] = {"block_size": block_size, "scale_fmt": scale_fmt}
+    if field == "moe_implementation" and getattr(config, "expert_dtype", None):
+        defaults["dtype"] = config.expert_dtype
+
+    if impl == "qat":
+        return OpsSelection(name="qat", kwargs=defaults)
+    if isinstance(impl, OpsSelection) and (
+        impl.name == "qat" or any((ov.name or impl.name) == "qat" for ov in impl.overrides)
+    ):
+        kwargs = {**defaults, **impl.kwargs} if impl.name == "qat" else dict(impl.kwargs)
+        overrides = [
+            type(ov)(
+                site=ov.site,
+                name=ov.name,
+                kwargs={**defaults, **ov.kwargs} if (ov.name or impl.name) == "qat" else dict(ov.kwargs),
+            )
+            for ov in impl.overrides
+        ]
+        return OpsSelection(name=impl.name, kwargs=kwargs, overrides=overrides)
+    return impl
+
+
 def resolve_module_op_impl(config: Any, field: str, *, variant: str | None = None) -> str | OpsSelection | None:
     """Read one op field off this module's own ``config.ops_implementation``.
 
@@ -105,9 +138,9 @@ def resolve_module_op_impl(config: Any, field: str, *, variant: str | None = Non
     if isinstance(ops_impl, dict):
         impl = ops_impl.get(field)
         if isinstance(impl, dict):
-            return OpsSelection.from_config_value(impl)
+            return _bind_v41_qat_defaults(config, field, OpsSelection.from_config_value(impl))
         if impl is not None:
-            return impl
+            return _bind_v41_qat_defaults(config, field, impl)
     return None
 
 

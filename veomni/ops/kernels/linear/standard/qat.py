@@ -29,7 +29,7 @@ from __future__ import annotations
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ....qat import fp8_fake_quant_act, fp8_fake_quant_weight
+from ....qat import DEFAULT_SCALE_FMT, fp8_fake_quant_act, fp8_fake_quant_weight
 from .._module import resolve_projection
 
 
@@ -37,7 +37,14 @@ from .._module import resolve_projection
 SUPPORTED_DTYPES = ("fp8",)
 
 
-def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int | None = None) -> Tensor:
+def wrapper(
+    linear: nn.Module,
+    x: Tensor,
+    *,
+    dtype: str = "fp8",
+    block_size: int | None = None,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
+) -> Tensor:
     """Run ``linear`` with blockwise fake-quantized activation and weight.
 
     ``dtype`` must be ``"fp8"``. ``block_size`` (default 128) sets both operands'
@@ -66,8 +73,8 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if dtype != "fp8":
         raise ValueError(f"linear qat does not support dtype={dtype!r}; it supports {SUPPORTED_DTYPES}")
     width = 128 if block_size is None else block_size
-    x_q = fp8_fake_quant_act(x, block_size=width)
-    w_q = fp8_fake_quant_weight(weight, block_size=width)
+    x_q = fp8_fake_quant_act(x, block_size=width, scale_fmt=scale_fmt)
+    w_q = fp8_fake_quant_weight(weight, block_size=width, scale_fmt=scale_fmt)
     return F.linear(x_q, w_q, bias)
 
 

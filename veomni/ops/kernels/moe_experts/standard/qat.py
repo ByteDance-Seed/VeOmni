@@ -27,7 +27,13 @@ from torch import Tensor
 
 from .....distributed.fsdp2.low_precision_weight import GatheredWeight, unwrap_gathered_weight
 from ....activation import supported_activations, supports
-from ....qat import FP4_BLOCK_SIZE, fp4_fake_quant_weight, fp8_fake_quant_act, fp8_fake_quant_stacked_weight
+from ....qat import (
+    DEFAULT_SCALE_FMT,
+    FP4_BLOCK_SIZE,
+    fp4_fake_quant_weight,
+    fp8_fake_quant_act,
+    fp8_fake_quant_stacked_weight,
+)
 from . import npu as standard_npu
 from . import triton as standard_triton
 
@@ -41,6 +47,7 @@ def quantize_expert_operands(
     *,
     dtype: str = "fp8",
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Apply this row's rounding to the activations and expert weights.
 
@@ -81,9 +88,13 @@ def quantize_expert_operands(
             # FP4 group width is fixed by the checkpoint's scale layout, which is
             # one scale per 32 input channels; ``block_size`` is the FP8 tile.
             return fp4_fake_quant_weight(weight, block_size=FP4_BLOCK_SIZE)
-        return fp8_fake_quant_stacked_weight(weight, block_size=block_size)
+        return fp8_fake_quant_stacked_weight(weight, block_size=block_size, scale_fmt=scale_fmt)
 
-    hidden_q = fp8_fake_quant_act(hidden_states, block_size=block_size) if hidden_states.numel() > 0 else hidden_states
+    hidden_q = (
+        fp8_fake_quant_act(hidden_states, block_size=block_size, scale_fmt=scale_fmt)
+        if hidden_states.numel() > 0
+        else hidden_states
+    )
     return (
         hidden_q,
         _quant_weight(fc1_1_weight),
@@ -106,6 +117,7 @@ def wrapper(
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
     dtype: str = "fp8",
     activation: str = "silu",
 ) -> Tensor:
@@ -138,6 +150,7 @@ def wrapper(
         fc1_1_2_weight,
         dtype=dtype,
         block_size=block_size,
+        scale_fmt=scale_fmt,
     )
     backend = standard_npu if hidden_states.device.type == "npu" else standard_triton
     return backend.wrapper(

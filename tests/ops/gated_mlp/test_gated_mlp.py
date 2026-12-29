@@ -701,8 +701,8 @@ def test_qat_row_keeps_the_clamp_in_the_model_dtype(monkeypatch):
     """
     import veomni.ops.kernels.gated_mlp.standard.qat as qat_impl
 
-    monkeypatch.setattr(qat_impl, "fp8_fake_quant_act", lambda t, block_size=128: t)
-    monkeypatch.setattr(qat_impl, "fp8_fake_quant_weight", lambda t, block_size=128: t)
+    monkeypatch.setattr(qat_impl, "fp8_fake_quant_act", lambda t, block_size=128, scale_fmt=None: t)
+    monkeypatch.setattr(qat_impl, "fp8_fake_quant_weight", lambda t, block_size=128, scale_fmt=None: t)
 
     limit = 10.0
     torch.manual_seed(0)
