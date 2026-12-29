@@ -32,34 +32,69 @@ from ..shared.swiglu import swiglu_oai
 logger = logging.get_logger(__name__)
 
 
+def _is_npu_tensor(tensor: Tensor) -> bool:
+    """Return whether ``tensor`` lives on an NPU device."""
+    return tensor.device.type == "npu"
+
+
+def _can_rematerialize_expert_weight():
+    """Avoid retaining a cast copy only when no saved-tensor hook is active.
+
+    In particular, activation offload hooks must not copy an FSDP-managed
+    unsharded FP32 parameter as though it were an activation. The hook query is
+    private to PyTorch; unknown versions conservatively keep the original path.
+    """
+    try:
+        return torch._C._autograd._top_saved_tensors_default_hooks(False) is None
+    except Exception:  # noqa: BLE001 - unknown hook APIs must keep the existing path
+        return False
+
+
+def _npu_grouped_matmul(*args, **kwargs):
+    """Call ``torch_npu.npu_grouped_matmul`` via a module seam for CPU tests."""
+    import torch_npu
+
+    return torch_npu.npu_grouped_matmul(*args, **kwargs)
+
+
 class GmmFunction(torch.autograd.Function):
     """NPU grouped matmul with dgrad and wgrad."""
 
     @staticmethod
-    def forward(ctx, x, weight, group_list):
+    def forward(ctx, x, weight, group_list, fp32_wgrad=False, rematerialize_weight=False):
         """Grouped matmul ``x @ weight`` per expert."""
-        import torch_npu
-
-        need_dx, need_dw, _ = ctx.needs_input_grad
-        ctx.save_for_backward(x if need_dw else None, weight if need_dx else None)
+        # Cast inside the autograd Function so its weight input stays FP32.
+        # Casting before the Function would make autograd round its gradient
+        # to BF16, even if the grouped GEMM itself returned FP32.
+        ctx.fp32_wgrad = fp32_wgrad
+        if fp32_wgrad and (weight.dtype != torch.float32 or x.dtype != torch.bfloat16):
+            raise ValueError("FP32 expert wgrad requires FP32 expert weight and BF16 activations")
+        compute_weight = weight.to(x.dtype) if ctx.fp32_wgrad else weight
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        ctx.rematerialize_weight = (
+            need_dx and fp32_wgrad and rematerialize_weight and _can_rematerialize_expert_weight()
+        )
+        ctx.compute_weight_dtype = x.dtype
+        saved_weight = weight if ctx.rematerialize_weight else compute_weight
+        ctx.save_for_backward(x if need_dw else None, saved_weight if need_dx else None)
         ctx.group_list = group_list
 
-        fwd_output = torch_npu.npu_grouped_matmul(
-            [x], [weight], bias=None, group_list=group_list, split_item=2, group_type=0, group_list_type=1
+        fwd_output = _npu_grouped_matmul(
+            [x], [compute_weight], bias=None, group_list=group_list, split_item=2, group_type=0, group_list_type=1
         )[0]
         return fwd_output
 
     @staticmethod
     def backward(ctx, grad_output):
         """Compute only the grouped matmul gradients required by autograd."""
-        import torch_npu
-
         input_tensor, weight = ctx.saved_tensors
         group_list = ctx.group_list
 
         grad_input = None
         if ctx.needs_input_grad[0]:
-            grad_input = torch_npu.npu_grouped_matmul(
+            if ctx.rematerialize_weight:
+                weight = weight.to(ctx.compute_weight_dtype)
+            grad_input = _npu_grouped_matmul(
                 [grad_output],
                 [weight.transpose(1, 2)],
                 bias=None,
@@ -71,9 +106,9 @@ class GmmFunction(torch.autograd.Function):
 
         grad_weight = None
         if ctx.needs_input_grad[1]:
-            grad_weight = torch_npu.npu_grouped_matmul(
-                [input_tensor.T],
-                [grad_output],
+            grad_weight = _npu_grouped_matmul(
+                [input_tensor.float().contiguous().T if ctx.fp32_wgrad else input_tensor.T],
+                [grad_output.float() if ctx.fp32_wgrad else grad_output],
                 bias=None,
                 group_list=group_list,
                 split_item=3,
@@ -81,12 +116,15 @@ class GmmFunction(torch.autograd.Function):
                 group_list_type=1,
             )[0]
 
-        return grad_input, grad_weight, None
+            if ctx.fp32_wgrad and grad_weight.dtype != torch.float32:
+                raise RuntimeError("FP32 expert weight-gradient GEMM did not return FP32")
+
+        return (grad_input, grad_weight, None, None, None)[: len(ctx.needs_input_grad)]
 
 
-def npu_group_gemm(x, weight, group_list):
+def npu_group_gemm(x, weight, group_list, fp32_wgrad=False, rematerialize_weight=False):
     """Apply ``GmmFunction`` to ``(x, weight, group_list)``."""
-    output = GmmFunction.apply(x, weight, group_list)
+    output = GmmFunction.apply(x, weight, group_list, fp32_wgrad, rematerialize_weight)
     return output
 
 
@@ -205,6 +243,7 @@ def _npu_fused_moe_forward(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     activation: str = "silu",
+    fp32_wgrad: bool = False,
 ) -> torch.Tensor:
     """NPU single-device fused MoE forward pass (non-EP).
 
@@ -220,9 +259,11 @@ def _npu_fused_moe_forward(
     tokens_per_expert = torch.histc(selected_experts, bins=num_experts, min=0, max=num_experts)
 
     fc1_weight = _fc1_weight(fc1_1_weight, fc1_2_weight, fc1_1_2_weight).transpose(1, 2)
-    intermediate_hidden_states = npu_group_gemm(permuted_hidden_states, fc1_weight, tokens_per_expert)
+    intermediate_hidden_states = npu_group_gemm(
+        permuted_hidden_states, fc1_weight, tokens_per_expert, fp32_wgrad, fc1_1_2_weight is not None
+    )
     intermediate_activations = _gated_activation(intermediate_hidden_states, activation, swiglu_limit, swiglu_alpha)
-    output = npu_group_gemm(intermediate_activations, fc2_weight.transpose(1, 2), tokens_per_expert)
+    output = npu_group_gemm(intermediate_activations, fc2_weight.transpose(1, 2), tokens_per_expert, fp32_wgrad)
     # NPU unpermute applies routing after fc2. Equivalent for a biasless down
     # projection; bf16 rounding can differ from the pre-fc2 fused order.
     hidden_states = torch_npu.npu_moe_token_unpermute(output, row_ids_map, probs=routing_weights)
@@ -237,6 +278,8 @@ def _npu_expert_math(
     swiglu_limit=None,
     swiglu_alpha=None,
     activation="silu",
+    fp32_wgrad=False,
+    rematerialize_weight=False,
 ):
     """Two Ascend grouped GEMMs with the gated activation between them.
 
@@ -250,9 +293,9 @@ def _npu_expert_math(
     internally and ``_deepgemm_expert_math`` does explicitly.
     """
     counts = cumsum_to_counts(cumsum)
-    intermediate = npu_group_gemm(permute_tokens, fc1_weight, counts)
+    intermediate = npu_group_gemm(permute_tokens, fc1_weight, counts, fp32_wgrad, rematerialize_weight)
     activated = _gated_activation(intermediate, activation, swiglu_limit, swiglu_alpha)
-    return npu_group_gemm(activated, fc2_weight, counts)
+    return npu_group_gemm(activated, fc2_weight, counts, fp32_wgrad)
 
 
 def _balanced_experts(tokens, gate, down, plan, group, gate_transfer, down_transfer, memory, limit, activation):
@@ -304,6 +347,7 @@ def npu_ep_fused_moe_forward(
     activation: str = "silu",
     *,
     load_balancer=None,
+    fp32_wgrad: bool = False,
 ) -> torch.Tensor:
     """NPU expert-parallel fused MoE forward pass.
 
@@ -311,6 +355,8 @@ def npu_ep_fused_moe_forward(
     plumbing is shared with every other fused row; only the per-rank math is Ascend's.
     """
     if load_balancer is not None:
+        if fp32_wgrad:
+            raise ValueError("NPU EP load balancing does not support FP32 expert wgrad.")
         if not is_silu(activation) or swiglu_alpha is not None:
             raise ValueError("Qwen3.5 EP load balancing requires standard SwiGLU.")
         from .....distributed.moe.moe_layer import dispatch_to_ep_with_replicas
@@ -343,6 +389,8 @@ def npu_ep_fused_moe_forward(
         swiglu_limit,
         swiglu_alpha,
         activation,
+        fp32_wgrad,
+        fc1_1_2_weight is not None,
         token_permute_impl="torch_npu",
     )
 
@@ -362,6 +410,7 @@ def npu_fused_moe_forward(
     activation: str = "silu",
     *,
     load_balancer=None,
+    fp32_wgrad: bool = False,
 ):
     """NPU fused MoE entry. Branches on EP."""
     # Router scores stay float32. Cast before the fused scale so the NPU GEMM
@@ -387,6 +436,7 @@ def npu_fused_moe_forward(
             swiglu_alpha=swiglu_alpha,
             activation=activation,
             load_balancer=load_balancer,
+            fp32_wgrad=fp32_wgrad,
         )
     else:
         if load_balancer is not None:
@@ -403,6 +453,7 @@ def npu_fused_moe_forward(
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             activation=activation,
+            fp32_wgrad=fp32_wgrad,
         )
     return final_hidden_states
 
@@ -423,21 +474,27 @@ def wrapper(
     dtype: str = "fp8",
     activation: str = "silu",
     load_balancer=None,
+    fp32_wgrad: bool = False,
 ) -> Tensor:
     """Call the NPU fused MoE path. Empty weights are ``None``."""
+    is_npu = _is_npu_tensor(hidden_states)
     if load_balancer is not None and not is_silu(activation):
         raise ValueError("NPU EP load balancing requires SiLU routed experts.")
-    if load_balancer is not None and hidden_states.device.type != "npu":
+    if load_balancer is not None and not is_npu:
         raise ValueError("NPU EP load balancing requires SiLU routed experts on NPU tensors.")
+    if fp32_wgrad and not is_silu(activation):
+        raise ValueError("FP32 expert wgrad requires a SiLU activation on the fused_npu MoE backend")
+    if fp32_wgrad and not is_npu:
+        raise ValueError("FP32 expert wgrad requires NPU tensors on the fused_npu MoE backend")
     supported = _supports_gated_activation(activation, swiglu_limit)
-    if hidden_states.device.type != "npu" or not supported:
+    if not is_npu or not supported:
         # The grouped path is NPU-only and computes SiLU (with its options) or tanh
         # GELU without them. The eager row runs the reference expert loop for CPU
         # tensors and unsupported activations/options, and owns the expert-parallel
         # dispatch those sharded weights need.
         from . import eager as _eager
 
-        if hidden_states.device.type == "npu":
+        if is_npu:
             logger.warning_once(
                 f"moe_experts/standard/fused_npu falls back to eager for "
                 f"activation={activation!r}, swiglu_limit={swiglu_limit!r}"
@@ -472,4 +529,5 @@ def wrapper(
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
         load_balancer=load_balancer,
+        fp32_wgrad=fp32_wgrad,
     )

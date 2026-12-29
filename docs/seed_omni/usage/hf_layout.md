@@ -200,8 +200,8 @@ Training from an upstream root:
   (skipped for `train.training_task: offline_embedding`, which exports nothing).
 - [`OmniConfig.load_checkpoint_sidecars`](../../../veomni/models/seed_omni/configuration_omni.py#L426) records the `HFSource`, which each `OmniModuleRuntime` receives.
 - `OmniModuleRuntime._build_model` builds the module on meta and
-  [attaches the key converter](../../../veomni/models/seed_omni/omni_module_runtime.py#L371);
-  [`weights_path`](../../../veomni/models/seed_omni/omni_module_runtime.py#L269) resolves through `HFSource.weights_path`.
+  [attaches the key converter](../../../veomni/models/seed_omni/omni_module_runtime.py#L433);
+  [`weights_path`](../../../veomni/models/seed_omni/omni_module_runtime.py#L325) resolves through `HFSource.weights_path`.
 - The FSDP2 / DDP wrap (per module, or [composed](../../../veomni/models/seed_omni/omni_model_runtime.py#L271)) loads weights:
   - [`load_model_weights`](../../../veomni/models/checkpoint/weights.py#L458) and the [rank-0 broadcast loader](../../../veomni/models/checkpoint/weights.py#L1381) skip keys the converter declares, without reading them;
   - [`HFSourceKeyConverter`](../../../veomni/models/seed_omni/utils/hf_layout.py#L644) renames the module's own keys and hands them to the module's converter.

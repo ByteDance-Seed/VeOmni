@@ -38,7 +38,7 @@ from ...distributed.parallel_state import use_parallel_state
 from ...utils import logging, recompute_utils
 from ...utils.checkpoint_utils import should_skip_hf_weight_load
 from ...utils.device import get_device_type
-from ..model_runtime import VeOmniModelRuntime
+from ..model_runtime import VeOmniModelRuntime, _configure_extra_parallel_checkpoint_layout
 from .mixins.offline_encoding_mixin import OfflineEncodingMixin
 from .utils.checkpoint import OmniModuleCheckpointManager
 from .utils.dispatch import unwrap_module_chain
@@ -181,6 +181,9 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         self.lr_scheduler = None
         self._global_accelerator = global_accelerator
 
+        if getattr(args.accelerator.fsdp_config.mixed_precision, "npu_expert_fp32_wgrad", False):
+            raise ValueError("NPU expert FP32 wgrad is unsupported by SeedOmni module runtime")
+
         if for_inference:
             if self.is_eager:
                 self._init_eager_inference()
@@ -226,10 +229,46 @@ class OmniModuleRuntime(VeOmniModelRuntime):
                     self.model.requires_grad_(False)
                 self._build_parallelized_model()
                 if not self.wrap_omni_model:
+                    checkpoint = getattr(self.train_args, "checkpoint", None)
+                    if getattr(checkpoint, "extra_parallel_canonical_layout", False):
+                        from ...distributed.torch_parallelize import _has_extra_parallel_plan
+                        from ...utils.dist_utils import raise_if_any_rank_failed
+
+                        error = None
+                        try:
+                            _configure_extra_parallel_checkpoint_layout(
+                                self.model,
+                                checkpoint,
+                                extra_parallel_only=getattr(self.parallel_state, "extra_parallel_only", False),
+                                require_plan=(
+                                    bool(getattr(self.parallel_state, "any_extra_parallel_enabled", False))
+                                    and _has_extra_parallel_plan(self.model)
+                                ),
+                            )
+                        except BaseException as exc:
+                            error = exc
+                        raise_if_any_rank_failed(error, "configuring Omni module checkpoint layout")
                     # Parallel-state scoping for recompute rides in the policy; the
                     # apply step inside ``_build_parallelized_model`` is the last writer.
-                    self._build_optimizer()
+                    self._build_optimizer_checked(
+                        self._checkpoint_ownership_path(),
+                        module=getattr(self, "module_name", getattr(self, "model_name", "")),
+                    )
                     self.build_checkpoint()
+
+    def _checkpoint_ownership_path(self) -> Optional[str]:
+        """Return the resume path when frozen optimizer owners must be recovered for this module."""
+        checkpoint_path = getattr(getattr(self.train_args, "checkpoint", None), "load_path", None)
+        if not checkpoint_path or not any(p.requires_grad for p in self.model.parameters()):
+            return None
+        args = getattr(self, "args", None)
+        optimizer_type = getattr(getattr(args, "optimizer", None), "type", None)
+        fsdp_mode = getattr(getattr(getattr(args, "accelerator", None), "fsdp_config", None), "fsdp_mode", None)
+        if fsdp_mode == "hyper_fsdp2" or optimizer_type == "hyper_muon":
+            return None
+        if getattr(self.model, "_fqn2spec_info", None) is not None or optimizer_type in ("muon",):
+            return checkpoint_path
+        return None
 
     @property
     def is_eager(self) -> bool:
@@ -516,7 +555,10 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         """
         with self._scoped():
             self._apply_recompute_policy()
-            self._build_optimizer()
+            self._build_optimizer_checked(
+                self._checkpoint_ownership_path(),
+                module=getattr(self, "module_name", getattr(self, "model_name", "")),
+            )
             self.build_checkpoint()
 
     def _apply_recompute_policy(self) -> None:
