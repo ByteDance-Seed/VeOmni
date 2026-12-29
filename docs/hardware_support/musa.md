@@ -4,10 +4,10 @@
 
 Start with Python 3.11 or 3.12 and compatible versions of the Moore Threads driver, MUSA runtime, PyTorch, `torch_musa` and torchvision. Keep PyTorch backend autoload enabled so `torch_musa` registers `torch.musa`. VeOmni uses MCCL for distributed training.
 
-From the repository root, use pip 25.1 or later to install VeOmni and the `transformers-stable` dependency group. Omit the `gpu` extra because it installs CUDA packages.
+From the repository root, install VeOmni without the `gpu` extra, which installs CUDA packages.
 
 ```bash
-python -m pip install -e . --group transformers-stable
+python -m pip install -e . transformers==5.27.0 "huggingface-hub>=2.4.0,<3.0"
 python -c 'import torch; assert torch.musa.is_available(); print(torch.musa.device_count())'
 ```
 
