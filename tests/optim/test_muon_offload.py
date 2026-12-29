@@ -450,8 +450,8 @@ class TestCheckpoint:
     )
     def test_sharded_dcp_roundtrip_via_multi_optimizer(self, cpu_mesh, tmp_path, save_offload, load_offload):
         """Sharded ``state_offload='cpu'`` survives real ``MultiOptimizer`` + DCP
-        save/load, including cross-flavor offload <-> resident resume."""
-        from veomni.checkpoint.dcp_checkpointer import OptimizerState
+        save/load, including refusal of an unproven offload <-> resident resume."""
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
 
         torch.manual_seed(17)
         src_model, src_opt = _build_multi_optimizer(offload=save_offload, model=_ShardedMuonModel(cpu_mesh))
@@ -476,14 +476,17 @@ class TestCheckpoint:
             assert exported_buf.to_local().device.type == "cpu"
 
         ckpt_dir = tmp_path / f"ckpt_{save_offload}_{load_offload}"
-        dcp.save({"optimizer": OptimizerState(src_model, src_opt)}, checkpoint_id=str(ckpt_dir))
+        DistributedCheckpointer.save(
+            str(ckpt_dir), {"model": src_model, "optimizer": src_opt, "_veomni_scheduler_object": None}
+        )
 
         dst_model, dst_opt = _build_multi_optimizer(offload=load_offload, model=_ShardedMuonModel(cpu_mesh))
-        with torch.no_grad():
-            dst_model.proj.to_local().copy_(src_model.proj.to_local())
-            dst_model.bias.to_local().copy_(src_model.bias.to_local())
-
-        dcp.load({"optimizer": OptimizerState(dst_model, dst_opt, load=True)}, checkpoint_id=str(ckpt_dir))
+        destination = {"model": dst_model, "optimizer": dst_opt, "_veomni_scheduler_object": None}
+        if save_offload != load_offload:
+            with pytest.raises(RuntimeError, match="identity|layout"):
+                DistributedCheckpointer.load(str(ckpt_dir), destination)
+            return
+        DistributedCheckpointer.load(str(ckpt_dir), destination)
 
         dst_muon = dst_opt.optimizers_dict["muon"]
         restored_mom = (
@@ -505,8 +508,7 @@ class TestCheckpoint:
         dst_opt.step()
 
         torch.testing.assert_close(dst_model.proj.to_local(), src_model.proj.to_local(), atol=0.0, rtol=0.0)
-        bias_tol = 0.0 if save_offload == load_offload else 1e-6
-        torch.testing.assert_close(dst_model.bias.to_local(), src_model.bias.to_local(), atol=bias_tol, rtol=bias_tol)
+        torch.testing.assert_close(dst_model.bias.to_local(), src_model.bias.to_local(), atol=0.0, rtol=0.0)
 
 
 @_CPU_PLAN
@@ -677,7 +679,7 @@ class TestAcceleratorOffload:
     def test_dcp_roundtrip_on_accelerator_device_mesh(self, tmp_path):
         """Exercises mismatched-device DTensor rewrap, pinned host memory, and
         MultiOptimizer DCP round-trip on a real accelerator."""
-        from veomni.checkpoint.dcp_checkpointer import OptimizerState
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
 
         device_type = get_device_type()
         owns_pg = not dist.is_initialized()
@@ -721,17 +723,14 @@ class TestAcceleratorOffload:
             assert holder.to_local().device.type == "cpu"
             assert holder.to_local().data_ptr() == src_muon._host_states[src_model.proj]["momentum_buffer"].data_ptr()
 
-            parallel_state = SimpleNamespace(dp_mode="fsdp2")
             ckpt_dir = tmp_path / "device_ckpt"
-            dcp.save(
-                {"optimizer": OptimizerState(src_model, src_opt, parallel_state=parallel_state)},
-                checkpoint_id=str(ckpt_dir),
+            DistributedCheckpointer.save(
+                str(ckpt_dir), {"model": src_model, "optimizer": src_opt, "_veomni_scheduler_object": None}
             )
 
             dst_model, dst_opt = _build_multi_optimizer(offload=True, model=_DeviceSharded(seed=99))
-            dcp.load(
-                {"optimizer": OptimizerState(dst_model, dst_opt, parallel_state=parallel_state, load=True)},
-                checkpoint_id=str(ckpt_dir),
+            DistributedCheckpointer.load(
+                str(ckpt_dir), {"model": dst_model, "optimizer": dst_opt, "_veomni_scheduler_object": None}
             )
 
             dst_muon = dst_opt.optimizers_dict["muon"]
