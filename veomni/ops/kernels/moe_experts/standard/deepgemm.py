@@ -18,6 +18,20 @@ from .....distributed.parallel_state import get_parallel_state
 from ..shared.activation import is_silu
 
 
+def _can_use_weighted_combine(routing_weights: Tensor) -> bool:
+    return (
+        not torch.are_deterministic_algorithms_enabled()
+        and routing_weights.ndim == 2
+        and routing_weights.shape[1] in (1, 2, 4, 6, 8)
+    )
+
+
+def _inverse_permutation(order: Tensor) -> Tensor:
+    inv_order = torch.empty(order.numel(), dtype=torch.int32, device=order.device)
+    inv_order.scatter_(0, order, torch.arange(order.numel(), dtype=torch.int32, device=order.device))
+    return inv_order
+
+
 def _experts(x, counts, fc1, fc2, swiglu_limit, recompute_weights=(True, True), free_input=False, layout=None):
     from ..shared.deepgemm import GroupedLayout, GroupedLinear, RecomputedSwiGLU
 
@@ -80,8 +94,7 @@ def _ep_forward(
         else:
             flat_experts = selected_experts.reshape(-1)
             order = torch.argsort(flat_experts, stable=True)
-            inv_order = torch.empty(order.numel(), dtype=torch.int32, device=x.device)
-            inv_order.scatter_(0, order, torch.arange(order.numel(), dtype=torch.int32, device=x.device))
+            inv_order = _inverse_permutation(order)
             token_indices = torch.div(order, top_k, rounding_mode="floor")
             local_counts = torch.zeros(num_experts, dtype=torch.int64, device=x.device)
             local_counts.scatter_add_(
@@ -155,11 +168,7 @@ def _ep_forward(
         returned = all_to_all(ep_group, sorted_outputs, input_splits, output_splits)
         del sorted_outputs
 
-        if (
-            not torch.are_deterministic_algorithms_enabled()
-            and routing_weights.ndim == 2
-            and routing_weights.shape[1] in (1, 2, 4, 6, 8)
-        ):
+        if _can_use_weighted_combine(routing_weights):
             return MoEWeightedCombine.apply(returned, routing_weights.contiguous(), inv_order)
 
         sorted_weights = routing_weights.reshape(-1).index_select(0, order).unsqueeze(-1)
@@ -290,6 +299,11 @@ def wrapper(
         raise ValueError("Expert indices must be less than num_experts.")
     x = hidden_states.index_select(0, token_indices)
     y = _experts(x, counts, fc1, fc2, swiglu_limit, recompute_weights)
+    if _can_use_weighted_combine(routing_weights):
+        from ..shared.deepgemm import MoEWeightedCombine
+
+        # ``y`` is expert-sorted; each token-major routing slot indexes back into it.
+        return MoEWeightedCombine.apply(y, routing_weights.contiguous(), _inverse_permutation(order))
     weights = routing_weights.reshape(-1).index_select(0, order)
     weighted = (y * weights[:, None]).to(hidden_states.dtype)
     return torch.zeros_like(hidden_states).index_add(0, token_indices, weighted)
