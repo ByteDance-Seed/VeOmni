@@ -176,24 +176,39 @@ def load_model_to_gpu(model: "torch.nn.Module", device: Optional[Union[str, "tor
 
 @torch.no_grad()
 def offload_gradients(model: "torch.nn.Module") -> None:
-    """Move materialized parameter gradients to CPU (no-op under CPUOffloadPolicy)."""
+    """Offload materialized parameter gradients to CPU (no-op under CPUOffloadPolicy).
+
+    PyTorch requires ``param.grad`` to reside on the same device as ``param``,
+    so gradients are stashed on the parameter and detached from ``param.grad``
+    until :func:`load_gradients` restores them.
+    """
     if _is_fsdp_cpu_offload_enabled(model):
         return
     for param in model.parameters():
         if param.grad is not None and param.grad.device.type != "cpu":
-            param.grad = param.grad.to("cpu", non_blocking=True)
+            param._veomni_offloaded_grad = param.grad.to("cpu", non_blocking=True)
+            param.grad = None
 
 
 @torch.no_grad()
 def load_gradients(model: "torch.nn.Module", device: Optional[Union[str, "torch.device", int]] = None) -> None:
-    """Move parameter gradients back to ``device`` (no-op under CPUOffloadPolicy)."""
+    """Restore offloaded parameter gradients onto each parameter's device."""
     if _is_fsdp_cpu_offload_enabled(model):
         return
-    if device is None:
-        device = get_device_id() if get_device_type() != "cpu" else "cpu"
     for param in model.parameters():
-        if param.grad is not None and param.grad.device != torch.device(device):
-            param.grad = param.grad.to(device, non_blocking=True)
+        offloaded = getattr(param, "_veomni_offloaded_grad", None)
+        if offloaded is not None:
+            target = param.device if device is None else torch.device(device)
+            if target != param.device:
+                target = param.device
+            param.grad = offloaded.to(target, non_blocking=True)
+            del param._veomni_offloaded_grad
+
+
+def _is_host_state_optimizer(optimizer: "torch.optim.Optimizer") -> bool:
+    from ..optim.host_state import HostStateMixin
+
+    return isinstance(optimizer, HostStateMixin)
 
 
 def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torch.optim.Optimizer]":
@@ -217,10 +232,11 @@ def offload_optimizer(optimizer: "torch.optim.Optimizer") -> None:
     """Move all optimizer state tensors to CPU in place.
 
     Compatible with VeOmni's ``MultiOptimizer`` wrapper as well as a plain
-    :class:`torch.optim.Optimizer`.
+    :class:`torch.optim.Optimizer`. Skips ``HostStateMixin`` optimizers whose
+    state residency is already managed on host memory.
     """
     for opt in _iter_inner_optimizers(optimizer):
-        if not opt.state:
+        if _is_host_state_optimizer(opt) or not opt.state:
             continue
         for param_group in opt.param_groups:
             for param in param_group["params"]:
@@ -234,22 +250,30 @@ def offload_optimizer(optimizer: "torch.optim.Optimizer") -> None:
 def load_optimizer(
     optimizer: "torch.optim.Optimizer",
     device: Optional[Union[str, "torch.device", int]] = None,
+    *,
+    cpu_offload: bool = False,
 ) -> None:
-    """Move all optimizer state tensors back to ``device`` in place."""
+    """Move all optimizer state tensors back to ``device`` in place.
+
+    Args:
+        optimizer: Optimizer or ``MultiOptimizer`` to restore.
+        device: Target device. Defaults to the current accelerator device.
+        cpu_offload: When ``True`` (FSDP2 ``CPUOffloadPolicy``), keeps
+            optimizer states on CPU so they match CPU-resident sharded params.
+    """
+    if cpu_offload:
+        return
     if device is None:
         device = get_device_id() if get_device_type() != "cpu" else "cpu"
     for opt in _iter_inner_optimizers(optimizer):
-        if not opt.state:
+        if _is_host_state_optimizer(opt) or not opt.state:
             continue
         for param_group in opt.param_groups:
+            keep_cpu_step = not (param_group.get("fused") or param_group.get("capturable"))
             for param in param_group["params"]:
-                if param.device.type == "cpu":
-                    # Under FSDP2 CPUOffloadPolicy sharded params and grads stay on CPU;
-                    # moving optimizer states to GPU breaks multi-tensor Adam device checks.
-                    continue
                 state = opt.state[param]
                 for key, value in state.items():
                     if isinstance(value, torch.Tensor):
-                        if key == "step" and value.ndim == 0 and value.device.type == "cpu":
+                        if key == "step" and value.ndim == 0 and value.device.type == "cpu" and keep_cpu_step:
                             continue
                         state[key] = value.to(device, non_blocking=True)
