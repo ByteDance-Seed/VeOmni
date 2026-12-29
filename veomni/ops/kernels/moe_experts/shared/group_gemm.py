@@ -158,17 +158,19 @@ def activation_fwd(x: tl.tensor, ACTIVATION: tl.constexpr):
 
 
 @triton.jit
-def _same_nk_tile_prefix_kernel(cumsum_ptr, prefix_ptr, G: tl.constexpr, LANES: tl.constexpr):
-    """Prefix the number of 128-row tiles owned by each expert on-device."""
+def _same_nk_tile_prefix_kernel(cumsum_ptr, prefix_ptr, G: tl.constexpr, LANES: tl.constexpr, BLOCK_M: tl.constexpr):
+    """Prefix the number of row tiles owned by each expert on-device."""
     gids = tl.arange(0, LANES)
     # Widen before ceil division so counts near INT32_MAX cannot wrap.
     ends = tl.load(cumsum_ptr + gids, mask=gids < G, other=0).to(tl.int64)
     starts = tl.load(cumsum_ptr + gids - 1, mask=(gids > 0) & (gids < G), other=0).to(tl.int64)
-    tiles = tl.where(gids < G, tl.cdiv(ends - starts, 128), 0)
+    tiles = tl.where(gids < G, tl.cdiv(ends - starts, BLOCK_M), 0)
     tl.store(prefix_ptr + gids, tl.cumsum(tiles), mask=gids < G)
 
 
-def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional[torch.Tensor]:
+def merged_same_nk_tile_prefix(
+    cumsum_M: torch.Tensor, total_M: int, *, swap_ab: bool = False
+) -> Optional[torch.Tensor]:
     """Build an optional device schedule without reading expert counts on the host."""
     G = cumsum_M.numel()
     if not is_nvidia_cuda_device(cumsum_M.device) or _GROUP_GEMM_BLOCK["BLOCK_M"] != 128 or G <= 0 or total_M <= 0:
@@ -183,7 +185,7 @@ def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional
     assert cumsum_M.dtype in (torch.int32, torch.int64)
     prefix = torch.empty_like(cumsum_M)
     with get_torch_device().device(cumsum_M.device):
-        _same_nk_tile_prefix_kernel[(1,)](cumsum_M, prefix, G, triton.next_power_of_2(G))
+        _same_nk_tile_prefix_kernel[(1,)](cumsum_M, prefix, G, triton.next_power_of_2(G), 32 if swap_ab else 128)
     return prefix
 
 
@@ -221,6 +223,7 @@ def group_gemm_same_nk_kernel(
     HAS_ACTIVATION: tl.constexpr,
     SAVE_ACTIVATION: tl.constexpr,
     COMPACT_SCHEDULE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
     b_extra_ptr=None,
     LOCAL_G: tl.constexpr = 0,
     HAS_EXTRA: tl.constexpr = False,
@@ -281,7 +284,10 @@ def group_gemm_same_nk_kernel(
     b_ptrs = b_ptr + (blk_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
     c_ptrs = c_ptr + N * offs_m[:, None] + 1 * offs_n[None, :]
 
-    if ACCUMULATE_TO_C:
+    if SWAP_AB:
+        tl.static_assert(not ACCUMULATE_TO_C and not HAS_ACTIVATION and not HAS_EXTRA)
+        c = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    elif ACCUMULATE_TO_C:
         c = load_with_pred_2d(
             c_ptrs,
             False,
@@ -297,11 +303,17 @@ def group_gemm_same_nk_kernel(
         a = load_with_pred_1d(a_ptrs, K_ALIGNED, blk_k[None, :] < K - k * BLOCK_K, other=0)
         b = load_with_pred_1d(b_ptrs, K_ALIGNED, blk_k[:, None] < K - k * BLOCK_K, other=0)
 
-        c = tl.dot(a, b, c)
+        if SWAP_AB:
+            # The shorter token axis maps to WGMMA N. Transpose in registers for the usual output layout.
+            c = tl.dot(tl.trans(b), tl.trans(a), c)
+        else:
+            c = tl.dot(a, b, c)
 
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
+    if SWAP_AB:
+        c = tl.trans(c)
     if HAS_ACTIVATION:
         # Makes GELU_APPROX faster, not sure why..
         c = make_blocked(c, c_ptr.dtype.element_ty)
@@ -319,19 +331,25 @@ def group_gemm_same_nk_kernel(
     store_with_pred_2d(c_ptrs, c, False, N_ALIGNED, offs_m[:, None] < m_size, offs_n[None, :] < N)
 
 
-def same_nk_tile_schedule(cumsum_M: torch.Tensor, total_M: int) -> tuple[Optional[torch.Tensor], Optional[int]]:
+def same_nk_tile_schedule(
+    cumsum_M: torch.Tensor, total_M: int, *, swap_ab: bool = False
+) -> tuple[Optional[torch.Tensor], Optional[int]]:
     """Build one eager row-tile prefix and its host-side total-row contract.
 
     The prefix follows the expert boundaries in ``cumsum_M`` and can be reused
-    only by inputs with the same row grouping and ``total_M`` rows. Compile,
-    capture and unsupported metadata retain the original shape-based schedule.
+    only by inputs with the same row grouping, ``total_M`` rows and ``swap_ab``.
+    Compile, capture and unsupported metadata retain the original shape-based schedule.
     No device scalar is read by this selection or prefix construction.
     """
     if scheduling.must_use_shape_derived_bound():
         return None, None
     if type(total_M) is not int:
         raise TypeError("Schedule total_M must be a Python int")
-    prefix = merged_same_nk_tile_prefix(cumsum_M, total_M)
+    prefix = (
+        merged_same_nk_tile_prefix(cumsum_M, total_M, swap_ab=True)
+        if swap_ab
+        else merged_same_nk_tile_prefix(cumsum_M, total_M)
+    )
     return prefix, total_M if prefix is not None else None
 
 
@@ -349,6 +367,7 @@ def group_gemm_same_nk(
     tile_total_M: Optional[int] = None,
     *,
     b_extra: Optional[torch.Tensor] = None,
+    swap_ab: bool = False,
 ):
     """Grouped gemm for same nk
 
@@ -362,10 +381,11 @@ def group_gemm_same_nk(
     activation -- activation type if needed
     save_activation -- return the activation's input or not
     c -- which tensor accumulate to, c = c + ggemm(a, b)
-    tile_cumsum -- optional device prefix of per-expert 128-row tile counts
+    tile_cumsum -- optional device prefix of per-expert row tile counts
     tile_total_M -- host integer row total used to build tile_cumsum; required
                     with a prefix and equal to a.shape[0]
     b_extra -- dense extra weight groups for the trailing physical expert slots
+    swap_ab -- compute B.T @ A.T with a 32-row token tile; requires the matching device prefix
     """
     if transpose_b:
         G, N, K = b.shape
@@ -415,6 +435,11 @@ def group_gemm_same_nk(
         act = torch.empty_like(c)
 
     use_compact = tile_cumsum is not None and _GROUP_GEMM_BLOCK["BLOCK_M"] == 128
+    if swap_ab:
+        assert use_compact and c_is_none and activation is None and b_extra is None
+        block = {**_GROUP_GEMM_BLOCK, "BLOCK_M": 32, "BLOCK_N": 64}
+    else:
+        block = _GROUP_GEMM_BLOCK
 
     def grid(meta):
         """Bound the launch using shapes only, including when a prefix exists."""
@@ -445,7 +470,8 @@ def group_gemm_same_nk(
             ACTIVATION=activation,
             SAVE_ACTIVATION=save_activation,
             COMPACT_SCHEDULE=use_compact,
-            **_GROUP_GEMM_BLOCK,
+            SWAP_AB=swap_ab,
+            **block,
         )
 
     if save_activation:
