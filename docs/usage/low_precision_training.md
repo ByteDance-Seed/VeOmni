@@ -98,7 +98,7 @@ With `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
 projections above, eager native FSDP2 with BF16 mixed precision automatically
 uses tensorwise FP8 parameter AllGather directly from FP32 master weights (no
 extra FSDP config required). The rowwise recipes automatically use FP32-direct
-(`qat_fp32`) AllGather so weights quantize directly from FP32 without BF16
+(`fp32`) AllGather so weights quantize directly from FP32 without BF16
 intermediate rounding.
 
 For each unshard, each rank computes the local absolute maximum from its FP32
@@ -300,7 +300,7 @@ shard and avoids quantizing the gathered weight on each rank.
 Requires eager native FSDP2 with BF16 mixed precision (including
 `CPUOffloadPolicy`). Pre-quantized MXFP8 transport requires even dim-0 sharding
 with both local dimensions divisible by 32 (otherwise falling back automatically
-to FP32 pass-through `qat_fp32`).
+to FP32 pass-through `fp32`).
 Unselected tied embeddings and heads keep their ordinary FSDP behavior.
 Partial resharding and model compilation are unsupported with this option.
 Per-site MXFP8 selections still apply.

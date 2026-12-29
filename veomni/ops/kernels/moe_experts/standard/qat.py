@@ -164,7 +164,7 @@ def all_gather_spec(owner, path: str, attr: str, op):
     * ``dtype="fp4"`` (resolved from ``op.kwargs`` or ``owner.expert_dtype``):
       uses ``dtype="mxfp4"`` (Order A: local FP32 -> packed MXFP4 + UE8M0 scale
       -> FSDP2 all-gather -> lossless BF16 dequantization).
-    * ``dtype="fp8"``: uses ``dtype="qat_fp32"`` (Order B: FP32 pass-through
+    * ``dtype="fp8"``: uses ``dtype="fp32"`` (Order B: FP32 pass-through
       all-gather -> direct FP32 fake-quantization in forward).
     """
     expert_dtype = op.kwargs.get("dtype") or getattr(owner, "expert_dtype", None) or "fp8"
@@ -172,8 +172,8 @@ def all_gather_spec(owner, path: str, attr: str, op):
         return None
 
     from .....distributed.fsdp2.low_precision_all_gather import (
+        build_fp32_all_gather_hook,
         build_mxfp4_qat_expert_hook,
-        build_qat_fp32_hook,
     )
     from ....registry import AllGatherSpec
 
@@ -198,8 +198,8 @@ def all_gather_spec(owner, path: str, attr: str, op):
             key=("qat_moe", "mxfp4"),
         )
     return AllGatherSpec(
-        dtype="qat_fp32",
+        dtype="fp32",
         collect_targets=collect_targets,
-        build_hook=build_qat_fp32_hook,
-        key=("qat_moe", "qat_fp32"),
+        build_hook=build_fp32_all_gather_hook,
+        key=("qat_moe", "fp32"),
     )

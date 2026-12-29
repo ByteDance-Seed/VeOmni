@@ -107,12 +107,12 @@ def wrapper(
         if bias.numel() != 0 and (bias.shape != (expected,) or bias.device != x.device):
             raise ValueError("Non-empty gated-MLP bias must match its projection output width and device.")
 
-    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, RecomputedSwiGLU, get_uniform_layout
 
-    gate_w_src = unwrap_fp32_qat_weight(gate_w)
-    up_w_src = unwrap_fp32_qat_weight(up_w)
-    down_w_src = unwrap_fp32_qat_weight(down_w)
+    gate_w_src = unwrap_fp32_weight(gate_w)
+    up_w_src = unwrap_fp32_weight(up_w)
+    down_w_src = unwrap_fp32_weight(down_w)
 
     x_2d = x.reshape(-1, hidden)
     layout = get_uniform_layout(x_2d.shape[0], 1, x.device)

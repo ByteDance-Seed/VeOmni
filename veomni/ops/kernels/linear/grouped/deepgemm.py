@@ -71,10 +71,10 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() != 0 and (bias.shape != (weight.shape[0],) or bias.device != x.device):
         raise ValueError("Non-empty bias must have shape [n_groups * out_per_group] on the same device as input.")
 
-    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_qat_weight
+    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
 
-    w = unwrap_fp32_qat_weight(weight)
+    w = unwrap_fp32_weight(weight)
     # One contiguous group per head group: the block-diagonal projection is a
     # grouped GEMM whose groups share the same token count, so the layout is a
     # uniform one and every group's row block is its own head group's tokens.

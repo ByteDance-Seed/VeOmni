@@ -126,13 +126,13 @@ def test_low_precision_all_gather_auto_discovery(monkeypatch):
     hybrid.q_proj = nn.Linear(64, 64)
     hybrid.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
     hybrid.k_proj = nn.Linear(64, 64)
-    # torchao with nvfp4 declares FP32 pass-through all-gather (qat_fp32) so weights quantize directly from FP32.
+    # torchao with nvfp4 declares FP32 pass-through all-gather (fp32) so weights quantize directly from FP32.
     hybrid.veomni_k_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "nvfp4"}))
     hybrid.experts = nn.Module()
     hybrid.experts.veomni_moe = VeomniOp("moe_experts", "standard", OpsSelection(name="deepgemm"))
 
     mp = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
-    assert resolve_low_precision_all_gather(hybrid, mp) == ("fp8", "mxfp8", "qat_fp32")
+    assert resolve_low_precision_all_gather(hybrid, mp) == ("fp32", "fp8", "mxfp8")
     assert resolve_low_precision_all_gather(hybrid, mp, fsdp_mode="ddp") == ()
     assert resolve_low_precision_all_gather(hybrid, mp, extra_parallel_only=True) == ()
     assert resolve_low_precision_all_gather(hybrid, mp, compile_enabled=True) == ()
@@ -147,7 +147,7 @@ def test_low_precision_all_gather_auto_discovery(monkeypatch):
         dense.veomni_q_proj = VeomniOp(
             "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": recipe})
         )
-        active = ("fp8",) if recipe in (None, "tensorwise") else ("qat_fp32",)
+        active = ("fp8",) if recipe in (None, "tensorwise") else ("fp32",)
         assert resolve_low_precision_all_gather(dense, mp) == active
 
     dense.veomni_q_proj = VeomniOp(

@@ -17,7 +17,7 @@ from ...ops.registry import AllGatherSpec, VeomniOp
 from ...ops.torchao import MXFP8_BLOCK_SIZE, _require_mxfp8_runtime
 from ...utils import logging
 from ...utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
-from .low_precision_weight import FP32QatWeight, MXFP8AllGather, PreQuantizedQatWeight
+from .low_precision_weight import FP32GatheredWeight, MXFP8AllGather, PreQuantizedQatWeight
 
 
 logger = logging.get_logger(__name__)
@@ -157,7 +157,7 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
     return _MXFP4ExpertAllGather(shape, dim)
 
 
-class _QatFP32AllGather:
+class _FP32AllGather:
     """FSDP2 all-gather hook that transports weights in FP32 without BF16 casting."""
 
     def __init__(self, shape: tuple[int, ...], padded_size: tuple[int, ...], shard_dim: int):
@@ -182,18 +182,18 @@ class _QatFP32AllGather:
             if out.fp32_data.data_ptr() != src.data_ptr():
                 out.fp32_data.copy_(src)
             return None
-        return FP32QatWeight(src), ()
+        return FP32GatheredWeight(src), ()
 
 
-def build_qat_fp32_hook(param, fqn: str) -> _QatFP32AllGather:
+def build_fp32_all_gather_hook(param, fqn: str) -> _FP32AllGather:
     """Build FP32 pass-through all-gather hook for an FSDP2-managed weight."""
     local = param._sharded_local_tensor
     shape, padded_size, dim = tuple(param._orig_size), tuple(param.padded_sharded_param_size), param.fsdp_placement.dim
     if local.dtype != torch.float32 or not local.is_contiguous() or (dim != 0 and tuple(local.shape) != padded_size):
         raise ValueError(
-            f"QAT FP32 all-gather requires contiguous FP32 shards (even when Shard(dim!=0)): {fqn}, {tuple(local.shape)}."
+            f"FP32 all-gather requires contiguous FP32 shards (even when Shard(dim!=0)): {fqn}, {tuple(local.shape)}."
         )
-    return _QatFP32AllGather(shape, padded_size, dim)
+    return _FP32AllGather(shape, padded_size, dim)
 
 
 def make_fp32_all_gather_spec(
@@ -217,16 +217,16 @@ def make_fp32_all_gather_spec(
             )
             if not valid:
                 raise ValueError(
-                    f"QAT all-gather requires nn.Linear at '{child_path}', got {type(layer).__name__ if layer else None}."
+                    f"FP32 all-gather requires nn.Linear at '{child_path}', got {type(layer).__name__ if layer else None}."
                 )
             targets.append((f"{child_path}.weight", layer.weight))
         return tuple(targets)
 
     return AllGatherSpec(
-        dtype="qat_fp32",
+        dtype="fp32",
         collect_targets=collect_targets,
-        build_hook=build_qat_fp32_hook,
-        key=("qat_linear", "qat_fp32"),
+        build_hook=build_fp32_all_gather_hook,
+        key=("linear", "fp32"),
     )
 
 
@@ -542,9 +542,9 @@ def register_low_precision_all_gather(
                     raise
                 # Fall back to FP32 pass-through when local shard alignment precludes pre-AG quantization.
                 try:
-                    hook = build_qat_fp32_hook(param, fqn)
-                    resolved_dtype = "qat_fp32"
-                    logger.info_rank0(f"Falling back from {spec.dtype} to qat_fp32 all-gather on {fqn}: {exc}")
+                    hook = build_fp32_all_gather_hook(param, fqn)
+                    resolved_dtype = "fp32"
+                    logger.info_rank0(f"Falling back from {spec.dtype} to fp32 all-gather on {fqn}: {exc}")
                 except ValueError as fallback_exc:
                     logger.warning_rank0(f"Skipping automatic low-precision all-gather on {fqn}: {fallback_exc}")
                     skipped += 1

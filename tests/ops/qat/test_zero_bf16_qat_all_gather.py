@@ -21,7 +21,7 @@ from veomni.distributed.fsdp2.low_precision_all_gather import (
     resolve_low_precision_all_gather,
 )
 from veomni.distributed.fsdp2.low_precision_weight import (
-    FP32QatWeight,
+    FP32GatheredWeight,
     PreQuantizedQatWeight,
     is_low_precision_gathered_weight,
 )
@@ -259,7 +259,7 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         active = resolve_low_precision_all_gather(
             model, MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
         )
-        assert active == ("mxfp4", "qat_fp32"), f"Unexpected active modes: {active}"
+        assert active == ("fp32", "mxfp4"), f"Unexpected active modes: {active}"
 
         mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
         fully_shard(
@@ -280,7 +280,7 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
 
         counts = register_low_precision_all_gather(model)
-        assert counts == {"mxfp4": 2, "qat_fp32": 7}, f"Unexpected hook counts: {counts}"
+        assert counts == {"mxfp4": 2, "fp32": 7}, f"Unexpected hook counts: {counts}"
 
         observed: dict[str, tuple[type, torch.dtype]] = {}
 
@@ -331,9 +331,9 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         with fwd_ctx:
             y = model(x, top_k_index, top_k_weights)
         assert observed["experts_fp4"][0] is PreQuantizedQatWeight
-        assert observed["experts_fp8"][0] is FP32QatWeight
-        assert observed["proj"][0] is FP32QatWeight
-        assert observed["grouped"][0] is FP32QatWeight
+        assert observed["experts_fp8"][0] is FP32GatheredWeight
+        assert observed["proj"][0] is FP32GatheredWeight
+        assert observed["grouped"][0] is FP32GatheredWeight
         assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
         assert torch.equal(y, y_ref), f"Step 1 forward mismatch (shard_dim={expert_shard_dim})!"
 
@@ -385,9 +385,9 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
         y_ref2 = _run_ref_step()
         y2 = model(x, top_k_index, top_k_weights)
         assert observed["experts_fp4"][0] is PreQuantizedQatWeight, "MXFP4 hook lost after reload!"
-        assert observed["experts_fp8"][0] is FP32QatWeight, "FP8 expert hook lost after reload!"
-        assert observed["proj"][0] is FP32QatWeight, "QAT FP32 hook lost after reload!"
-        assert observed["grouped"][0] is FP32QatWeight, "Grouped QAT FP32 hook lost after reload!"
+        assert observed["experts_fp8"][0] is FP32GatheredWeight, "FP8 expert hook lost after reload!"
+        assert observed["proj"][0] is FP32GatheredWeight, "QAT FP32 hook lost after reload!"
+        assert observed["grouped"][0] is FP32GatheredWeight, "Grouped QAT FP32 hook lost after reload!"
         assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
         assert torch.equal(y2, y_ref2), f"Step 2 post-reload forward mismatch (shard_dim={expert_shard_dim})!"
 
@@ -434,7 +434,7 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
             model,
             MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32"),
         )
-        assert active == ("mxfp4", "qat_fp32"), f"Unexpected active modes under CPU offload: {active}"
+        assert active == ("fp32", "mxfp4"), f"Unexpected active modes under CPU offload: {active}"
 
         mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
         offload_policy = CPUOffloadPolicy(pin_memory=False)
@@ -470,7 +470,7 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
         )
 
         counts = register_low_precision_all_gather(model)
-        assert counts == {"mxfp4": 2, "qat_fp32": 7}, f"Unexpected hook counts: {counts}"
+        assert counts == {"mxfp4": 2, "fp32": 7}, f"Unexpected hook counts: {counts}"
         for name, p in model.named_parameters():
             assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}, got {p.to_local().device}"
 
@@ -518,9 +518,9 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
             y_ref = _run_ref_step()
             y = model(x, top_k_index, top_k_weights)
             assert observed["experts_fp4"][0] is PreQuantizedQatWeight
-            assert observed["experts_fp8"][0] is FP32QatWeight
-            assert observed["proj"][0] is FP32QatWeight
-            assert observed["grouped"][0] is FP32QatWeight
+            assert observed["experts_fp8"][0] is FP32GatheredWeight
+            assert observed["proj"][0] is FP32GatheredWeight
+            assert observed["grouped"][0] is FP32GatheredWeight
             assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
             assert torch.equal(y, y_ref), f"CPU-offload Step {step} forward mismatch (shard_dim={expert_shard_dim})!"
 

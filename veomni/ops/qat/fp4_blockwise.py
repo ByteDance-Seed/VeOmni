@@ -250,11 +250,11 @@ class _Fp4FakeQuantWeight(torch.autograd.Function):
     def forward(ctx, weight: torch.Tensor, block_size: int) -> torch.Tensor:
         """Return the quantize-dequantize round trip for ``weight`` as BF16."""
         require_tilelang_sm90()
-        from ...distributed.fsdp2.low_precision_weight import FP32QatWeight
+        from ...distributed.fsdp2.low_precision_weight import FP32GatheredWeight
         from .quant import fp4_act_quant
 
         ctx.weight_dtype = weight.dtype
-        src = weight.fp32_data if isinstance(weight, FP32QatWeight) else weight.detach()
+        src = weight.fp32_data if isinstance(weight, FP32GatheredWeight) else weight.detach()
         return fp4_act_quant(src, block_size, dequant=True)
 
     @staticmethod

@@ -29,23 +29,17 @@ _LOW_PRECISION_UNWRAP_BACKWARDS = frozenset(
 def is_low_precision_gathered_weight(tensor: torch.Tensor) -> bool:
     """Return whether ``tensor`` aliases an FSDP2-managed low-precision gathered weight.
 
-    Covers wrapper subclasses as well as straight-through unwrapped weight views
-    saved in ``ctx.save_for_backward`` (whose underlying storage is freed and
-    reallocated by FSDP2 across reshard/unshard).
+    Covers :class:`GatheredWeightView` subclasses, TorchAO's ``Float8TrainingTensor``,
+    and straight-through unwrapped weight views saved in ``ctx.save_for_backward``.
     """
-    from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
-
-    if isinstance(
-        tensor,
-        (FP8ExpertWeight, MXFP8GatheredWeight, PreQuantizedQatWeight, FP32QatWeight),
-    ) or is_tensorwise_fp8_weight(tensor):
+    if isinstance(tensor, GatheredWeightView) or is_tensorwise_fp8_weight(tensor):
         return True
     grad_fn = getattr(tensor, "grad_fn", None)
     return grad_fn is not None and type(grad_fn).__name__ in _LOW_PRECISION_UNWRAP_BACKWARDS
 
 
-class _BF16WeightView(torch.Tensor):
-    """Base BF16-facing FSDP2 compute-only weight wrapper sharing minimal dispatch."""
+class GatheredWeightView(torch.Tensor):
+    """Base BF16-facing FSDP2 compute-only gathered weight wrapper sharing minimal dispatch."""
 
     @classmethod
     def _wrap_clone(cls, weight):
@@ -66,12 +60,14 @@ class _BF16WeightView(torch.Tensor):
             return torch.empty(
                 args[1], device=kwargs.get("device", weight.device), dtype=kwargs.get("dtype", weight.dtype)
             )
-        raise NotImplementedError(f"Unsupported operation {func} on {cls.__name__}.")
+        raise NotImplementedError(
+            f"Unsupported operation {func} on {cls.__name__}; read the FP32 master parameter instead."
+        )
 
     __torch_function__ = torch._C._disabled_torch_function_impl
 
 
-class PreQuantizedQatWeight(_BF16WeightView):
+class PreQuantizedQatWeight(GatheredWeightView):
     """BF16 view of a QAT weight already quantized from FP32 prior to FSDP all-gather."""
 
     @staticmethod
@@ -106,11 +102,11 @@ def unwrap_prequantized_qat_weight(weight: torch.Tensor) -> torch.Tensor:
     return _UnwrapPreQuantizedQatWeight.apply(weight) if isinstance(weight, PreQuantizedQatWeight) else weight
 
 
-class FP32QatWeight(_BF16WeightView):
+class FP32GatheredWeight(GatheredWeightView):
     """BF16-facing FSDP2 wrapper carrying an untruncated FP32 master weight.
 
     Exposes ``dtype=bfloat16`` so FSDP2 ``foreach_reduce`` sees uniform gradient
-    dtypes across mixed QAT/BF16 blocks while quantizers read raw ``fp32_data``.
+    dtypes across mixed low-precision/BF16 blocks while quantizers read raw ``fp32_data``.
     """
 
     @staticmethod
@@ -126,12 +122,12 @@ class FP32QatWeight(_BF16WeightView):
         return cls(weight.fp32_data)
 
     def __repr__(self) -> str:
-        return f"FP32QatWeight(shape={tuple(self.shape)})"
+        return f"FP32GatheredWeight(shape={tuple(self.shape)})"
 
 
 class _UnwrapFP32Weight(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, weight: FP32QatWeight) -> torch.Tensor:
+    def forward(ctx, weight: FP32GatheredWeight) -> torch.Tensor:
         ctx.weight_dtype = weight.dtype
         return weight.fp32_data
 
@@ -140,23 +136,13 @@ class _UnwrapFP32Weight(torch.autograd.Function):
         return grad_output.to(ctx.weight_dtype)
 
 
-def unwrap_fp32_qat_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Return a plain differentiable FP32 tensor for an :class:`FP32QatWeight`."""
-    return _UnwrapFP32Weight.apply(weight) if isinstance(weight, FP32QatWeight) else weight
+def unwrap_fp32_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Return a plain differentiable FP32 tensor for an :class:`FP32GatheredWeight`."""
+    return _UnwrapFP32Weight.apply(weight) if isinstance(weight, FP32GatheredWeight) else weight
 
 
-class MXFP8GatheredWeight(torch.Tensor):
-    """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks.
-
-    This is a **compute-only view** owned by FSDP's ``_unsharded_param``. Only the
-    ops FSDP and the MXFP8 GEMMs need are dispatched: ``detach``, ``alias``,
-    ``as_strided`` and the empty-bias ``new_empty`` sentinel. Everything else
-    raises rather than silently handing back dequantized values that would differ
-    from the FP32 master shard the optimizer, DCP and HF export work on -- a
-    lossy ``clone()`` or ``float()`` reaching a checkpoint would be worse than an
-    error. Inspect the master parameter (``model.get_parameter(fqn)`` on the
-    unwrapped module, or the sharded DTensor) for anything but debugging.
-    """
+class MXFP8GatheredWeight(GatheredWeightView):
+    """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks."""
 
     @staticmethod
     def __new__(cls, row_data, row_scale, col_data, col_scale):
@@ -164,12 +150,11 @@ class MXFP8GatheredWeight(torch.Tensor):
         result.payload = (row_data, row_scale, col_data, col_scale)
         return result
 
-    def __repr__(self) -> str:
-        """Describe the payload without materializing it.
+    @classmethod
+    def _wrap_clone(cls, weight):
+        return cls(*weight.payload)
 
-        A wrapper subclass would otherwise print through ``aten.view``, which is
-        not dispatched here, so ``repr(param)`` and ``str(param)`` raised.
-        """
+    def __repr__(self) -> str:
         row_data, row_scale, col_data, col_scale = self.payload
         return (
             f"MXFP8GatheredWeight(shape={tuple(self.shape)}, dtype=torch.bfloat16, "
@@ -192,30 +177,6 @@ class MXFP8GatheredWeight(torch.Tensor):
             block_size=MXFP8_BLOCK_SIZE,
             kernel_preference=KernelPreference.EMULATED if emulated else KernelPreference.AUTO,
         )
-
-    @classmethod
-    def __torch_dispatch__(cls, func, types, args, kwargs=None):
-        weight = args[0]
-        kwargs = kwargs or {}
-        if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
-            return return_and_correct_aliasing(func, args, kwargs, cls(*weight.payload))
-        if func == torch.ops.aten.as_strided.default:
-            size, stride = args[1:3]
-            offset = args[3] if len(args) > 3 else kwargs.get("storage_offset", 0)
-            if tuple(size) == tuple(weight.shape) and tuple(stride) == weight.stride() and offset == 0:
-                return return_and_correct_aliasing(func, args, kwargs, cls(*weight.payload))
-        if func == torch.ops.aten.new_empty.default:
-            # Empty bias sentinel used by gated MLP.
-            return torch.empty(
-                args[1], device=kwargs.get("device", weight.device), dtype=kwargs.get("dtype", weight.dtype)
-            )
-        raise NotImplementedError(
-            f"Unsupported operation {func} on a gathered MXFP8 weight. This wrapper only serves "
-            "FSDP's unshard plumbing and the MXFP8 GEMMs; read the FP32 master parameter instead "
-            "(the sharded DTensor on the wrapped module, or `model.get_parameter(fqn)` before wrapping)."
-        )
-
-    __torch_function__ = torch._C._disabled_torch_function_impl
 
 
 class MXFP8AllGather:
