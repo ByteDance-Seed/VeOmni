@@ -967,6 +967,21 @@ def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, O
             f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
             f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
         )
+    conflicting_offload = [
+        name
+        for name, module in modules.items()
+        if (
+            module.accelerator.fsdp_config.cpu_offload_extra_parallel_names
+            != fsdp_config.cpu_offload_extra_parallel_names
+            or module.accelerator.fsdp_config.cpu_offload_exclude_module_patterns
+            != fsdp_config.cpu_offload_exclude_module_patterns
+        )
+    ]
+    if conflicting_offload:
+        raise ValueError(
+            "fsdp_scope='model' uses one selective ExtraParallel CPU offload setting. "
+            f"Set it on the top-level accelerator or use fsdp_scope='module' for overrides on {sorted(conflicting_offload)}."
+        )
     if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so top-level "

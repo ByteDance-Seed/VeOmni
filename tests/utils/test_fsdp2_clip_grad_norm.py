@@ -6,7 +6,14 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.clip_grad_norm import veomni_clip_grad_norm, veomni_omni_module_clip_grad_norm
-from veomni.distributed.fsdp2.clip_grad_norm import _fsdp_grad_norm_reduce_groups, _local_pth_sum
+from veomni.distributed.fsdp2.clip_grad_norm import (
+    _clip_grads_with_norm,
+    _fsdp_grad_norm_reduce_groups,
+    _local_pth_sum,
+)
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu", nproc=1))
 
 
 _fsdp2_clip_grad_norm_mod = importlib.import_module("veomni.distributed.fsdp2.clip_grad_norm")
@@ -166,3 +173,61 @@ def test_disabled_clip_grad_norm_skips_clip_and_preserves_grad_sync(
     assert sync_calls == expected_sync
     for param, original_grad in zip(model.parameters(), original_grads):
         torch.testing.assert_close(param.grad, original_grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_cpu_shards_use_one_external_global_clip_coefficient(dtype):
+    # The supplied norm includes other ownership buckets/ranks. Recomputing a
+    # local-only norm would produce a different update.
+    params = [torch.nn.Parameter(torch.ones(2, dtype=dtype)), torch.nn.Parameter(torch.ones(1, dtype=dtype))]
+    params[0].grad = torch.tensor([3.0, 4.0], dtype=dtype)
+    params[1].grad = torch.tensor([12.0], dtype=dtype)
+    norm = torch.tensor(26.0)
+    expected = [p.grad.clone().mul_(torch.clamp(13.0 / (norm + 1e-6), max=1.0)) for p in params]
+    _clip_grads_with_norm(params, 13.0, norm)
+    for parameter, reference in zip(params, expected, strict=True):
+        assert torch.equal(parameter.grad, reference)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"cpu_offload_extra_parallel_names": ["ep"], "offload": True},
+        {"cpu_offload_extra_parallel_names": ["ep"], "fsdp_mode": "ddp"},
+        {"cpu_offload_extra_parallel_names": ["ple"]},
+        {"cpu_offload_exclude_module_patterns": ["layers.0.experts"]},
+    ],
+)
+def test_selective_expert_offload_rejects_incompatible_configuration(settings):
+    from veomni.arguments.arguments_types import FSDPConfig
+
+    with pytest.raises(ValueError):
+        FSDPConfig(**settings)
+
+
+def test_muon_rejects_only_trainable_selectively_offloaded_parameters(monkeypatch):
+    from veomni.optim import optimizer as optimizer_module
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    parameter = model.weight
+    parameter._veomni_optimizer_compute_device = "npu"
+    with pytest.raises(ValueError, match="DistributedMuon does not support selectively CPU-offloaded"):
+        optimizer_module.build_optimizer(model, optimizer_type="muon")
+    sentinel = object()
+    monkeypatch.setattr(optimizer_module, "_build_muon_with_adamw", lambda *args, **kwargs: sentinel)
+    parameter.requires_grad_(False)
+    assert optimizer_module.build_optimizer(model, optimizer_type="muon") is sentinel
+
+
+def test_adafactor_rejects_only_trainable_selectively_offloaded_parameters(monkeypatch):
+    from veomni.optim import optimizer as optimizer_module
+
+    model = torch.nn.Linear(4, 4, bias=True)
+    parameter = model.weight
+    parameter._veomni_optimizer_compute_device = "npu"
+    with pytest.raises(ValueError, match="DistributedAdafactor does not support selectively CPU-offloaded"):
+        optimizer_module.build_optimizer(model, optimizer_type="adafactor")
+    sentinel = object()
+    monkeypatch.setattr(optimizer_module, "DistributedAdafactor", lambda *args, **kwargs: sentinel)
+    parameter.requires_grad_(False)
+    assert optimizer_module.build_optimizer(model, optimizer_type="adafactor") is sentinel

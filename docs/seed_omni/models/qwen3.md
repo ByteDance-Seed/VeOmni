@@ -459,3 +459,16 @@ python tasks/omni/infer_omni.py \
 > image pipeline and trains, but real image-understanding quality needs more
 > capacity (unfreeze the ViT blocks, or use an aligned ViT). DeepStack is disabled
 > because the plain `qwen3_llm` backbone cannot consume those features.
+
+### FP32 master weights and row-wise embedding decay
+
+This row-wise decay is not supported with an optimizer that owns a separate FP32
+master weight: modifying only the compute parameter would be overwritten by the
+master update. The module rejects that combination before changing optimizer
+groups or hooks. Use AdamW, or set the embedding group's `weight_decay` to zero.
+With zero decay, FP32-master checkpoints bind the trainable-row mask in the
+optimizer group: an older text-only checkpoint, a different mask or a checkpoint
+without that identity must be migrated explicitly. Configuration requires a fresh
+optimizer before checkpoint loading, and assumes gradients were masked before
+every saved update; it does not validate arbitrary externally modified moment
+tensors. This restriction applies to this image-mode row-freezing recipe only.
