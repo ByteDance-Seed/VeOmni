@@ -49,7 +49,7 @@ from torch import Tensor
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......utils import logging
 from ...sparse_indices import CompressedCandidates
-from ...vendor.npu_sparse_flash_mla import npu_sparse_flash_mla
+from ...vendor.npu_sparse_flash_mla import npu_sparse_flash_mla, npu_sparse_flash_mla_explicit_topk
 from . import eager
 
 
@@ -334,30 +334,64 @@ def wrapper(
 ) -> Tensor | tuple[Tensor, ...]:
     """Run CANN sparse FlashMLA over the window and compressed selection.
 
-    Layers without compressed rows, callers with explicit ``topk_idxs``, and any
-    call that carries an ``attention_mask`` run the eager row. The kernel encodes
-    visibility as mask modes, not as a per-key mask, so a caller-supplied mask
-    cannot be expressed, packed context-parallel shards included. The kernel needs
-    the query rows to end at the last KV row: a non-zero ``query_offset`` on a
-    context-parallel shard is served by narrowing ``ori_kv`` to that prefix, and a
-    packed shard hands the kernel separate query and KV segment boundaries so the
-    prefix rows survive its TND segmentation. A prefix that ends inside the first
-    compression window holds no compressed row at all; those queries run the eager
-    row, since the kernel has no mask mode for an empty compressed table. A shorter
-    query block that also ends at the last KV row is a decode layout, which the
-    kernel does
-    not implement and outside context parallelism the adapter refuses. It validates
-    its own dtype, window, ratio and head-size limits, and this adapter trims the
-    padding a context-parallel call inherits from the producer's global selection
-    width, rejecting a selection that neither spans the table nor is one of the
-    kernel widths, and one that names a row past it. Packed calls without CP take
-    the TND path, which needs batch size 1 and reads the slice boundaries on the host.
+    Callers with explicit ``topk_idxs`` dispatch to
+    ``npu_sparse_flash_mla_explicit_topk`` over ``cat(ori_kv, cmp_kv)`` unless an
+    ``attention_mask`` is present or ``topk_idxs`` / KV is empty, in which case
+    they run the eager row. Without explicit ``topk_idxs``, layers without
+    compressed rows and any call that carries an ``attention_mask`` run the eager
+    row. The kernel encodes visibility as mask modes, not as a per-key mask, so a
+    caller-supplied mask cannot be expressed, packed context-parallel shards
+    included. The kernel needs the query rows to end at the last KV row: a non-zero
+    ``query_offset`` on a context-parallel shard is served by narrowing ``ori_kv``
+    to that prefix, and a packed shard hands the kernel separate query and KV
+    segment boundaries so the prefix rows survive its TND segmentation. A prefix
+    that ends inside the first compression window holds no compressed row at all;
+    those queries run the eager row, since the kernel has no mask mode for an empty
+    compressed table. A shorter query block that also ends at the last KV row is a
+    decode layout, which the kernel does not implement and outside context
+    parallelism the adapter refuses. It validates its own dtype, window, ratio and
+    head-size limits, and this adapter trims the padding a context-parallel call
+    inherits from the producer's global selection width, rejecting a selection that
+    neither spans the table nor is one of the kernel widths, and one that names a
+    row past it. Packed calls without CP take the TND path, which needs batch size
+    1 and reads the slice boundaries on the host.
     """
-    if topk_idxs is not None:
-        logger.warning_once(
-            "cann DeepSeek-V4 sparse attention does not consume explicit topk_idxs; running the eager row."
+    if dropout:
+        raise ValueError("cann DeepSeek-V4 sparse attention requires dropout=0.")
+    if return_attn_weights:
+        raise ValueError(
+            "cann DeepSeek-V4 sparse attention does not support output_attentions=True; use the eager implementation."
         )
-    if topk_idxs is not None or attention_mask is not None or cmp_kv is None or cmp_kv.shape[1] == 0:
+    if topk_idxs is not None:
+        kv = ori_kv if cmp_kv is None else torch.cat((ori_kv, cmp_kv), dim=1)
+        if attention_mask is not None or topk_idxs.shape[-1] == 0 or kv.shape[1] == 0:
+            return eager.wrapper(
+                q,
+                ori_kv,
+                cmp_kv,
+                attn_sink,
+                position_ids,
+                sliding_window=sliding_window,
+                compress_ratio=compress_ratio,
+                candidates=candidates,
+                packed_sequence_slices=packed_sequence_slices,
+                query_offset=query_offset,
+                attention_mask=attention_mask,
+                sm_scale=sm_scale,
+                return_lse=return_lse,
+                dropout=dropout,
+                return_attn_weights=return_attn_weights,
+                topk_idxs=topk_idxs,
+            )
+        return npu_sparse_flash_mla_explicit_topk(
+            q,
+            kv,
+            topk_idxs,
+            attn_sink,
+            softmax_scale=sm_scale,
+            return_lse=return_lse,
+        )
+    if attention_mask is not None or cmp_kv is None or cmp_kv.shape[1] == 0:
         return eager.wrapper(
             q,
             ori_kv,
@@ -376,16 +410,10 @@ def wrapper(
             return_attn_weights=return_attn_weights,
             topk_idxs=topk_idxs,
         )
-    if dropout:
-        raise ValueError("cann DeepSeek-V4 sparse attention requires dropout=0.")
-    if return_attn_weights:
-        raise ValueError(
-            "cann DeepSeek-V4 sparse attention does not support output_attentions=True; use the eager implementation."
-        )
     if return_lse:
         raise ValueError(
-            "cann DeepSeek-V4 sparse attention does not return the softmax LSE the indexer loss needs; "
-            "use the eager or tilelang implementation."
+            "cann DeepSeek-V4 sparse attention without explicit topk_idxs does not return the softmax LSE "
+            "the indexer loss needs; pass explicit topk_idxs or use the eager or tilelang implementation."
         )
     slices = None
     if packed_sequence_slices is not None:

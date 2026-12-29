@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""mHC post TileKernels raw pair (SM90+)."""
+"""mHC post TileKernels raw pair (SM90+ and Ascend NPU)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class _Meta:
     residual_dtype: torch.dtype
     post_dtype: torch.dtype
     comb_dtype: torch.dtype
+    is_npu: bool
 
 
 def forward(
@@ -42,11 +43,18 @@ def forward(
     comb: Tensor,
 ) -> tuple[Tensor, SavedState]:
     """TileKernels post mix. *post* is modeling ``[B, S, H]``."""
-    from tile_kernels.modeling.mhc.ops import mhc_post_fwd
-
     require_tilelang_input(residual, residual.shape[-2])
     if output.dtype != torch.bfloat16:
         raise ValueError(f"TileKernels mHC post requires bfloat16 sublayer output, got {output.dtype}")
+
+    is_npu = residual.device.type == "npu"
+    if is_npu:
+        from tile_kernels.mhc import mhc_post_fwd
+    else:
+        try:
+            from tile_kernels.modeling.mhc.ops import mhc_post_fwd
+        except ImportError:
+            from tile_kernels.mhc import mhc_post_fwd
 
     x = output.contiguous()
     residual_c = residual.contiguous()
@@ -55,17 +63,30 @@ def forward(
     y = mhc_post_fwd(x, residual_c, post_c, comb_c)
     return y, SavedState(
         (x, residual_c, post_c, comb_c),
-        _Meta(output.dtype, residual.dtype, post.dtype, comb.dtype),
+        _Meta(output.dtype, residual.dtype, post.dtype, comb.dtype, is_npu),
     )
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, ...]:
     """Return grads for ``(output, residual, post, comb)`` on the modeling face."""
-    from tile_kernels.modeling.mhc.ops import mhc_post_bwd
-
     meta = saved.metadata
     assert isinstance(meta, _Meta)
-    grad_output_c, grad_residual, grad_post, grad_comb = mhc_post_bwd(*saved.tensors, grad_output, fuse_grad_acc=False)
+    if meta.is_npu:
+        from tile_kernels.mhc import mhc_post_bwd
+
+        grad_output_c, grad_residual, grad_post, grad_comb = mhc_post_bwd(*saved.tensors, grad_output)
+    else:
+        try:
+            from tile_kernels.modeling.mhc.ops import mhc_post_bwd
+
+            grad_output_c, grad_residual, grad_post, grad_comb = mhc_post_bwd(
+                *saved.tensors, grad_output, fuse_grad_acc=False
+            )
+        except ImportError:
+            from tile_kernels.mhc import mhc_post_bwd
+
+            grad_output_c, grad_residual, grad_post, grad_comb = mhc_post_bwd(*saved.tensors, grad_output)
+
     if grad_post is not None:
         grad_post = grad_post.squeeze(-1)
     return (

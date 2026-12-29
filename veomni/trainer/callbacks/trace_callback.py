@@ -19,6 +19,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
+import torch
 from tqdm import trange
 
 from ...utils import helper
@@ -31,8 +32,6 @@ logger = get_logger(__name__)
 
 
 if TYPE_CHECKING:
-    import torch
-
     from ..base import BaseTrainer, VeOmniArguments
 
 
@@ -372,10 +371,13 @@ class EnvironMeterCallback(Callback):
         step_train_metrics.update(aux_metrics or {})
         step_train_metrics["grad_norm"] = grad_norm
 
-        # gather training_step_info from all ranks
-        step_train_metrics = {
-            f"training/{k}": all_reduce(v, group=self.parallel_state.fsdp_group) for k, v in step_train_metrics.items()
-        }
+        # gather training_step_info from all ranks in a single collective
+        keys = list(step_train_metrics)
+        values = [v.item() if isinstance(v, torch.Tensor) else v for v in step_train_metrics.values()]
+        reduced = all_reduce(values, group=self.parallel_state.fsdp_group)
+        if not isinstance(reduced, list):
+            reduced = [reduced]
+        step_train_metrics = {f"training/{k}": v for k, v in zip(keys, reduced)}
 
         if self.trainer.model.lr_scheduler is not None:
             lr = max(self.trainer.model.lr_scheduler.get_last_lr())

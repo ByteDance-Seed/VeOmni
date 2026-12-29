@@ -221,7 +221,7 @@ def test_a_system_turn_survives_into_the_carrier():
 def test_an_unknown_role_is_refused():
     """A typo in a preprocessor's role would otherwise reach the chat template,
     which decides what to do with it far from the source that produced it."""
-    with pytest.raises(AssertionError, match="role must be system, user, or assistant"):
+    with pytest.raises(AssertionError, match="role must be one of"):
         _build_conversation_list([["human", ("text", "hi")]])
 
 

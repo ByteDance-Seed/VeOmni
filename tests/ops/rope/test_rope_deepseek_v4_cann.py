@@ -52,7 +52,7 @@ def test_cann_rope_falls_back_cleanly_on_cpu_and_trainable_tables():
 def test_missing_cann_package_is_an_explicit_error():
     with (
         patch("veomni.ops.registry.get_device_type", return_value="npu"),
-        patch.object(dsv4_rope_cann.Ascend910CRequirement, "matches", return_value=True),
+        patch.object(dsv4_rope_cann.AscendCannRopeRequirement, "matches", return_value=True),
         patch("veomni.ops.registry.is_package_available", return_value=False),
         pytest.raises(RuntimeError, match="cann_ops_transformer"),
     ):
@@ -71,9 +71,11 @@ def test_cross_device_tables_never_reach_vendor(other, side):
     vendor.assert_not_called()
 
 
-@pytest.mark.parametrize("soc", [None, "Ascend950PR", "Ascend910_9500", "Ascend910B4", "Ascend910_9382", "Ascend910C"])
+@pytest.mark.parametrize(
+    "soc", [None, "Ascend950PR", "Ascend950DT_9582", "Ascend910_9500", "Ascend910B4", "Ascend910_9382", "Ascend910C"]
+)
 def test_cann_rope_soc_resolution(soc):
-    dsv4_rope_cann._is_910c.cache_clear()
+    dsv4_rope_cann._is_supported_soc.cache_clear()
     try:
         with (
             patch("veomni.ops.registry.get_device_type", return_value="npu"),
@@ -84,17 +86,17 @@ def test_cann_rope_soc_resolution(soc):
             device.return_value.is_available.return_value = soc is not None
             device.return_value.current_device.return_value = 0
             device.return_value.get_device_name.return_value = soc
-            if soc in ("Ascend910_9382", "Ascend910C"):
+            if soc in ("Ascend910_9382", "Ascend910C", "Ascend950PR", "Ascend950DT_9582", "Ascend910_9500"):
                 assert OP_REGISTRY.resolve("rope", "deepseek_v4", "cann").forward is dsv4_rope_cann.forward
             else:
                 with pytest.raises(RuntimeError, match="requires Ascend 910C"):
                     OP_REGISTRY.resolve("rope", "deepseek_v4", "cann")
             if soc is None:
-                assert not dsv4_rope_cann.Ascend910CRequirement().matches()
+                assert not dsv4_rope_cann.AscendCannRopeRequirement().matches()
                 assert "cann" not in OP_REGISTRY.list_available("rope", "deepseek_v4")
                 device.return_value.current_device.assert_not_called()
     finally:
-        dsv4_rope_cann._is_910c.cache_clear()
+        dsv4_rope_cann._is_supported_soc.cache_clear()
 
 
 @pytest.mark.parametrize("dim", [5, 6, -6, -7])
@@ -104,7 +106,7 @@ def test_cann_rope_rejects_out_of_range_dims(dim):
     with (
         patch.object(dsv4_rope_cann, "_ops") as vendor,
         patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
-        patch.object(dsv4_rope_cann, "_is_910c", return_value=True),
+        patch.object(dsv4_rope_cann, "_is_supported_soc", return_value=True),
         pytest.raises(IndexError),
     ):
         dsv4_rope_cann.forward(x, cos, sin, unsqueeze_dim=dim)
@@ -120,7 +122,7 @@ def test_cann_rope_compact_tables():
     with (
         patch.object(dsv4_rope_cann, "_ops") as vendor,
         patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
-        patch.object(dsv4_rope_cann, "_is_910c", return_value=True),
+        patch.object(dsv4_rope_cann, "_is_supported_soc", return_value=True),
     ):
         # Q, KV and the output rotation share three compact buffers across layers.
         states = [
@@ -150,8 +152,8 @@ def cann_910c():
         or importlib.util.find_spec("cann_ops_transformer") is None
     ):
         pytest.skip("requires Ascend NPU with cann_ops_transformer")
-    if not get_device_name().startswith(("Ascend910_93", "Ascend910C")):
-        pytest.skip("requires Ascend 910C")
+    if not get_device_name().startswith(dsv4_rope_cann._SUPPORTED_SOC_PREFIXES):
+        pytest.skip("requires Ascend 910C or Ascend 950")
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))

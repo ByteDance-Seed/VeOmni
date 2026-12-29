@@ -21,6 +21,7 @@ Importing this package registers the models listed below on the
 from . import (
     deepseek_v3,
     deepseek_v4,
+    deepseek_v41,
     flux,
     gemma3,
     gemma4,
@@ -51,6 +52,7 @@ from . import (
 __all__ = [
     "deepseek_v3",
     "deepseek_v4",
+    "deepseek_v41",
     "flux",
     "gemma3",
     "gemma4",

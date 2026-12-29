@@ -15,30 +15,43 @@
 """DeepSeek-V4 activation and weight quantization numerics.
 
 FP8 tests run against each backend the host supports: the TileLang kernels on
-SM90+ NVIDIA GPUs and their Triton port on AMD gfx942/gfx950. Both must match
-the same Torch reference bit for bit.
+SM90+ NVIDIA GPUs and Ascend NPUs, and their Triton port on AMD gfx942/gfx950.
+All backends must match the same Torch reference bit for bit.
 """
 
 import pytest
 import torch
 
 from tests.ops.qat.reference import reference_act_quant, reference_fp4_act_quant, reference_fp8_weight_quant
-from tests.ops.utils import require_nvidia_cuda
+from tests.ops.utils import is_nvidia_cuda_available
 from veomni.ops.qat._hardware import TRITON_FP8_ARCHS
-from veomni.utils.device import get_device_type, get_rocm_gcn_arch
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type, get_rocm_gcn_arch
 
 
 DEVICE = get_device_type()
+
+
+def _require_tilelang_quantizers():
+    pytest.importorskip("tilelang")
+    if not (is_nvidia_cuda_available(min_cc=90) or IS_NPU_AVAILABLE):
+        pytest.skip("TileLang QAT quantizers require an SM90+ NVIDIA CUDA GPU or an Ascend NPU")
+    from veomni.ops.qat import quant
+
+    return quant
+
+
+def _scales_to_float(scales: torch.Tensor) -> torch.Tensor:
+    """Convert scales to FP32, working around missing NPU E8M0-to-FP32 cast ops."""
+    if scales.dtype == torch.float8_e8m0fnu and scales.device.type == "npu":
+        return scales.cpu().float().to(scales.device)
+    return scales.float()
 
 
 @pytest.fixture(params=("tilelang", "triton"))
 def fp8_quantizers(request):
     """Module exposing ``act_quant`` / ``fp8_weight_quant`` for one backend."""
     if request.param == "tilelang":
-        require_nvidia_cuda("tilelang", min_cc=90)
-        from veomni.ops.qat import quant
-
-        return quant
+        return _require_tilelang_quantizers()
     pytest.importorskip("triton")
     if get_rocm_gcn_arch() not in TRITON_FP8_ARCHS:
         pytest.skip("Triton FP8 quantizers require an AMD gfx942/gfx950 GPU")
@@ -70,8 +83,7 @@ def test_fp8_scale_pairing_rejects_e8m0_without_format():
 
 
 def test_tilelang_fp4_quant_matches_reference_and_dequantizes():
-    require_nvidia_cuda("tilelang", min_cc=90)
-    from veomni.ops.qat.quant import fp4_act_quant
+    fp4_act_quant = _require_tilelang_quantizers().fp4_act_quant
 
     torch.manual_seed(1)
     rounding_ties = torch.tensor((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0)).repeat(8)
@@ -100,8 +112,16 @@ def test_tilelang_fp4_quant_matches_reference_and_dequantizes():
     assert dequantized.dtype == torch.bfloat16
     assert torch.equal(dequantized, expected_dequantized)
 
+    # Larger shape exercises the persistent fast-DMA path on Ascend NPU as well.
+    x_large = torch.randn(64, 256, device=DEVICE, dtype=torch.bfloat16)
+    q_large, s_large = fp4_act_quant(x_large)
+    rq_large, rs_large = reference_fp4_act_quant(x_large)
+    assert torch.equal(q_large.view(torch.uint8), rq_large.view(torch.uint8))
+    assert torch.equal(s_large.view(torch.uint8), rs_large.view(torch.uint8))
+    assert torch.equal(fp4_act_quant(x_large, dequant=True), reference_fp4_act_quant(x_large, dequant=True))
 
-@pytest.mark.parametrize("block_size", (64, 128), ids=("block64", "block128"))
+
+@pytest.mark.parametrize("block_size", (32, 64, 128), ids=("block32", "block64", "block128"))
 @pytest.mark.parametrize(
     ("scale_fmt", "scale_dtype"),
     ((None, torch.float32), ("ue8m0", torch.float8_e8m0fnu)),
@@ -297,7 +317,7 @@ def test_fp8_weight_quant_round_trip_and_non_contiguous_input(
         kwargs["scale_dtype"] = scale_dtype
     quantized, scales = fp8_weight_quant(x, block_size=128, **kwargs)
 
-    dequantized = quantized.float().view(2, 128, 3, 128) * scales.float()[:, None, :, None]
+    dequantized = quantized.float().view(2, 128, 3, 128) * _scales_to_float(scales)[:, None, :, None]
     dequantized = dequantized.view(x.shape)
     # E8M0 scale rounding spends one additional mantissa bit of the E4M3 value.
     tile_amax = x.float().view(2, 128, 3, 128).abs().amax(dim=(1, 3))
@@ -308,7 +328,10 @@ def test_fp8_weight_quant_round_trip_and_non_contiguous_input(
     assert not transposed.is_contiguous()
     transposed_quantized, transposed_scales = fp8_weight_quant(transposed, block_size=128, **kwargs)
     assert torch.equal(transposed_quantized.view(torch.uint8), quantized.view(torch.uint8))
-    assert torch.equal(transposed_scales, scales)
+    if scale_dtype == torch.float8_e8m0fnu:
+        assert torch.equal(transposed_scales.view(torch.uint8), scales.view(torch.uint8))
+    else:
+        assert torch.equal(transposed_scales, scales)
 
 
 def test_fp8_weight_quant_ue8m0_matches_reference(fp8_quantizers):
@@ -329,7 +352,8 @@ def test_fp8_weight_quant_ue8m0_matches_reference(fp8_quantizers):
     assert reference_scales.dtype == torch.float8_e8m0fnu
     # E8M0 stores the exponent alone, so a power-of-two scale survives the cast
     # bit for bit and matches the FP32 value the kernel divided by.
-    assert torch.equal(scales.float().log2(), scales.float().log2().round())
+    scales_fp32 = _scales_to_float(scales)
+    assert torch.equal(scales_fp32.log2(), scales_fp32.log2().round())
     assert torch.equal(scales.view(torch.uint8), reference_scales.view(torch.uint8))
     assert torch.equal(quantized.view(torch.uint8), reference_quantized.view(torch.uint8))
     assert not quantized.float().isnan().any()
@@ -354,7 +378,7 @@ def test_fp8_weight_quant_scale_fmt_and_scale_dtype_are_orthogonal(fp8_quantizer
     )
 
     assert rounded_scales.dtype == torch.float32
-    assert torch.equal(rounded_scales, e8m0_scales.float())
+    assert torch.equal(rounded_scales, _scales_to_float(e8m0_scales))
     assert torch.equal(rounded_quantized.view(torch.uint8), e8m0_quantized.view(torch.uint8))
     # Rounding goes upward and never overshoots by a full binade.
     assert (rounded_scales >= exact_scales).all()
@@ -370,7 +394,7 @@ def test_fp8_weight_quant_ue8m0_keeps_exact_power_of_two_scale(fp8_quantizers):
     quantized, scales = fp8_weight_quant(x, block_size=128, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
 
     assert scales.shape == (1, 1)
-    assert scales.float().item() == 0.125
+    assert _scales_to_float(scales).item() == 0.125
     assert quantized.float()[3, 5] == 448.0
 
 
@@ -422,3 +446,189 @@ def test_act_quant_rejects_e8m0_without_format(fp8_quantizers):
         fp8_quantizers.act_quant(
             torch.empty(4, 128, device=DEVICE, dtype=torch.bfloat16), scale_dtype=torch.float8_e8m0fnu
         )
+
+
+@pytest.mark.parametrize("block_size", (32, 64), ids=("block32", "block64"))
+def test_tilelang_fp8_weight_quant_sub128_blocks_match_reference(block_size):
+    fp8_weight_quant = _require_tilelang_quantizers().fp8_weight_quant
+
+    torch.manual_seed(11)
+    x = torch.randn(2 * block_size, 3 * block_size, device=DEVICE, dtype=torch.bfloat16)
+    x[:block_size, block_size : 2 * block_size].zero_()
+    x[block_size:, :block_size].mul_(1e3)
+    for scale_fmt, scale_dtype in ((None, torch.float32), ("ue8m0", torch.float8_e8m0fnu)):
+        quantized, scales = fp8_weight_quant(x, block_size=block_size, scale_fmt=scale_fmt, scale_dtype=scale_dtype)
+        ref_quantized, ref_scales = reference_fp8_weight_quant(
+            x, block_size=block_size, scale_fmt=scale_fmt, scale_dtype=scale_dtype
+        )
+        assert torch.equal(quantized.view(torch.uint8), ref_quantized.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), ref_scales.view(torch.uint8))
+        assert torch.equal(
+            fp8_weight_quant(x, block_size=block_size, scale_fmt=scale_fmt, scale_dtype=scale_dtype, dequant=True),
+            reference_fp8_weight_quant(
+                x, block_size=block_size, scale_fmt=scale_fmt, scale_dtype=scale_dtype, dequant=True
+            ),
+        )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend NPU NaN-propagating E8M0 scale check")
+def test_tilelang_quant_nan_propagates_e8m0_scale():
+    """Blocks containing NaN propagate E8M0 NaN (0xFF) instead of swallowing NaN into finite scales."""
+    quant = _require_tilelang_quantizers()
+    x = torch.ones((4, 128), device=DEVICE, dtype=torch.bfloat16)
+    x[0, 3] = float("nan")
+    x[2, 37] = float("nan")
+
+    _, fp8_scales = quant.act_quant(x, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    _, ref_fp8_scales = reference_act_quant(x, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    assert torch.equal(fp8_scales.view(torch.uint8), ref_fp8_scales.view(torch.uint8))
+    assert int(fp8_scales.view(torch.uint8)[0, 0].item()) == 0xFF
+    assert int(fp8_scales.view(torch.uint8)[2, 1].item()) == 0xFF
+
+    _, fp4_scales = quant.fp4_act_quant(x, block_size=32)
+    _, ref_fp4_scales = reference_fp4_act_quant(x, block_size=32)
+    assert torch.equal(fp4_scales.view(torch.uint8), ref_fp4_scales.view(torch.uint8))
+    assert int(fp4_scales.view(torch.uint8)[0, 0].item()) == 0xFF
+    assert int(fp4_scales.view(torch.uint8)[2, 1].item()) == 0xFF
+
+    w = torch.ones((64, 64), device=DEVICE, dtype=torch.bfloat16)
+    w[3, 5] = float("nan")
+    _, w_scales = quant.fp8_weight_quant(w, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    _, ref_w_scales = reference_fp8_weight_quant(w, block_size=32, scale_fmt="ue8m0", scale_dtype=torch.float8_e8m0fnu)
+    assert torch.equal(w_scales.view(torch.uint8), ref_w_scales.view(torch.uint8))
+    assert int(w_scales.view(torch.uint8)[0, 0].item()) == 0xFF
+
+
+@pytest.mark.parametrize("block_size", (32, 128), ids=("block32", "block128"))
+def test_tilelang_qat_ops_forward_backward_on_accelerator(block_size):
+    """End-to-end QAT linear, grouped linear, gated MLP, and MoE experts match quantized eager references."""
+    _require_tilelang_quantizers()
+    from torch import nn
+    from torch.nn import functional as F
+
+    from veomni.ops import OpsSelection, VeomniOp
+    from veomni.ops.qat.fp8_blockwise import fp8_fake_quant_act, fp8_fake_quant_weight
+
+    torch.manual_seed(21)
+    sel = OpsSelection(name="qat", kwargs={"block_size": block_size})
+
+    # Standard linear QAT vs explicit fake-quantized F.linear
+    lin = nn.Linear(128, 128, bias=False, device=DEVICE, dtype=torch.bfloat16)
+    x_lin = torch.randn(2, 8, 128, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    y_lin = VeomniOp("linear", "standard", sel)(lin, x_lin)
+    grad_lin = torch.randn_like(y_lin)
+    y_lin.backward(grad_lin)
+
+    x_lin_ref = x_lin.detach().clone().requires_grad_(True)
+    w_lin_ref = lin.weight.detach().clone().requires_grad_(True)
+    y_lin_ref = F.linear(
+        fp8_fake_quant_act(x_lin_ref, block_size=block_size),
+        fp8_fake_quant_weight(w_lin_ref, block_size=block_size),
+    )
+    y_lin_ref.backward(grad_lin)
+    torch.testing.assert_close(y_lin, y_lin_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x_lin.grad, x_lin_ref.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(lin.weight.grad, w_lin_ref.grad, rtol=1e-2, atol=1e-2)
+
+    # Grouped linear QAT vs per-group fake-quantized F.linear
+    class _GroupedLinear(nn.Linear):
+        def __init__(self):
+            super().__init__(128, 256, bias=False, device=DEVICE, dtype=torch.bfloat16)
+            self.n_groups = 2
+
+    glin = _GroupedLinear()
+    x_g = torch.randn(2, 4, 2, 128, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    y_g = VeomniOp("linear", "grouped", sel)(glin, x_g)
+    grad_g = torch.randn_like(y_g)
+    y_g.backward(grad_g)
+
+    x_g_ref = x_g.detach().clone().requires_grad_(True)
+    w_g_ref = glin.weight.detach().clone().requires_grad_(True)
+    w_g_q = fp8_fake_quant_weight(w_g_ref, block_size=block_size).unflatten(0, (2, 128))
+    x_g_q = fp8_fake_quant_act(x_g_ref, block_size=block_size)
+    y_g_ref = torch.stack([F.linear(x_g_q[..., g, :], w_g_q[g]) for g in range(2)], dim=-2)
+    y_g_ref.backward(grad_g)
+    torch.testing.assert_close(y_g, y_g_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x_g.grad, x_g_ref.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(glin.weight.grad, w_g_ref.grad, rtol=1e-2, atol=1e-2)
+
+    # Gated MLP QAT vs explicit fake-quantized SwiGLU
+    class _GatedMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(128, 128, bias=False, device=DEVICE, dtype=torch.bfloat16)
+            self.up_proj = nn.Linear(128, 128, bias=False, device=DEVICE, dtype=torch.bfloat16)
+            self.down_proj = nn.Linear(128, 128, bias=False, device=DEVICE, dtype=torch.bfloat16)
+
+    mlp = _GatedMLP()
+    x_mlp = torch.randn(2, 8, 128, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    y_mlp = VeomniOp("gated_mlp", "standard", sel)(mlp, x_mlp, swiglu_limit=7.0, activation="silu")
+    grad_mlp = torch.randn_like(y_mlp)
+    y_mlp.backward(grad_mlp)
+
+    x_mlp_ref = x_mlp.detach().clone().requires_grad_(True)
+    wg_ref = mlp.gate_proj.weight.detach().clone().requires_grad_(True)
+    wu_ref = mlp.up_proj.weight.detach().clone().requires_grad_(True)
+    wd_ref = mlp.down_proj.weight.detach().clone().requires_grad_(True)
+    x_mlp_q = fp8_fake_quant_act(x_mlp_ref, block_size=block_size)
+    gate = F.linear(x_mlp_q, fp8_fake_quant_weight(wg_ref, block_size=block_size)).clamp(max=7.0)
+    up = F.linear(x_mlp_q, fp8_fake_quant_weight(wu_ref, block_size=block_size)).clamp(min=-7.0, max=7.0)
+    mid = fp8_fake_quant_act(F.silu(gate) * up, block_size=block_size)
+    y_mlp_ref = F.linear(mid, fp8_fake_quant_weight(wd_ref, block_size=block_size))
+    y_mlp_ref.backward(grad_mlp)
+    torch.testing.assert_close(y_mlp, y_mlp_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(x_mlp.grad, x_mlp_ref.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(mlp.gate_proj.weight.grad, wg_ref.grad, rtol=2e-2, atol=2e-2)
+
+    # MoE experts QAT (both FP8 and FP4 expert dtypes) vs quantized eager MoE reference
+    if not IS_NPU_AVAILABLE:
+        pytest.importorskip("triton")
+    from veomni.ops.kernels.moe_experts.standard.qat import quantize_expert_operands
+
+    eager_moe = VeomniOp("moe_experts", "standard", "eager")
+    for moe_dtype in ("fp8", "fp4"):
+        x_moe = torch.randn(8, 128, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+        routing_weights = torch.softmax(torch.randn(8, 2, device=DEVICE, dtype=torch.float32), dim=-1)
+        selected_experts = torch.randint(0, 4, (8, 2), device=DEVICE, dtype=torch.int64)
+        w_gu = (torch.randn(4, 256, 128, device=DEVICE, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+        w_dn = (torch.randn(4, 128, 128, device=DEVICE, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+        unused = w_gu.new_empty(0)
+        y_moe = VeomniOp("moe_experts", "standard", sel)(
+            x_moe,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            w_dn,
+            w_gu,
+            num_experts=4,
+            swiglu_limit=7.0,
+            dtype=moe_dtype,
+            activation="silu",
+        )
+        grad_moe = torch.randn_like(y_moe)
+        y_moe.backward(grad_moe)
+
+        x_moe_ref = x_moe.detach().clone().requires_grad_(True)
+        w_gu_ref = w_gu.detach().clone().requires_grad_(True)
+        w_dn_ref = w_dn.detach().clone().requires_grad_(True)
+        x_q, u1, u2, w_dn_q, w_gu_q = quantize_expert_operands(
+            x_moe_ref, unused, unused, w_dn_ref, w_gu_ref, dtype=moe_dtype, block_size=block_size
+        )
+        y_moe_ref = eager_moe(
+            x_q,
+            routing_weights,
+            selected_experts,
+            u1,
+            u2,
+            w_dn_q,
+            w_gu_q,
+            num_experts=4,
+            swiglu_limit=7.0,
+            activation="silu",
+        )
+        y_moe_ref.backward(grad_moe)
+        torch.testing.assert_close(y_moe, y_moe_ref, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(x_moe.grad, x_moe_ref.grad, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(w_gu.grad, w_gu_ref.grad, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(w_dn.grad, w_dn_ref.grad, rtol=3e-2, atol=3e-2)

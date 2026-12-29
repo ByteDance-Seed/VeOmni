@@ -520,6 +520,8 @@ def load_model_weights(
     converter = get_checkpoint_tensor_converter(model)
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
+    if converter is not None and hasattr(converter, "set_source_path"):
+        converter.set_source_path(weights_path)
     state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
     dispatched_names: set[str] = set()
 
@@ -865,6 +867,8 @@ def load_model_weights_ep_sharded(
     # parameter, so rename to module keys up front and convert with its ``inner``.
     source_converter = converter if callable(getattr(converter, "module_key", None)) else None
     if source_converter is not None:
+        if hasattr(source_converter, "set_source_path"):
+            source_converter.set_source_path(weights_path)
         converter = source_converter.inner
 
     # Runtime plan: PEFT-prefixes every pattern with ``base_model.model.`` and
@@ -1472,6 +1476,8 @@ def rank0_load_and_broadcast_weights(
     converter = get_checkpoint_tensor_converter(model)
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
+    if converter is not None and hasattr(converter, "set_source_path"):
+        converter.set_source_path(weights_path)
     global_rank = get_parallel_state().global_rank
     torch_device = _get_communication_device(init_device)
 

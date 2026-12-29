@@ -79,7 +79,7 @@ class VLMTrainingArguments(TrainingArguments):
         default=False,
         metadata={
             "help": (
-                "Freeze Qwen4-Exp PLE n-gram embedding tables. The forward lookup still "
+                "Freeze Qwen4-Exp or Qwen4 MoE PLE n-gram embedding tables. The forward lookup still "
                 "reads them, but they are excluded from the optimizer and Adam states."
             )
         },
@@ -309,6 +309,7 @@ class VLMTrainer:
     def _build_data_transform(self):
         args: VeOmniVLMArguments = self.base.args
         model_type = self.base.model.model_config.model_type
+        transform_kwargs = {"text_keys": args.data.text_keys, **(args.data.mm_configs or {})}
 
         self.base.data_transform = build_data_transform(
             model_type,
@@ -316,7 +317,7 @@ class VLMTrainer:
             chat_template=self.base.model.chat_template,
             position_id_func=self.base.model.unwrapped_module.get_position_id_func(),
             max_seq_len=args.data.max_seq_len,
-            **args.data.mm_configs,
+            **transform_kwargs,
         )
 
     def _build_collate_fn(self):

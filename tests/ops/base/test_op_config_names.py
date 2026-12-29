@@ -35,6 +35,7 @@ _FIELD_TO_OP = {
     "causal_conv1d_implementation": "causal_conv1d",
     "chunk_gated_delta_rule_implementation": "chunk_gated_delta_rule",
     "chunk_kda_implementation": "chunk_kda",
+    "compressor_implementation": "compressor",
     "cross_entropy_loss_implementation": "cross_entropy_loss",
     "dllm_hole_attention_implementation": "dllm_hole_attention",
     "dsa_attention_implementation": "dsa_attention",

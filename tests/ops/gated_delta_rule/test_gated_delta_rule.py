@@ -1262,3 +1262,40 @@ def test_recurrent_gated_delta_rule_fla_matches_eager(device: str, dtype: torch.
     atol, rtol = (GDN_FUSED_ATOL, GDN_FUSED_RTOL) if dtype == torch.bfloat16 else (GDN_CHUNK_ATOL, GDN_CHUNK_RTOL)
     torch.testing.assert_close(torch.cat(outs_fla, dim=1), torch.cat(outs_eager, dim=1), atol=atol, rtol=rtol)
     torch.testing.assert_close(state_fla.float(), state_eager.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dispatch_enabled", [True, False])
+def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
+    """Explicit FLA selection must bypass upstream dispatch and keep autograd."""
+    from functools import wraps
+
+    fla_gdn = pytest.importorskip("fla.ops.gated_delta_rule")
+    from veomni.ops.kernels.gated_delta_rule.chunk_gated_delta_rule.standard import fla as chunk_fla
+
+    def native(
+        query, key, value, *, g, beta, scale, initial_state, output_final_state, use_qk_l2norm_in_kernel, cu_seqlens
+    ):
+        assert not torch.compiler.is_compiling()
+        return query.square(), None
+
+    entrypoint = torch.compiler.disable(native)
+    if dispatch_enabled:
+
+        @wraps(entrypoint)
+        def dispatch(*args, **kwargs):
+            raise AssertionError("Explicit FLA selection reached external backend dispatch")
+
+        entrypoint = torch.compiler.disable(dispatch)
+
+    monkeypatch.setattr(fla_gdn, "chunk_gated_delta_rule", entrypoint)
+
+    @torch.compile(backend="eager")
+    def run(q):
+        out, _ = chunk_fla.wrapper(q, q, q, q, q)
+        return out + 1
+
+    q = torch.tensor([2.0, 3.0], requires_grad=True)
+    out = run(q)
+    torch.testing.assert_close(out, torch.tensor([5.0, 10.0]))
+    out.sum().backward()
+    torch.testing.assert_close(q.grad, 2 * q.detach())

@@ -19,8 +19,9 @@ tensor gets quantized at which granularity is a property of the model's
 quantization recipe rather than a selectable op implementation.
 
 The recipes implemented here are DeepSeek-V4's: block-wise FP8 everywhere except
-the routed experts of a V4-Flash checkpoint, whose weights are FP4. NVIDIA uses
-the TileLang quantizers and AMD gfx942/gfx950 uses their Triton FP8 port.
+the routed experts of a V4-Flash checkpoint, whose weights are FP4. NVIDIA SM90+
+and Ascend NPU use the TileLang quantizers (``quant_cuda`` / ``quant_asc`` behind
+the unified ``quant`` facade) and AMD gfx942/gfx950 uses their Triton FP8 port.
 
 These are *primitives*, not a selection mechanism. Which tensor is rounded, at
 what block width, is chosen by the op row that calls them -- ``linear`` /

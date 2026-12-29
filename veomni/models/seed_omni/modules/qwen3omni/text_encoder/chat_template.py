@@ -110,7 +110,9 @@ class Qwen3OmniChatTemplate(TextEncoderChatTemplate):
         # the talker does too, and reads the role from the token after it.
         self.im_start_token_id = int(tokenizer.convert_tokens_to_ids("<|im_start|>"))
         self.role_token_ids = {
-            role: int(tokenizer.convert_tokens_to_ids(role)) for role in ("system", "user", "assistant")
+            role: int(tid)
+            for role in ("system", "user", "assistant", "tool")
+            if (tid := tokenizer.convert_tokens_to_ids(role)) is not None
         }
 
     def pack_talker_input_ids(self, parts: list[ConversationItem]) -> torch.Tensor:

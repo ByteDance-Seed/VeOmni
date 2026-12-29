@@ -719,6 +719,78 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_pre_iteration_snapshot_resume_reseeds_epoch_rng():
+    from datasets import Dataset as HFDataset
+
+    from veomni.data.dataset import IterativeDataset
+
+    def _make():
+        return _make_simple_dataset(
+            datasets=[
+                IterativeDataset(
+                    HFDataset.from_dict({"x": list(range(16))}).to_iterable_dataset(num_shards=1),
+                    transform=lambda row: {"input_ids": [int(row["x"])]},
+                ),
+                IterativeDataset(
+                    HFDataset.from_dict({"x": list(range(100, 116))}).to_iterable_dataset(num_shards=1),
+                    transform=lambda row: {"input_ids": [int(row["x"])]},
+                ),
+            ],
+            weights=[0.5, 0.5],
+            source_ids=["id_a", "id_b"],
+            stopping_strategy="never_exhausted",
+        )
+
+    def _take(dataset, n):
+        it = iter(dataset)
+        return [next(it)["input_ids"][0] for _ in range(n)]
+
+    fresh = _make()
+    fresh.set_epoch(1)
+    expected = _take(fresh, 8)
+    epoch0 = _make()
+    assert _take(epoch0, 8) != expected
+
+    # Worker startup snapshot: captured after set_epoch but before __iter__ seeds the epoch RNG.
+    source = _make()
+    source.set_epoch(1)
+    pre_iter_state = source.state_dict()
+    assert pre_iter_state["runtime"]["epoch_rng_initialized"] is False
+
+    for load_first in (False, True):
+        resumed = _make()
+        if load_first:
+            resumed.load_state_dict(copy.deepcopy(pre_iter_state))
+            resumed.set_epoch(1)
+        else:
+            resumed.set_epoch(1)
+            resumed.load_state_dict(copy.deepcopy(pre_iter_state))
+        assert _take(resumed, 8) == expected
+
+    # Mid-epoch snapshots keep the exact cursor.
+    source = _make()
+    source.set_epoch(1)
+    it = iter(source)
+    for _ in range(3):
+        next(it)
+    mid_state = source.state_dict()
+    assert mid_state["runtime"]["epoch_rng_initialized"] is True
+    expected_tail = [next(it)["input_ids"][0] for _ in range(5)]
+    resumed = _make()
+    resumed.set_epoch(1)
+    resumed.load_state_dict(copy.deepcopy(mid_state))
+    assert _take(resumed, 5) == expected_tail
+
+    # Older checkpoints without the flag keep the previous resume behavior.
+    legacy_state = copy.deepcopy(mid_state)
+    legacy_state["runtime"].pop("epoch_rng_initialized")
+    resumed = _make()
+    resumed.set_epoch(1)
+    resumed.load_state_dict(legacy_state)
+    assert _take(resumed, 5) == expected_tail
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_resumed_hf_source_clears_starting_state_dict_on_reset():
     from datasets import Dataset as HFDataset
 

@@ -38,19 +38,21 @@ def test_unset_field_uses_registry_variant_default(monkeypatch):
     cfg = OpsImplementationConfig()
     assert cfg.rms_norm_implementation is None
     assert VeomniOp("rms_norm", "standard", cfg.rms_norm_implementation).impl == "torch_npu"
-    assert VeomniOp("rms_norm", "unweighted", cfg.rms_norm_implementation).impl == "eager"
+    assert VeomniOp("rms_norm", "unweighted", cfg.rms_norm_implementation).impl == "torch_npu"
 
 
 @pytest.mark.parametrize("impl", ["torch_npu", "npu"])
-def test_unweighted_rms_norm_rejects_unregistered_backend(monkeypatch, impl):
+def test_unweighted_rms_norm_resolves_torch_npu_backend(monkeypatch, impl):
     from veomni.arguments import OpsImplementationConfig
     from veomni.ops import VeomniOp
 
+    monkeypatch.setattr(VeomniOp, "_intern", {})
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
     monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "npu")
+    monkeypatch.setattr("veomni.ops.platform.requirement.IS_NPU_AVAILABLE", True)
     cfg = OpsImplementationConfig(rms_norm_implementation=impl)
-    with pytest.raises(KeyError, match="Unknown op 'rms_norm' variant='unweighted'"):
-        VeomniOp("rms_norm", "unweighted", cfg.rms_norm_implementation)
+    assert VeomniOp("rms_norm", "unweighted", cfg.rms_norm_implementation).impl == "torch_npu"
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

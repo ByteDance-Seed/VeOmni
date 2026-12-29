@@ -107,3 +107,28 @@ def test_deepseek_v3_registry_installs_checkpoint_hooks():
         model_cls = get_model_class(_tiny_config(architecture))
         assert callable(model_cls._create_checkpoint_tensor_converter)
         assert callable(model_cls._convert_fqn_to_index_mapping)
+
+
+def test_deepseek_v3_triton_bmm_k1_precision_and_edge_cases():
+    """K==1 RoPE path avoids TF32 truncation at long positions and handles large/empty shapes."""
+    pytest.importorskip("triton")
+    from veomni.models.transformers.deepseek_v3.triton_bmm import triton_bmm
+    from veomni.utils.device import get_device_type
+
+    device = get_device_type()
+    inv_freq = (1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))).to(device)
+    pos = torch.arange(8192, device=device, dtype=torch.float64)[None, None, :]
+    a = inv_freq.float()[None, :, None].expand(2, -1, 1).contiguous()
+    b = pos.float().expand(2, 1, -1).contiguous()
+
+    freqs = triton_bmm(a, b)
+    torch.testing.assert_close(freqs, a * b, atol=0.0, rtol=0.0)
+    assert (torch.cos(freqs).double() - torch.cos(inv_freq[None, :, None] * pos)).abs().max() < 1e-3
+    assert torch.equal(freqs, torch.cat([triton_bmm(a[:1], b[:1]), triton_bmm(a[1:], b[1:])], dim=0))
+
+    # Large non-power-of-two M and empty shapes must work cleanly.
+    a_big = torch.ones(1, 1025, 1, device=device)
+    b_big = torch.ones(1, 1, 1024, device=device)
+    assert triton_bmm(a_big, b_big).shape == (1, 1025, 1024)
+    assert triton_bmm(torch.empty(2, 0, 1, device=device), torch.empty(2, 1, 8, device=device)).shape == (2, 0, 8)
+    assert triton_bmm(torch.empty(2, 4, 1, device=device), torch.empty(2, 1, 0, device=device)).shape == (2, 4, 0)

@@ -65,6 +65,10 @@ class CheckpointTensorConverter(Protocol):
     Implementations consume one tensor at a time and can choose to:
     - emit a converted tensor immediately, or
     - return ``None`` to keep accumulating internal state until ready.
+
+    Hugging Face saves use the converter's optional ``export_weights`` method by
+    default. Set ``use_export_weights_for_hf_save = False`` on the converter to
+    keep the native save layout when ``export_weights`` targets rollout engines.
     """
 
     def can_handle(self, name: str) -> bool:
@@ -284,12 +288,18 @@ def checkpoint_converter_fused_expert_target(
     return converter.fused_expert_target(name)
 
 
+def unwrap_checkpoint_model(model: nn.Module) -> nn.Module:
+    """Unwrap ``.module`` wrappers, stopping at a self-reference."""
+    while isinstance(inner := getattr(model, "module", None), nn.Module) and inner is not model:
+        model = inner
+    return model
+
+
 def get_checkpoint_tensor_converter(
     model: Union["nn.Module", "PreTrainedModel"],
 ) -> Optional["CheckpointTensorConverter"]:
     """Return the checkpoint tensor converter registered on *model*, or ``None``."""
-    while isinstance(getattr(model, "module", None), nn.Module):
-        model = model.module
+    model = unwrap_checkpoint_model(model)
     factory = getattr(model, "_create_checkpoint_tensor_converter", None)
     if factory is None:
         return None
@@ -463,10 +473,17 @@ def split_moe_params(name, tensor, ep_rank=0):
 _process_moe_params = split_moe_params
 
 
+def _get_export_device() -> torch.device:
+    device_type = get_device_type()
+    return torch.device("cpu") if device_type == "cpu" else torch.device(device_type, get_device_id())
+
+
 def export_weights(
     model: torch.nn.Module,
     *,
     skip_frozen_ple: bool = False,
+    num_experts: Optional[int] = None,
+    skip_names: Optional[set[str]] = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """
     Export master weights from fully_sharded model, fused MoE weights are split into per-expert weights.
@@ -475,6 +492,10 @@ def export_weights(
         model: The fully_sharded model to export the master weights from.
         skip_frozen_ple: Omit frozen Qwen4-Exp PLE n-gram tables before unsharding
             ``DTensor`` shards. Disabled by default so checkpoint exports remain complete.
+        num_experts: Optional global expert count. When supplied, validate expert stacks
+            and skip EP reconstruction for stacks that are already global.
+        skip_names: Optional set of exact ``state_dict()`` parameter/buffer names to omit
+            before unsharding ``DTensor`` shards (e.g. frozen DeepSeek-V4.1 Engram tables).
 
     Returns:
         A generator of tuples of the form (name, tensor).
@@ -482,31 +503,30 @@ def export_weights(
     from veomni.models.frozen_ple import is_ple_table
 
     ps = parallel_state.get_parallel_state()
-    while isinstance(getattr(model, "module", None), torch.nn.Module):
-        next_model = model.module
-        if next_model is model:
-            break
-        model = next_model
+    model = unwrap_checkpoint_model(model)
     params = model.state_dict()
     frozen_ple_names = (
         {name for name, param in model.named_parameters() if is_ple_table(name) and not param.requires_grad}
         if skip_frozen_ple
         else set()
     )
+    if skip_names:
+        frozen_ple_names = frozen_ple_names | set(skip_names)
     converter = get_checkpoint_tensor_converter(model)
     crop_fn = getattr(converter, "crop_hf_export_tensor", None) if converter is not None else None
 
     device = None
+
     for name, param in params.items():
         if name in frozen_ple_names:
             continue
-        # With ``CPUOffloadPolicy`` the sharded DTensor local shard lives on CPU, so an
-        # unstaged ``full_tensor()`` all-gathers over gloo and hands CPU tensors to the
-        # consumers (EP broadcast, quantization kernels), which require device tensors.
+        # With ``CPUOffloadPolicy`` or manual param offload the sharded DTensor local shard lives on
+        # CPU, so stage each shard onto the accelerator before all-gathering (EP broadcast and
+        # quantization kernels expect device tensors). Plain CPU tensors without EP gather must stay
+        # on CPU without querying an accelerator device.
         if isinstance(param, DTensor):
             if device is None:
-                device_type = get_device_type()
-                device = torch.device(device_type, get_device_id()) if device_type != "cpu" else torch.device("cpu")
+                device = _get_export_device()
             orig_dtype = param.dtype
             if orig_dtype == getattr(torch, "float8_e8m0fnu", None):
                 local = param.to_local().to(device, non_blocking=True).view(torch.uint8)
@@ -530,8 +550,21 @@ def export_weights(
         is_expert_layer = "mlp.experts." in name
         is_proj = any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
 
-        if is_expert_layer and is_proj and ps.ep_enabled:
+        needs_ep_gather = is_expert_layer and is_proj and ps.ep_enabled
+        if is_expert_layer and is_proj and num_experts is not None:
+            if unsharded_tensor.ndim != 3:
+                raise ValueError(f"Export {name}: expected a 3D expert stack, got {tuple(unsharded_tensor.shape)}")
+            count = unsharded_tensor.shape[0]
+            if count == num_experts:
+                needs_ep_gather = False
+            elif not ps.ep_enabled or count <= 0 or count * ps.ep_size != num_experts:
+                raise ValueError(f"Export {name}: cannot reconstruct {num_experts} experts from {count} local experts")
+
+        if needs_ep_gather:
             ep_rank, ep_size = ps.ep_rank, ps.ep_size
+            if device is None:
+                device = _get_export_device()
+            unsharded_tensor = unsharded_tensor.to(device, non_blocking=True).contiguous()
             buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
             for src_ep_rank in range(ep_size):
                 tensor = unsharded_tensor if src_ep_rank == ep_rank else buffer
@@ -540,7 +573,7 @@ def export_weights(
                 )
                 torch.distributed.broadcast(bcast_tensor, group_src=src_ep_rank, group=ps.ep_group)
                 yield from split_moe_params(name, tensor, ep_rank=src_ep_rank)
-
+            del buffer
         else:
             if is_expert_layer:
                 yield from split_moe_params(name, unsharded_tensor, ep_rank=0)
@@ -548,3 +581,4 @@ def export_weights(
                 if callable(crop_fn):
                     unsharded_tensor = crop_fn(name, unsharded_tensor)
                 yield name, unsharded_tensor
+        del unsharded_tensor

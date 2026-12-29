@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from torch import Tensor
 from transformers import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection, DeepseekV4HyperHead
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     EAGER_ATOL,
     EAGER_GRAD_ATOL,
@@ -42,6 +44,7 @@ from veomni.ops.kernels.mhc.head import triton as head_triton
 from veomni.ops.kernels.mhc.post import triton as post_triton
 from veomni.ops.kernels.mhc.pre import cann as pre_cann
 from veomni.ops.kernels.mhc.pre import triton as pre_triton
+from veomni.ops.kernels.mhc.vendor import npu_mhc
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
@@ -560,6 +563,127 @@ def test_mhc_cann_pre_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest
     assert scalars == [hc_mult, 20, 2e-3, 1e-6]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mhc_cann_pre_premix_passes_fp32_parameters_in_kernel_order(monkeypatch: pytest.MonkeyPatch):
+    kernel_calls = []
+    hc_mult, hidden = 4, 8
+
+    def fake_kernel(x, phi, alpha, bias, *scalars, pre_mix=None):
+        kernel_calls.append((x, phi, alpha, bias, scalars, pre_mix))
+        shape = (1, 3, hidden)
+        return (
+            torch.zeros(*shape, dtype=torch.bfloat16),
+            torch.zeros(*shape, dtype=torch.float32),
+            torch.zeros(1, 3, hc_mult * hc_mult, dtype=torch.float32),
+            torch.zeros(*shape, dtype=torch.float32),
+        )
+
+    # The real vendor adapter runs so its pre_mix.contiguous() is exercised.
+    monkeypatch.setattr(npu_mhc, "_mhc_ops", lambda: SimpleNamespace(mhc_pre_sinkhorn=fake_kernel))
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: True)
+    collapse_calls = []
+    monkeypatch.setattr(pre_cann, "npu_mhc_pre_sinkhorn", lambda *args: collapse_calls.append(args) or (args[0],) * 3)
+    eager_calls = []
+    monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 3)
+    mix = (2 + hc_mult) * hc_mult
+    x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16, requires_grad=True)
+    fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t().requires_grad_(True)
+    scale = torch.randn(3, dtype=torch.bfloat16, requires_grad=True)
+    base = torch.randn(mix, dtype=torch.bfloat16, requires_grad=True)
+    # A transposed size-1 axis would still be contiguous, so transpose the hidden axis instead.
+    pre_mix = torch.rand(1, hc_mult, 3).transpose(1, 2).requires_grad_(True)  # [1, 3, hc_mult]
+    assert not pre_mix.is_contiguous()
+
+    # The fused kernel only runs when an input requires grad (training leaves here).
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+
+    assert len(out) == 4
+    ((kernel_x, kernel_fn, kernel_scale, kernel_base, scalars, kernel_pre_mix),) = kernel_calls
+    assert kernel_x is x
+    assert all(tensor.dtype == torch.float32 for tensor in (kernel_fn, kernel_scale, kernel_base))
+    assert kernel_fn.is_contiguous()
+    assert kernel_pre_mix.is_contiguous()
+    torch.testing.assert_close(kernel_pre_mix, pre_mix)
+    # The kernel takes hc_eps before norm_eps, the reverse of the op contract.
+    assert scalars == (hc_mult, 20, 2e-3, 1e-6)
+    assert collapse_calls == []
+    # Without pre_mix the three-tensor form is the eager pre transform, as before.
+    pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False)
+    assert eager_calls == [{"collapse": False, "pre_mix": None}]
+    # Builds without the pre-mix kernel keep the eager pre transform for V4.1 too.
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: False)
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 3 and len(kernel_calls) == 1
+    assert eager_calls[-1]["collapse"] is False and eager_calls[-1]["pre_mix"] is pre_mix
+    # The DeepSeek-V4 collapsed form keeps the collapsed CANN kernel and its three-tensor contract.
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=True, pre_mix=pre_mix)
+    assert len(out) == 3 and len(collapse_calls) == 1
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mhc_cann_pre_premix_routes_calls_without_gradients_to_eager(monkeypatch: pytest.MonkeyPatch):
+    """The vendor omits ``h_pre`` when nothing requires grad; such calls keep the four-output eager pre-mix."""
+    hc_mult, hidden = 4, 8
+    kernel_calls = []
+
+    def fake_kernel(x, phi, alpha, bias, *scalars, pre_mix=None):
+        kernel_calls.append(scalars)
+        pre = torch.zeros(1, 3, hidden, dtype=torch.float32)
+        comb = torch.zeros(1, 3, hc_mult * hc_mult, dtype=torch.float32)
+        if not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, phi, alpha, bias, pre_mix))):
+            return pre.to(torch.bfloat16), pre, comb
+        return pre, pre, comb, pre
+
+    monkeypatch.setattr(npu_mhc, "_mhc_ops", lambda: SimpleNamespace(mhc_pre_sinkhorn=fake_kernel))
+    monkeypatch.setattr(pre_cann, "premix_supported", lambda: True)
+    eager_calls = []
+    monkeypatch.setattr(pre_cann._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (None,) * 4)
+    mix = (2 + hc_mult) * hc_mult
+    x = torch.randn(1, 3, hc_mult, hidden, dtype=torch.bfloat16)
+    fn = torch.randn(hc_mult * hidden, mix, dtype=torch.bfloat16).t()
+    scale = torch.randn(3, dtype=torch.bfloat16)
+    base = torch.randn(mix, dtype=torch.bfloat16)
+    pre_mix = torch.rand(1, 3, hc_mult)
+    leaves = [t.detach().requires_grad_(True) for t in (x, fn, scale, base, pre_mix)]
+
+    out = pre_cann.wrapper(*leaves[:4], 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=leaves[4])
+    assert len(out) == 4 and kernel_calls == [(hc_mult, 20, 2e-3, 1e-6)] and eager_calls == []
+
+    # Evaluation (``torch.no_grad()`` drops the gradient tracking of the FP32 parameter copies).
+    with torch.no_grad():
+        out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 4 and len(kernel_calls) == 1
+    assert eager_calls[-1] == {"collapse": False, "pre_mix": pre_mix}
+    # A frozen block with grad enabled but every input detached.
+    out = pre_cann.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+    assert len(out) == 4 and len(kernel_calls) == 1 and len(eager_calls) == 2
+    # The kernel validates 20 Sinkhorn iterations only; other counts keep eager pre and the requested count.
+    out = pre_cann.wrapper(*leaves[:4], 1e-6, hc_mult, 4, 2e-3, collapse=False, pre_mix=leaves[4])
+    assert len(out) == 4 and len(kernel_calls) == 1 and len(eager_calls) == 3
+
+
+def test_mhc_pre_tilelang_no_grad_premix_keeps_the_collapse_adapter(monkeypatch: pytest.MonkeyPatch):
+    """Evaluation computes the coefficients with eager pre and collapses ``pre_mix`` through the ``mhc/collapse`` adapter."""
+    from veomni.ops.kernels.mhc.pre import tilelang as pre_tilelang
+
+    eager_calls, collapse_calls = [], []
+    monkeypatch.setattr(
+        pre_tilelang._eager, "wrapper", lambda *args, **kwargs: eager_calls.append(kwargs) or (0, 1, 2)
+    )
+    monkeypatch.setattr(pre_tilelang._collapse, "wrapper", lambda *args: collapse_calls.append(args) or 3)
+    hc_mult, hidden = 4, 8
+    x = torch.randn(1, 3, hc_mult, hidden)
+    fn, scale, base = torch.randn(1), torch.randn(3), torch.randn(1)
+    pre_mix = torch.rand(1, 3, hc_mult)
+
+    with torch.no_grad():
+        out = pre_tilelang.wrapper(x, fn, scale, base, 1e-6, hc_mult, 20, 2e-3, collapse=False, pre_mix=pre_mix)
+
+    assert out == (0, 1, 2, 3)
+    assert eager_calls == [{"collapse": False}]
+    assert collapse_calls == [(x, pre_mix)]
+
+
 @pytest.mark.skipif(not _CANN_AVAILABLE, reason="CANN mHC requires Ascend NPU and cann_ops_transformer")
 def test_mhc_cann_pre_post_matches_eager():
     torch.manual_seed(29)
@@ -601,6 +725,51 @@ def test_mhc_cann_pre_post_matches_eager():
 def test_mhc_cann_head_is_the_eager_math():
     cann_head = OP_REGISTRY._entries["mhc", "head", "cann", "npu"]
     assert cann_head.wrapper is resolve_op("mhc", "head", "eager").wrapper
+
+
+@pytest.mark.skipif(
+    not (_CANN_AVAILABLE and pre_cann.premix_supported()),
+    reason="CANN mHC pre-mix requires Ascend NPU and cann_ops_transformer with mhc_pre_sinkhorn(pre_mix=...)",
+)
+def test_mhc_cann_pre_premix_matches_eager():
+    torch.manual_seed(31)
+    device = get_device_type()
+    batch, seq_len, hc_mult, hidden = 1, 8, 4, 128
+    norm_eps, hc_eps, sinkhorn_iters = 1e-6, 1e-6, 20
+    mix = (2 + hc_mult) * hc_mult
+    x = torch.randn(batch, seq_len, hc_mult, hidden, device=device, dtype=torch.bfloat16)
+    fn = torch.randn(mix, hc_mult * hidden, device=device, dtype=torch.float32) * 0.01
+    scale = torch.randn(3, device=device, dtype=torch.float32) * 0.01
+    base = torch.randn(mix, device=device, dtype=torch.float32) * 0.01
+    pre_mix = torch.rand(batch, seq_len, hc_mult, device=device, dtype=torch.float32)
+    eager_pre = resolve_op("mhc", "pre", "eager").wrapper
+    other_pre = resolve_op("mhc", "pre", "cann").wrapper
+
+    x_o, fn_o, scale_o, base_o, pm_o = make_grad_leaves(x, fn, scale, base, pre_mix)
+    x_e, fn_e, scale_e, base_e, pm_e = make_grad_leaves(x, fn, scale, base, pre_mix)
+    outputs_o = other_pre(
+        x_o, fn_o, scale_o, base_o, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False, pre_mix=pm_o
+    )
+    outputs_e = eager_pre(
+        x_e, fn_e, scale_e, base_e, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False, pre_mix=pm_e
+    )
+    for actual, expected in zip(outputs_o, outputs_e, strict=True):
+        torch.testing.assert_close(actual.float(), expected.float(), rtol=MHC_CANN_RTOL, atol=MHC_CANN_ATOL)
+    # The next layer feeds `pre` back as `pre_mix`, which must stay fp32; `collapsed` joins the
+    # residual stream in the hidden dtype, like the eager collapse.
+    assert outputs_o[0].dtype == torch.float32
+    assert outputs_o[3].dtype == outputs_e[3].dtype == x.dtype
+
+    grad_outputs = tuple(torch.randn_like(t) for t in outputs_o)
+    other_grads = torch.autograd.grad(outputs_o, (x_o, fn_o, scale_o, base_o, pm_o), grad_outputs)
+    eager_grads = torch.autograd.grad(outputs_e, (x_e, fn_e, scale_e, base_e, pm_e), grad_outputs)
+    for actual, expected in zip(other_grads, eager_grads, strict=True):
+        assert_gradient_direction_and_scale(
+            actual,
+            expected,
+            min_cosine=MHC_FUSED_GRAD_COSINE,
+            norm_rtol=0.25,
+        )
 
 
 @pytest.mark.skipif(not _TILELANG_AVAILABLE, reason="TileKernels mHC requires an SM90+ NVIDIA CUDA GPU")
@@ -840,3 +1009,41 @@ def test_mhc_pre_staggered_and_collapse_eager_match_pre_and_gradients():
     assert c_eager_3d.shape == (seq_len, hidden)
     torch.testing.assert_close(c_eager_3d, collapsed_c[0].detach(), atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(c_tl_3d, c_eager_3d, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mhc_pre_eager_premix_matches_staggered_collapse():
+    """``mhc/pre(collapse=False, pre_mix=...)`` fuses the staggered collapse and its ``pre_mix`` gradient."""
+    torch.manual_seed(2)
+    batch, seq_len, hc_mult, hidden = 2, 6, 4, 32
+    norm_eps, hc_eps, sinkhorn_iters = 1e-6, 1e-6, 4
+    mix = (2 + hc_mult) * hc_mult
+    eager_pre = resolve_op("mhc", "pre", "eager").wrapper
+    eager_collapse = resolve_op("mhc", "collapse", "eager").wrapper
+    x = torch.randn(batch, seq_len, hc_mult, hidden)
+    fn = torch.randn(mix, hc_mult * hidden) * 0.01
+    scale = torch.randn(3) * 0.01
+    base = torch.randn(mix) * 0.01
+    pre_mix = torch.rand(batch, seq_len, hc_mult)
+
+    x_f, fn_f, scale_f, base_f, pm_f = make_grad_leaves(x, fn, scale, base, pre_mix)
+    outputs_f = eager_pre(
+        x_f, fn_f, scale_f, base_f, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False, pre_mix=pm_f
+    )
+
+    x_r, fn_r, scale_r, base_r, pm_r = make_grad_leaves(x, fn, scale, base, pre_mix)
+    pre_r, post_r, comb_r = eager_pre(
+        x_r, fn_r, scale_r, base_r, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+    )
+    collapsed_r = eager_collapse(x_r, pm_r)
+
+    for got, ref in zip(outputs_f, (pre_r, post_r, comb_r, collapsed_r), strict=True):
+        torch.testing.assert_close(got, ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+    grad_outputs = tuple(torch.randn_like(t) for t in outputs_f)
+    ref_grads = torch.autograd.grad(
+        (pre_r, post_r, comb_r, collapsed_r), (x_r, fn_r, scale_r, base_r, pm_r), grad_outputs
+    )
+    got_grads = torch.autograd.grad(outputs_f, (x_f, fn_f, scale_f, base_f, pm_f), grad_outputs)
+    for got, ref in zip(got_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, ref, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)

@@ -15,10 +15,22 @@ logger = get_logger(__name__)
 
 
 def clip_grad_norm(
-    model, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach: bool | None = None
-) -> torch.Tensor:
+    model,
+    max_norm: float | None,
+    norm_type: float = 2.0,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
+) -> float | torch.Tensor:
+    """Clip FSDP2 gradients, skipping the norm/clip pass when ``max_norm`` is ``None`` or ``<= 0``.
+
+    When ``extra_parallel_only`` is active, replicated-parameter gradient
+    averaging still runs before returning ``0.0`` so optimizer steps see
+    synchronized gradients even with clipping disabled.
+    """
     if getattr(get_parallel_state(), "extra_parallel_only", False):
         _average_extra_parallel_only_replicated_grads(model)
+    if max_norm is None or max_norm <= 0:
+        return 0.0
     if hasattr(model, "_extra_parallel_param_groups"):
         return extra_parallel_fsdp2_clip_grad_norm(
             model,

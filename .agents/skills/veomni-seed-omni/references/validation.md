@@ -24,6 +24,12 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
 
 ### Test Authoring Rules
 
+Follow `tests/AGENTS.md` (keep test diffs proportional, fold edge cases into
+`@pytest.mark.parametrize`, declare `LaunchSpec(device="cpu")` on pure-CPU test
+files, and reuse shared helpers/fixtures instead of copy-pasting multi-hundred-line
+fake models, tokenizers, or alignment harnesses across families; never commit
+local-checkpoint `pytest.skip` tests or `importlib` script tests).
+
 - **Falsifiable assertions**: assert gradients on live `named_parameters()`,
   never on `state_dict()` (tensors in `state_dict()` are detached and have
   `.grad is None`). Test behavior (forward/backward/load), not source strings
@@ -31,9 +37,12 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
 - **No tautological fixtures**: construct source checkpoints independently of
   the export helper under test; when weights are dimension-padded, exercise
   uneven `padded_rows > logical_rows` and verify saved row values/order.
-- **Accelerator scheduling (`launch_plan`)**: declare per-class or per-test
-  `LaunchSpec` when a file mixes CPU and GPU/NPU tests — a file-wide CPU
-  `LaunchSpec` hides `CUDA_VISIBLE_DEVICES` and skips accelerator tests in CI.
+- **Accelerator scheduling (`launch_plan`)**: set module-level
+  `pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))` as
+  the default on pure-CPU and mixed files, and override only GPU/NPU cases with
+  function-level `@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))`
+  (or `nproc=N`; `item.get_closest_marker("launch_plan")` honors per-test
+  overrides and prevents unmarked CPU tests from silently leasing an accelerator).
   Note that `tests/seed_omni` is collected wholesale by GPU/NPU CI manifests.
 - **Exercise the real branch**:
   - Pin compute-performing inference endpoints with a delegation spy (`forward`,

@@ -14,24 +14,30 @@
 
 """DSV4 checkpoint export quantization.
 
-The quantizer kernels are optional and GPU-only. Importing this module must not
-load them. Callers go through the wrappers, which reject unsupported GPUs first:
-FP8 runs TileLang on SM90+ NVIDIA GPUs and its Triton port on AMD gfx942/gfx950,
-FP4 runs TileLang on SM90+ NVIDIA GPUs only.
+The quantizer kernels are optional and accelerator-only. Importing this module
+must not load them. Callers go through the wrappers, which reject unsupported
+devices first: FP8 runs TileLang on SM90+ NVIDIA GPUs and Ascend NPUs, and its
+Triton port on AMD gfx942/gfx950; FP4 runs TileLang on SM90+ NVIDIA GPUs and
+Ascend NPUs.
 """
 
 import torch
 
 from veomni.ops.qat._hardware import FP8_QUANTIZER_REQUIREMENT, fp8_quantizer_backend, require_tilelang_sm90
+from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.import_utils import is_package_available
 
 
 def require_export_quantizers(*, fp4: bool) -> None:
-    """Reject this GPU unless it runs the FP8 quantizer, and the FP4 one when ``fp4`` is set."""
+    """Reject this device unless it runs the FP8 quantizer, and the FP4 one when ``fp4`` is set."""
     if fp4:
         require_tilelang_sm90()
         if not is_package_available("tilelang"):
             raise RuntimeError("DeepSeek-V4 FP4 export requires package 'tilelang'")
+    elif IS_NPU_AVAILABLE:
+        require_tilelang_sm90()
+        if not is_package_available("tilelang"):
+            raise RuntimeError("DeepSeek-V4 FP8 export requires package 'tilelang'")
     else:
         FP8_QUANTIZER_REQUIREMENT.check()
 
@@ -41,7 +47,7 @@ def fp4_act_quant(
     block_size: int = 32,
     dequant: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2D tensor to packed E2M1 FP4 with E8M0 block scales on SM90+ CUDA GPUs."""
+    """Quantize a 2D tensor to packed E2M1 FP4 with E8M0 block scales on SM90+ CUDA GPUs or Ascend NPUs."""
     require_tilelang_sm90(x.device)
     from veomni.ops.qat.quant import fp4_act_quant as impl
 
