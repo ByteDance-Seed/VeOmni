@@ -14,7 +14,7 @@ from __future__ import annotations
 import torch
 
 
-__all__ = ["activation_backward", "is_silu"]
+__all__ = ["activation_backward", "is_silu", "is_tanh_gelu"]
 
 
 def is_silu(activation: str) -> bool:
@@ -26,6 +26,17 @@ def is_silu(activation: str) -> bool:
     """
     name = activation.value if hasattr(activation, "value") else activation
     return name in ("silu", "swish")
+
+
+def is_tanh_gelu(activation: str) -> bool:
+    """Whether *activation* is the tanh-approximate GELU a gated fused row computes.
+
+    Like :func:`is_silu`, this is a plain spelling comparison so unsupported names
+    stay runnable through the reference row instead of raising during selection.
+    ``gelu`` (exact erf) is a different function and deliberately not included.
+    """
+    name = activation.value if hasattr(activation, "value") else activation
+    return name == "gelu_pytorch_tanh"
 
 
 def activation_backward(grad_output, hidden, activation: str):
