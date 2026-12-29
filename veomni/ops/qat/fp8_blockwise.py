@@ -190,10 +190,10 @@ class _Fp8FakeQuantWeight(torch.autograd.Function):
         backend: str,
     ) -> torch.Tensor:
         """Return the weight quantize-dequantize round trip as BF16."""
-        from ...distributed.fsdp2.low_precision_weight import FP32GatheredWeight
+        from ...distributed.fsdp2.low_precision_weight import GatheredWeight
 
         ctx.weight_dtype = weight.dtype
-        src = weight.fp32_data if isinstance(weight, FP32GatheredWeight) else weight.detach()
+        src = weight.data_tensor if isinstance(weight, GatheredWeight) else weight.detach()
         orig_shape = src.shape
         if src.ndim == 3:
             src = src.reshape(orig_shape[0] * orig_shape[1], orig_shape[2])

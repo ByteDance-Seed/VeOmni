@@ -245,18 +245,18 @@ def wrapper(
         raise ValueError("Expert indices must be int64 and routing weights must be floating point.")
     if selected_experts.device != hidden_states.device or routing_weights.device != hidden_states.device:
         raise ValueError("Routing tensors must be on the same device as hidden_states.")
-    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
     merged = fc1_1_2_weight.numel() != 0
     split = fc1_1_weight.numel() != 0 or fc1_2_weight.numel() != 0
     if merged == split or (split and (fc1_1_weight.numel() == 0 or fc1_2_weight.numel() == 0)):
         raise ValueError("Provide either both split fc1 weights or merged fc1 weights, not both or neither.")
     fc1_src = (
-        unwrap_fp32_weight(fc1_1_2_weight)
+        unwrap_gathered_weight(fc1_1_2_weight)
         if merged
-        else torch.cat((unwrap_fp32_weight(fc1_1_weight), unwrap_fp32_weight(fc1_2_weight)), dim=1)
+        else torch.cat((unwrap_gathered_weight(fc1_1_weight), unwrap_gathered_weight(fc1_2_weight)), dim=1)
     )
-    fc2_src = unwrap_fp32_weight(fc2_weight)
+    fc2_src = unwrap_gathered_weight(fc2_weight)
     if fc1_src.ndim != 3 or fc2_src.ndim != 3:
         raise ValueError("Expert weights must have shapes [E,2*I,H] and [E,H,I].")
     e, h, intermediate = fc2_src.shape

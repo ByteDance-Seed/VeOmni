@@ -74,7 +74,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
     from torch.distributed.fsdp import FSDPModule
     from torchao.float8.float8_training_tensor import Float8TrainingTensor
 
-    from veomni.distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
+    from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight
     from veomni.ops.torchao import _quantize_mxfp8
 
     seen = set()
@@ -101,7 +101,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
                     )
                     seen.add(name)
                     continue
-                if not isinstance(weight, MXFP8GatheredWeight):
+                if not (isinstance(weight, GatheredWeight) and weight.fmt == "mxfp8"):
                     continue
                 for transposed in (False, True):
                     master = expected[name]
@@ -142,7 +142,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
                     assert unsharded._data.untyped_storage().nbytes() == 0
                     assert unsharded._scale.untyped_storage().nbytes() == 0
                     resharded += 1
-                elif isinstance(unsharded, MXFP8GatheredWeight):
+                elif isinstance(unsharded, GatheredWeight) and unsharded.fmt == "mxfp8":
                     assert all(t.untyped_storage().nbytes() == 0 for t in unsharded.payload)
                     resharded += 1
             assert resharded == len(_SELECTED)

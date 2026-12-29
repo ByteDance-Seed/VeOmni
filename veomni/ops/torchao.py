@@ -244,9 +244,9 @@ def torchao_fp8_linear(
         _require_fp8_device(weight.device)
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
-    from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+    from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
-    weight = unwrap_fp32_weight(weight)
+    weight = unwrap_gathered_weight(weight)
     if x.numel() == 0:
         if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
             raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
@@ -332,9 +332,9 @@ def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
 
 
 def _mxfp8_weight_operand(weight: Tensor, emulated: bool, *, transposed: bool = False) -> Tensor:
-    from ..distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
+    from ..distributed.fsdp2.low_precision_weight import GatheredWeight
 
-    if isinstance(weight, MXFP8GatheredWeight):
+    if isinstance(weight, GatheredWeight) and weight.fmt == "mxfp8":
         return weight.mx(transposed=transposed, emulated=emulated)
     return _quantize_mxfp8(weight.t() if transposed else weight, emulated)
 
@@ -414,9 +414,9 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     if x.dtype not in (torch.bfloat16, torch.float32) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"MXFP8 linear requires BF16 or FP32 inputs and weights, got {x.dtype} and {weight.dtype}.")
     _require_mxfp8_runtime(None if emulated else x.device)
-    from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+    from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
-    weight = unwrap_fp32_weight(weight)
+    weight = unwrap_gathered_weight(weight)
     output = _MXFP8LinearFunction.apply(x, weight, emulated)
     return output if bias is None else output + bias.to(output.dtype)
 
@@ -504,10 +504,10 @@ def torchao_fake_quant(dtype: str):
         if x.numel() == 0:
             return x
         _check_fp4_operand(x, dtype, width)
-        from ..distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+        from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
         out_dtype = x.dtype
-        x_val = unwrap_fp32_weight(x)
+        x_val = unwrap_gathered_weight(x)
         with torch.no_grad():
             rounded = _nvfp4_roundtrip(x_val, width) if dtype == "nvfp4" else _mxfp4_roundtrip(x_val, width)
         return (rounded.detach() + (x_val - x_val.detach())).to(out_dtype)

@@ -52,9 +52,9 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     assert shortcut is None
     bias = getattr(linear, "bias", None)
     if x.numel() == 0:
-        from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+        from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
-        return F.linear(x, unwrap_fp32_weight(weight).to(x.dtype), bias)
+        return F.linear(x, unwrap_gathered_weight(weight).to(x.dtype), bias)
     if dtype == "fp4":
         # FP4 rounds the weight only: the checkpoint's scales are per weight group,
         # and the activation layout of the FP4 expert kernels is not one a dense

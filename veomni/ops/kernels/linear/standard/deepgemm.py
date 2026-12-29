@@ -73,10 +73,10 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if bias.numel() != 0 and (bias.shape != (out_features,) or bias.device != x.device):
         raise ValueError("Non-empty bias must have shape [out_features] on the same device as input.")
 
-    from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
     from ...moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
 
-    w = unwrap_fp32_weight(weight)
+    w = unwrap_gathered_weight(weight)
     x_2d = x.reshape(-1, in_features)
     layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
     # Reuse only the parameter's storage: a cast, a dequantization or a

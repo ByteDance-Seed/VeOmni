@@ -25,10 +25,7 @@ from __future__ import annotations
 
 from torch import Tensor
 
-from .....distributed.fsdp2.low_precision_weight import (
-    PreQuantizedQatWeight,
-    unwrap_prequantized_qat_weight,
-)
+from .....distributed.fsdp2.low_precision_weight import GatheredWeight, unwrap_gathered_weight
 from ....activation import supported_activations, supports
 from ....qat import FP4_BLOCK_SIZE, fp4_fake_quant_weight, fp8_fake_quant_act, fp8_fake_quant_stacked_weight
 from . import npu as standard_npu
@@ -78,8 +75,8 @@ def quantize_expert_operands(
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
             return weight
-        if isinstance(weight, PreQuantizedQatWeight):
-            return unwrap_prequantized_qat_weight(weight)
+        if isinstance(weight, GatheredWeight) and weight.quantized:
+            return unwrap_gathered_weight(weight)
         if dtype == "fp4":
             # FP4 group width is fixed by the checkpoint's scale layout, which is
             # one scale per 32 input channels; ``block_size`` is the FP8 tile.

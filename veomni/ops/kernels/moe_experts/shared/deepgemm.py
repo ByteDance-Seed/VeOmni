@@ -596,10 +596,10 @@ class GroupedLinear(torch.autograd.Function):
         with torch.cuda.device(x.device):
             import deep_gemm
 
-            from .fp8_weight import FP8ExpertWeight
+            from .....distributed.fsdp2.low_precision_weight import GatheredWeight
 
-            if isinstance(weight, FP8ExpertWeight):
-                qw, sw, qwt, swt = weight.qdata, weight.scale, None, None
+            if isinstance(weight, GatheredWeight) and weight.fmt == "fp8":
+                qw, sw, qwt, swt = weight.data_tensor, weight.scale, None, None
                 recompute_weight = True
             else:
                 qw, sw, qwt, swt = quantize_weights(
@@ -674,11 +674,11 @@ class GroupedLinear(torch.autograd.Function):
             dx = dw = None
             if ctx.needs_input_grad[0]:
                 if source_weight is not None:
-                    from .fp8_weight import FP8ExpertWeight
+                    from .....distributed.fsdp2.low_precision_weight import GatheredWeight
 
-                    if isinstance(source_weight, FP8ExpertWeight):
+                    if isinstance(source_weight, GatheredWeight) and source_weight.fmt == "fp8":
                         # Square blocks preserve the exact quantization under transpose.
-                        qwt, swt = transpose_fp8_weight(source_weight.qdata, source_weight.scale)
+                        qwt, swt = transpose_fp8_weight(source_weight.data_tensor, source_weight.scale)
                     else:
                         _, _, qwt, swt = quantize_weights(source_weight, store_normal=False)
                 padded_dx = torch.empty(

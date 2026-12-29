@@ -39,10 +39,10 @@ def wrapper(
     weight tiles together, as :mod:`linear.standard.qat` documents.
     """
     if x.numel() == 0:
-        from .....distributed.fsdp2.low_precision_weight import unwrap_fp32_weight
+        from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
         return grouped_eager.wrapper(
-            x, unwrap_fp32_weight(weight).to(x.dtype), bias, n_groups=n_groups, block_size=block_size
+            x, unwrap_gathered_weight(weight).to(x.dtype), bias, n_groups=n_groups, block_size=block_size
         )
     x_q = fp8_fake_quant_act(x, block_size=block_size)
     w_q = fp8_fake_quant_weight(weight, block_size=block_size)

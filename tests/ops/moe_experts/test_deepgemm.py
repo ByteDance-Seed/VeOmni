@@ -635,9 +635,9 @@ def test_fp8_weight_transpose_preserves_every_byte():
 def test_grouped_linear_activation_offload_preserves_output_and_gradients(fp8_weight):
     from contextlib import nullcontext
 
+    from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight
     from veomni.distributed.offloading import custom_save_on_cpu
     from veomni.ops.kernels.moe_experts.shared.deepgemm import GroupedLayout, GroupedLinear, quantize_weights
-    from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 
     torch.manual_seed(42)
     x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
@@ -650,7 +650,7 @@ def test_grouped_linear_activation_offload_preserves_output_and_gradients(fp8_we
         wi = weight.clone()
         if fp8_weight:
             qdata, scale, _, _ = quantize_weights(wi, store_transpose=False)
-            wi = FP8ExpertWeight(qdata, scale)
+            wi = GatheredWeight(qdata, fmt="fp8", quantized=True, scale=scale)
         wi = torch.nn.Parameter(wi)
         with custom_save_on_cpu(pin_memory=True) if offload else nullcontext():
             y = GroupedLinear.apply(xi, wi, layout)

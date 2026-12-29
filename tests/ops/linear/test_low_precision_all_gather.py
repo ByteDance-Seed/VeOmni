@@ -19,7 +19,7 @@ from veomni.distributed.fsdp2.low_precision_all_gather import (
     register_low_precision_all_gather,
     register_mxfp8_all_gather,
 )
-from veomni.distributed.fsdp2.low_precision_weight import MXFP8AllGather, MXFP8GatheredWeight
+from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight, MXFP8AllGather
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.torchao import torchao_fp8_linear, torchao_mxfp8_linear
 
@@ -246,15 +246,16 @@ def test_tensorwise_empty_input_rejects_mismatched_operands(mesh):
 
 
 def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
-    from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
-
     def payload(rows, cols):
         return torch.empty((rows, cols), device="meta", dtype=torch.uint8)
 
-    mxfp8_weight = MXFP8GatheredWeight(payload(64, 96), payload(64, 3), payload(64, 96), payload(2, 96))
-    fp8_weight = FP8ExpertWeight(
+    mxfp8_payload = (payload(64, 96), payload(64, 3), payload(64, 96), payload(2, 96))
+    mxfp8_weight = GatheredWeight(mxfp8_payload[0], fmt="mxfp8", quantized=True, payload=mxfp8_payload)
+    fp8_weight = GatheredWeight(
         torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn),
-        torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
+        fmt="fp8",
+        quantized=True,
+        scale=torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
     )
     _check_activation_offload(mxfp8_weight, fp8_weight)
 
@@ -381,7 +382,7 @@ def _check_lifecycle(mesh, dtype):
     # Tensorwise GEMMs require aligned full weights, but each of two shards may have 24 rows.
     width = 48 if dtype == "fp8" else 64
     kwargs = {"dtype": dtype, "emulated": True}
-    weight_type = Float8TrainingTensor if dtype == "fp8" else MXFP8GatheredWeight
+    weight_type = Float8TrainingTensor if dtype == "fp8" else GatheredWeight
 
     class _Block(nn.Module):
         def __init__(self):
@@ -494,10 +495,10 @@ def test_gathered_weight_repr_and_unsupported_op_messages():
     """``print(model)`` must work, and unsupported ops must point at the master weights."""
     pytest.importorskip("torchao")
     payload = (torch.zeros(8, 4), torch.zeros(8, 1), torch.zeros(8, 4), torch.zeros(1, 4))
-    weight = MXFP8GatheredWeight(*payload)
+    weight = GatheredWeight(payload[0], fmt="mxfp8", quantized=True, payload=payload)
 
     text = repr(weight)
-    assert "MXFP8GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text
+    assert "GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text
     assert "row=(8, 4)" in str(weight)
 
     with pytest.raises(NotImplementedError, match="read the FP32 master parameter"):
