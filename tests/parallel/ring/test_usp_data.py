@@ -27,7 +27,7 @@ import torch
 
 import veomni.data.data_collator as dc
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.data.data_collator import MainCollator, PackingCollator, SequenceParallelCollator
+from veomni.data.data_collator import MainCollator, PackingCollator, PostCollator, SequenceParallelCollator
 from veomni.distributed.sequence_parallel.data import (
     local_cu_seqlens,
     prepare_usp_metadata,
@@ -35,6 +35,7 @@ from veomni.distributed.sequence_parallel.data import (
     zigzag_reorder,
     zigzag_reorder_varlen,
     zigzag_undo,
+    zigzag_undo_varlen,
 )
 from veomni.utils.constants import IGNORE_INDEX
 
@@ -297,3 +298,55 @@ def test_usp_metadata_preserves_each_packed_document():
 def test_usp_metadata_rejects_invalid_documents(boundaries):
     with pytest.raises(ValueError):
         prepare_usp_metadata(torch.tensor(boundaries, dtype=torch.int32), cp_size=2)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2, 3, 4])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_reorder_then_undo_varlen_is_identity(cp_size, dim):
+    doc_lens = [2 * cp_size * 2, 2 * cp_size * 3, 2 * cp_size]
+    cu = torch.tensor([0, doc_lens[0], doc_lens[0] + doc_lens[1], sum(doc_lens)], dtype=torch.int32)
+    total = sum(doc_lens)
+    x = (
+        torch.arange(total * 3, dtype=torch.float32).reshape(total, 3)
+        if dim == 0
+        else torch.arange(2 * total, dtype=torch.float32).reshape(2, total)
+    )
+    reordered = zigzag_reorder_varlen(x, cu, dim=dim, cp_size=cp_size)
+    restored = zigzag_undo_varlen(reordered, cu, dim=dim, cp_size=cp_size)
+    assert torch.equal(restored, x)
+
+
+def test_undo_varlen_validates_total_length():
+    cu = torch.tensor([0, 4, 12], dtype=torch.int32)
+    with pytest.raises(AssertionError, match="does not match"):
+        zigzag_undo_varlen(torch.zeros(8, 2), cu, dim=0, cp_size=2)
+
+
+def test_post_collator_restores_packed_zigzag_order(monkeypatch):
+    from types import SimpleNamespace
+
+    import veomni.distributed.sequence_parallel.data as sp_data
+
+    cp_size, uly_size = 2, 2
+    features = _unaligned_text_features()
+    # Collect per-rank USP slices in sp_group order (cp outer, ulysses inner).
+    batches = []
+    for cp_rank in range(cp_size):
+        for uly_rank in range(uly_size):
+            state = _FakeState(cp_size=cp_size, ulysses_size=uly_size, cp_rank=cp_rank, ulysses_rank=uly_rank)
+            state.cp_enabled = True
+            state.sp_group = "fake_sp_group"
+            monkeypatch.setattr(dc, "get_parallel_state", lambda s=state: s)
+            batches.append(MainCollator(pad_to_length=16)(features))
+
+    # Simulate per-token logits equal to each token's input_id so we can verify exact order.
+    per_rank_logits = [b["input_ids"].view(-1, 1).float() for b in batches]
+    state0 = _FakeState(cp_size=cp_size, ulysses_size=uly_size, cp_rank=0, ulysses_rank=0)
+    state0.cp_enabled = True
+    state0.sp_group = "fake_sp_group"
+    monkeypatch.setattr(dc, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(sp_data, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(dc, "gather_outputs", lambda t, gather_dim=0, group=None: torch.cat(per_rank_logits, dim=0))
+
+    out = PostCollator()(SimpleNamespace(logits=per_rank_logits[0]), batches[0])
+    assert [seg.view(-1).long().tolist() for seg in out.logits] == [[10, 11, 12, 0], [20, 21, 0, 0]]

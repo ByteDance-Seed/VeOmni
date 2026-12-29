@@ -32,7 +32,7 @@ from transformers.modeling_outputs import ModelOutput
 from ..data.data_collator import MainCollator as Preforward
 from ..data.data_collator import PostCollator as Postforward
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
-from ..distributed.sequence_parallel import gather_outputs
+from ..distributed.sequence_parallel import gather_outputs, undo_zigzag_for_batch
 from .base import BaseTrainer, VeOmniArguments, build_dataloader
 
 
@@ -47,9 +47,6 @@ class BaseRLTrainer(BaseTrainer):
 
     def _build_preforward_postforward(self):
         """Build preforward and postforward hooks."""
-        state = get_parallel_state()
-        if state.cp_enabled and state.cp_layout == "zigzag":
-            raise NotImplementedError("RL postprocessing does not support USP zigzag CP; set cp_size=1.")
         self.pre_forward = Preforward()
         self.post_forward = Postforward()
 
@@ -98,6 +95,7 @@ class BaseRLTrainer(BaseTrainer):
 
         if get_parallel_state().sp_enabled:
             labels = gather_outputs(labels, gather_dim=-1, group=get_parallel_state().sp_group)
+            labels = undo_zigzag_for_batch(labels, micro_batch, dim=-1)
             labels = labels[:, : logits.shape[0]]  # unpad sp_pad
         else:
             labels = nn.functional.pad(labels, (0, 1), value=-100)

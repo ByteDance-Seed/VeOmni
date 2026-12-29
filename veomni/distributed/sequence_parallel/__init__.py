@@ -34,15 +34,12 @@ from .data import (
     sp_pad,
     sp_pad_and_slice,
     sp_take_own_seq,
+    undo_zigzag_for_batch,
     zigzag_reorder,
     zigzag_undo,
+    zigzag_undo_varlen,
 )
 from .loss import reduce_sequence_parallel_loss
-from .ring_attention import (
-    ring_flash_attn_func,
-    zigzag_ring_flash_attn_func,
-    zigzag_ring_flash_attn_varlen_func,
-)
 from .ulysses import (
     all_to_all_images,
     gather_heads_scatter_seq,
@@ -50,6 +47,23 @@ from .ulysses import (
     roll_with_sequence_parallel,
 )
 from .utils import pad_tensor, unpad_tensor, vlm_images_a2a_meta
+
+
+_RING_EXPORTS = []
+try:
+    from .ring_attention import (
+        ring_flash_attn_func,
+        zigzag_ring_flash_attn_func,
+        zigzag_ring_flash_attn_varlen_func,
+    )
+
+    _RING_EXPORTS = [
+        "ring_flash_attn_func",
+        "zigzag_ring_flash_attn_func",
+        "zigzag_ring_flash_attn_varlen_func",
+    ]
+except Exception:  # pragma: no cover - optional ring backend unavailable on non-CUDA hosts
+    pass
 
 
 __all__ = [
@@ -70,8 +84,10 @@ __all__ = [
     "sp_take_own_seq",
     "sp_pad",
     "sp_pad_and_slice",
+    "undo_zigzag_for_batch",
     "zigzag_reorder",
     "zigzag_undo",
+    "zigzag_undo_varlen",
     "gather_heads_scatter_seq",
     "gather_seq_scatter_heads",
     "all_to_all_images",
@@ -80,7 +96,5 @@ __all__ = [
     "pad_tensor",
     "unpad_tensor",
     "reduce_sequence_parallel_loss",
-    "ring_flash_attn_func",
-    "zigzag_ring_flash_attn_func",
-    "zigzag_ring_flash_attn_varlen_func",
+    *_RING_EXPORTS,
 ]

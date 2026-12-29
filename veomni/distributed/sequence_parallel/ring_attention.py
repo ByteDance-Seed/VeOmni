@@ -72,7 +72,7 @@ try:
     )
 
     _FA2_AVAILABLE = True
-except ImportError:  # pragma: no cover - optional accelerator dependency
+except Exception:  # pragma: no cover - optional accelerator dependency
     _FA2_AVAILABLE = False
 
 try:
@@ -80,7 +80,7 @@ try:
     from flash_attn.cute.interface import _flash_attn_fwd as _fa4_fwd
 
     _FA4_AVAILABLE = _supports_fa4_interface(_fa4_fwd, _fa4_bwd)
-except ImportError:  # pragma: no cover - optional accelerator dependency
+except Exception:  # pragma: no cover - optional accelerator dependency
     _FA4_AVAILABLE = False
 
 FA_BACKENDS = frozenset(name for name, available in (("fa2", _FA2_AVAILABLE), ("fa4", _FA4_AVAILABLE)) if available)

@@ -470,9 +470,10 @@ bash train.sh tasks/train_text.py configs/text/qwen3_usp.yaml \
   (the collator pads up to this multiple automatically).
 - **Loss/data layout**: the `SequenceParallelCollator` lays sequences out
   cp-outer (zig-zag) / ulysses-inner (contiguous). SFT cross-entropy reduces
-  over the SP group by token count, so it is invariant to this reordering. The
-  RL/DPO trainers (which gather and re-linearise logits) do not yet support
-  `cp_size > 1`.
+  over the SP group by token count, so it is invariant to this reordering.
+  `PostCollator`, `BaseRLTrainer`, and `TextDPOTrainer` restore document order
+  after `gather_outputs(..., group=sp_group)` via `undo_zigzag_for_batch`
+  (`zigzag_undo_varlen` for packed batches, `zigzag_undo` for dense batches).
 
 ### Implementation Map
 
@@ -481,7 +482,8 @@ bash train.sh tasks/train_text.py configs/text/qwen3_usp.yaml \
   for packed, online-softmax `update_out_and_lse`, `RingComm`).
 - Data layout: `veomni/distributed/sequence_parallel/data.py`
   (`zigzag_reorder` / `zigzag_undo` for dense, `zigzag_reorder_varlen` /
-  `local_cu_seqlens` for packed) and `SequenceParallelCollator._usp_slice`.
+  `zigzag_undo_varlen` / `local_cu_seqlens` / `undo_zigzag_for_batch` for packed)
+  and `SequenceParallelCollator._usp_slice`.
 - Attention integration: the ring branch in
   `veomni/ops/kernels/attention/standard/flash.py` runs after the Ulysses all-to-all.
 - Mesh: `init_parallel_state_from_config()` builds `[cp, ulysses]` and flattens `sp`.
@@ -493,7 +495,7 @@ layout preserves DeepSeek V4's model-specific CP and does not allow combining
 CP with Ulysses. CP cannot be combined with `model.accelerator.enable_async: true`;
 async Ulysses and Ring are not integrated yet. USP requires `MODELING_BACKEND=veomni`. This release enables
 USP for Qwen3 causal text training with
-VeOmni FlashAttention 2 or 4 (`Qwen3ForCausalLM` only). RL/DPO, sequence
+VeOmni FlashAttention 2 or 4. Sequence
 classification, multimodal packing, sliding-window attention,
 softcap, attention sinks, nonzero attention dropout, and deterministic backward
 (`train.enable_full_determinism` / `FLASH_ATTENTION_DETERMINISTIC=1`) are unsupported and

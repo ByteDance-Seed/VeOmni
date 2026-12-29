@@ -43,7 +43,7 @@ data:
   train_path: tulu-3-sft-mixture
   data_type: conversation
   max_seq_len: 131072
-  train_size: 750000
+  train_size: 1000000000
   text_keys: messages
   dyn_bsz_buffer_size: 200
 train:

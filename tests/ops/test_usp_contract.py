@@ -92,10 +92,82 @@ def test_usp_rejects_attention_modifiers_before_collectives(monkeypatch, modifie
         flash.flash_attention_forward(module, q, q, q, None, **modifier)
 
 
-def test_dpo_rejects_zigzag_before_setup():
-    args = SimpleNamespace(model=SimpleNamespace(accelerator=SimpleNamespace(cp_size=2, cp_layout="zigzag")))
-    with pytest.raises(NotImplementedError, match="DPO"):
-        TextDPOTrainer(args)
+def test_dpo_concatenated_forward_restores_zigzag_order(monkeypatch):
+    import veomni.data.data_collator as dc
+    import veomni.distributed.sequence_parallel.data as sp_data
+    from veomni.trainer import text_dpo_trainer
+    from veomni.utils.constants import IGNORE_INDEX
+
+    cp_size = 2
+    features = [
+        {
+            "input_ids": torch.tensor([1, 2, 3]),
+            "labels": torch.tensor([IGNORE_INDEX, 2, 3]),
+            "attention_mask": torch.ones(3, dtype=torch.long),
+            "position_ids": torch.arange(3),
+        },
+        {
+            "input_ids": torch.tensor([4, 5, 6, 7]),
+            "labels": torch.tensor([IGNORE_INDEX, 5, 6, 7]),
+            "attention_mask": torch.ones(4, dtype=torch.long),
+            "position_ids": torch.arange(4),
+        },
+    ]
+    # Build per-rank USP batches.
+    batches = []
+    for cp_rank in range(cp_size):
+        state = SimpleNamespace(
+            cp_enabled=True,
+            cp_layout="zigzag",
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+            ulysses_size=1,
+            ulysses_rank=0,
+            sp_size=cp_size,
+            sp_rank=cp_rank,
+            sp_enabled=True,
+            sp_group="fake_sp_group",
+        )
+        monkeypatch.setattr(dc, "get_parallel_state", lambda s=state: s)
+        batches.append(dc.MainCollator()(features))
+
+    # Deterministic per-token log-prob derived purely from token id so we check exact alignment.
+    per_rank_logps = [-0.1 * b["input_ids"].float() for b in batches]
+    per_rank_labels = [b["labels"] for b in batches]
+    state0 = SimpleNamespace(
+        cp_enabled=True,
+        cp_layout="zigzag",
+        cp_size=cp_size,
+        cp_rank=0,
+        ulysses_size=1,
+        ulysses_rank=0,
+        sp_size=cp_size,
+        sp_rank=0,
+        sp_enabled=True,
+        sp_group="fake_sp_group",
+    )
+    monkeypatch.setattr(text_dpo_trainer, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(sp_data, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(dc, "get_parallel_state", lambda: state0)
+
+    def fake_gather(tensor, gather_dim=0, group=None):
+        if tensor.dim() == 1:
+            return torch.cat([lp.squeeze(0) for lp in per_rank_logps], dim=0)
+        return torch.cat(per_rank_labels, dim=-1)
+
+    monkeypatch.setattr(text_dpo_trainer, "gather_outputs", fake_gather)
+    trainer = TextDPOTrainer.__new__(TextDPOTrainer)
+    trainer.post_forward = dc.PostCollator()
+    trainer.base = SimpleNamespace(args=SimpleNamespace(dpo_config=SimpleNamespace(average_log_prob=False)))
+
+    def fake_model(**kwargs):
+        return SimpleNamespace(fused_linear_aux=SimpleNamespace(log_probs=per_rank_logps[0]))
+
+    chosen_logps, rejected_logps = trainer.concatenated_forward(fake_model, batches[0])
+    # Doc 0 supervised shifted labels: pos 0 predicts 2 (input_id=1 -> -0.1), pos 1 predicts 3 (input_id=2 -> -0.2) -> -0.3
+    # Doc 1 supervised shifted labels: pos 0 predicts 5 (input_id=4 -> -0.4), pos 1 predicts 6 (-0.5), pos 2 predicts 7 (-0.6) -> -1.5
+    torch.testing.assert_close(chosen_logps, torch.tensor([-0.3]))
+    torch.testing.assert_close(rejected_logps, torch.tensor([-1.5]))
 
 
 @pytest.mark.parametrize("extra_outputs", [(), (None, None)])
@@ -113,15 +185,81 @@ def test_fa4_forward_accepts_auxiliary_outputs(monkeypatch, extra_outputs):
     assert out is q and actual_lse is lse
 
 
-def test_rl_rejects_zigzag_for_composed_trainers(monkeypatch):
+def test_rl_postforward_restores_zigzag_order(monkeypatch):
+    import veomni.data.data_collator as dc
+    import veomni.distributed.sequence_parallel.data as sp_data
     from veomni.trainer import base_rl_trainer
+    from veomni.utils.constants import IGNORE_INDEX
 
-    monkeypatch.setattr(
-        base_rl_trainer, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag")
+    cp_size = 2
+    vocab = 8
+    features = [
+        {
+            "input_ids": torch.tensor([1, 2, 3]),
+            "labels": torch.tensor([1, 2, 3]),
+            "attention_mask": torch.ones(3, dtype=torch.long),
+            "position_ids": torch.arange(3),
+        },
+        {
+            "input_ids": torch.tensor([4, 5]),
+            "labels": torch.tensor([4, 5]),
+            "attention_mask": torch.ones(2, dtype=torch.long),
+            "position_ids": torch.arange(2),
+        },
+    ]
+    batches = []
+    for cp_rank in range(cp_size):
+        state = SimpleNamespace(
+            cp_enabled=True,
+            cp_layout="zigzag",
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+            ulysses_size=1,
+            ulysses_rank=0,
+            sp_size=cp_size,
+            sp_rank=cp_rank,
+            sp_enabled=True,
+            sp_group="fake_sp_group",
+        )
+        monkeypatch.setattr(dc, "get_parallel_state", lambda s=state: s)
+        batches.append(dc.MainCollator()(features))
+
+    torch.manual_seed(0)
+    token_logits = torch.randn(vocab, vocab)
+    per_rank_logits = [token_logits[b["input_ids"].view(-1)] for b in batches]
+    per_rank_labels = [b["labels"] for b in batches]
+    state0 = SimpleNamespace(
+        cp_enabled=True,
+        cp_layout="zigzag",
+        cp_size=cp_size,
+        cp_rank=0,
+        ulysses_size=1,
+        ulysses_rank=0,
+        sp_size=cp_size,
+        sp_rank=0,
+        sp_enabled=True,
+        sp_group="fake_sp_group",
     )
+    monkeypatch.setattr(base_rl_trainer, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(sp_data, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(dc, "get_parallel_state", lambda: state0)
+    monkeypatch.setattr(dc, "gather_outputs", lambda t, gather_dim=0, group=None: torch.cat(per_rank_logits, dim=0))
+    monkeypatch.setattr(
+        base_rl_trainer, "gather_outputs", lambda t, gather_dim=-1, group=None: torch.cat(per_rank_labels, dim=-1)
+    )
+
+    monkeypatch.setattr(base_rl_trainer.BaseTrainer, "postforward", lambda self, outputs, micro_batch: outputs)
     trainer = base_rl_trainer.BaseRLTrainer.__new__(base_rl_trainer.BaseRLTrainer)
-    with pytest.raises(NotImplementedError, match="RL postprocessing"):
-        trainer._build_preforward_postforward()
+    trainer._build_preforward_postforward()
+    outputs = SimpleNamespace(logits=per_rank_logits[0])
+    trainer.postforward(outputs, batches[0])
+
+    # Expected original un-zigzagged sequence: [1, 2, 3, 0, 4, 5, 0, 0] with shifted labels [2, 3, -100, -100, 5, -100, -100, -100]
+    expected_logits = token_logits[torch.tensor([1, 2, 3, 0, 4, 5, 0, 0])]
+    expected_labels = torch.tensor([2, 3, IGNORE_INDEX, IGNORE_INDEX, 5, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX])
+    expected_loss = torch.nn.functional.cross_entropy(expected_logits, expected_labels, ignore_index=IGNORE_INDEX)
+    torch.testing.assert_close(outputs.logits, expected_logits)
+    torch.testing.assert_close(outputs.loss, expected_loss)
 
 
 def test_usp_rejects_upstream_modeling_backend(monkeypatch):
@@ -150,9 +288,12 @@ def test_usp_rejects_deterministic_environment_before_collectives(monkeypatch, p
 
 def test_usp_rejects_sequence_classification(monkeypatch):
     monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
-    monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag"))
+    monkeypatch.setattr(auto, "IS_NPU_AVAILABLE", False)
+    monkeypatch.setattr(
+        auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag", device_type="cuda")
+    )
     config = SimpleNamespace(model_type="qwen3", architectures=["Qwen3ForSequenceClassification"])
-    with pytest.raises(NotImplementedError, match="Qwen3ForCausalLM"):
+    with pytest.raises(NotImplementedError, match="sequence classification"):
         auto.check_context_parallel_supported(config, "veomni_flash_attention_2")
 
 

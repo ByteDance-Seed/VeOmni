@@ -24,7 +24,7 @@ from torch.utils.data._utils.collate import default_collate
 from transformers.modeling_outputs import ModelOutput
 
 from ..distributed.parallel_state import get_parallel_state
-from ..distributed.sequence_parallel import gather_outputs
+from ..distributed.sequence_parallel import gather_outputs, undo_zigzag_for_batch
 from ..utils import logging
 from ..utils.constants import IGNORE_INDEX, MODALITY
 from ..utils.seqlen_pos_transform_utils import (
@@ -733,7 +733,7 @@ class PostCollator(DataCollator):
     def __call__(self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]):
         seq_lens = self.compute_seqlens_func(micro_batch)
         for postforward_func in self.postforward_pipeline:
-            outputs = postforward_func(outputs, seq_lens)
+            outputs = postforward_func(outputs, seq_lens, micro_batch)
         return outputs
 
 
@@ -750,10 +750,11 @@ class SeqlensComputePostCollator(DataCollator):
 
 @dataclass
 class PackingPostCollator(DataCollator):
-    def __call__(self, outputs: ModelOutput, seq_lens):
+    def __call__(self, outputs: ModelOutput, seq_lens, micro_batch: Optional[Dict[str, torch.Tensor]] = None):
         logits = outputs.logits
         if get_parallel_state().sp_enabled:
             logits = gather_outputs(logits, gather_dim=0, group=get_parallel_state().sp_group)
+            logits = undo_zigzag_for_batch(logits, micro_batch, dim=0)
             logits = logits[: sum(seq_lens)]  # remove sp padding
         logits_list = logits.split(seq_lens, dim=0)
         outputs.logits = logits_list

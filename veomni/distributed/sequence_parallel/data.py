@@ -1,4 +1,4 @@
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -397,6 +397,45 @@ def zigzag_reorder_varlen(tensor: Tensor, cu_seqlens: "torch.Tensor", dim: int, 
             pieces.append(blocks[r])
             pieces.append(blocks[n_blocks - 1 - r])
     return torch.cat([p.contiguous() for p in pieces], dim=dim)
+
+
+def zigzag_undo_varlen(tensor: Tensor, cu_seqlens: "torch.Tensor", dim: int, cp_size: int) -> Tensor:
+    """Inverse of :func:`zigzag_reorder_varlen` — restore original packed document order."""
+    if cp_size <= 1:
+        return tensor
+    cu = [int(x) for x in cu_seqlens.tolist()]
+    n_blocks = 2 * cp_size
+    doc_lens = [cu[i + 1] - cu[i] for i in range(len(cu) - 1)]
+    total_len = cu[-1] if cu else 0
+    assert tensor.size(dim) == total_len, (
+        f"tensor length {tensor.size(dim)} along dim {dim} does not match cu_seqlens total {total_len}"
+    )
+    rank_chunks = list(torch.tensor_split(tensor, cp_size, dim=dim))
+    doc_blocks: List[List[Optional[Tensor]]] = [[None] * n_blocks for _ in doc_lens]
+    for r, rank_chunk in enumerate(rank_chunks):
+        offset = 0
+        for doc_idx, doc_len in enumerate(doc_lens):
+            assert doc_len % n_blocks == 0, (
+                f"document length {doc_len} not divisible by 2*cp_size ({n_blocks}); "
+                "packed varlen under context-parallel requires every document length "
+                "to be a multiple of 2*cp_size"
+            )
+            b_len = doc_len // n_blocks
+            doc_blocks[doc_idx][r] = rank_chunk.narrow(dim, offset, b_len)
+            doc_blocks[doc_idx][n_blocks - 1 - r] = rank_chunk.narrow(dim, offset + b_len, b_len)
+            offset += 2 * b_len
+    return torch.cat([b.contiguous() for blocks in doc_blocks for b in blocks], dim=dim)
+
+
+def undo_zigzag_for_batch(tensor: Tensor, micro_batch: Optional[Dict[str, Any]], dim: int) -> Tensor:
+    """Restore original sequence order after ``gather_outputs(..., group=sp_group)`` under zigzag CP."""
+    ps = get_parallel_state()
+    if not (getattr(ps, "cp_enabled", False) and getattr(ps, "cp_layout", "contiguous") == "zigzag"):
+        return tensor
+    usp_cu = micro_batch.get("usp_cu_seqlens") if micro_batch is not None else None
+    if usp_cu is not None and usp_cu.numel() > 2:
+        return zigzag_undo_varlen(tensor, usp_cu * ps.cp_size, dim=dim, cp_size=ps.cp_size)
+    return zigzag_undo(tensor, dim=dim, cp_size=ps.cp_size)
 
 
 def local_cu_seqlens(cu_seqlens: "torch.Tensor", cp_size: int) -> "torch.Tensor":

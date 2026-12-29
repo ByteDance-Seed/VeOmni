@@ -26,7 +26,7 @@ from ..arguments import ModelArguments, VeOmniArguments
 from ..data import build_data_transform
 from ..data.data_collator import PostCollator
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
-from ..distributed.sequence_parallel import gather_outputs
+from ..distributed.sequence_parallel import gather_outputs, undo_zigzag_for_batch
 from ..distributed.torch_compile import mark_compile_step_begin
 from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.batch_invariant import set_batch_invariant_mode
@@ -210,8 +210,6 @@ class TextDPOTrainer:
     reference_model: DPOReferenceModelRuntime
 
     def __init__(self, args: VeOmniDPOArguments):
-        if args.model.accelerator.cp_size > 1 and args.model.accelerator.cp_layout == "zigzag":
-            raise NotImplementedError("DPO does not support USP zigzag CP; set cp_size=1.")
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.args = args
 
@@ -361,6 +359,7 @@ class TextDPOTrainer:
         if sp_enabled:
             sp_group = get_parallel_state().sp_group
             log_probs_packed = gather_outputs(log_probs_packed, gather_dim=0, group=sp_group)
+            log_probs_packed = undo_zigzag_for_batch(log_probs_packed, micro_batch, dim=0)
         if sp_enabled or "tail_padding_length" in micro_batch:
             log_probs_packed = log_probs_packed[: sum(seq_lens)]
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
@@ -371,6 +370,7 @@ class TextDPOTrainer:
         # causal shift with IGNORE_INDEX trailing pad) — see helper docstring.
         if sp_enabled:
             all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=sp_group)
+            all_labels = undo_zigzag_for_batch(all_labels, micro_batch, dim=-1)
             all_labels = all_labels.view(-1)[: sum(seq_lens)]
         else:
             all_labels = micro_batch["labels"].view(-1)
