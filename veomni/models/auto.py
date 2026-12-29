@@ -247,13 +247,21 @@ def build_foundation_model(
             "`ops_implementation` populated). There is no silent all-eager fallback."
         )
 
+    from ..ops.install import apply_veomni_attention_patch
+    from ..utils.env import get_env
     from .configuration_base import as_veomni_config
+
+    effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    if effective_backend == "veomni" and get_env("MODELING_BACKEND") == "hf":
+        apply_veomni_attention_patch()
 
     if isinstance(config_path, PretrainedConfig):
         config_path = as_veomni_config(config_path, validate=False)
 
     if attn_implementation is not None:
-        attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(attn_implementation)
+        attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(
+            attn_implementation, modeling_backend=effective_backend
+        )
         _validate_attention_parallelism(attn_implementation)
 
     if ops_implementation is not None:

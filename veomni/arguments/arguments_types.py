@@ -2080,7 +2080,9 @@ class OpsImplementationConfig:
     )
 
     @staticmethod
-    def validate_hub_attention_backend(implementation: Optional[str]) -> None:
+    def validate_hub_attention_backend(
+        implementation: Optional[str], *, modeling_backend: Optional[str] = None
+    ) -> None:
         """Reject unsupported Hub attention requests before HF kernel preloading."""
         if implementation not in (
             "flash_attention_2_hub",
@@ -2097,11 +2099,12 @@ class OpsImplementationConfig:
                 f"{implementation} is not supported on Ascend NPU; "
                 "select a supported non-Hub attention backend instead."
             )
-        if get_env("MODELING_BACKEND") != "veomni":
+        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        if effective_backend != "veomni":
             raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
 
     @staticmethod
-    def validate_attention_backend(implementation: Optional[str]) -> None:
+    def validate_attention_backend(implementation: Optional[str], *, modeling_backend: Optional[str] = None) -> None:
         """Reject AITER where its VeOmni ROCm adapter cannot be installed."""
         if implementation not in _AITER_ATTENTION_IMPLEMENTATIONS:
             return
@@ -2110,7 +2113,8 @@ class OpsImplementationConfig:
 
         if IS_NPU_AVAILABLE:
             raise ValueError(f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend.")
-        if get_env("MODELING_BACKEND") != "veomni":
+        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        if effective_backend != "veomni":
             raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
         if implementation == "veomni_flash_attention_aiter_with_sp":
             raise ValueError(
@@ -2119,14 +2123,20 @@ class OpsImplementationConfig:
             )
 
     @staticmethod
-    def normalize_hub_attention_backend(implementation: Optional[str]) -> Optional[str]:
+    def normalize_hub_attention_backend(
+        implementation: Optional[str], *, modeling_backend: Optional[str] = None
+    ) -> Optional[str]:
         """Validate Hub and AITER requests and resolve their registered VeOmni names."""
-        OpsImplementationConfig.validate_attention_backend(implementation)
-        OpsImplementationConfig.validate_hub_attention_backend(implementation)
-        return OpsImplementationConfig.normalize_attention_backend(implementation, veomni_names=False)
+        OpsImplementationConfig.validate_attention_backend(implementation, modeling_backend=modeling_backend)
+        OpsImplementationConfig.validate_hub_attention_backend(implementation, modeling_backend=modeling_backend)
+        return OpsImplementationConfig.normalize_attention_backend(
+            implementation, veomni_names=False, modeling_backend=modeling_backend
+        )
 
     @staticmethod
-    def normalize_attention_backend(implementation: Optional[str], *, veomni_names: bool = True) -> Optional[str]:
+    def normalize_attention_backend(
+        implementation: Optional[str], *, veomni_names: bool = True, modeling_backend: Optional[str] = None
+    ) -> Optional[str]:
         """Normalize names without validating an intermediate config selection."""
         aliases = _DEPRECATED_IMPLEMENTATION_ALIASES["attn_implementation"]
         if implementation in aliases:
@@ -2138,7 +2148,8 @@ class OpsImplementationConfig:
             "flash_attention_2_hub": "veomni_flash_attention_2_hub",
             "flash_attention_3_hub": "veomni_flash_attention_3_hub",
         }.get(implementation, implementation)
-        if veomni_names and get_env("MODELING_BACKEND") == "veomni":
+        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        if veomni_names and effective_backend == "veomni":
             return {
                 "eager": "veomni_eager",
                 "flash_attention_2": "veomni_flash_attention_2",

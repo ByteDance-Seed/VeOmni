@@ -198,6 +198,7 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
             init_device=args.accelerator.init_device,
             ops_implementation=args.ops_implementation,
             config_kwargs=args.model_config,
+            modeling_backend=args.modeling_backend,
         )
         self.model_config = self.model.config
 
