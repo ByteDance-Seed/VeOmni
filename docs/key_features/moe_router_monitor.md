@@ -137,7 +137,7 @@ under `moe/...`):
 * `moe/expert_load_heatmap` (or `moe/<group>/expert_load_heatmap` for multi-group runs): expert columns, registered-router layer rows (W&B image);
 * `moe/{max,min,avg}_vio/layer_<i>` (or `moe/<group>/{max,min,avg}_vio/layer_<i>`): per-layer metrics;
 * `moe/{max,min,avg}_vio/{max,avg}` (plus `moe/<group>/...` for multi-group runs): across-layer aggregates;
-* `moe/{neff2_mean,neff2_min,neff2_ratio_mean,dead_experts_avg,dead_experts_max,healthy_experts_avg,normal_experts_avg}`: effective expert count and health-band summaries (plus `ep_load_max_over_mean` under EP and `bias*_spread_max` / `bias*_absmean` / `bias*_delta_absmean` on biased gates).
+* `moe/{neff2_mean,neff2_min,neff2_ratio_mean,dead_experts_avg,dead_experts_max,healthy_experts_avg,normal_experts_avg}`: effective expert count and health-band summaries (plus `logical_ep_load_max_over_mean` under EP and `bias*_spread_max` / `bias*_absmean` / `bias*_delta_absmean` on biased gates).
 
 All ranks execute the collective count reduction and reset at each reporting boundary,
 while `MoERouterMonitorCallback` passes `format_only_on` and `render_heatmap` so only

@@ -481,7 +481,7 @@ def test_health_and_bias_delta(active_monitor, monkeypatch):
     assert metrics["moe/dead_experts_max"] == 3
     assert metrics["moe/healthy_experts_avg"] == 2
     assert metrics["moe/normal_experts_avg"] == 2.5
-    assert metrics["moe/ep_load_max_over_mean"] == 2
+    assert metrics["moe/logical_ep_load_max_over_mean"] == 2
     assert metrics["moe/bias_spread_max"] == 3
     assert metrics["moe/bias_absmean"] == 1
     assert metrics["moe/bias_vl_absmean"] == 0.75

@@ -111,16 +111,60 @@ class CommAuditCallback(Callback):
             output.mkdir(parents=True, exist_ok=True)
             (output / "comm_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
+    def cleanup(self) -> None:
+        """Idempotently remove process-global hooks without cross-rank collectives."""
+        if self.auditor is not None:
+            audit, self.auditor = self.auditor, None
+            audit.uninstall()
+
+    def _final_planned_step(self) -> int | None:
+        args = getattr(self.trainer, "args", None)
+        train = getattr(args, "train", None)
+        epochs = getattr(train, "num_train_epochs", None)
+        steps = getattr(self.trainer, "train_steps", None)
+        if not steps and args is not None and getattr(args, "_train_steps", 0) != -1:
+            steps = getattr(args, "train_steps", None)
+        if isinstance(steps, int) and isinstance(epochs, int) and steps > 0 and epochs > 0:
+            return steps * epochs
+        return None
+
+    def _flush_step_metrics(self):
+        if self._pending_metrics is None:
+            return None
+        metrics, self._pending_metrics = self._pending_metrics, None
+        if getattr(self.trainer, "step_env_metrics", None) is None:
+            self.trainer.step_env_metrics = {}
+        self.trainer.step_env_metrics.update(metrics)
+        return metrics
+
+    def _publish_train_end_metrics(self, state: TrainerState, metrics: dict) -> None:
+        """Publish metrics finalized after the final on_step_end (e.g. early StopIteration)."""
+        train = getattr(getattr(self.trainer, "args", None), "train", None)
+        if train is None or getattr(train, "global_rank", 0) != 0:
+            return
+        wandb_cfg = getattr(train, "wandb", None)
+        if getattr(wandb_cfg, "enable", False):
+            import wandb
+
+            wandb.log(metrics, step=state.global_step)
+        tb_cb = getattr(self.trainer, "tensorboard_callback", None) or getattr(
+            getattr(self.trainer, "base", None), "tensorboard_callback", None
+        )
+        writer = getattr(tb_cb, "writer", None)
+        if writer is not None:
+            for key, value in metrics.items():
+                writer.add_scalar(key, float(value), state.global_step)
+
     def on_step_end(self, state: TrainerState, **kwargs):
-        if self.window is not None and state.global_step == self.window[1] - 1:
-            self._finish(state)
+        if self.window is not None:
+            final_step = self._final_planned_step()
+            if state.global_step == self.window[1] - 1 or (final_step is not None and state.global_step >= final_step):
+                self._finish(state)
         # The environment meter replaces step_env_metrics every step.
-        if self._pending_metrics is not None:
-            if getattr(self.trainer, "step_env_metrics", None) is None:
-                self.trainer.step_env_metrics = {}
-            self.trainer.step_env_metrics.update(self._pending_metrics)
-            self._pending_metrics = None
+        self._flush_step_metrics()
 
     def on_train_end(self, state: TrainerState, **kwargs):
         self._finish(state)
-        self.on_step_end(state)
+        metrics = self._flush_step_metrics()
+        if metrics:
+            self._publish_train_end_metrics(state, metrics)

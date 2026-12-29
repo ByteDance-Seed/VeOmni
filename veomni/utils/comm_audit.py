@@ -251,7 +251,7 @@ class CommAuditor:
             "calls": sum(row["calls"] for row in routes),
             "bytes": sum(row["bytes"] for row in routes),
             "small_lt4kb_calls": sum(row["calls"] for row in routes if row["byte_bucket"] < 4096),
-            "a2a_bytes": sum(row["bytes"] for row in routes if row["op_name"] == "all_to_all_single"),
+            "a2a_bytes": sum(row["bytes"] for row in routes if row["op_name"] in ("all_to_all", "all_to_all_single")),
             "a2a_variable_max_over_mean": max(
                 (row["max_over_mean_split"] for row in routes if row.get("split_mode") == "explicit_variable"),
                 default=1.0,

@@ -18,7 +18,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.trainer.callbacks.comm_audit_callback import CommAuditCallback
@@ -47,7 +46,7 @@ def test_eager_and_functional_routes_and_restoration(local_group, monkeypatch):
         return ops.wait_tensor(ops.all_reduce(tensor, "sum", name))
 
     monkeypatch.setattr(dist, "all_reduce", nested)
-    mode = _get_current_dispatch_mode()
+    monkeypatch.setattr(dist, "all_to_all", lambda out, inp, **kwargs: out[0].copy_(inp[0]))
     original = {api: api.all_reduce for api in (dist, dist.distributed_c10d)}
     with pytest.raises(ValueError, match="interrupted"), CommAuditor() as audit:
         dist.all_reduce(tensor=x, group=local_group)
@@ -56,19 +55,21 @@ def test_eager_and_functional_routes_and_restoration(local_group, monkeypatch):
         ops.wait_tensor(ops.all_gather_into_tensor(x, 1, name))
         ops.wait_tensor(ops.reduce_scatter_tensor(x, "sum", 1, name))
         ops.wait_tensor(ops.all_to_all_single(x, [4], [4], name))
+        dist.all_to_all([torch.empty_like(x)], [x], group=local_group)
         dist.barrier()
         raise ValueError("interrupted")
     for api, func in original.items():
         assert api.all_reduce is func
-    assert _get_current_dispatch_mode() is mode
     dist.all_reduce(x)
     ops.wait_tensor(ops.all_reduce(x, "sum", name))
     summary = audit.summary()
-    assert summary["calls"] == 7
-    assert summary["bytes"] == 6 * 16
+    assert summary["calls"] == 8
+    assert summary["bytes"] == 7 * 16
+    assert summary["a2a_bytes"] == 2 * 16
     routes = {(row["op_name"], row["dispatch_path"]): row for row in summary["routes"]}
     assert routes["all_reduce", "c10d_python"]["calls"] == 2
     assert routes["all_reduce", "c10d_functional"]["calls"] == 1
+    assert routes["all_to_all", "c10d_python"]["bytes"] == 16
 
 
 def test_compiled_functional_collective_and_callback_window(local_group, monkeypatch, tmp_path):

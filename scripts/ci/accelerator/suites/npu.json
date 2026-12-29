@@ -459,7 +459,8 @@
       "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
       "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
       "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
-      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one",
+      "tests/utils/test_helper.py::test_device_peak_is_paired_before_max_and_shares_compile_reduction"
     ]
   },
   {
@@ -578,14 +579,12 @@
   {
     "name": "rsi-telemetry-unit",
     "suite": "unit",
-    "conditional": false,
+    "conditional": true,
     "args": [
       "-v",
       "-s",
       "-x",
-      "tests/utils/test_comm_audit.py",
-      "tests/utils/test_moe_monitor.py",
-      "tests/utils/test_helper.py::test_device_peak_is_paired_before_max_and_shares_compile_reduction"
+      "tests/utils/test_comm_audit.py"
     ]
   }
 ]

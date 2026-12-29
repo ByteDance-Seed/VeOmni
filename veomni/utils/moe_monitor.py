@@ -114,8 +114,10 @@ def register_external_record_router(class_name: str | type[nn.Module]) -> None:
 
 
 def record_router_indices(router_module: nn.Module, indices: torch.Tensor) -> None:
-    if _active_monitor is not None and not _active_monitor._paused and not _active_monitor._disabled:
-        _active_monitor.record(router_module, indices)
+    monitor = _active_monitor
+    if monitor is None or monitor._paused or monitor._disabled or id(router_module) not in monitor._counts:
+        return
+    monitor.record(router_module, indices)
 
 
 def _make_router_hook(extractor, table, flag, slot):
@@ -258,7 +260,7 @@ def _aggregate(stats):
         scalars[f"{name}/max"] = stats[name].amax()
         scalars[f"{name}/avg"] = stats[name].mean()
     if "ep_load" in stats:
-        scalars["ep_load_max_over_mean"] = stats["ep_load"].amax()
+        scalars["logical_ep_load_max_over_mean"] = stats["ep_load"].amax()
     for key, values in stats.items():
         if key.endswith("_spread"):
             scalars[f"{key}_max"] = values.amax()
