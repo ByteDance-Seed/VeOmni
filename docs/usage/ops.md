@@ -30,15 +30,6 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 >
 > **DeepSeek-V4 / V4.1 CANN RoPE (`rotary_pos_emb_implementation: cann`)**: Requires the optional `cann_ops_transformer` package, which is not covered by default CI. Explicit selection requires Ascend 910C (A3) and fails at resolution on other devices, including 910B and 950PR/DT. Select `eager` on those devices. Inputs and both tables must share a device. On 910C this dispatches to `cann_ops_transformer.ops.inplace_partial_rotary_mul` for non-empty 4-D `bfloat16`/`float16` NPU inputs with 3-D non-trainable `cos`/`sin` (`cos.shape == sin.shape`, batch size `1` or matching `x.shape[0]`, `cos.shape[1] == x.shape[seq_dim]`), `unsqueeze_dim in (-3, -2, 1, 2)`, even `head_dim <= 1024`, and `0 < 2 * cos.shape[-1] <= head_dim`; other inputs fall back to `eager`. For the CANN fast path, fixed tables use FP16, BF16 or FP32. The decoder shares half-width FP32 cosine, sine and negated sine across layers per rotary schedule and forward pass. Only kernel calls expand the coefficients. V4 and V4.1 keep the shared tables in FP32 during training and evaluation across all RoPE backends, including during FSDP2 input casting and checkpoint recomputation. Direct callers must keep table values and dtypes identical across checkpoint passes, including on eager fallback. Only the CANN fast path restores first-pass precision in backward if FSDP2 casts the tables. This cannot correct downstream operations recomputed with different inputs.
 
-## Hopper BF16 MoE Short Tails
-
-For eligible eager SM90 BF16 merged non-EP `fused_triton` experts, each grouped
-GEMM tile checks its own token range. A final tile with at most 32 valid rows
-uses the ETAP-style operand swap. Full tiles and longer tails use the original
-math and tile shape. The original launch and output layout are retained; no
-configuration change is required. Split experts, EP, compilation, and CUDA
-Graph capture retain their original behavior.
-
 ## DeepSeek-V4 Lightning Indexer Training
 
 Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.

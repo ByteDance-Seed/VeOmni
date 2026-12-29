@@ -359,7 +359,11 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
 
 
 def _use_hopper_etap_tail(rows: Tensor, gate_up: Tensor, down: Tensor) -> bool:
-    """Allow per-tile ETAP for the aligned NVIDIA Hopper BF16 projections."""
+    """Allow per-tile ETAP on eager SM90 BF16 merged non-EP same-NK projections.
+
+    Requires H % 128 == 0, I % 128 == 0, and a compact prefix (<= 256 experts)
+    so only forward and dgrad same-NK tiles with <= 32 final rows swap operands.
+    """
     from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
 
     return (
