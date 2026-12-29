@@ -1911,11 +1911,10 @@ class OpsImplementationConfig:
     rms_norm_gated_implementation: str = field(
         default="fla",
         metadata={
-            "help": "Gated RMSNorm implementation (Qwen3.5/Qwen4-Exp GatedDeltaNet `self.norm`). "
-            "'fla' (default) uses fla.modules.FusedRMSNormGated (requires flash-linear-attention, GPU, MLU, or NPU). "
-            "'eager' uses the HuggingFace Qwen3_5RMSNormGated. "
-            "'torch_npu' uses npu_rms_norm, fuses a SiLU gate with npu_swiglu (Qwen3.5), "
-            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type)."
+            "help": "Gated RMSNorm for Qwen3.5/Qwen4-Exp GatedDeltaNet and GLM-5.3-Flash KDA o_norm. "
+            "'fla' (default) uses flash-linear-attention for Qwen and preserves the Transformers path for GLM. "
+            "'eager' uses PyTorch. 'torch_npu' uses npu_rms_norm with npu_swiglu for SiLU or a separate "
+            "sigmoid multiply for sigmoid gates. GLM keeps the norm and gate in FP32."
         },
     )
     causal_conv1d_implementation: str = field(
