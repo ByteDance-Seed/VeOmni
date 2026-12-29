@@ -1698,7 +1698,7 @@ def test_same_nk_etap_tail_matches_default_across_boundaries(transpose_b):
     torch.manual_seed(42)
     device, value_dtype = torch.device("cuda"), torch.bfloat16
     counts = (0, 1, 32, 33, 128, 129, 160, 161)
-    total, experts, hidden, output_dim = sum(counts), len(counts), 128, 128
+    total, experts, hidden, output_dim = sum(counts), len(counts), 128, 256
     cumsum = torch.tensor(counts, device=device, dtype=torch.int64).cumsum(0)
     a = torch.randn(total, hidden, device=device, dtype=value_dtype)
     weight_shape = (experts, output_dim, hidden) if transpose_b else (experts, hidden, output_dim)
