@@ -991,6 +991,8 @@ class DistributedMuon(HostStateMixin, Optimizer):
         if head_blocks < 1:
             raise ValueError(f"head_blocks must be >= 1 but is: {head_blocks}")
         for p in group["params"]:
+            if getattr(p, "_veomni_optimizer_compute_device", None) is not None:
+                raise ValueError("DistributedMuon does not support selectively CPU-offloaded parameters")
             if not _is_muon_eligible_ndim(p):
                 raise ValueError(
                     "DistributedMuon supports only 2D and 3D parameters; "
@@ -1035,7 +1037,14 @@ class DistributedMuon(HostStateMixin, Optimizer):
         # run does not gain the key (and its state dict keys) on resume.
         configured = [group.get("head_blocks") for group in self.param_groups]
         if self.state_offload:
+            state_dict = state_dict.copy()
+            for hook in self._optimizer_load_state_dict_pre_hooks.values():
+                replacement = hook(self, state_dict)
+                if replacement is not None:
+                    state_dict = replacement
             self._load_host_state_dict(state_dict)
+            for hook in self._optimizer_load_state_dict_post_hooks.values():
+                hook(self)
         else:
             super().load_state_dict(state_dict)
         restored = [group.get("head_blocks") for group in self.param_groups]
