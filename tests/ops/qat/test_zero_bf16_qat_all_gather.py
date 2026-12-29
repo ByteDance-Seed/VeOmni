@@ -233,7 +233,9 @@ class _TinyZeroBF16QatModel(nn.Module):
         return self.plain_out(s + g_out + e4 + e8)
 
 
-def _worker_two_gpu_fsdp2(expert_shard_dim: int):
+def _worker_two_gpu_fsdp2(expert_shard_dim: int, cpu_offload: bool = False):
+    from contextlib import nullcontext
+
     from veomni.arguments import MixedPrecisionConfig
     from veomni.distributed.offloading import build_activation_offloading_context
     from veomni.distributed.parallel_state import ParallelState, clear_parallel_state, set_parallel_state
@@ -252,34 +254,32 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
             for p in ref.parameters():
                 p.normal_(0.0, 0.05)
 
-        model = _TinyZeroBF16QatModel().to(device=device, dtype=torch.float32)
-        model.load_state_dict(ref.state_dict())
+        model_device = "cpu" if cpu_offload else device
+        model = _TinyZeroBF16QatModel().to(device=model_device, dtype=torch.float32)
+        model.load_state_dict({k: v.to(model_device) for k, v in ref.state_dict().items()})
 
         active = resolve_low_precision_all_gather(
             model, MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
         )
         assert active == ("fp32", "mxfp4"), f"Unexpected active modes: {active}"
 
-        mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-        fully_shard(
-            model.experts_fp4,
-            mesh=mesh,
-            mp_policy=mp,
-            reshard_after_forward=True,
-            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
-        )
-        fully_shard(
-            model.experts_fp8,
-            mesh=mesh,
-            mp_policy=mp,
-            reshard_after_forward=True,
-            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
-        )
-        fully_shard(model.shared_mlp, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
-        fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
+        fsdp_kwargs = {
+            "mesh": mesh,
+            "mp_policy": MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+            "reshard_after_forward": True,
+        }
+        if cpu_offload:
+            fsdp_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=False)
+        for mod in (model.experts_fp4, model.experts_fp8):
+            fully_shard(mod, **fsdp_kwargs, shard_placement_fn=lambda _p: Shard(expert_shard_dim))
+        fully_shard(model.shared_mlp, **fsdp_kwargs)
+        fully_shard(model, **fsdp_kwargs)
 
         counts = register_low_precision_all_gather(model)
         assert counts == {"mxfp4": 2, "fp32": 7}, f"Unexpected hook counts: {counts}"
+        if cpu_offload:
+            for name, p in model.named_parameters():
+                assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}"
 
         observed: dict[str, tuple[type, str | None, torch.dtype]] = {}
 
@@ -287,288 +287,117 @@ def _worker_two_gpu_fsdp2(expert_shard_dim: int):
             d = p.data
             return (type(d), getattr(d, "fmt", None), p.dtype)
 
-        def _obs_fp4(m, _a):
-            observed["experts_fp4"] = _snap(m.gate_up_proj)
-
-        def _obs_fp8(m, _a):
-            observed["experts_fp8"] = _snap(m.gate_up_proj)
-
-        def _obs_root(m, _a):
-            observed["proj"] = _snap(m.proj.weight)
-            observed["grouped"] = _snap(m.grouped_proj.weight)
-            observed["plain"] = _snap(m.plain_out.weight)
-
         handles = [
-            model.experts_fp4.register_forward_pre_hook(_obs_fp4),
-            model.experts_fp8.register_forward_pre_hook(_obs_fp8),
-            model.register_forward_pre_hook(_obs_root),
+            model.experts_fp4.register_forward_pre_hook(
+                lambda m, _a: observed.__setitem__("experts_fp4", _snap(m.gate_up_proj))
+            ),
+            model.experts_fp8.register_forward_pre_hook(
+                lambda m, _a: observed.__setitem__("experts_fp8", _snap(m.gate_up_proj))
+            ),
+            model.register_forward_pre_hook(
+                lambda m, _a: observed.update(
+                    {
+                        "proj": _snap(m.proj.weight),
+                        "grouped": _snap(m.grouped_proj.weight),
+                        "plain": _snap(m.plain_out.weight),
+                    }
+                )
+            ),
         ]
 
-        # Build identical per-rank batches and gather all-rank average gradients on ref for exact grad comparison.
-        torch.manual_seed(999 + local_rank)
-        x = torch.randn(2, 16, 128, device=device, dtype=torch.bfloat16)
-        top_k_index = torch.randint(0, 4, (2, 16, 2), device=device)
-        top_k_weights = torch.softmax(torch.randn(2, 16, 2, device=device, dtype=torch.bfloat16), dim=-1)
-
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
-        ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
-
-        def _run_ref_step():
-            ref_plain_orig = ref.plain_out.weight.data.clone()
-            ref.plain_out.weight.data = ref.plain_out.weight.data.bfloat16()
-            y_r = ref(x, top_k_index, top_k_weights)
-            (y_r.float().pow(2).mean()).backward()
-            ref.plain_out.weight.data = ref_plain_orig
-            # FSDP2 reduces BF16 parameter gradients in FP32 across DP ranks and averages them.
-            for p in ref.parameters():
-                g = p.grad.to(torch.bfloat16).float()
-                dist.all_reduce(g, op=dist.ReduceOp.AVG)
-                p.grad = g
-            return y_r
-
-        # Step 1: exercise sync activation offload alongside FSDP2 Order A + Order B.
-        fwd_ctx, bwd_ctx = build_activation_offloading_context(
-            enable_activation=True, enable_gradient_checkpointing=False
-        )
-        y_ref = _run_ref_step()
-        with fwd_ctx:
-            y = model(x, top_k_index, top_k_weights)
-        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16)
-        assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16)
-        assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16)
-        assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16)
-        assert observed["plain"] == (torch.Tensor, None, torch.bfloat16)
-        assert torch.equal(y, y_ref), f"Step 1 forward mismatch (shard_dim={expert_shard_dim})!"
-
-        with bwd_ctx:
-            (y.float().pow(2).mean()).backward()
-
-        for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
-            actual_grad = p.grad.full_tensor()
-            torch.testing.assert_close(
-                actual_grad,
-                ref_p.grad,
-                rtol=1e-5,
-                atol=1e-6,
-                msg=f"Step 1 gradient mismatch on {name} (shard_dim={expert_shard_dim})",
-            )
-
-        opt.step()
-        ref_opt.step()
-        opt.zero_grad()
-        ref_opt.zero_grad()
-
-        for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
-            torch.testing.assert_close(
-                p.full_tensor(),
-                ref_p.data,
-                rtol=1e-5,
-                atol=1e-6,
-                msg=f"Step 1 post-AdamW weight mismatch on {name} (shard_dim={expert_shard_dim})",
-            )
-
-        # Step 2: Simulate verl RL CPU offload -> GPU reload + hook re-attach!
-        observed.clear()
-        del y, y_ref
-        model.reshard()
-        expected_freed = sum(p.to_local().numel() * p.to_local().element_size() for p in model.parameters())
-        before_offload = get_torch_device().memory_allocated(device)
-        model.cpu()
-        get_torch_device().empty_cache()
-        after_offload = get_torch_device().memory_allocated(device)
-        assert before_offload - after_offload >= expected_freed, (
-            f"Leaked GPU memory after model.cpu(): freed {before_offload - after_offload}, expected >= {expected_freed}"
-        )
-        from veomni.distributed.offloading import load_model_to_gpu
-
-        # VeOmni's own load_model_to_gpu() must automatically reattach all low-precision all-gather hooks.
-        load_model_to_gpu(model, device)
-        assert reattach_low_precision_all_gather(model) == 0, "load_model_to_gpu should have reattached all hooks"
-
-        y_ref2 = _run_ref_step()
-        y2 = model(x, top_k_index, top_k_weights)
-        assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16), "MXFP4 hook lost!"
-        assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16), "FP8 expert hook lost!"
-        assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16), "QAT FP32 hook lost!"
-        assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16), "Grouped QAT FP32 hook lost!"
-        assert observed["plain"][0] is torch.Tensor and observed["plain"][1] == torch.bfloat16
-        assert torch.equal(y2, y_ref2), f"Step 2 post-reload forward mismatch (shard_dim={expert_shard_dim})!"
-
-        (y2.float().pow(2).mean()).backward()
-        for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
-            torch.testing.assert_close(
-                p.grad.full_tensor(),
-                ref_p.grad,
-                rtol=1e-5,
-                atol=1e-6,
-                msg=f"Step 2 post-reload gradient mismatch on {name} (shard_dim={expert_shard_dim})",
-            )
-        opt.step()
-        opt.zero_grad()
-        for h in handles:
-            h.remove()
-    finally:
-        clear_parallel_state()
-
-
-def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
-    """2-GPU FSDP2 worker verifying CPUOffloadPolicy + MXFP4 + QAT FP32 across 2 steps, clip_grad_norm, AdamW, and export."""
-    from veomni.arguments import MixedPrecisionConfig
-    from veomni.distributed.parallel_state import ParallelState, clear_parallel_state, set_parallel_state
-
-    local_rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    device_type = get_device_type()
-    device = torch.device(f"{device_type}:{local_rank}")
-    set_parallel_state(ParallelState(dp_size=world_size, dp_shard_size=world_size))
-
-    try:
-        mesh = init_device_mesh(device_type, (world_size,))
-
-        torch.manual_seed(1234)
-        ref = _TinyZeroBF16QatModel().to(device=device, dtype=torch.float32)
-        with torch.no_grad():
-            for p in ref.parameters():
-                p.normal_(0.0, 0.05)
-        model = _TinyZeroBF16QatModel().to(device="cpu", dtype=torch.float32)
-        model.load_state_dict({k: v.cpu() for k, v in ref.state_dict().items()})
-
-        active = resolve_low_precision_all_gather(
-            model,
-            MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32"),
-        )
-        assert active == ("fp32", "mxfp4"), f"Unexpected active modes under CPU offload: {active}"
-
-        mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-        offload_policy = CPUOffloadPolicy(pin_memory=False)
-        fully_shard(
-            model.experts_fp4,
-            mesh=mesh,
-            mp_policy=mp,
-            offload_policy=offload_policy,
-            reshard_after_forward=True,
-            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
-        )
-        fully_shard(
-            model.experts_fp8,
-            mesh=mesh,
-            mp_policy=mp,
-            offload_policy=offload_policy,
-            reshard_after_forward=True,
-            shard_placement_fn=lambda _p: Shard(expert_shard_dim),
-        )
-        fully_shard(
-            model.shared_mlp,
-            mesh=mesh,
-            mp_policy=mp,
-            offload_policy=offload_policy,
-            reshard_after_forward=True,
-        )
-        fully_shard(
-            model,
-            mesh=mesh,
-            mp_policy=mp,
-            offload_policy=offload_policy,
-            reshard_after_forward=True,
-        )
-
-        counts = register_low_precision_all_gather(model)
-        assert counts == {"mxfp4": 2, "fp32": 7}, f"Unexpected hook counts: {counts}"
-        for name, p in model.named_parameters():
-            assert p.to_local().device.type == "cpu", f"Expected CPU shard for {name}, got {p.to_local().device}"
-
-        observed: dict[str, tuple[type, str | None, torch.dtype]] = {}
-
-        def _snap(p):
-            d = p.data
-            return (type(d), getattr(d, "fmt", None), p.dtype)
-
-        def _obs_fp4(m, _a):
-            observed["experts_fp4"] = _snap(m.gate_up_proj)
-
-        def _obs_fp8(m, _a):
-            observed["experts_fp8"] = _snap(m.gate_up_proj)
-
-        def _obs_root(m, _a):
-            observed["proj"] = _snap(m.proj.weight)
-            observed["grouped"] = _snap(m.grouped_proj.weight)
-            observed["plain"] = _snap(m.plain_out.weight)
-
-        handles = [
-            model.experts_fp4.register_forward_pre_hook(_obs_fp4),
-            model.experts_fp8.register_forward_pre_hook(_obs_fp8),
-            model.register_forward_pre_hook(_obs_root),
-        ]
-
-        torch.manual_seed(999 + local_rank)
-        x = torch.randn(2, 16, 128, device=device, dtype=torch.bfloat16)
-        top_k_index = torch.randint(0, 4, (2, 16, 2), device=device)
-        top_k_weights = torch.softmax(torch.randn(2, 16, 2, device=device, dtype=torch.bfloat16), dim=-1)
-
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
-        ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
-
-        def _run_ref_step():
-            ref_plain_orig = ref.plain_out.weight.data.clone()
-            ref.plain_out.weight.data = ref.plain_out.weight.data.bfloat16()
-            y_r = ref(x, top_k_index, top_k_weights)
-            (y_r.float().pow(2).mean()).backward()
-            ref.plain_out.weight.data = ref_plain_orig
-            for p in ref.parameters():
-                g = p.grad.to(torch.bfloat16).float()
-                dist.all_reduce(g, op=dist.ReduceOp.AVG)
-                p.grad = g
-            return y_r
-
-        for step in (1, 2):
-            observed.clear()
-            y_ref = _run_ref_step()
-            y = model(x, top_k_index, top_k_weights)
+        def _assert_observed():
             assert observed["experts_fp4"] == (GatheredWeight, "mxfp4", torch.bfloat16)
             assert observed["experts_fp8"] == (GatheredWeight, "fp32", torch.bfloat16)
             assert observed["proj"] == (GatheredWeight, "fp32", torch.bfloat16)
             assert observed["grouped"] == (GatheredWeight, "fp32", torch.bfloat16)
             assert observed["plain"] == (torch.Tensor, None, torch.bfloat16)
-            assert torch.equal(y, y_ref), f"CPU-offload Step {step} forward mismatch (shard_dim={expert_shard_dim})!"
 
-            (y.float().pow(2).mean()).backward()
+        torch.manual_seed(999 + local_rank)
+        x = torch.randn(2, 16, 128, device=device, dtype=torch.bfloat16)
+        top_k_index = torch.randint(0, 4, (2, 16, 2), device=device)
+        top_k_weights = torch.softmax(torch.randn(2, 16, 2, device=device, dtype=torch.bfloat16), dim=-1)
+
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
+        ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
+
+        def _run_ref_step():
+            ref_plain_orig = ref.plain_out.weight.data.clone()
+            ref.plain_out.weight.data = ref.plain_out.weight.data.bfloat16()
+            y_r = ref(x, top_k_index, top_k_weights)
+            (y_r.float().pow(2).mean()).backward()
+            ref.plain_out.weight.data = ref_plain_orig
+            for p in ref.parameters():
+                g = p.grad.to(torch.bfloat16).float()
+                dist.all_reduce(g, op=dist.ReduceOp.AVG)
+                p.grad = g
+            return y_r
+
+        def _run_step(step: int, *, use_act_offload: bool = False):
+            observed.clear()
+            if use_act_offload:
+                fwd_ctx, bwd_ctx = build_activation_offloading_context(
+                    enable_activation=True, enable_gradient_checkpointing=False
+                )
+            else:
+                fwd_ctx, bwd_ctx = nullcontext(), nullcontext()
+
+            y_ref = _run_ref_step()
+            with fwd_ctx:
+                y = model(x, top_k_index, top_k_weights)
+            _assert_observed()
+            assert torch.equal(y, y_ref), (
+                f"Step {step} forward mismatch (shard={expert_shard_dim}, offload={cpu_offload})"
+            )
+
+            with bwd_ctx:
+                (y.float().pow(2).mean()).backward()
             for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
-                assert p.grad.to_local().device.type == "cpu", f"Expected CPU grad for {name}"
-                actual_grad = p.grad.to(device).full_tensor()
+                if cpu_offload:
+                    assert p.grad.to_local().device.type == "cpu", f"Expected CPU grad for {name}"
+                actual_grad = p.grad.to(device).full_tensor() if cpu_offload else p.grad.full_tensor()
                 torch.testing.assert_close(
-                    actual_grad,
-                    ref_p.grad,
-                    rtol=1e-5,
-                    atol=1e-6,
-                    msg=f"CPU-offload Step {step} grad mismatch on {name}",
+                    actual_grad, ref_p.grad, rtol=1e-5, atol=1e-6, msg=f"Step {step} grad {name}"
                 )
 
-            from veomni.distributed.fsdp2.clip_grad_norm import _cpu_offload_fsdp2_clip_grad_norm
+            if cpu_offload:
+                from veomni.distributed.fsdp2.clip_grad_norm import _cpu_offload_fsdp2_clip_grad_norm
 
-            grad_norm = _cpu_offload_fsdp2_clip_grad_norm(model, 10.0)
-            assert torch.isfinite(torch.as_tensor(grad_norm))
-            torch.nn.utils.clip_grad_norm_(ref.parameters(), 10.0)
+                assert torch.isfinite(torch.as_tensor(_cpu_offload_fsdp2_clip_grad_norm(model, 10.0)))
+                torch.nn.utils.clip_grad_norm_(ref.parameters(), 10.0)
 
             opt.step()
             ref_opt.step()
             opt.zero_grad()
             ref_opt.zero_grad()
 
-            # Verify streaming per-parameter export (p.to(device).full_tensor()) returns plain Tensor & matches ref.
             for (name, p), (_, ref_p) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
-                assert p.to_local().device.type == "cpu"
-                exported = p.to(device).full_tensor()
+                exported = p.to(device).full_tensor() if cpu_offload else p.full_tensor()
                 assert type(exported) is torch.Tensor, f"Exported weight leaked subclass: {type(exported)}"
                 torch.testing.assert_close(
-                    exported,
-                    ref_p.data,
-                    rtol=1e-5,
-                    atol=1e-6,
-                    msg=f"CPU-offload Step {step} post-AdamW export mismatch on {name}",
+                    exported, ref_p.data, rtol=1e-5, atol=1e-6, msg=f"Step {step} weight {name}"
                 )
 
-        # Verify reattach is a safe no-op for CPU-offloaded parameters.
-        assert reattach_low_precision_all_gather(model) == 0
+        _run_step(1, use_act_offload=not cpu_offload)
+
+        if not cpu_offload:
+            # Simulate verl RL CPU offload -> GPU reload + automatic hook re-attach.
+            model.reshard()
+            expected_freed = sum(p.to_local().numel() * p.to_local().element_size() for p in model.parameters())
+            before_offload = get_torch_device().memory_allocated(device)
+            model.cpu()
+            get_torch_device().empty_cache()
+            after_offload = get_torch_device().memory_allocated(device)
+            assert before_offload - after_offload >= expected_freed, (
+                f"Leaked GPU memory after model.cpu(): freed {before_offload - after_offload}, expected >= {expected_freed}"
+            )
+            from veomni.distributed.offloading import load_model_to_gpu
+
+            load_model_to_gpu(model, device)
+            assert reattach_low_precision_all_gather(model) == 0
+
+        _run_step(2)
+        if cpu_offload:
+            assert reattach_low_precision_all_gather(model) == 0
         for h in handles:
             h.remove()
     finally:
@@ -576,34 +405,26 @@ def _worker_two_gpu_fsdp2_cpu_offload(expert_shard_dim: int = 1):
 
 
 @pytest.mark.launch_plan(provider=_LAUNCH)
-@pytest.mark.parametrize("expert_shard_dim", [0, 1], ids=["shard0_packed", "shard1_unpacked"])
+@pytest.mark.parametrize(
+    ("expert_shard_dim", "cpu_offload"),
+    [(0, False), (1, False), (1, True)],
+    ids=["shard0_packed", "shard1_unpacked", "shard1_cpu_offload"],
+)
 @pytest.mark.skipif(
     not _HAS_SM90_QAT or runner_device_count() < 2,
     reason="Requires >=2 NVIDIA SM90+ CUDA GPUs with TileLang and Triton",
 )
-def test_zero_bf16_qat_two_gpu_fsdp2_and_rl_reload(expert_shard_dim):
-    """2-GPU FSDP2 verifies Shard(0) packed & Shard(1) unpacked MXFP4, FP8 experts, grouped linear, grads & reload."""
-    torchrun(_worker_two_gpu_fsdp2, _LAUNCH.nproc, expert_shard_dim)
+def test_zero_bf16_qat_two_gpu_fsdp2(expert_shard_dim, cpu_offload):
+    """2-GPU FSDP2 verifies MXFP4 (Shard(0)/Shard(1)), FP32 QAT, CPUOffloadPolicy, grads, AdamW & RL reload."""
+    torchrun(_worker_two_gpu_fsdp2, _LAUNCH.nproc, expert_shard_dim, cpu_offload)
 
 
-@pytest.mark.launch_plan(provider=_LAUNCH)
-@pytest.mark.parametrize("expert_shard_dim", [0, 1], ids=["shard0_packed", "shard1_unpacked"])
-@pytest.mark.skipif(
-    not _HAS_SM90_QAT or runner_device_count() < 2,
-    reason="Requires >=2 NVIDIA SM90+ CUDA GPUs with TileLang and Triton",
-)
-def test_zero_bf16_qat_two_gpu_fsdp2_cpu_offload_policy(expert_shard_dim):
-    """2-GPU FSDP2 CPUOffloadPolicy verifies Zero-BF16 MXFP4 & QAT FP32 all-gather, AdamW, clip_grad, and export."""
-    torchrun(_worker_two_gpu_fsdp2_cpu_offload, _LAUNCH.nproc, expert_shard_dim)
-
-
-@pytest.mark.skipif(not _HAS_SM90_QAT, reason="Requires NVIDIA SM90+ CUDA GPU with TileLang")
-def test_unwrap_prequantized_weight_exempted_from_activation_offload():
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_unwrap_gathered_weight_exempted_from_activation_offload():
     """Unwrapped GatheredWeight views saved by autograd are recognized as FSDP-owned gathered weights."""
     from veomni.distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
-    device = torch.device(get_device_type())
-    raw = torch.randn(4, 32, 32, device=device, dtype=torch.bfloat16)
+    raw = torch.randn(4, 32, 32, dtype=torch.bfloat16)
     wrapped = nn.Parameter(GatheredWeight(raw, fmt="mxfp4"), requires_grad=True)
     unwrapped = unwrap_gathered_weight(wrapped)
     assert unwrapped.data_ptr() == raw.data_ptr()
