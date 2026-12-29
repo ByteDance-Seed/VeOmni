@@ -529,16 +529,6 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
       FP32 master weights without BF16 intermediate rounding.
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
-    recipe = op.kwargs.get("recipe")
-    if dtype == "fp8" and recipe is not None:
-        validate_float8_recipe(recipe)
-    resolved_recipe = DEFAULT_FLOAT8_RECIPE if recipe is None else recipe
-    tensorwise = dtype == "fp8" and resolved_recipe == "tensorwise"
-    fp32_passthrough = dtype in FP4_SUPPORTED_DTYPES or (
-        dtype == "fp8" and resolved_recipe in ("rowwise", "rowwise_with_gw_hp")
-    )
-    if dtype != "mxfp8" and not tensorwise and not fp32_passthrough:
-        return None
 
     from functools import partial
 
@@ -549,10 +539,18 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
     )
     from .registry import AllGatherSpec
 
-    if fp32_passthrough:
+    if dtype == "fp8":
+        recipe = op.kwargs.get("recipe")
+        recipe = validate_float8_recipe(DEFAULT_FLOAT8_RECIPE if recipe is None else recipe)
+        if recipe != "tensorwise":
+            return make_fp32_all_gather_spec(owner, path, get_child_names(path, attr))
+        label, builder = "Tensorwise FP8", build_tensorwise_fp8_dense_hook
+    elif dtype in FP4_SUPPORTED_DTYPES:
         return make_fp32_all_gather_spec(owner, path, get_child_names(path, attr))
-
-    label = "Tensorwise FP8" if tensorwise else "MXFP8"
+    elif dtype == "mxfp8":
+        label, builder = "MXFP8", build_mxfp8_dense_hook
+    else:
+        return None
 
     def collect_targets():
         targets = []
@@ -569,7 +567,6 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
             targets.append((fqn, layer.weight))
         return tuple(targets)
 
-    builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
     emulated = op.kwargs.get("emulated")
     if emulated is None:
         emulated = False
