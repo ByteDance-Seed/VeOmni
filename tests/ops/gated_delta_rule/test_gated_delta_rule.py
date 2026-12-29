@@ -1142,6 +1142,7 @@ def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
     """Explicit FLA selection must bypass upstream dispatch and keep autograd."""
     from functools import wraps
 
+    fla_gdn = pytest.importorskip("fla.ops.gated_delta_rule")
     from veomni.ops.kernels.gated_delta_rule.chunk_gated_delta_rule.standard import fla as chunk_fla
 
     def native(
@@ -1159,24 +1160,7 @@ def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
 
         entrypoint = torch.compiler.disable(dispatch)
 
-    monkeypatch.setattr(chunk_fla, "_load_fla_chunk_gated_delta_rule", lambda: entrypoint)
-    resolved = chunk_fla._resolve_native_chunk_gated_delta_rule(entrypoint)
-
-    @torch.compile(backend="eager")
-    def run_resolved(q):
-        out, _ = resolved(
-            q,
-            q,
-            q,
-            g=q,
-            beta=q,
-            scale=None,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=None,
-        )
-        return out
+    monkeypatch.setattr(fla_gdn, "chunk_gated_delta_rule", entrypoint)
 
     @torch.compile(backend="eager")
     def run(q):
@@ -1184,7 +1168,6 @@ def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
         return out + 1
 
     q = torch.tensor([2.0, 3.0], requires_grad=True)
-    torch.testing.assert_close(run_resolved(q), torch.tensor([4.0, 9.0]))
     out = run(q)
     torch.testing.assert_close(out, torch.tensor([5.0, 10.0]))
     out.sum().backward()

@@ -24,34 +24,7 @@ from torch import Tensor
 from ...optional import optional_tensor
 
 
-_CACHED_FLA_ENTRYPOINT = None
-_CACHED_NATIVE_ENTRYPOINT = None
-
-
-def _load_fla_chunk_gated_delta_rule():
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-    return chunk_gated_delta_rule
-
-
-def _resolve_native_chunk_gated_delta_rule(entrypoint):
-    """Strip FLA's optional backend dispatch wrapper and keep the compile boundary."""
-    # FLA >=0.5.2 dispatches eligible calls to FlashQLA by default. Explicit
-    # selection of "fla" must keep the native Triton fallback independent.
-    # Unwrap both dispatch and Dynamo wrappers, then restore the compile boundary.
-    return torch.compiler.disable(inspect.unwrap(entrypoint))
-
-
 @torch.compiler.disable
-def _call_native_chunk_gated_delta_rule(*args, **kwargs):
-    global _CACHED_FLA_ENTRYPOINT, _CACHED_NATIVE_ENTRYPOINT
-    entrypoint = _load_fla_chunk_gated_delta_rule()
-    if entrypoint is not _CACHED_FLA_ENTRYPOINT:
-        _CACHED_NATIVE_ENTRYPOINT = _resolve_native_chunk_gated_delta_rule(entrypoint)
-        _CACHED_FLA_ENTRYPOINT = entrypoint
-    return _CACHED_NATIVE_ENTRYPOINT(*args, **kwargs)
-
-
 def wrapper(
     query: Tensor,
     key: Tensor,
@@ -76,12 +49,15 @@ def wrapper(
     tests must compare at the vendor default (64), not an eager-only override.
     """
     del chunk_size, cu_seqlens_list, chunk_indices, chunk_indices_list
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     cu_opt = optional_tensor(cu_seqlens)
     if cu_opt is not None and cu_opt.device != query.device:
         cu_opt = cu_opt.to(device=query.device, non_blocking=True)
 
-    return _call_native_chunk_gated_delta_rule(
+    # FLA >=0.5.2 dispatches eligible calls to FlashQLA by default. Explicit
+    # selection of "fla" must keep the native Triton fallback independent.
+    return inspect.unwrap(chunk_gated_delta_rule)(
         query,
         key,
         value,
