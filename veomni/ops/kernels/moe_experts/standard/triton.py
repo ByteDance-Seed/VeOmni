@@ -363,13 +363,14 @@ def _use_hopper_narrow_same_nk(rows: Tensor, gate_up: Tensor, down: Tensor, expe
     from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
     from ..shared import scheduling
 
-    # Use average routed rows, not a device read of the actual expert histogram.
+    # Around 128 routed rows per expert, balanced batches have little padding to save.
+    # Gate on the mean from shape metadata without reading the histogram.
     return (
         rows.dtype == gate_up.dtype == down.dtype == torch.bfloat16
         and experts >= 64
         and is_nvidia_cuda_device(rows.device)
         and not scheduling.must_use_shape_derived_bound()
-        and rows.shape[0] <= experts * 128
+        and rows.shape[0] <= experts * 96
         and rows.shape[-1] % 64 == 0
         and down.shape[-1] % 64 == 0
         and get_gpu_compute_capability(rows.device) == 90
