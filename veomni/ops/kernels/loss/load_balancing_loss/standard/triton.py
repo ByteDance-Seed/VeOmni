@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""standard load-balancing loss Triton impl."""
+"""standard load-balancing loss Triton impl.
+
+The forward kernel uses a two-pass tiled reduction (per-block partial sums
+followed by ``torch.sum``) to avoid ``atomic_add`` and keep results
+deterministic across runs and across hardware. ``ROWS_PER_BLOCK`` is sized
+from ``N`` to target ``TARGET_BLOCKS`` blocks (capped at ``MAX_ROWS_PER_BLOCK``)
+and passed as a runtime argument so short-sequence / small-batch inputs still
+fill GPU SMs without extra JIT specializations.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +34,14 @@ from .....triton_cache import cached_triton_kernel
 from . import eager as _eager
 
 
-BLOCK_N = 256
+MIN_ROWS_PER_BLOCK = 16
+MAX_ROWS_PER_BLOCK = 256
+TARGET_BLOCKS = 1024
+
+
+def _pick_rows_per_block(token_count: int) -> int:
+    """Choose rows-per-block targeting ``TARGET_BLOCKS`` blocks, clamped to ``[MIN_ROWS_PER_BLOCK, MAX_ROWS_PER_BLOCK]``."""
+    return min(MAX_ROWS_PER_BLOCK, max(MIN_ROWS_PER_BLOCK, (token_count + TARGET_BLOCKS - 1) // TARGET_BLOCKS))
 
 
 @cached_triton_kernel
@@ -45,22 +60,22 @@ def _lb_loss_fwd_kernel():
         stride_count_row,
         stride_prob_row,
         N,
+        ROWS_PER_BLOCK,
         E: tl.constexpr,
         TOP_K: tl.constexpr,
         BLOCK_E: tl.constexpr,
-        BLOCK_N: tl.constexpr,
         HAS_MASK: tl.constexpr,
     ):
         """Tiled softmax + top-k + accumulate. Each block writes its own partial sums."""
         block_idx = tl.program_id(0)
-        row_start = block_idx * BLOCK_N
+        row_start = block_idx * ROWS_PER_BLOCK
         expert_offs = tl.arange(0, BLOCK_E)
         emask = expert_offs < E
 
         local_count = tl.zeros([BLOCK_E], dtype=tl.float32)
         local_prob_sum = tl.zeros([BLOCK_E], dtype=tl.float32)
 
-        for row_offset in range(BLOCK_N):
+        for row_offset in range(ROWS_PER_BLOCK):
             row_idx = row_start + row_offset
             if row_idx < N:
                 if HAS_MASK:
@@ -184,7 +199,8 @@ def forward(gate_logits: Tensor, attention_mask: Tensor, *, top_k: int) -> tuple
         loss = _eager._safe_loss(expert_count, router_prob_sum, num_experts, total_weight)
         return loss, SavedState((gate_logits, attention_mask, expert_count, total_weight), _Meta(top_k, has_mask))
 
-    num_blocks = triton.cdiv(token_count, BLOCK_N)
+    rows_per_block = _pick_rows_per_block(token_count)
+    num_blocks = triton.cdiv(token_count, rows_per_block)
     block_e = triton.next_power_of_2(num_experts)
     partial_expert_count = torch.zeros(num_blocks, num_experts, device=device, dtype=torch.float32)
     partial_router_prob_sum = torch.zeros(num_blocks, num_experts, device=device, dtype=torch.float32)
@@ -199,10 +215,10 @@ def forward(gate_logits: Tensor, attention_mask: Tensor, *, top_k: int) -> tuple
         partial_expert_count.stride(0),
         partial_router_prob_sum.stride(0),
         token_count,
+        rows_per_block,
         E=num_experts,
         TOP_K=top_k,
         BLOCK_E=block_e,
-        BLOCK_N=BLOCK_N,
         HAS_MASK=has_mask,
     )
 

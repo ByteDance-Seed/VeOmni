@@ -200,7 +200,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
@@ -209,7 +209,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             #     δ(j == labels[i]) - softmax(logits)[i, j]
             # so dlogits[i, j] = dlog_probs[i] * (one_hot[i, j] - probs[i, j]).
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
@@ -357,7 +357,10 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             # may arrive as bf16 from verl's nested-tensor path).
             tlp_f32 = tlp_clamped.float()
             student_topk_lp_f32 = student_topk_lp.float()
-            kl_chunk = (tlp_f32.exp() * (tlp_f32 - student_topk_lp_f32)).sum(dim=-1)
+            log_ratio = tlp_f32 - student_topk_lp_f32
+            # Zero-probability teacher tokens contribute zero to KL. Avoid 0 * -inf.
+            log_ratio.masked_fill_(tlp_f32.isneginf(), 0.0)
+            kl_chunk = (tlp_f32.exp() * log_ratio).sum(dim=-1)
 
             # Mask all three top-k outputs at IGN positions.
             zero = torch.zeros_like(kl_chunk)
@@ -424,13 +427,13 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
             # ── log_probs gradient path ──────────────────────────────────
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)

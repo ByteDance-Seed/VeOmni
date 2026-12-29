@@ -22,17 +22,24 @@ import torch
 import triton
 import triton.language as tl
 
-from .....utils.device import get_torch_device
+from .....utils import logging
+from .....utils.device import get_torch_device, is_nvidia_cuda_device
+from . import scheduling
 
+
+logger = logging.get_logger(__name__)
 
 _GROUP_GEMM_BLOCK = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP": 8}
+# Bound the current single-program prefix scan and per-tile binary search.
+# This is a conservative support limit, not a measured performance crossover;
+# larger expert groups retain the shape-derived schedule until validated.
+_COMPACT_SCHEDULE_MAX_EXPERTS = 256
 
 
 class ActivationType(str, Enum):
-    """Optional fused activation applied after grouped GEMM."""
+    """Activation a grouped GEMM can apply to its own output."""
 
     GELU = "gelu"
-    GELU_NEW = "gelu_new"
     SILU = "silu"
 
 
@@ -128,30 +135,56 @@ def make_blocked(t: tl.tensor, intermediate_type: tl.dtype) -> tl.tensor:
     return t.to(intermediate_type).expand_dims(0).reshape(t.shape)
 
 
-_sqrt2pi: triton.language.constexpr = math.sqrt(2.0 / math.pi)
 _sqrt1_2: triton.language.constexpr = math.sqrt(1.0 / 2)
 
 
 @triton.jit
-def _tanh(x):
-    """Tanh via a scaled sigmoid."""
-    return 2 * tl.sigmoid(2 * x) - 1
-
-
-@triton.jit
 def activation_fwd(x: tl.tensor, ACTIVATION: tl.constexpr):
-    """Apply ``gelu``, ``gelu_new``, or ``silu`` in the GEMM epilogue."""
+    """Apply ``gelu`` or ``silu`` to a GEMM result, before it leaves the kernel.
+
+    Only the names ``veomni.ops.activation`` serves through ATen's own backward ops
+    appear here, so what this computes and what the autograd path computes stay the
+    same function.
+    """
     orig_dtype = x.dtype
     x = x.to(tl.float32)
     if ACTIVATION == "gelu":
         y = x * 0.5 * (1.0 + tl.erf(x * _sqrt1_2))
-    elif ACTIVATION == "gelu_new":
-        y = 0.5 * x * (1.0 + _tanh(_sqrt2pi * x * (1.0 + 0.044715 * x * x)))
     elif ACTIVATION == "silu":
         y = x * tl.sigmoid(x)
     else:
         tl.static_assert(False, f"Unsupported activation of {ACTIVATION}")
     return y.to(orig_dtype)
+
+
+@triton.jit
+def _same_nk_tile_prefix_kernel(cumsum_ptr, prefix_ptr, G: tl.constexpr, LANES: tl.constexpr):
+    """Prefix the number of 128-row tiles owned by each expert on-device."""
+    gids = tl.arange(0, LANES)
+    # Widen before ceil division so counts near INT32_MAX cannot wrap.
+    ends = tl.load(cumsum_ptr + gids, mask=gids < G, other=0).to(tl.int64)
+    starts = tl.load(cumsum_ptr + gids - 1, mask=(gids > 0) & (gids < G), other=0).to(tl.int64)
+    tiles = tl.where(gids < G, tl.cdiv(ends - starts, 128), 0)
+    tl.store(prefix_ptr + gids, tl.cumsum(tiles), mask=gids < G)
+
+
+def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional[torch.Tensor]:
+    """Build an optional device schedule without reading expert counts on the host."""
+    G = cumsum_M.numel()
+    if not is_nvidia_cuda_device(cumsum_M.device) or _GROUP_GEMM_BLOCK["BLOCK_M"] != 128 or G <= 0 or total_M <= 0:
+        return None
+    if G > _COMPACT_SCHEDULE_MAX_EXPERTS:
+        logger.warning_once(
+            f"MoE compact schedule disabled for {G} experts (> {_COMPACT_SCHEDULE_MAX_EXPERTS}); "
+            "using the shape-derived grouped-GEMM launch bound."
+        )
+        return None
+    assert cumsum_M.ndim == 1 and cumsum_M.is_contiguous()
+    assert cumsum_M.dtype in (torch.int32, torch.int64)
+    prefix = torch.empty_like(cumsum_M)
+    with get_torch_device().device(cumsum_M.device):
+        _same_nk_tile_prefix_kernel[(1,)](cumsum_M, prefix, G, triton.next_power_of_2(G))
+    return prefix
 
 
 @triton.heuristics(
@@ -161,15 +194,16 @@ def activation_fwd(x: tl.tensor, ACTIVATION: tl.constexpr):
         "HAS_ACTIVATION": lambda args: args["ACTIVATION"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["max_M", "total_M"])
 def group_gemm_same_nk_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
     act_ptr,
     cumsum_M,
+    tile_cumsum,
     max_M,
-    total_M,  # Used for generating algo. key only.
+    total_M,  # Total routed rows, also used for generating the algo. key.
     G: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
@@ -186,10 +220,35 @@ def group_gemm_same_nk_kernel(
     ACTIVATION: tl.constexpr,
     HAS_ACTIVATION: tl.constexpr,
     SAVE_ACTIVATION: tl.constexpr,
+    COMPACT_SCHEDULE: tl.constexpr,
+    b_extra_ptr=None,
+    LOCAL_G: tl.constexpr = 0,
+    HAS_EXTRA: tl.constexpr = False,
 ):
     """Grouped GEMM over tokens (M) with shared N/K per expert."""
-    m, n = get_pid_mn(tl.program_id(axis=0), max_M, N, BLOCK_M, BLOCK_N, GROUP)
-    gid = tl.program_id(1).to(tl.uint64)
+    if COMPACT_SCHEDULE:
+        # Keep both logical axes in grid.x, with adjacent programs varying N
+        # first so column tiles of the same row tile can reuse their A block.
+        column_tiles = tl.cdiv(N, BLOCK_N)
+        pid = tl.cast(tl.program_id(0), tl.int64)
+        tile_id = pid // column_tiles
+        n = pid % column_tiles
+        if tile_id >= tl.load(tile_cumsum + G - 1):
+            return
+        lo = tl.full((), 0, tl.int32)
+        hi = tl.full((), G, tl.int32)
+        while lo < hi:
+            middle = (lo + hi) // 2
+            if tile_id < tl.load(tile_cumsum + middle):
+                hi = middle
+            else:
+                lo = middle + 1
+        gid = lo.to(tl.uint64)
+        previous_tiles = tl.load(tile_cumsum + gid - 1, mask=gid > 0, other=0)
+        m = tile_id - previous_tiles
+    else:
+        m, n = get_pid_mn(tl.program_id(axis=0), max_M, N, BLOCK_M, BLOCK_N, GROUP)
+        gid = tl.program_id(1).to(tl.uint64)
     gtid_start = tl.load(cumsum_M + gid - 1, mask=gid > 0, other=0)
     gtid_end = tl.load(cumsum_M + gid)
     m_size = (gtid_end - gtid_start).to(tl.uint64)
@@ -198,7 +257,13 @@ def group_gemm_same_nk_kernel(
         return
 
     a_ptr += gtid_start * K
-    b_ptr += gid * K * N
+    if HAS_EXTRA:
+        if gid < LOCAL_G:
+            b_ptr += gid * K * N
+        else:
+            b_ptr = b_extra_ptr + (gid - LOCAL_G) * K * N
+    else:
+        b_ptr += gid * K * N
     c_ptr += gtid_start * N
 
     offs_m = m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -254,6 +319,22 @@ def group_gemm_same_nk_kernel(
     store_with_pred_2d(c_ptrs, c, False, N_ALIGNED, offs_m[:, None] < m_size, offs_n[None, :] < N)
 
 
+def same_nk_tile_schedule(cumsum_M: torch.Tensor, total_M: int) -> tuple[Optional[torch.Tensor], Optional[int]]:
+    """Build one eager row-tile prefix and its host-side total-row contract.
+
+    The prefix follows the expert boundaries in ``cumsum_M`` and can be reused
+    only by inputs with the same row grouping and ``total_M`` rows. Compile,
+    capture and unsupported metadata retain the original shape-based schedule.
+    No device scalar is read by this selection or prefix construction.
+    """
+    if scheduling.must_use_shape_derived_bound():
+        return None, None
+    if type(total_M) is not int:
+        raise TypeError("Schedule total_M must be a Python int")
+    prefix = merged_same_nk_tile_prefix(cumsum_M, total_M)
+    return prefix, total_M if prefix is not None else None
+
+
 def group_gemm_same_nk(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -264,6 +345,10 @@ def group_gemm_same_nk(
     activation: Optional[ActivationType] = None,
     save_activation: bool = False,
     c: Optional[torch.Tensor] = None,
+    tile_cumsum: Optional[torch.Tensor] = None,
+    tile_total_M: Optional[int] = None,
+    *,
+    b_extra: Optional[torch.Tensor] = None,
 ):
     """Grouped gemm for same nk
 
@@ -277,11 +362,28 @@ def group_gemm_same_nk(
     activation -- activation type if needed
     save_activation -- return the activation's input or not
     c -- which tensor accumulate to, c = c + ggemm(a, b)
+    tile_cumsum -- optional device prefix of per-expert 128-row tile counts
+    tile_total_M -- host integer row total used to build tile_cumsum; required
+                    with a prefix and equal to a.shape[0]
+    b_extra -- dense extra weight groups for the trailing physical expert slots
     """
     if transpose_b:
         G, N, K = b.shape
     else:
         G, K, N = b.shape
+
+    local_groups = G
+    if b_extra is not None:
+        if (
+            b_extra.ndim != 3
+            or b_extra.shape[1:] != b.shape[1:]
+            or b_extra.dtype != b.dtype
+            or b_extra.device != b.device
+            or b_extra.layout != torch.strided
+            or not b_extra.is_contiguous()
+        ):
+            raise ValueError("b_extra must be dense contiguous with the same dtype, device and trailing shape as b.")
+        G += b_extra.shape[0]
 
     assert not transpose_a, "Transpose A not tested yet."
 
@@ -290,12 +392,20 @@ def group_gemm_same_nk(
 
     assert a.device == b.device, f"a.device = {a.device}, b.device = {b.device}"
 
-    assert len(cumsum_M) == b.shape[0]
+    assert len(cumsum_M) == G
 
     assert activation is None or activation in list(ActivationType), f"Not implemented: activation is {activation}."
     assert activation or not save_activation, "Can't save activation since activation type is None"
 
     assert a.is_contiguous() and b.is_contiguous(), "Not implemented: Noncontiguous input."
+
+    if tile_cumsum is not None:
+        if type(tile_total_M) is not int:
+            raise TypeError("tile_total_M must be a Python int when a tile prefix is provided")
+        if tile_total_M != a.shape[0]:
+            raise ValueError("Tile prefix total does not match the grouped-GEMM input row count")
+        assert tile_cumsum.device == cumsum_M.device and tile_cumsum.shape == cumsum_M.shape
+        assert tile_cumsum.dtype == cumsum_M.dtype and tile_cumsum.is_contiguous()
 
     c_is_none = c is None
     if c_is_none:
@@ -304,21 +414,29 @@ def group_gemm_same_nk(
     if save_activation:
         act = torch.empty_like(c)
 
+    use_compact = tile_cumsum is not None and _GROUP_GEMM_BLOCK["BLOCK_M"] == 128
+
+    def grid(meta):
+        """Bound the launch using shapes only, including when a prefix exists."""
+        if use_compact:
+            row_tiles = triton.cdiv(a.shape[0], meta["BLOCK_M"]) + G - 1
+            return (row_tiles * triton.cdiv(N, meta["BLOCK_N"]),)
+        return (triton.cdiv(max_M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]), G)
+
     with get_torch_device().device(a.device):
-        group_gemm_same_nk_kernel[
-            lambda x: (
-                triton.cdiv(max_M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]),
-                x["G"],
-            )
-        ](
+        group_gemm_same_nk_kernel[grid](
             a_ptr=a,
             b_ptr=b,
+            b_extra_ptr=b_extra,
             c_ptr=c,
             act_ptr=act if save_activation else None,
             cumsum_M=cumsum_M,
+            tile_cumsum=tile_cumsum,
             max_M=max_M,
             total_M=a.shape[0],
             G=G,
+            LOCAL_G=local_groups,
+            HAS_EXTRA=b_extra is not None,
             K=K,
             N=N,
             TRANSPOSE_A=transpose_a,
@@ -326,6 +444,7 @@ def group_gemm_same_nk(
             ACCUMULATE_TO_C=not c_is_none,
             ACTIVATION=activation,
             SAVE_ACTIVATION=save_activation,
+            COMPACT_SCHEDULE=use_compact,
             **_GROUP_GEMM_BLOCK,
         )
 
@@ -341,7 +460,7 @@ def group_gemm_same_nk(
         "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["total_K"])
 def group_gemm_same_mn_kernel(
     a_ptr,
     b_ptr,
@@ -360,10 +479,14 @@ def group_gemm_same_mn_kernel(
     GROUP: tl.constexpr,
     M_ALIGNED: tl.constexpr,
     N_ALIGNED: tl.constexpr,
+    group_indices_ptr=None,
+    HAS_GROUP_INDICES: tl.constexpr = False,
 ):
     """Grouped GEMM over tokens (K) with shared M/N per expert. Used for wgrad."""
     m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
     gid = tl.program_id(1).to(tl.uint64)
+    if HAS_GROUP_INDICES:
+        gid = tl.load(group_indices_ptr + gid).to(tl.uint64)
     gtid_start = tl.load(cumsum_K + gid - 1, mask=gid > 0, other=0)
     gtid_end = tl.load(cumsum_K + gid)
     k = (gtid_end - gtid_start).to(tl.uint64)
@@ -431,7 +554,7 @@ def group_gemm_same_mn_kernel(
         return
 
     if ACCUMULATE_TO_C:
-        out = tl.load(c_block_ptr).to(tl.float32)
+        out = load_block_with_pred_2d(c_block_ptr, M_ALIGNED, N_ALIGNED).to(tl.float32)
     else:
         out = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
@@ -446,6 +569,37 @@ def group_gemm_same_mn_kernel(
         b_block_ptr = tl.advance(b_block_ptr, (BLOCK_K, 0))
 
     store_block_with_pred_2d(c_block_ptr, out.to(c_block_ptr.dtype.element_ty), M_ALIGNED, N_ALIGNED)
+
+
+def weight_grad_tile_size() -> int:
+    """Return the reduction width that replica prefixes must preserve."""
+    return _GROUP_GEMM_BLOCK["BLOCK_K"]
+
+
+def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
+    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes."""
+    groups, m, n = c.shape
+    launch_groups = groups if group_indices is None else group_indices.numel()
+    if launch_groups == 0:
+        return
+    group_gemm_same_mn_kernel[
+        lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)
+    ](
+        a_ptr=a,
+        b_ptr=b,
+        c_ptr=c,
+        cumsum_K=cumsum,
+        total_K=original_total,
+        G=groups,
+        M=m,
+        N=n,
+        TRANSPOSE_A=True,
+        TRANSPOSE_B=False,
+        ACCUMULATE_TO_C=accumulate,
+        group_indices_ptr=group_indices,
+        HAS_GROUP_INDICES=group_indices is not None,
+        **_GROUP_GEMM_BLOCK,
+    )
 
 
 def group_gemm_same_mn(
@@ -489,5 +643,8 @@ def group_gemm_same_mn(
             TRANSPOSE_A=transpose_a,
             TRANSPOSE_B=transpose_b,
             ACCUMULATE_TO_C=False,
+            # Bind the index argument explicitly for torch.compile.
+            group_indices_ptr=cumsum_K,
+            HAS_GROUP_INDICES=False,
             **_GROUP_GEMM_BLOCK,
         )

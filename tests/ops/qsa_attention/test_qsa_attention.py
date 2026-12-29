@@ -361,7 +361,7 @@ def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
     _require_tilelang_cuda()
     from transformers import AutoConfig
 
-    from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_gpu as modeling
+    from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp as modeling
 
     config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
     config.num_attention_heads = 8
@@ -388,7 +388,9 @@ def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
 
     seq_len = 64
     packed_boundary = 17
-    rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+    # transformers 5.24.1 dropped the flat `partial_rotary_factor` attribute and
+    # reads it out of `rope_parameters` instead, as this repo's modeling does.
+    rotary_dim = int(config.head_dim * (config.rope_parameters or {}).get("partial_rotary_factor", 1.0))
     position_embeddings = (
         torch.ones(1, seq_len, rotary_dim, device=DEVICE),
         torch.zeros(1, seq_len, rotary_dim, device=DEVICE),

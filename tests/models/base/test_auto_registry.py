@@ -39,10 +39,28 @@ from tests.models.tiny_configs import (
     tiny_gemma3_text_config as _tiny_gemma3_text_config,
 )
 from tests.models.tiny_configs import (
+    tiny_gemma4_config as _tiny_gemma4_config,
+)
+from tests.models.tiny_configs import (
+    tiny_gemma4_text_config as _tiny_gemma4_text_config,
+)
+from tests.models.tiny_configs import (
+    tiny_glm5_next_config as _tiny_glm5_next_config,
+)
+from tests.models.tiny_configs import (
+    tiny_glm5_next_text_config as _tiny_glm5_next_text_config,
+)
+from tests.models.tiny_configs import (
     tiny_glm_moe_dsa_config as _tiny_glm_moe_dsa_config,
 )
 from tests.models.tiny_configs import (
     tiny_gpt_oss_config as _tiny_gpt_oss_config,
+)
+from tests.models.tiny_configs import (
+    tiny_kimi_k3_config as _tiny_kimi_k3_config,
+)
+from tests.models.tiny_configs import (
+    tiny_kimi_linear_config as _tiny_kimi_linear_config,
 )
 from tests.models.tiny_configs import (
     tiny_llama_config as _tiny_llama_config,
@@ -52,6 +70,9 @@ from tests.models.tiny_configs import (
 )
 from tests.models.tiny_configs import (
     tiny_minimax_h3_config as _tiny_minimax_h3_config,
+)
+from tests.models.tiny_configs import (
+    tiny_minimax_m3_vl_config as _tiny_minimax_m3_vl_config,
 )
 from tests.models.tiny_configs import (
     tiny_movqgan_config as _tiny_movqgan_config,
@@ -107,6 +128,10 @@ from tests.models.tiny_configs import (
 from tests.models.tiny_configs import (
     tiny_qwen3_vl_moe_config as _tiny_qwen3_vl_moe_config,
 )
+from tests.models.tiny_configs import tiny_qwen4_moe_config
+from tests.models.tiny_configs import (
+    tiny_qwen_image21_config as _tiny_qwen_image21_config,
+)
 from tests.models.tiny_configs import (
     tiny_qwen_image_config as _tiny_qwen_image_config,
 )
@@ -130,42 +155,60 @@ from veomni.models import (
     get_model_class,
 )
 from veomni.ops import VeomniOp
-from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 _CPU_LAUNCH = LaunchSpec(device="cpu")
 _ACCELERATOR_LAUNCH = LaunchSpec(device="accelerator")
 
-# Families whose MODELING_REGISTRY entry selects between *_npu and *_gpu generated modules
-# based on IS_NPU_AVAILABLE.
-_NPU_GENERATED_FAMILIES = frozenset(
+# Families whose MODELING_REGISTRY entry resolves from a standalone
+# ``veomni.models.transformers.<pkg>.modeling_<m>`` module.
+_STANDALONE_HF_FAMILIES = frozenset(
     {
         "deepseek_v3",
         "deepseek_v4",
+        "gemma3_text",
+        "gemma4",
+        "gemma4_text",
+        "glm5_next",
+        "glm5_next_text",
         "glm_moe_dsa",
+        "gpt_oss",
+        "kimi_k3",
+        "kimi_linear",
+        "llama",
+        "qwen2",
+        "qwen2_5_omni",
+        "qwen2_5_omni_text",
+        "qwen2_5_omni_thinker",
+        "qwen2_5_vl",
+        "qwen2_vl",
         "qwen3",
         "qwen3_5",
-        "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        "qwen3_5_text",
         "qwen3_moe",
         "qwen3_omni_moe",
-        "qwen3_omni_moe_thinker",
         "qwen3_omni_moe_text",
+        "qwen3_omni_moe_thinker",
         "qwen3_vl",
         "qwen3_vl_moe",
+        "qwen4_exp",
         "seed_oss",
     }
 )
 
 
 def _assert_expected_generated_module_source(model_type: str, model_cls: type) -> None:
-    if model_type not in _NPU_GENERATED_FAMILIES:
+    if model_type not in _STANDALONE_HF_FAMILIES:
         return
-    expected_suffix = "_npu" if IS_NPU_AVAILABLE else "_gpu"
-    assert model_cls.__module__.endswith(expected_suffix), (
-        f"Expected {model_type} ({model_cls.__name__}) to resolve from a *{expected_suffix} module, "
-        f"got {model_cls.__module__!r}"
+    # Talker architectures on Omni models intentionally delegate to pristine HF.
+    if "Talker" in model_cls.__name__:
+        return
+    mod = model_cls.__module__
+    assert mod.startswith("veomni.models.transformers.") and ".modeling_" in mod and ".generated" not in mod, (
+        f"Expected {model_type} ({model_cls.__name__}) to resolve from a standalone "
+        f"veomni.models.transformers.<pkg>.modeling_<m> module, got {mod!r}"
     )
 
 
@@ -193,32 +236,48 @@ class _ModelCase:
     # ops selection stamped before HF construction. Families that keep HF attn
     # as eager leave HF attn as eager; stamping sdpa makes PreTrainedModel reject them.
     stamps_hf_attn: bool = True
+    # Some architectures deliberately support only portable attention backends.
+    alternate_op_impl: tuple[str, str] | None = None
 
 
-# NPU glm_moe_dsa indexer keeps Hugging Face scoring and does not bind
-# ``veomni_dsa_indexer``. GPU wiring is covered by the same path below.
-_NPU_ABSENT_EAGER_OPS = frozenset(
-    {
-        "model.layers.0.self_attn.indexer.veomni_dsa_indexer",
-    }
-)
+def _tiny_hunyuanvideo15_config(architecture):
+    from veomni.models.diffusers.hunyuanvideo15.hunyuanvideo15_transformer.configuration_hunyuanvideo15_transformer import (
+        HunyuanVideo15Config,
+    )
 
-
-def _eager_ops(model_case: _ModelCase) -> tuple[tuple[str, str], ...]:
-    if not IS_NPU_AVAILABLE:
-        return model_case.eager_ops
-    return tuple(item for item in model_case.eager_ops if item[0] not in _NPU_ABSENT_EAGER_OPS)
+    config = HunyuanVideo15Config(
+        hidden_size=24,
+        heads_num=2,
+        rope_dim_list=[4, 4, 4],
+        in_channels=2,
+        out_channels=2,
+        mm_double_blocks_depth=1,
+        text_states_dim=16,
+        vision_states_dim=8,
+    )
+    config.architectures = [architecture]
+    return config
 
 
 _MODEL_CASES = (
+    _ModelCase(
+        model_type="HunyuanVideo15Model",
+        config_factory=_tiny_hunyuanvideo15_config,
+        architectures=("HunyuanVideo15Model",),
+        has_registered_config=True,
+        registered_config_aliases=("HunyuanVideo15ConditionModel",),
+        registered_model_aliases=("HunyuanVideo15ConditionModel",),
+        stamps_hf_attn=False,
+        eager_ops=(),
+    ),
     _ModelCase(
         model_type="deepseek_v3",
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
-            ("model.layers.0.mlp.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
             ("model.layers.3.mlp.experts.veomni_moe", "moe_experts"),
-            ("model.layers.3.mlp.shared_experts.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.3.mlp.shared_experts.veomni_gated_mlp", "gated_mlp"),
         ),
         config_factory=_tiny_deepseek_v3_config,
         architectures=(
@@ -240,7 +299,7 @@ _MODEL_CASES = (
             ("model.layers.0.self_attn.veomni_dsa_attention", "dsa_attention"),
             ("model.layers.3.self_attn.compressor.indexer.veomni_dsa_indexer", "dsa_indexer"),
             ("model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
-            ("model.layers.0.mlp.shared_experts.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.shared_experts.veomni_gated_mlp", "gated_mlp"),
             ("model.hc_head.veomni_mhc_head", "mhc"),
         ),
         config_factory=_tiny_deepseek_v4_config,
@@ -272,6 +331,40 @@ _MODEL_CASES = (
         architectures=("Gemma3ForCausalLM", "Gemma3TextModel"),
     ),
     _ModelCase(
+        model_type="gemma4",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.language_model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.vision_tower.encoder.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.language_model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.language_model.layers.0.experts.veomni_moe",
+        config_factory=_tiny_gemma4_config,
+        has_registered_config=True,
+        architectures=("Gemma4ForConditionalGeneration", "Gemma4Model"),
+    ),
+    _ModelCase(
+        model_type="gemma4_text",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.0.self_attn.veomni_rope", "rope"),
+            ("model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.layers.0.self_attn.veomni_attn",
+        config_factory=_tiny_gemma4_text_config,
+        # `gemma4/__init__.py` registers a VeOmni config for this model_type
+        # (MODEL_CONFIG_REGISTRY.register("gemma4_text")), exactly like gemma3_text.
+        # Leaving this at the default False makes the registry gate assert that the
+        # key is absent, which it is not -- the case was simply never flipped when
+        # the config landed.
+        has_registered_config=True,
+        architectures=("Gemma4ForCausalLM", "Gemma4TextModel"),
+    ),
+    _ModelCase(
         model_type="gpt_oss",
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
@@ -290,6 +383,34 @@ _MODEL_CASES = (
         ),
     ),
     _ModelCase(
+        model_type="glm5_next",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.language_model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.language_model.layers.0.attn_hc.veomni_mhc_pre", "mhc"),
+            ("model.language_model.layers.0.veomni_mhc_post", "mhc"),
+            ("model.language_model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.language_model.layers.3.mlp.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.language_model.layers.3.mlp.experts.veomni_moe",
+        config_factory=_tiny_glm5_next_config,
+        architectures=("Glm5NextForConditionalGeneration", "Glm5NextModel"),
+    ),
+    _ModelCase(
+        model_type="glm5_next_text",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.0.attn_hc.veomni_mhc_pre", "mhc"),
+            ("model.layers.0.veomni_mhc_post", "mhc"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.layers.3.mlp.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.layers.3.mlp.experts.veomni_moe",
+        config_factory=_tiny_glm5_next_text_config,
+        architectures=("Glm5NextForCausalLM", "Glm5NextTextModel"),
+    ),
+    _ModelCase(
         model_type="glm_moe_dsa",
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
@@ -300,11 +421,47 @@ _MODEL_CASES = (
         architectures=("GlmMoeDsaForCausalLM", "GlmMoeDsaModel"),
     ),
     _ModelCase(
+        model_type="kimi_k3",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("language_model.model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("language_model.model.layers.3.self_attn.veomni_attn", "attention"),
+            ("vision_tower.encoder.blocks.0.veomni_attn", "attention"),
+            ("language_model.model.layers.1.self_attn.veomni_chunk_kda", "chunk_kda"),
+            ("language_model.model.layers.1.block_sparse_moe.experts.veomni_moe", "moe_experts"),
+            (
+                "language_model.model.layers.1.block_sparse_moe.experts.act_fn.veomni_situ_and_mul",
+                "situ_and_mul",
+            ),
+        ),
+        # The kimi_k3 moe_experts variant (SituGLU) has no fused_triton row.
+        isolation_op_path="veomni_ce",
+        config_factory=_tiny_kimi_k3_config,
+        architectures=("KimiK3ForConditionalGeneration",),
+        has_registered_config=True,
+    ),
+    _ModelCase(
+        model_type="kimi_linear",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.3.self_attn.veomni_attn", "attention"),
+            ("model.layers.1.self_attn.veomni_chunk_kda", "chunk_kda"),
+            ("model.layers.1.block_sparse_moe.experts.veomni_moe", "moe_experts"),
+            ("model.layers.1.block_sparse_moe.experts.act_fn.veomni_situ_and_mul", "situ_and_mul"),
+        ),
+        # The kimi_k3 moe_experts variant (SituGLU) has no fused_triton row.
+        isolation_op_path="veomni_ce",
+        config_factory=_tiny_kimi_linear_config,
+        architectures=("KimiLinearForCausalLM",),
+        has_registered_config=True,
+    ),
+    _ModelCase(
         model_type="llama",
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
-            ("model.layers.0.mlp.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
             ("model.layers.0.self_attn.veomni_rope", "rope"),
             ("model.layers.0.self_attn.veomni_attn", "attention"),
         ),
@@ -316,6 +473,21 @@ _MODEL_CASES = (
             "LlamaForSequenceClassification",
             "LlamaModel",
         ),
+    ),
+    _ModelCase(
+        model_type="minimax_m3_vl",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.language_model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.language_model.layers.0.self_attn.veomni_msa_indexer", "minimax_sparse_indexer"),
+            ("model.language_model.layers.0.self_attn.veomni_msa_attention", "minimax_sparse_attention"),
+            ("model.language_model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
+            ("model.vision_tower.layers.0.self_attn.veomni_attn", "attention"),
+        ),
+        config_factory=_tiny_minimax_m3_vl_config,
+        architectures=("MiniMaxM3SparseForConditionalGeneration",),
+        has_registered_config=True,
+        processor_class_name="MiniMaxM3VLProcessor",
     ),
     _ModelCase(
         model_type="movqgan",
@@ -330,7 +502,7 @@ _MODEL_CASES = (
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
-            ("model.layers.0.mlp.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
             ("model.layers.0.self_attn.veomni_rope", "rope"),
             ("model.layers.0.self_attn.veomni_attn", "attention"),
         ),
@@ -349,7 +521,7 @@ _MODEL_CASES = (
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
-            ("model.layers.0.mlp.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
             ("model.layers.0.self_attn.veomni_rope", "rope"),
             ("model.layers.0.self_attn.veomni_attn", "attention"),
         ),
@@ -406,7 +578,7 @@ _MODEL_CASES = (
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
-            ("model.layers.0.mlp.veomni_swiglu_mlp", "swiglu_mlp"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
             ("model.layers.0.self_attn.veomni_rope", "rope"),
             ("model.layers.0.self_attn.veomni_attn", "attention"),
         ),
@@ -503,9 +675,9 @@ _MODEL_CASES = (
         eager_ops=(
             ("thinker.veomni_ce", "cross_entropy_loss"),
             ("thinker.veomni_lb", "load_balancing_loss"),
-            ("thinker.model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
+            ("thinker.model.language_model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
         ),
-        isolation_op_path="thinker.model.layers.0.mlp.experts.veomni_moe",
+        isolation_op_path="thinker.model.language_model.layers.0.mlp.experts.veomni_moe",
         config_factory=_tiny_qwen3_omni_moe_config,
         architectures=("Qwen3OmniMoeForConditionalGeneration",),
         has_registered_config=True,
@@ -516,9 +688,9 @@ _MODEL_CASES = (
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("veomni_lb", "load_balancing_loss"),
-            ("model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
+            ("model.language_model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
         ),
-        isolation_op_path="model.layers.0.mlp.experts.veomni_moe",
+        isolation_op_path="model.language_model.layers.0.mlp.experts.veomni_moe",
         config_factory=_tiny_qwen3_omni_moe_thinker_config,
         architectures=("Qwen3OmniMoeThinkerForConditionalGeneration",),
     ),
@@ -599,6 +771,18 @@ _MODEL_CASES = (
         stamps_hf_attn=False,
     ),
     _ModelCase(
+        model_type="QwenImage21Transformer2DModel",
+        config_factory=_tiny_qwen_image21_config,
+        architectures=("QwenImage21Transformer2DModel",),
+        has_registered_config=True,
+        registered_config_aliases=("QwenImage21ConditionModel",),
+        registered_model_aliases=("QwenImage21ConditionModel",),
+        eager_ops=(("transformer_blocks.0.attn.attention", "attention"),),
+        isolation_op_path="transformer_blocks.0.attn.attention",
+        stamps_hf_attn=False,
+        alternate_op_impl=("attn_implementation", "veomni_sdpa"),
+    ),
+    _ModelCase(
         model_type="wan",
         eager_ops=(
             ("blocks.0.self_attn.norm_q.veomni_rms_norm", "rms_norm"),
@@ -631,7 +815,13 @@ _MODEL_CASES = (
     [
         case
         for case in _MODEL_CASES
-        if case.model_type in {"WanTransformer3DModel", "LTXVideoTransformerModel", "QwenImageTransformer2DModel"}
+        if case.model_type
+        in {
+            "WanTransformer3DModel",
+            "LTXVideoTransformerModel",
+            "QwenImageTransformer2DModel",
+            "QwenImage21Transformer2DModel",
+        }
     ],
     ids=lambda case: case.model_type,
 )
@@ -696,10 +886,19 @@ def test_build_foundation_model_requires_ops_config():
         build_foundation_model(config)
 
 
-@pytest.mark.launch_plan(provider=_ACCELERATOR_LAUNCH)
+@pytest.mark.launch_plan(
+    provider=lambda context: (
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
+    )
+)
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)
 def test_build_foundation_model_constructs_registered_model(model_case: _ModelCase):
     cfg = eager_ops_config()
+    if model_case.model_type == "HunyuanVideo15Model":
+        # Native attention is dense SDPA and rejects eager/veomni_eager.
+        cfg.attn_implementation = "sdpa"
     model = build_foundation_model(
         model_case.config_factory(model_case.architectures[0]),
         torch_dtype="float32",
@@ -709,13 +908,11 @@ def test_build_foundation_model_constructs_registered_model(model_case: _ModelCa
     assert model.config.ops_implementation["rms_norm_implementation"] == "eager"
     assert model.__class__.__name__ == model_case.architectures[0]
     _assert_expected_generated_module_source(model_case.model_type, type(model))
-    for path, expected_op in _eager_ops(model_case):
+    for path, expected_op in model_case.eager_ops:
         op = attrgetter(path)(model)
         assert isinstance(op, VeomniOp), path
         assert op.op == expected_op, path
-        assert op.impl == "eager", path
-    if IS_NPU_AVAILABLE and model_case.model_type == "glm_moe_dsa":
-        assert not hasattr(model.model.layers[0].self_attn.indexer, "veomni_dsa_indexer")
+        assert op.impl == ("veomni_eager" if expected_op == "attention" else "eager"), path
 
 
 _ALTERNATE_OP_IMPLS = {
@@ -742,11 +939,7 @@ def _op_bindings(model, selected_path):
     return bindings
 
 
-@pytest.mark.launch_plan(
-    provider=lambda context: (
-        _ACCELERATOR_LAUNCH if context.params["model_case"].model_type in _NPU_GENERATED_FAMILIES else _CPU_LAUNCH
-    )
-)
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 @pytest.mark.parametrize(
     "model_case",
     [case for case in _MODEL_CASES if case.eager_ops],
@@ -773,9 +966,9 @@ def test_model_instances_keep_distinct_impls(model_case: _ModelCase, available_n
 
     eager = construct(eager_config)
     selected_op = attrgetter(selected_path)
-    assert selected_op(eager).impl == "eager"
+    assert selected_op(eager).impl == ("veomni_eager" if selected_op_name == "attention" else "eager")
     eager_bindings = _op_bindings(eager, selected_path)
-    field, alternate_impl = _ALTERNATE_OP_IMPLS[selected_op(eager).op]
+    field, alternate_impl = model_case.alternate_op_impl or _ALTERNATE_OP_IMPLS[selected_op(eager).op]
     alternate_config = eager_ops_config()
     setattr(alternate_config, field, alternate_impl)
     alternate = construct(alternate_config)
@@ -797,7 +990,13 @@ def test_model_registry_entries(model_case: _ModelCase):
         assert model_case.processor_class_name in MODEL_PROCESSOR_REGISTRY.valid_keys()
 
 
-@pytest.mark.launch_plan(provider=_ACCELERATOR_LAUNCH)
+@pytest.mark.launch_plan(
+    provider=lambda context: (
+        _CPU_LAUNCH
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        else _ACCELERATOR_LAUNCH
+    )
+)
 @pytest.mark.parametrize("model_case", _MODEL_CASES, ids=lambda model_case: model_case.model_type)
 def test_get_model_class_returns_registered_architectures(model_case: _ModelCase):
     for architecture in model_case.architectures:
@@ -856,10 +1055,11 @@ def test_context_parallel_is_refused_on_npu(monkeypatch: pytest.MonkeyPatch):
     from types import SimpleNamespace
 
     import veomni.models.auto as auto
+    from veomni.distributed.context_parallel import support as cp_support
 
     monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True))
-    monkeypatch.setattr(auto, "IS_NPU_AVAILABLE", True)
+    monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
     with pytest.raises(NotImplementedError, match="GPU-only"):
         check_context_parallel_supported(_tiny_qwen3_config())
 
@@ -875,6 +1075,25 @@ def test_context_parallel_gate_is_inert_when_no_parallel_state_was_installed(mon
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_hunyuanvideo15_registry(tmp_path, monkeypatch):
+    from veomni.models.diffusers.hunyuanvideo15.hunyuanvideo15_transformer.configuration_hunyuanvideo15_transformer import (
+        HunyuanVideo15Config,
+    )
+    from veomni.models.diffusers.hunyuanvideo15.hunyuanvideo15_transformer.modeling_hunyuanvideo15_transformer import (
+        HunyuanVideo15Model,
+    )
+
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
+    HunyuanVideo15Config().save_pretrained(tmp_path)
+    config = build_config(str(tmp_path))
+    assert isinstance(config, HunyuanVideo15Config)
+    assert get_model_class(config) is HunyuanVideo15Model
+    condition_config = MODEL_CONFIG_REGISTRY[config.condition_model_type]()
+    condition_model = MODELING_REGISTRY[config.condition_model_type]()
+    assert condition_model.config_class is condition_config
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_build_foundation_model_preserves_subconfig_independent_attention():
     """build_foundation_model must not flatten sub-config attention unless attn_implementation is passed."""
     from veomni.models.auto import build_foundation_model
@@ -883,14 +1102,14 @@ def test_build_foundation_model_preserves_subconfig_independent_attention():
     config._set_ops_implementation(eager_ops_config())
     config.vision_config._set_ops_implementation({"attn_implementation": "sdpa"})
 
-    assert config._attn_implementation == "eager"
-    assert config.text_config._attn_implementation == "eager"
+    assert config._attn_implementation == "veomni_eager"
+    assert config.text_config._attn_implementation == "veomni_eager"
     assert config.vision_config._attn_implementation == "veomni_sdpa"
 
     model = build_foundation_model(config_path=config, init_device="meta")
-    assert model.config.text_config._attn_implementation == "eager"
+    assert model.config.text_config._attn_implementation == "veomni_eager"
     assert model.config.vision_config._attn_implementation == "veomni_sdpa"
-    assert model.model.language_model.layers[0].self_attn.veomni_attn.impl == "eager"
+    assert model.model.language_model.layers[0].self_attn.veomni_attn.impl == "veomni_eager"
     assert model.model.visual.blocks[0].attn.veomni_attn.impl == "veomni_sdpa"
 
     # Explicit attn_implementation kwarg overrides all sub-configs.
@@ -924,7 +1143,7 @@ def test_direct_generated_model_adapts_raw_hf_config_and_preserves_identity(tmp_
 
     from tests.tools.training_utils import make_eager_ops_config
     from veomni.models.configuration_base import VeOmniPretrainedConfig
-    from veomni.models.transformers.llama.generated.patched_modeling_llama_gpu import LlamaForCausalLM
+    from veomni.models.transformers.llama.modeling_llama import LlamaForCausalLM
 
     config = LlamaConfig(
         vocab_size=32,
@@ -948,7 +1167,8 @@ def test_direct_generated_model_adapts_raw_hf_config_and_preserves_identity(tmp_
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 @pytest.mark.parametrize(
-    "family", ["ltx", "minimax", "qwen_image", "wan", "text_encoder", "omni", "fake_a", "fake_b", "movqgan"]
+    "family",
+    ["ltx", "minimax", "qwen_image", "wan", "hunyuanvideo15", "text_encoder", "omni", "fake_a", "fake_b", "movqgan"],
 )
 @pytest.mark.parametrize("attention", [None, "eager", "sdpa", "flash_attention_2"])
 def test_delegating_wrappers_preserve_attention_without_hf_kernel_loading(monkeypatch, family, attention):
@@ -971,6 +1191,16 @@ def test_delegating_wrappers_preserve_attention_without_hf_kernel_loading(monkey
 
         def construct():
             return cls(config)
+    elif family == "hunyuanvideo15":
+        from veomni.models.diffusers.hunyuanvideo15.hunyuanvideo15_condition.modeling_hunyuanvideo15_condition import (
+            HunyuanVideo15ConditionModel,
+        )
+
+        monkeypatch.setattr(HunyuanVideo15ConditionModel, "_load_components", lambda self, device: None)
+        config = HunyuanVideo15ConditionModel.config_class(generator_device="cpu", ops_implementation=ops)
+
+        def construct():
+            return HunyuanVideo15ConditionModel(config)
     elif family == "movqgan":
         from veomni.models.transformers.movqgan.modeling_movqgan import MoVQGAN
 
@@ -1030,12 +1260,21 @@ def test_cpu_hf_reference_constructs_without_optional_attention_kernels(monkeypa
     """CPU parity references must select portable attention before the first model constructor."""
     from importlib import import_module
 
-    config = model_case.config_factory(model_case.architectures[0])
-    native = getattr(type(config), "_hf_config_class", None)
+    native = getattr(type(model_case.config_factory(model_case.architectures[0])), "_hf_config_class", None)
     if native is None:
         pytest.skip("This family has no upstream Transformers reference config")
     modeling = import_module(native.__module__.replace("configuration_", "modeling_"))
-    reference_class = getattr(modeling, model_case.architectures[0])
+    # Prefer architectures[0] (VeOmni's default), but some families add CausalLM
+    # wrappers that only exist in VeOmni (e.g. glm5_next_text). Fall back to the
+    # first architecture that upstream Transformers actually ships.
+    reference_arch = next(
+        (arch for arch in model_case.architectures if hasattr(modeling, arch)),
+        None,
+    )
+    if reference_arch is None:
+        pytest.skip("No upstream Transformers modeling class for this family's architectures")
+    config = model_case.config_factory(reference_arch)
+    reference_class = getattr(modeling, reference_arch)
 
     def forbid_loading(*args, **kwargs):
         raise AssertionError("CPU reference construction must not preload optional attention kernels")
@@ -1046,4 +1285,24 @@ def test_cpu_hf_reference_constructs_without_optional_attention_kernels(monkeypa
     for module in reference.modules():
         module_config = getattr(module, "config", None)
         if isinstance(module_config, PretrainedConfig):
-            assert module_config._attn_implementation in ("eager", "sdpa", "veomni_sdpa")
+            assert module_config._attn_implementation in ("eager", "veomni_eager", "sdpa", "veomni_sdpa")
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_qwen4_moe_checkpoint_config_round_trips_native_registration(tmp_path):
+    from transformers.models.qwen4_moe import Qwen4MoeConfig
+
+    native = tiny_qwen4_moe_config()
+    native._set_ops_implementation(eager_ops_config())
+    native.save_pretrained(tmp_path)
+    config = build_config(str(tmp_path), ops_implementation=eager_ops_config())
+
+    for root in (native, config):
+        assert isinstance(root, Qwen4MoeConfig)
+        for component in (root, root.text_config, root.vision_config):
+            assert component.ops_config.moe_implementation == "eager"
+    assert config.model_type == "qwen4_moe"
+    assert config.text_config.model_type == "qwen4_moe_text"
+    assert config.vision_config.model_type == "qwen4_moe_vision"
+    assert config.text_config.indexer_head_dim == 8
+    assert MODELING_REGISTRY[config.model_type](config.architectures[0]).__name__ == "Qwen4MoeForConditionalGeneration"

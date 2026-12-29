@@ -66,32 +66,31 @@ def packed_mask_function(
 
     device = torch.device(device)
     share_qk = cu_seqlens is cu_seqlens_k and q_length == kv_length
-    cu_seqlens_q, q_rows = _validated_cu_seqlens(cu_seqlens, q_length, device, batch_size)
+    cu_seqlens_q = _validated_cu_seqlens(cu_seqlens, q_length, device, batch_size)
+    # Keep the layout decision on device. Both layouts use contiguous [B, L]
+    # indices so FLASH never captures symbolic row arithmetic in the callback.
+    rows = torch.arange(batch_size, device=device)[:, None]
+    if batch_size > 1:
+        rows = rows * (cu_seqlens_q[-1:] != q_length)
+    q_local = torch.arange(q_length, device=device)[None, :]
+    q_positions = q_local + rows * q_length
+    q_segment_ids = _segment_ids(cu_seqlens_q, q_positions)
     if share_qk:
-        cu_seqlens_k, k_rows = cu_seqlens_q, q_rows
+        k_segment_ids = q_segment_ids
+        q_positions_in_k = q_local.expand(batch_size, -1).contiguous()
     else:
-        cu_seqlens_k, k_rows = _validated_cu_seqlens(cu_seqlens_k, kv_length, device, batch_size)
-    if q_rows != k_rows:
-        raise ValueError(
-            "packed eager/FlexAttention requires query and key cumulative lengths to cover the same "
-            f"number of batch rows, got {q_rows} and {k_rows}"
-        )
-    rows = q_rows
-    q_segment_ids = _segment_ids(cu_seqlens_q, q_length * rows, device)
-    k_segment_ids = q_segment_ids if share_qk else _segment_ids(cu_seqlens_k, kv_length * rows, device)
-
-    q_positions = torch.arange(q_length * rows, device=device)
-    q_starts = cu_seqlens_q[:-1]
-    k_starts = cu_seqlens_k[:-1]
-    q_lengths = cu_seqlens_q[1:] - q_starts
-    k_lengths = cu_seqlens_k[1:] - k_starts
-    q_positions_in_k = (
-        k_starts[q_segment_ids]
-        + k_lengths[q_segment_ids]
-        - q_lengths[q_segment_ids]
-        + q_positions
-        - q_starts[q_segment_ids]
-    )
+        cu_seqlens_k = _validated_cu_seqlens(cu_seqlens_k, kv_length, device, batch_size)
+        if batch_size > 1:
+            require_all(
+                (cu_seqlens_q[-1:] == q_length) == (cu_seqlens_k[-1:] == kv_length),
+                "packed eager/FlexAttention requires query and key cumulative lengths to cover the same number of batch rows",
+            )
+        k_positions = torch.arange(kv_length, device=device)[None, :] + rows * kv_length
+        k_segment_ids = _segment_ids(cu_seqlens_k, k_positions)
+        # Queries are suffixes of their paired key segments. Align their ends
+        # in flattened coordinates and convert back to row-local key positions.
+        end_delta = cu_seqlens_k[1:] - cu_seqlens_q[1:]
+        q_positions_in_k = q_positions + end_delta[q_segment_ids] - rows * kv_length
 
     # Omit zero offsets entirely; nonzero offsets use indexed broadcast views
     # so dynamic FLASH never captures Python coordinates in its mask graph.
@@ -105,17 +104,6 @@ def packed_mask_function(
         if kv_offset == 0
         else torch.tensor([kv_offset], device=device, dtype=torch.int64).expand(kv_length + max(kv_offset, 0))
     )
-    # Keep row arithmetic outside the callback. FLASH cannot lower symbolic
-    # row-width arithmetic, even when the width comes from a tensor shape.
-    q_positions_in_k = q_positions_in_k.view(rows, q_length)
-    if rows > 1:
-        row_starts = torch.arange(rows, device=device)[:, None] * kv_length
-        q_positions_in_k = q_positions_in_k - row_starts
-    # Native auxiliary cache keys omit broadcast strides. Shared and distinct
-    # batch layouts must use the same non-broadcast representation.
-    q_positions_in_k = q_positions_in_k.expand(batch_size, -1).contiguous()
-    q_segment_ids = q_segment_ids.view(rows, q_length).expand(batch_size, -1).contiguous()
-    k_segment_ids = k_segment_ids.view(rows, kv_length).expand(batch_size, -1).contiguous()
 
     def packed_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         """Require paired segments and evaluate the base mask in key coordinates."""
@@ -133,9 +121,7 @@ def packed_mask_function(
     return packed_mask
 
 
-def _validated_cu_seqlens(
-    cu_seqlens: Tensor, length: int, device: torch.device, batch_size: int = 1
-) -> tuple[Tensor, int]:
+def _validated_cu_seqlens(cu_seqlens: Tensor, length: int, device: torch.device, batch_size: int = 1) -> Tensor:
     """Require integer, strictly increasing cumulative lengths covering one row or the batch."""
     if not isinstance(cu_seqlens, Tensor):
         raise TypeError(f"cu_seqlens must be a torch.Tensor, got {type(cu_seqlens).__name__}")
@@ -143,25 +129,20 @@ def _validated_cu_seqlens(
         raise ValueError(f"cu_seqlens must have shape [n_seg + 1], got {tuple(cu_seqlens.shape)}")
     if cu_seqlens.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"cu_seqlens must have dtype int32 or int64, got {cu_seqlens.dtype}")
-    cu_seqlens = cu_seqlens.to(device=device)
     require_all(cu_seqlens[1:] > cu_seqlens[:-1], "cu_seqlens must be strictly increasing")
-    total = int(cu_seqlens[-1].item())
-    if int(cu_seqlens[0].item()) != 0 or total not in (length, length * batch_size):
-        expected = f"0 to {length}" if batch_size == 1 else f"0 to {length} or {length * batch_size}"
-        raise ValueError(f"cu_seqlens must run from {expected}")
-    rows = 1 if total == length else batch_size
-    if rows > 1:
+    total = cu_seqlens[-1:]
+    expected = f"0 to {length}" if batch_size == 1 else f"0 to {length} or {length * batch_size}"
+    require_all(
+        (cu_seqlens[:1] == 0) & ((total == length) | (total == length * batch_size)),
+        f"cu_seqlens must run from {expected}",
+    )
+    if batch_size > 1:
         boundaries = torch.arange(1, batch_size, device=cu_seqlens.device, dtype=cu_seqlens.dtype) * length
         present = (cu_seqlens.unsqueeze(0) == boundaries.unsqueeze(1)).any(dim=1)
-        if not bool(present.all()):
-            missing = boundaries[~present].tolist()
-            raise ValueError(
-                "batch-flattened cu_seqlens must include every row boundary "
-                f"({length}, ..., {length * (batch_size - 1)}), missing {missing}"
-            )
-    return cu_seqlens, rows
+        require_all((total == length) | present, "batch-flattened cu_seqlens must include every row boundary")
+    return cu_seqlens.to(device=device, non_blocking=True)
 
 
-def _segment_ids(cu_seqlens: Tensor, length: int, device: torch.device) -> Tensor:
+def _segment_ids(cu_seqlens: Tensor, positions: Tensor) -> Tensor:
     """Expand validated cumulative lengths into one segment id per token."""
-    return torch.bucketize(torch.arange(length, device=device), cu_seqlens[1:], right=True)
+    return torch.bucketize(positions, cu_seqlens[1:], right=True)

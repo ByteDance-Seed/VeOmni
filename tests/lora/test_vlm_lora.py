@@ -126,14 +126,17 @@ def test_production_multimodal_lora_configs_have_trainable_adapters(yaml_path, c
 
 
 class _FakeOmniModel(torch.nn.Module):
+    """Mirror the 5.23.0+ omni tree: towers live under `thinker.model.`."""
+
     def __init__(self):
         super().__init__()
         self.thinker = torch.nn.Module()
-        self.thinker.visual = torch.nn.Module()
-        self.thinker.visual.proj = torch.nn.Linear(4, 4)
-        self.thinker.visual.merger = torch.nn.Linear(4, 4)
-        self.thinker.audio_tower = torch.nn.Module()
-        self.thinker.audio_tower.proj1 = torch.nn.Linear(4, 4)
+        self.thinker.model = torch.nn.Module()
+        self.thinker.model.visual = torch.nn.Module()
+        self.thinker.model.visual.proj = torch.nn.Linear(4, 4)
+        self.thinker.model.visual.merger = torch.nn.Linear(4, 4)
+        self.thinker.model.audio_tower = torch.nn.Module()
+        self.thinker.model.audio_tower.proj1 = torch.nn.Linear(4, 4)
         self.text_proj = torch.nn.Linear(4, 4)
 
     def disable_talker(self):
@@ -147,7 +150,7 @@ def test_omni_lora_ignores_tower_freeze_flags():
         {
             "rank": 2,
             "alpha": 4,
-            "lora_modules": ["thinker.visual.proj", "thinker.audio_tower.proj1", "text_proj"],
+            "lora_modules": ["thinker.model.visual.proj", "thinker.model.audio_tower.proj1", "text_proj"],
         },
         freeze_vit=True,
         freeze_audio_tower=True,
@@ -158,9 +161,9 @@ def test_omni_lora_ignores_tower_freeze_flags():
 
     wrapped = runtime.model
     assert any(param.requires_grad for param in wrapped.text_proj.parameters())
-    assert any(param.requires_grad for param in wrapped.thinker.visual.proj.parameters())
-    assert any(param.requires_grad for param in wrapped.thinker.audio_tower.proj1.parameters())
-    assert all(not param.requires_grad for param in wrapped.thinker.visual.merger.parameters())
+    assert any(param.requires_grad for param in wrapped.thinker.model.visual.proj.parameters())
+    assert any(param.requires_grad for param in wrapped.thinker.model.audio_tower.proj1.parameters())
+    assert all(not param.requires_grad for param in wrapped.thinker.model.visual.merger.parameters())
 
 
 @pytest.mark.parametrize(
@@ -184,13 +187,13 @@ def test_omni_freeze_vit_without_vision_lora(lora_config, merger_trainable):
 
     runtime._freeze_model_module()
 
-    visual = runtime.model.thinker.visual
+    visual = runtime.model.thinker.model.visual
     assert all(not param.requires_grad for param in visual.proj.parameters())
     assert all(param.requires_grad is merger_trainable for param in visual.merger.parameters())
     assert all(
-        param.requires_grad is merger_trainable for param in runtime.model.thinker.audio_tower.proj1.parameters()
+        param.requires_grad is merger_trainable for param in runtime.model.thinker.model.audio_tower.proj1.parameters()
     )
     if lora_config:
         inputs = torch.randn(1, 4)
         assert not visual.proj(inputs).requires_grad
-        assert not runtime.model.thinker.audio_tower.proj1(inputs).requires_grad
+        assert not runtime.model.thinker.model.audio_tower.proj1(inputs).requires_grad

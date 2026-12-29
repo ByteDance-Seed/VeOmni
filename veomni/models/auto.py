@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -26,6 +25,7 @@ from transformers import (
     PreTrainedModel,
 )
 
+from veomni.distributed.context_parallel.support import check_cp_platform_support
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.models.loader import get_loader
 from veomni.models.registry import get_model_config, get_model_processor
@@ -42,11 +42,40 @@ if TYPE_CHECKING:
 
 logger = logging.get_logger(__name__)
 
-CONTEXT_PARALLEL_MODEL_TYPES = frozenset({"deepseek_v4", "qwen4_exp"})
+# Models whose forward implements context parallelism. An allow-list rather than
+# a deny-list so that a model has to be ported deliberately: CP is enabled
+# model-agnostically (``ParallelState`` and ``TrainingArguments`` both admit
+# ``cp_size > 1`` for anything), and nothing downstream would notice a model that
+# has not been. ``SequenceParallelCollator`` shards the sequence on
+# ``sp_enabled``, which CP alone turns on, while every unported model gates its
+# sequence-parallel collectives on ``ulysses_enabled``, which CP alone leaves
+# false — so the shards are never gathered, each rank attends only within its own
+# 1/cp_size of the sequence, and the run trains to a plausible loss curve while
+# being silently wrong.
+#
+# SeedOmni builds each module under its own ParallelState (sharing one dp_size).
+# The DeepSeek-V4.1 llm shards the row over cp itself, its n-gram tables run
+# whole rows, and its text encoder slices on ``sp_group`` (which is the cp group
+# when CP is on). ``deepseek_v41_vision`` instead shards patches and scatters
+# attention heads over Ulysses (``ulysses_size``, ``cp_size=1``), so it is not on
+# the CP allow-list.
+CONTEXT_PARALLEL_MODEL_TYPES = frozenset(
+    {
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_llm",
+        "deepseek_v41_mtp",
+        "deepseek_v41_ngram",
+        "deepseek_v41_text_encoder",
+        "qwen4_exp",
+        "qwen4_moe",
+    }
+)
 USP_CONTEXT_PARALLEL_MODEL_TYPES = frozenset({"qwen3"})
 _USP_ATTN_BACKENDS = frozenset({"veomni_flash_attention_2", "veomni_flash_attention_4"})
 
 _VEOMNI_SP_ATTN = (
+    "veomni_eager",
     "veomni_flex_attention",
     "veomni_magi_attention",
     "veomni_flash_attention_2",
@@ -74,10 +103,11 @@ def check_model_build_prerequisites(config: PretrainedConfig) -> None:
     no arguments. Kept as a plain ``getattr`` for the
     same reason: a config that has nothing to refuse should not have to say so.
 
-    ``DeepseekV4Config.validate_build_prerequisites`` is the only implementation
-    today. It refuses a Lightning Indexer KL objective configured without the TileLang
-    indexer and attention it is defined in terms of -- a disagreement between a model
-    field and two op selections, which no single dataclass can see.
+    ``DeepseekV4Config.validate_build_prerequisites`` refuses a Lightning Indexer KL
+    objective configured without a matched indexer and attention backend (TileLang
+    on NVIDIA, Triton on ROCm). ``DeepseekV41LlmConfig.validate_build_prerequisites``
+    refuses Ulysses, since that backbone shards its sequence over context
+    parallelism only.
     """
     validate = getattr(config, "validate_build_prerequisites", None)
     if callable(validate):
@@ -88,6 +118,10 @@ def check_context_parallel_supported(config: PretrainedConfig, attn_implementati
     """Raise unless this model type implements context parallelism.
 
     A no-op when context parallelism is off, which is every other configuration.
+    Whether a model's parallel state can serve its ops is also judged here rather
+    than in ``validate_build_prerequisites``, because the builder holds the
+    adapted config: a native checkpoint config becomes a generic class that has
+    ``ops_config`` but not the model-specific hook.
     """
     if not is_parallel_state_initialized():
         return
@@ -99,32 +133,33 @@ def check_context_parallel_supported(config: PretrainedConfig, attn_implementati
     if getattr(state, "cp_layout", "contiguous") == "zigzag":
         if get_env("MODELING_BACKEND") != "veomni":
             raise NotImplementedError("USP requires MODELING_BACKEND=veomni for its attention and shifted loss.")
-        implementation = attn_implementation or getattr(config, "_attn_implementation", None)
-        if config.model_type not in USP_CONTEXT_PARALLEL_MODEL_TYPES or implementation not in _USP_ATTN_BACKENDS:
+        if IS_NPU_AVAILABLE or getattr(state, "device_type", "cuda") != "cuda":
+            raise NotImplementedError("GPU USP requires a CUDA parallel state.")
+        implementation = (
+            attn_implementation
+            or getattr(config, "_attn_implementation", None)
+            or getattr(getattr(config, "ops_config", None), "attn_implementation", None)
+        )
+        model_type = getattr(config, "model_type", None)
+        if model_type not in USP_CONTEXT_PARALLEL_MODEL_TYPES or implementation not in _USP_ATTN_BACKENDS:
+            supported = ", ".join(sorted(USP_CONTEXT_PARALLEL_MODEL_TYPES))
             raise NotImplementedError(
-                "USP zigzag CP currently supports Qwen3 with VeOmni FlashAttention 2 or 4 only. "
+                f"USP zigzag CP currently supports {supported} with VeOmni FlashAttention 2 or 4 only. "
                 "Use contiguous CP for DeepSeek V4 or cp_size=1 for other models/backends."
             )
         architectures = getattr(config, "architectures", None)
-        if architectures and architectures != ["Qwen3ForCausalLM"]:
-            raise NotImplementedError("USP currently supports Qwen3ForCausalLM training only.")
-        if state.device_type != "cuda" or IS_NPU_AVAILABLE:
-            raise NotImplementedError("GPU USP requires a CUDA parallel state.")
-        if getattr(config, "attention_dropout", 0.0):
-            raise NotImplementedError("USP requires attention_dropout=0.")
+        if architectures and any("ForSequenceClassification" in arch for arch in architectures):
+            raise NotImplementedError("USP zigzag CP does not support sequence classification models.")
         return
 
-    if IS_NPU_AVAILABLE:
-        raise NotImplementedError("Context parallelism is GPU-only in this release; set cp_size=1 on Ascend/NPU runs.")
+    check_cp_platform_support(config)
 
     from .seed_omni.modules.module_configuration_base import OmniModuleConfig
 
     if isinstance(config, OmniModuleConfig):
-        if getattr(config, "_supports_context_parallel", False):
-            return
         inner_config = getattr(config, "text_config", None) or getattr(config, "vision_config", None)
         inner_model_type = getattr(inner_config, "model_type", None)
-        if inner_model_type in CONTEXT_PARALLEL_MODEL_TYPES:
+        if getattr(config, "_supports_context_parallel", False) or inner_model_type in CONTEXT_PARALLEL_MODEL_TYPES:
             return
 
     model_type = getattr(config, "model_type", None)
@@ -200,6 +235,7 @@ def build_foundation_model(
             "flex_attention",
             "aiter",
             "magi_attention",
+            "veomni_eager",
             "veomni_flash_attention_2",
             "veomni_flash_attention_2_hub",
             "veomni_flash_attention_3",
@@ -213,7 +249,7 @@ def build_foundation_model(
             "native-sparse",
         ]
     ) = None,
-    init_device: Literal["cpu", "cuda", "npu", "mlu", "meta"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu", "meta"] = "cuda",
     config_kwargs: dict[str, Any] | None = None,
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
@@ -269,7 +305,7 @@ def build_foundation_model(
 
     effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
-    check_context_parallel_supported(config, attn_implementation)
+    check_context_parallel_supported(config, effective_attn)
     check_model_build_prerequisites(config)
 
     if encoder_data_balance:
@@ -320,22 +356,6 @@ def build_foundation_model(
         empty_init=empty_init,
         init_device=init_device,
     )
-
-    if IS_NPU_AVAILABLE:
-        logger.info_rank0(
-            "We override the model’s forward method on NPU devices to ensure that the FA kwargs are on CPU, since the npu_fused_attention requires cpu FA kwargs"
-        )
-        original_forward = model.forward
-
-        @functools.wraps(original_forward)
-        def wrapped_forward(*args, **kwargs):
-            if "cu_seq_lens_q" in kwargs and kwargs["cu_seq_lens_q"] is not None:
-                kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_q"].cpu()
-            if "cu_seq_lens_k" in kwargs and kwargs["cu_seq_lens_k"] is not None:
-                kwargs["cu_seq_lens_k"] = kwargs["cu_seq_lens_k"].cpu()
-            return original_forward(*args, **kwargs)
-
-        model.forward = wrapped_forward
 
     assert not getattr(model, "use_kernels", False), (
         "Still evaluating HF kernels hub integration with VeOmni patches; keep use_kernels disabled for now "

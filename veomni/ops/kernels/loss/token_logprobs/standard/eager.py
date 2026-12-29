@@ -37,11 +37,11 @@ def wrapper(
     *,
     ignore_index: int = -100,
 ) -> Tensor:
-    """Per-token ``log p(y_t)`` via decomposed ``clamp + log_softmax + gather + where``.
+    """Per-token ``log p(y_t)`` via masked log-softmax and gather.
 
     Positions where ``labels == ignore_index`` return ``0.0``.
     """
     mask = labels != ignore_index
-    safe_labels = labels.clamp(min=0).unsqueeze(-1)
+    safe_labels = labels.masked_fill(~mask, 0).unsqueeze(-1)
     log_probs = logits.log_softmax(dim=-1).gather(-1, safe_labels).squeeze(-1)
     return torch.where(mask, log_probs, torch.zeros_like(log_probs))

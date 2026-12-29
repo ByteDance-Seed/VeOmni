@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from transformers import PretrainedConfig
 
 from veomni.models.configuration_base import get_veomni_config_class
@@ -27,6 +30,19 @@ AUDIO_TOKEN_ID = 122
 VISION_START_TOKEN_ID = 123
 VISION_END_TOKEN_ID = 124
 AUDIO_START_TOKEN_ID = 125
+
+
+def tiny_qwen4_moe_config() -> PretrainedConfig:
+    """Keep the Qwen4-Exp toy dimensions while exercising the Qwen4 MoE schema."""
+    from veomni.models.transformers.qwen4_exp.configuration_qwen4_moe import Qwen4MoeConfig
+
+    config_path = Path(__file__).parents[1] / "toy_config/qwen4_exp_toy/config.json"
+    config = json.loads(config_path.read_text())
+    config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    config["model_type"] = "qwen4_moe"
+    config["text_config"]["model_type"] = "qwen4_moe_text"
+    config["vision_config"]["model_type"] = "qwen4_moe_vision"
+    return Qwen4MoeConfig.from_dict(config)
 
 
 def tiny_deepseek_v3_config(architecture: str = "DeepseekV3ForCausalLM") -> PretrainedConfig:
@@ -139,6 +155,89 @@ def tiny_glm_moe_dsa_config(architecture: str = "GlmMoeDsaForCausalLM") -> Pretr
     )
 
 
+def tiny_glm5_next_text_config(architecture: str = "Glm5NextForCausalLM") -> PretrainedConfig:
+    """Four-layer GLM-5.3-Flash text toy with KDA + DSA + sparse MoE."""
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+
+    Glm5NextTextConfig = get_veomni_config_class(Glm5NextTextConfig)
+
+    return Glm5NextTextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        kv_lora_rank=16,
+        q_lora_rank=32,
+        qk_rope_head_dim=0,
+        v_head_dim=16,
+        qk_nope_head_dim=16,
+        num_experts_per_tok=2,
+        max_position_embeddings=64,
+        index_topk=4,
+        index_kpool=2,
+        index_head_dim=16,
+        index_n_heads=2,
+        linear_head_dim=16,
+        linear_num_heads=4,
+        linear_conv_kernel_dim=2,
+        hc_mult=2,
+        hc_sinkhorn_iters=2,
+        pad_token_id=0,
+        # Cover full→shared DSA top-k reuse (shared must immediately follow a full DSA).
+        layer_types=[
+            "linear_attention",
+            "indexed_attention",
+            "indexed_attention",
+            "linear_attention",
+        ],
+        mlp_layer_types=["dense", "dense", "sparse", "sparse"],
+        indexer_types=["full", "full", "shared", "full"],
+        architectures=[architecture],
+        attn_implementation="eager",
+        experts_implementation="eager",
+    )
+
+
+def tiny_glm5_next_config(architecture: str = "Glm5NextForConditionalGeneration") -> PretrainedConfig:
+    """Tiny multimodal wrapper around :func:`tiny_glm5_next_text_config`."""
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig, Glm5NextVisionConfig
+
+    Glm5NextConfig = get_veomni_config_class(Glm5NextConfig)
+    Glm5NextVisionConfig = get_veomni_config_class(Glm5NextVisionConfig)
+
+    text = tiny_glm5_next_text_config("Glm5NextTextModel")
+    vision = Glm5NextVisionConfig(
+        depth=2,
+        hidden_size=32,
+        num_heads=2,
+        image_size=28,
+        patch_size=14,
+        out_hidden_size=64,
+        intermediate_size=64,
+        projection_intermediate_size=64,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        swiglu_limit=10.0,
+    )
+    return Glm5NextConfig(
+        text_config=text,
+        vision_config=vision,
+        image_token_id=IMAGE_TOKEN_ID,
+        video_token_id=VIDEO_TOKEN_ID,
+        image_start_token_id=VISION_START_TOKEN_ID,
+        image_end_token_id=VISION_END_TOKEN_ID,
+        video_start_token_id=AUDIO_START_TOKEN_ID,
+        video_end_token_id=126,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
+
+
 def tiny_gemma3_text_config(
     architecture: str = "Gemma3ForCausalLM",
     *,
@@ -175,6 +274,56 @@ def tiny_gemma3_text_config(
         bos_token_id=2,
         eos_token_id=1,
         tie_word_embeddings=False,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
+
+
+def tiny_gemma4_text_config(
+    architecture: str = "Gemma4ForCausalLM",
+    *,
+    layer_types: list[str] | None = None,
+    final_logit_softcapping: float | None = 30.0,
+    num_kv_shared_layers: int = 0,
+) -> PretrainedConfig:
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    Gemma4TextConfig = get_veomni_config_class(Gemma4TextConfig)
+
+    if layer_types is None:
+        layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+    return Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=1,
+        head_dim=16,
+        global_head_dim=32,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        hidden_activation="gelu_pytorch_tanh",
+        attention_bias=False,
+        attention_dropout=0.0,
+        attention_k_eq_v=True,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        sliding_window=8,
+        layer_types=layer_types,
+        final_logit_softcapping=final_logit_softcapping,
+        # Match the released 26B config: PLE is not implemented, so keep it off.
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=num_kv_shared_layers,
+        use_double_wide_mlp=False,
+        use_bidirectional_attention=None,
+        pad_token_id=0,
+        bos_token_id=2,
+        eos_token_id=1,
+        tie_word_embeddings=True,
         architectures=[architecture],
         attn_implementation="eager",
     )
@@ -241,6 +390,59 @@ def tiny_llama_config(architecture: str = "LlamaForCausalLM", **overrides) -> Pr
     }
     kwargs.update(overrides)
     return LlamaConfig(**kwargs)
+
+
+def tiny_minimax_m3_vl_config(architecture: str = "MiniMaxM3SparseForConditionalGeneration") -> PretrainedConfig:
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import (
+        MiniMaxM3VLConfig,
+        MiniMaxM3VLTextConfig,
+        MiniMaxM3VLVisionConfig,
+    )
+
+    MiniMaxM3VLConfig = get_veomni_config_class(MiniMaxM3VLConfig)
+    MiniMaxM3VLTextConfig = get_veomni_config_class(MiniMaxM3VLTextConfig)
+    MiniMaxM3VLVisionConfig = get_veomni_config_class(MiniMaxM3VLVisionConfig)
+
+    text = MiniMaxM3VLTextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=16,
+        dense_intermediate_size=64,
+        shared_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        index_n_heads=1,
+        index_head_dim=8,
+        head_dim=8,
+        rotary_dim=8,
+        num_local_experts=4,
+        num_experts_per_tok=1,
+        layer_types=["indexed_attention", "full_attention"],
+        mlp_layer_types=["sparse", "dense"],
+        max_position_embeddings=64,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    vision = MiniMaxM3VLVisionConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_channels=3,
+        patch_size=14,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+    )
+    return MiniMaxM3VLConfig(
+        text_config=text.to_dict(),
+        vision_config=vision.to_dict(),
+        image_token_index=IMAGE_TOKEN_ID,
+        video_token_index=VIDEO_TOKEN_ID,
+        projector_hidden_size=32,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
 
 
 def tiny_movqgan_config(architecture: str = "MoVQGAN") -> PretrainedConfig:
@@ -450,6 +652,32 @@ def tiny_minimax_h3_condition_config(architecture: str = "MiniMaxH3ConditionMode
     return MiniMaxH3ConditionModelConfig(**kwargs)
 
 
+def tiny_minimax_h3_image_config(architecture: str = "MiniMaxH3DiTModel", **overrides) -> PretrainedConfig:
+    return tiny_minimax_h3_config(
+        architecture=architecture,
+        audio_enabled=False,
+        num_pdd_heads=2,
+        **overrides,
+    )
+
+
+def tiny_minimax_h3_image_condition_config(
+    architecture: str = "MiniMaxH3ImageConditionModel", **overrides
+) -> PretrainedConfig:
+    from veomni.models.diffusers.minimax_h3_image.minimax_h3_image_condition.configuration_minimax_h3_image_condition import (
+        MiniMaxH3ImageConditionModelConfig,
+    )
+
+    kwargs = {
+        "base_model_path": "",
+        "skip_encoder_load": True,
+        "architectures": [architecture],
+        "tie_word_embeddings": False,
+    }
+    kwargs.update(overrides)
+    return MiniMaxH3ImageConditionModelConfig(**kwargs)
+
+
 def tiny_qwen_image_config(architecture: str = "QwenImageTransformer2DModel", **overrides) -> PretrainedConfig:
     from veomni.models.diffusers.qwen_image.qwen_image_transformer.configuration_qwen_image_transformer import (
         QwenImageTransformer2DModelConfig,
@@ -474,6 +702,32 @@ def tiny_qwen_image_config(architecture: str = "QwenImageTransformer2DModel", **
     }
     kwargs.update(overrides)
     return QwenImageTransformer2DModelConfig(**kwargs)
+
+
+def tiny_qwen_image21_config(architecture: str = "QwenImage21Transformer2DModel", **overrides) -> PretrainedConfig:
+    """Keep 2.1's single-stream and shared modulation layout at a small test size."""
+    from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.configuration_qwen_image21_transformer import (
+        QwenImage21Transformer2DConfig,
+    )
+
+    kwargs = {
+        "patch_size": 1,
+        "in_channels": 8,
+        "out_channels": 8,
+        "num_layers": 2,
+        "attention_head_dim": 16,
+        "num_attention_heads": 2,
+        "context_in_dim": 16,
+        "mlp_ratio": 2,
+        "axes_dims_rope": (4, 6, 6),
+        "eps": 1e-6,
+        "causal_condition": True,
+        "architectures": [architecture],
+        "tie_word_embeddings": False,
+        "attn_implementation": "eager",
+    }
+    kwargs.update(overrides)
+    return QwenImage21Transformer2DConfig(**kwargs)
 
 
 def tiny_qwen_image_condition_config(architecture: str = "QwenImageConditionModel", **overrides) -> PretrainedConfig:
@@ -1154,4 +1408,59 @@ def tiny_qwen3_vl_moe_config(
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
         attn_implementation="eager",
+    )
+
+
+def tiny_kimi_k3_config(architecture: str = "KimiK3ForConditionalGeneration") -> PretrainedConfig:
+    """Load the Kimi K3 VLM toy config (``tests/toy_config/kimi_k3_toy``).
+
+    The vendored K3 config carries the full MoonViT3d vision section and a
+    hybrid KDA/MLA text stack; loading the checked-in toy config keeps the
+    factory in sync with the layout the bitwise-parity suites build.
+    """
+    from pathlib import Path
+
+    from veomni.models.transformers.kimi_k3.configuration_kimi_k3 import KimiK3Config
+
+    toy_dir = Path(__file__).resolve().parents[1] / "toy_config" / "kimi_k3_toy"
+    config = KimiK3Config.from_pretrained(str(toy_dir))
+    config.architectures = [architecture]
+    return config
+
+
+def tiny_kimi_linear_config(architecture: str = "KimiLinearForCausalLM") -> PretrainedConfig:
+    """Kimi K3 text stack standalone (the ``kimi_linear`` model type)."""
+    config = tiny_kimi_k3_config().text_config
+    config.architectures = [architecture]
+    return config
+
+
+def tiny_gemma4_config(architecture: str = "Gemma4ForConditionalGeneration") -> PretrainedConfig:
+    """Keep two attention geometries, MoE, axial vision RoPE and padded spatial pooling."""
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
+
+    text = tiny_gemma4_text_config(layer_types=["sliding_attention", "full_attention"])
+    text.use_bidirectional_attention = "vision"
+    return Gemma4Config(
+        architectures=[architecture],
+        attn_implementation="eager",
+        text_config=text.to_dict(),
+        audio_config=None,
+        vision_config=dict(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            head_dim=16,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            patch_size=2,
+            pooling_kernel_size=2,
+            position_embedding_size=32,
+            standardize=True,
+            rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+        ),
+        image_token_id=IMAGE_TOKEN_ID,
+        video_token_id=VIDEO_TOKEN_ID,
+        boi_token_id=VISION_START_TOKEN_ID,
+        eoi_token_id=VISION_END_TOKEN_ID,
     )

@@ -121,18 +121,29 @@ python3 scripts/download_hf_model.py \
 
 ## Start training on GPU/NPU
 
+On GPU, use the `fused_triton` MoE backend selected by `qwen3_omni.yaml`.
+
 ```shell
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
     --model.model_path Qwen3-Omni-30B-A3B-Instruct
+```
+
+### Qwen3-Omni on Ascend NPU
+
+On Ascend, override the MoE backend in the same configuration with `fused_npu`.
+
+```shell
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
+    --model.model_path Qwen3-Omni-30B-A3B-Instruct \
+    --model.ops_implementation.moe_implementation fused_npu
 ```
 
 > **Note.** VeOmni's runtime `CheckpointTensorConverter` folds per-expert HF
 > safetensor keys into VeOmni's fused `gate_up_proj` / `down_proj` layout at
 > load time, so the stock HF checkpoint can be passed directly to training —
 > no offline merge step is required. See
-> `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the full
-> format matrix and how to convert a VeOmni-format training checkpoint back
-> to per-expert HF keys for inference engines.
+> [Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to convert
+> a VeOmni-format training checkpoint back to per-expert HF keys for inference engines.
 >
 > `scripts/moe_ckpt_merge/moe_merge.py` is deprecated. It still works and may
 > be useful as a one-time optimization for very large checkpoints (e.g.

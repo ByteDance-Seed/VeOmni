@@ -264,6 +264,7 @@ def test_native_data_to_optimizer_and_checkpoint(snapshot, tmp_path, capsys, dty
     )
     trainer.base.model.condition_model = condition
     trainer.training_task = "online_training"
+    trainer.micro_batch_loss_weight = 1 / trainer.base.num_micro_batches
     losses = []
     micro_batches = next(iter(loader))
     assert len(micro_batches) == trainer.base.num_micro_batches

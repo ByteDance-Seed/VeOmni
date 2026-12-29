@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -74,7 +75,11 @@ class WanTransformer3DConditionModel(PreTrainedModel):
             base,
             subfolder=self.config.scheduler_subfolder,
         )
-        self.video_processor = VideoProcessor(vae_scale_factor=self.vae.config.scale_factor_spatial)
+        # Align video H/W to multiples of vae_scale_factor_spatial * patch_size
+        # so VAE latents are divisible by the transformer's spatial patch_size.
+        _, patch_h, patch_w = self.config.patch_size
+        vae_scale_factor = self.vae.config.scale_factor_spatial * math.lcm(patch_h, patch_w)
+        self.video_processor = VideoProcessor(vae_scale_factor=vae_scale_factor)
         self._prepare_negative_prompt_embeds()
         if self.meta_init:
             del self.text_encoder

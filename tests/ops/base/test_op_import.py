@@ -38,6 +38,8 @@ def test_import_veomni_without_optional_kernel_packages() -> None:
 import builtins
 import sys
 
+# Simulate a host without the float8 extra even when CI has installed it.
+sys.modules["torchao"] = None
 real_import = builtins.__import__
 attempted_optional_imports = []
 optional_roots = {
@@ -98,8 +100,13 @@ for module in (
     "veomni.ops.kernels.moe_experts_lora.shared.triton",
     "veomni.ops.kernels.moe_experts_lora.independent.triton",
     "veomni.ops.kernels.moe_experts.shared._triton_swiglu",
-    "veomni.ops.kernels.moe_experts.shared.deepgemm_fp8",
+    "veomni.ops.kernels.moe_experts.shared.deepgemm",
+    "veomni.ops.kernels.kv_round._triton_kernels",
+    "veomni.ops.kernels.kv_round._triton_kernels_asc",
+    "veomni.ops.kernels.kv_round._triton_kernels_cuda",
     "veomni.ops.qat.quant",
+    "veomni.ops.qat.quant_asc",
+    "veomni.ops.qat.quant_cuda",
 ):
     assert module not in sys.modules
 for variant in ("shared", "independent"):

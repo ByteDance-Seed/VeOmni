@@ -17,8 +17,10 @@
 from .gpu import (
     NVIDIA_GPU,
     NVIDIA_SM70_PLUS,
+    NVIDIA_SM89_PLUS,
     NVIDIA_SM90_PLUS,
     NVIDIA_SM100_PLUS,
+    ROCM_GFX942_GFX950,
     ROCM_GPU,
     GpuPlatform,
     NvidiaGpuPlatform,
@@ -30,6 +32,7 @@ from .requirement import (
     KernelRequirement,
     MluKernelRequirement,
     NpuKernelRequirement,
+    XpuKernelRequirement,
 )
 
 
@@ -41,10 +44,13 @@ __all__ = [
     "MluKernelRequirement",
     "NVIDIA_GPU",
     "NVIDIA_SM70_PLUS",
+    "NVIDIA_SM89_PLUS",
     "NVIDIA_SM90_PLUS",
     "NVIDIA_SM100_PLUS",
     "NpuKernelRequirement",
     "NvidiaGpuPlatform",
+    "ROCM_GFX942_GFX950",
     "ROCM_GPU",
     "RocmGpuPlatform",
+    "XpuKernelRequirement",
 ]

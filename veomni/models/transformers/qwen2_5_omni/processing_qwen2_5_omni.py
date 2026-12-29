@@ -83,10 +83,21 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
             **kwargs,
         )
 
-        seconds_per_chunk = output_kwargs["videos_kwargs"].pop("seconds_per_chunk")
-        position_id_per_seconds = output_kwargs["videos_kwargs"].pop("position_id_per_seconds")
+        # transformers 5.23.0 moved these two out of `videos_kwargs` into top-level
+        # processor kwargs (per-modality use is deprecated, removed in 5.29). Mirror
+        # the qwen3 processor: read the legacy `videos_kwargs` location when it is
+        # still used, otherwise the merged top-level value, which `_merge_kwargs`
+        # already filled from the processor-class attribute. The family default
+        # (25 here, 13 for qwen3-omni) therefore comes from the class, never from a
+        # literal — a hard-coded one would silently desynchronise video position
+        # ids from the RoPE, since the modeling side reads the config value.
+        videos_kwargs = output_kwargs["videos_kwargs"]
+        seconds_per_chunk = videos_kwargs.pop("seconds_per_chunk", output_kwargs["seconds_per_chunk"])
+        position_id_per_seconds = videos_kwargs.pop(
+            "position_id_per_seconds", output_kwargs["position_id_per_seconds"]
+        )
         # --- Patch.2 ---
-        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video")
+        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video", None)
         # --- Patch.2 ---
 
         if audios:

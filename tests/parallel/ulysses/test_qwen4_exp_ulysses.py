@@ -40,7 +40,7 @@ pytestmark = [pytest.mark.qwen4_exp_ulysses]
 if not IS_CUDA_AVAILABLE:
     pytest.skip("Qwen4-Exp Ulysses tests require CUDA", allow_module_level=True)
 
-_PATCHED_MODULE = "veomni.models.transformers.qwen4_exp.generated.patched_modeling_qwen4_exp_gpu"
+_PATCHED_MODULE = "veomni.models.transformers.qwen4_exp.modeling_qwen4_exp"
 _TOY_CONFIG = "tests/toy_config/qwen4_exp_toy"
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
@@ -347,7 +347,10 @@ def _run_qsa_equivalence(
         else:
             full_hidden = torch.empty(1, seq_len, config.hidden_size, device=device, dtype=dtype)
         dist.broadcast(full_hidden, src=0)
-        rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+        # transformers 5.24.1 dropped the flat `partial_rotary_factor` attribute and
+        # reads it out of `rope_parameters` instead, both here and in
+        # `Qwen4ExpTextAttention`/`Qwen4ExpTextRotaryEmbedding` upstream.
+        rotary_dim = int(config.head_dim * (config.rope_parameters or {}).get("partial_rotary_factor", 1.0))
         rotary_angles = torch.arange(seq_len, device=device).view(1, seq_len, 1) * 0.17
         rotary_angles = rotary_angles + torch.arange(rotary_dim, device=device).view(1, 1, rotary_dim) * 0.03
         position_embeddings = (

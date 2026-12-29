@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from time import perf_counter
 from typing import TYPE_CHECKING, Iterator
 
-from ....utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_torch_device
+from ....utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, IS_XPU_AVAILABLE, get_torch_device
 
 
 if TYPE_CHECKING:
@@ -66,7 +66,7 @@ class GraphProfiler:
     def node(self, line: str) -> Iterator[None]:
         start_wall = perf_counter() if self.enable_wall_time else None
         start_event = end_event = None
-        if self.enable_cuda_events and (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        if self.enable_cuda_events and (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_XPU_AVAILABLE):
             device = get_torch_device()
             start_event = device.Event(enable_timing=True)
             end_event = device.Event(enable_timing=True)

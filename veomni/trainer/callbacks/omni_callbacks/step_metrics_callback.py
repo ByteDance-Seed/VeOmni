@@ -33,7 +33,7 @@ class OmniStepMetricsCallback(Callback):
     ``OmniModel`` has no single ``model_type`` to estimate FLOPs on, and its
     batch carries only ``conversation_list`` (no ``input_ids`` to count tokens
     from). Instead each metered module reports its own tokens and FLOPs
-    (:meth:`~veomni.models.seed_omni.accelerated.OmniModelRuntime.metric_meter_collect`)
+    (:meth:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime.metric_meter_collect`)
     and :class:`~veomni.utils.omni_helper.OmniEnvironMeter` rolls them up over
     the whole-step wall-clock. On top of that it publishes total loss and grad
     norm averaged over the FSDP group, and each node's loss averaged over the
@@ -100,6 +100,14 @@ class OmniStepMetricsCallback(Callback):
         lr_scheduler = self.trainer.model.lr_scheduler
         if lr_scheduler is not None:
             step_train_metrics["training/lr"] = max(lr_scheduler.get_last_lr())
+
+        if "mfu" in step_env_metrics:
+            world_size = max(int(getattr(self.trainer.environ_meter, "world_size", 1)), 1)
+            step_env_metrics["training/mfu"] = step_env_metrics["mfu"]
+            step_env_metrics["training/mfu(%)"] = step_env_metrics["mfu"] * 100.0
+            step_env_metrics["training/flops_achieved(T)"] = step_env_metrics["flops_achieved(T)"]
+            step_env_metrics["training/tflops_per_gpu"] = step_env_metrics["flops_achieved(T)"] / world_size
+            step_env_metrics["training/step_time(s)"] = delta_time
 
         step_env_metrics.update(step_train_metrics)
 

@@ -26,7 +26,6 @@ from veomni.distributed.parallel_state import (
     use_parallel_state,
 )
 from veomni.distributed.sequence_parallel.data import gather_outputs, slice_input_tensor, sp_pad
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.graphs.base import NodeDef
 from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
 from veomni.models.seed_omni.mixins.metric_meter_mixin import MetricMeterMixin
@@ -36,6 +35,7 @@ from veomni.models.seed_omni.mixins.training_module_mixin import (
     pre_forward,
 )
 from veomni.models.seed_omni.modeling_omni import LOSS_KEY
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
 from veomni.utils.omni_helper import OmniEnvironMeter
 

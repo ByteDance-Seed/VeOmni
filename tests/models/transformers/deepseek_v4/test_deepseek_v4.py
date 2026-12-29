@@ -38,12 +38,8 @@ from tests.models.tiny_configs import tiny_deepseek_v4_config as _tiny_config
 
 
 def _dsv4_module():
-    from veomni.utils.device import IS_NPU_AVAILABLE
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as gen
 
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_npu as gen
-    else:
-        from veomni.models.transformers.deepseek_v4.generated import patched_modeling_deepseek_v4_gpu as gen
     return gen
 
 
@@ -67,6 +63,36 @@ def test_deepseek_v4_rope_rejects_impls_without_a_v4_kernel(monkeypatch, impl):
         _build_ours(_tiny_config(), ops)
 
 
+@pytest.mark.parametrize("impl", ["eager", "cann"])
+def test_deepseek_v4_shares_fp32_rope_tables(monkeypatch, impl):
+    from veomni.ops import VeomniOp
+    from veomni.ops.kernels.rope.deepseek_v4.cann import AscendCannRopeRequirement
+
+    if impl == "cann":
+        # Simulate availability only. CPU tensors exercise the real wrapper's eager fallback.
+        monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
+        monkeypatch.setattr(VeomniOp, "_intern", {})
+        monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "npu")
+        monkeypatch.setattr(AscendCannRopeRequirement, "matches", lambda self: True)
+        monkeypatch.setattr("veomni.ops.registry.is_package_available", lambda name: True)
+    ops = eager_ops_config()
+    ops.rotary_pos_emb_implementation = impl
+    model = _build_ours(_tiny_config(), ops).model
+    seen = []
+
+    def record_tables(module, args, kwargs):
+        seen.append(kwargs["position_embeddings"])
+
+    for layer in model.layers:
+        layer.register_forward_pre_hook(record_tables, with_kwargs=True)
+    model(input_ids=torch.arange(7).unsqueeze(0), use_cache=False)
+    for name in ("main", "compress"):
+        tables = seen[0][name]
+        assert isinstance(tables, _dsv4_module().DeepseekV4RotaryTables)
+        assert all(layer_tables[name] is tables for layer_tables in seen)
+        assert tables[0].dtype == tables[1].dtype == tables.inverse_sin.dtype == torch.float32
+
+
 def test_deepseek_v4_shared_mlp_passes_swiglu_limit():
     config = _tiny_config()
     model = _build_ours(config)
@@ -74,11 +100,12 @@ def test_deepseek_v4_shared_mlp_passes_swiglu_limit():
     assert shared.limit == config.swiglu_limit
     captured: dict = {}
 
-    def record(x, *args, **kwargs):
+    def record(mlp, x, *args, **kwargs):
         captured.update(kwargs)
+        assert mlp is shared
         return torch.zeros_like(x)
 
-    shared.veomni_swiglu_mlp = record
+    shared.veomni_gated_mlp = record
     shared(torch.randn(2, 8, config.hidden_size))
     assert captured["swiglu_limit"] == config.swiglu_limit
 
@@ -128,21 +155,20 @@ def test_deepseek_v4_attention_preserves_q_norm_and_rope_dtype_modes():
     rotary = model.model.rotary_emb.train()
     train_cos, train_sin = rotary(hidden_states, position_ids, layer_type="main")
 
-    assert train_cos.dtype == hidden_states.dtype
-    assert train_sin.dtype == hidden_states.dtype
-
     rotary.eval()
     cos, sin = rotary(hidden_states, position_ids, layer_type="main")
-    assert cos.dtype == torch.float32
-    assert sin.dtype == torch.float32
+    assert train_cos.dtype == train_sin.dtype == cos.dtype == sin.dtype == torch.float32
+    torch.testing.assert_close(train_cos, cos, rtol=0, atol=0)
+    torch.testing.assert_close(train_sin, sin, rtol=0, atol=0)
+    assert not torch.equal(train_cos, train_cos.bfloat16().float())
 
     captured = {}
 
-    def fake_attention(_module, query, _key, _value, _mask, **_kwargs):
-        captured["query"] = query
-        return torch.zeros_like(query.transpose(1, 2)), None
+    def fake_dsa_attention(query_rows, *_args, **_kwargs):
+        captured["query"] = query_rows.transpose(1, 2)
+        return torch.zeros_like(query_rows)
 
-    attention.veomni_attn = fake_attention
+    attention.veomni_dsa_attention = fake_dsa_attention
     attention(
         hidden_states,
         position_embeddings={"main": (cos, sin), "compress": (cos, sin)},
@@ -156,15 +182,17 @@ def test_deepseek_v4_attention_preserves_q_norm_and_rope_dtype_modes():
     )
     rstd = torch.rsqrt(q_raw.float().square().mean(-1, keepdim=True) + config.rms_norm_eps)
     expected = q_raw * rstd.to(q_raw.dtype)
-    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), cos, sin)
+    hf_cos = cos.repeat_interleave(2, dim=-1)
+    hf_sin = sin.repeat_interleave(2, dim=-1)
+    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), hf_cos, hf_sin)
     wrong_fp32_multiply = (q_raw.float() * rstd).to(q_raw.dtype)
-    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), cos, sin)
+    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), hf_cos, hf_sin)
 
     torch.testing.assert_close(captured["query"], expected, rtol=0, atol=0)
     assert not torch.equal(captured["query"], wrong_fp32_multiply)
 
 
-@pytest.mark.parametrize("impl", ["eager", "fused_triton", "deepgemm_fp8"])
+@pytest.mark.parametrize("impl", ["eager", "fused_triton", "deepgemm"])
 def test_deepseek_v4_experts_pass_merged_weights_dtype_and_swiglu_limit(impl):
     """DeepSeek-V4 experts forward passes merged weights, raw routing weights, and ``swiglu_limit``."""
     config = _tiny_config()
@@ -201,11 +229,19 @@ def test_deepseek_v4_experts_pass_merged_weights_dtype_and_swiglu_limit(impl):
         "num_experts": experts.num_experts,
         "swiglu_limit": config.swiglu_limit,
         "assume_distinct_experts": True,
+        # The checkpoint's expert format is a call argument, not part of the
+        # implementation name: V4-Flash stores routed experts in FP4 and its
+        # dense projections in FP8, so one row name cannot describe both.
+        "dtype": getattr(config, "expert_dtype", "fp8"),
+        # The activation travels with the call, and the name is the whole input: the
+        # rows resolve a name outside ``veomni.ops.activation`` through ``ACT2FN``,
+        # which is where the model built its own ``act_fn`` from.
+        "activation": config.hidden_act,
     }
     torch.testing.assert_close(actual, torch.zeros_like(hidden_states), rtol=0, atol=0)
 
 
-def test_deepseek_v4_experts_deepgemm_fp8_forward_backward():
+def test_deepseek_v4_experts_deepgemm_forward_backward():
     """Select FP8 through the public config and execute the real expert module."""
     from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
 
@@ -219,7 +255,7 @@ def test_deepseek_v4_experts_deepgemm_fp8_forward_backward():
     from tests.ops.moe_experts.reference import standard_ep_reference
     from veomni.arguments import OpsImplementationConfig
 
-    ops = OpsImplementationConfig(moe_implementation="deepgemm_fp8", qat_implementation="none")
+    ops = OpsImplementationConfig(moe_implementation="deepgemm")
     config = SimpleNamespace(
         num_local_experts=4,
         hidden_size=256,
@@ -230,7 +266,7 @@ def test_deepseek_v4_experts_deepgemm_fp8_forward_backward():
     )
     device = get_device_type()
     experts = _dsv4_module().DeepseekV4Experts(config).to(device=device, dtype=torch.bfloat16)
-    assert experts.veomni_moe.impl == "deepgemm_fp8"
+    assert experts.veomni_moe.impl == "deepgemm"
     torch.manual_seed(91)
     with torch.no_grad():
         experts.gate_up_proj.normal_(std=0.03)
@@ -297,7 +333,9 @@ def test_deepseek_v4_eager_matches_hf(seq_len):
     ours.load_state_dict(hf.state_dict())
 
     input_ids = torch.randint(3, config.vocab_size, (2, seq_len))
-    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
+    # HF 5.27.0's ``compress_kv`` uses ``unfold().transpose(-1, -2)`` on concatenated
+    # ``(kv, gate)``, changing fp32 reduction order by ~2e-7 vs VeOmni's contiguous view.
+    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=False, atol=1e-6, rtol=1e-6)
 
     if seq_len >= config.compress_rates["heavily_compressed_attention"]:
         # Every attention layer must train its compressor, not just match an unused branch.
@@ -456,6 +494,7 @@ def test_deepseek_v4_packed_forward_uses_host_slices(monkeypatch):
 
 def test_deepseek_v4_duplicate_hash_routes_match_ep_dispatch_splits(monkeypatch):
     import veomni.distributed.moe.moe_layer as moe
+    from veomni.distributed.moe.moe_utils import permute
 
     selected = torch.tensor([[0, 0], [0, 2], [3, 3]])
     mask = F.one_hot(selected, num_classes=4).permute(2, 1, 0)
@@ -467,7 +506,7 @@ def test_deepseek_v4_duplicate_hash_routes_match_ep_dispatch_splits(monkeypatch)
 
     monkeypatch.setattr(moe.dist, "all_gather_into_tensor", gather)
     inputs, outputs, counts, totals = moe.preprocess(mask, 4, group)
-    dispatched, _ = moe.permute(torch.ones(3, 2), mask.sum(dim=1))
+    dispatched, _ = permute(torch.ones(3, 2), mask.sum(dim=1))
     assert inputs == [2, 2]
     assert outputs == [2, 2]
     assert sum(inputs) == dispatched.shape[0] == 4
@@ -1050,3 +1089,156 @@ def test_deepseek_v4_dspark_mtp_loss_coef_zero_ddp_two_iterations(monkeypatch):
     finally:
         if not already_init and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("with_2d_mask", [False, True])
+def test_deepseek_v4_model_ulysses_sliding_window_mask_does_not_double_scale(monkeypatch, with_2d_mask):
+    """DeepseekV4Model builds full-sequence mask_embeds under SP; veomni_eager must not scale it a second time."""
+    from types import SimpleNamespace
+
+    from veomni.models.transformers.deepseek_v4 import modeling_deepseek_v4 as ds4_mod
+    from veomni.ops.kernels.attention import ulysses as attn_ulysses
+
+    config = _tiny_config()
+    config.layer_types = ["sliding_attention"] * config.num_hidden_layers
+    config.sliding_window = 3
+    model = _build_ours(config).eval()
+    assert model.config._attn_implementation == "veomni_eager"
+
+    captured_masks: list[torch.Tensor | None] = []
+
+    def _capture_layer(hidden_states, attention_mask=None, **kwargs):
+        captured_masks.append(attention_mask)
+        return hidden_states
+
+    monkeypatch.setattr(model.model.layers[0], "forward", _capture_layer)
+    for layer in model.model.layers[1:]:
+        monkeypatch.setattr(layer, "forward", lambda hidden_states, **kwargs: hidden_states)
+
+    sp_state = SimpleNamespace(
+        sp_enabled=True,
+        cp_enabled=False,
+        ulysses_enabled=True,
+        sp_size=2,
+        ulysses_size=2,
+        sp_group=None,
+        ulysses_group=None,
+    )
+    monkeypatch.setattr(ds4_mod, "get_parallel_state", lambda: sp_state)
+    monkeypatch.setattr(attn_ulysses, "get_parallel_state", lambda: sp_state)
+    monkeypatch.setattr(
+        ds4_mod,
+        "gather_outputs",
+        lambda tensor, gather_dim=-1, group=None: torch.cat(
+            [tensor, tensor + tensor.shape[gather_dim]], dim=gather_dim
+        ),
+    )
+
+    local_input_ids = torch.randint(0, config.vocab_size, (1, 4))
+    local_position_ids = torch.arange(4).unsqueeze(0)
+    full_2d_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 0]], dtype=torch.long) if with_2d_mask else None
+
+    model.model(
+        input_ids=local_input_ids,
+        attention_mask=full_2d_mask,
+        position_ids=local_position_ids,
+        use_cache=False,
+    )
+
+    assert len(captured_masks) == 1
+    mask = captured_masks[0]
+    assert mask is not None
+    assert tuple(mask.shape) == (1, 1, 8, 8)
+    positions = torch.arange(8)
+    distance = positions[:, None] - positions[None, :]
+    expected = (distance >= 0) & (distance < 3)
+    if with_2d_mask:
+        expected = expected & full_2d_mask.bool()
+    torch.testing.assert_close(mask[0, 0] == 0, expected)
+
+
+def test_deepseek_v4_compression_cache_state_lifecycle():
+    """Attached compression state must stay in sync across cache reorder/select/repeat/reset and deepcopy."""
+    import copy
+
+    from transformers import DynamicCache
+
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import _get_compression_cache_state
+
+    config = _tiny_config()
+    cache = DynamicCache(config=config)
+    cache.update(torch.randn(2, 2, 6, 8), torch.randn(2, 2, 6, 8), 0)
+    state = _get_compression_cache_state(cache, 0, compress_rate=2, has_overlap=True)
+    assert state is not None
+
+    usable, _, _ = state.store_compression_weights(
+        "compressor",
+        torch.arange(20, dtype=torch.float).view(2, 5, 2),
+        torch.ones(2, 5, 2),
+    )
+    state.update_compressor_states("compressor", usable[:, :2])
+    state.update_overlap_state(
+        "compressor",
+        torch.arange(48, dtype=torch.float).view(2, 3, 2, 4),
+        torch.ones(2, 3, 2, 4),
+        head_dim=4,
+    )
+    orig_buf = state.buffer_kv["compressor"].clone()
+    orig_comp = state.compressed_kv["compressor"].clone()
+    orig_ov = state.overlap_kv["compressor"].clone()
+
+    # Deep-copying a prefilled cache must rebind lifecycle hooks to the copied layer/state.
+    copied_cache = copy.deepcopy(cache)
+    copied_state = copied_cache.layers[0]._veomni_dsv4_state
+    assert copied_state is not state
+    beam_idx = torch.tensor([1, 0])
+    copied_cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(copied_state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(copied_state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(copied_state.overlap_kv["compressor"], orig_ov[beam_idx])
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf)
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp)
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov)
+    copied_cache.reset()
+    assert copied_state.buffer_kv["compressor"] is None
+    assert state.buffer_kv["compressor"] is not None
+
+    cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov[beam_idx])
+
+    cache.batch_select_indices(torch.tensor([0]))
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[1:2])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[1:2])
+
+    cache.batch_repeat_interleave(2)
+    assert state.buffer_kv["compressor"].shape[0] == 2
+    torch.testing.assert_close(state.buffer_kv["compressor"][0], orig_buf[1])
+    torch.testing.assert_close(state.buffer_kv["compressor"][1], orig_buf[1])
+
+    cache.reset()
+    assert state.buffer_kv["compressor"] is None
+    assert state.compressed_kv["compressor"] is None
+    assert state.overlap_kv["compressor"] is None
+    assert state.entry_count["compressor"] == 0
+
+
+def test_deepseek_v4_static_cache_and_crop_fail_fast():
+    """StaticCache and DynamicCache.crop fail fast rather than corrupting compression state."""
+    from transformers import DynamicCache, StaticCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+    input_ids = torch.randint(3, config.vocab_size, (1, 4))
+
+    static_cache = StaticCache(config=config, max_cache_len=16)
+    with pytest.raises(NotImplementedError, match="DynamicLayer"), torch.no_grad():
+        model(input_ids=input_ids, cache=static_cache, use_cache=True)
+
+    dynamic_cache = DynamicCache(config=config)
+    with torch.no_grad():
+        model(input_ids=input_ids, cache=dynamic_cache, use_cache=True)
+    with pytest.raises(NotImplementedError, match="crop"):
+        dynamic_cache.crop(2)

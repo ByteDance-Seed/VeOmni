@@ -16,11 +16,15 @@
 
 from __future__ import annotations
 
+import inspect
+
+import torch
 from torch import Tensor
 
 from ...optional import optional_tensor
 
 
+@torch.compiler.disable
 def wrapper(
     query: Tensor,
     key: Tensor,
@@ -47,7 +51,13 @@ def wrapper(
     del chunk_size, cu_seqlens_list, chunk_indices, chunk_indices_list
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    return chunk_gated_delta_rule(
+    cu_opt = optional_tensor(cu_seqlens)
+    if cu_opt is not None and cu_opt.device != query.device:
+        cu_opt = cu_opt.to(device=query.device, non_blocking=True)
+
+    # FLA >=0.5.2 dispatches eligible calls to FlashQLA by default. Explicit
+    # selection of "fla" must keep the native Triton fallback independent.
+    return inspect.unwrap(chunk_gated_delta_rule)(
         query,
         key,
         value,
@@ -57,5 +67,5 @@ def wrapper(
         initial_state=optional_tensor(initial_state),
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        cu_seqlens=optional_tensor(cu_seqlens),
+        cu_seqlens=cu_opt,
     )

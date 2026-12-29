@@ -692,6 +692,46 @@ class TestCalculateFrameIndicesRemainder:
         assert pad1 == pad2
 
 
+# Mirrors configs/dit/wan2.2_I2V_14B.yaml: Wan's VAE needs 4k + 1 frames.
+WAN_FRAME_KWARGS = dict(fps=12, max_frames=100, frame_factor=4, frame_factor_remainder=1)
+
+
+@pytest.mark.parametrize("seconds", [3.0, 10.0])
+@pytest.mark.parametrize("layout", ["dict", "pil_list", "bytes_list"])
+def test_decoded_frame_inputs_honor_frame_factor_remainder(layout, seconds):
+    """Pre-decoded videos must get the same 4k + 1 frame count as container inputs."""
+    num_frames = int(seconds * 30)
+    if layout == "dict":
+        video = {"video": np.zeros((num_frames, 32, 32, 3), dtype=np.uint8), "video_fps": 30.0}
+        video_fps = 30.0
+    else:
+        # Frame lists carry no source rate; the loader treats them as sampled at ``fps``.
+        frames = [PIL.Image.new("RGB", (32, 32)) for _ in range(num_frames)]
+        if layout == "bytes_list":
+            encoded = []
+            for frame in frames:
+                buffer = BytesIO()
+                frame.save(buffer, format="PNG")
+                encoded.append(buffer.getvalue())
+            frames = encoded
+        video = frames
+        video_fps = WAN_FRAME_KWARGS["fps"]
+
+    indices, pad = calculate_frame_indices(total_frames=num_frames, video_fps=video_fps, **WAN_FRAME_KWARGS)
+    videos, metadata, _, _ = fetch_videos_metadata([video], **WAN_FRAME_KWARGS)
+
+    assert videos[0].shape[0] % 4 == 1
+    assert videos[0].shape[0] == len(indices) + pad
+    assert len(metadata[0]["frames_indices"]) == videos[0].shape[0]
+
+
+def test_smart_video_nframes_honors_frame_factor_remainder():
+    video = torch.zeros(300, 3, 8, 8)
+    sampled, metadata = smart_video_nframes(video, 30.0, **WAN_FRAME_KWARGS)
+    assert sampled.shape[0] == 97
+    assert len(metadata["frames_indices"]) == 97
+
+
 @requires_sample_video
 @pytest.mark.skipif(not (is_ffmpeg_available()), reason="torchcodec or ffmpeg is not available")
 @pytest.mark.benchmark

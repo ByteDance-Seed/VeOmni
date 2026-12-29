@@ -49,8 +49,8 @@ Scope:
   - CPU, in-process. No torchrun / SP / FSDP.
   - Qwen4-Exp exercises both generated GPU and NPU modules using eager ops
     on CPU. This checks their routing behavior, not accelerator kernel numerics.
-  - Forward pass invariants only. Backward / gradient bit-equality is a
-    separate (stronger) property left to a future test.
+  - Block tests check forward parity. The Qwen4 MoE model test also checks
+    gradient flow through replayed routes with frozen PLE tables.
   - Toy config (``hidden_size=64, num_experts=4, top_k=2``) — sufficient
     for invariant verification without paying real-model setup cost.
 """
@@ -63,8 +63,13 @@ import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
+from tests.models.tiny_configs import tiny_qwen4_moe_config
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.models import build_foundation_model
 from veomni.models.configuration_base import as_veomni_config
-from veomni.utils.moe_router_replay import set_active_replay
+from veomni.models.frozen_ple import freeze_ple_embeddings, is_ple_table
+from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
+from veomni.utils.moe_router_replay import set_active_replay, validate_model_for_replay
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -220,7 +225,7 @@ def _init_block_deterministic(block: nn.Module, seed: int = 0) -> None:
 
 
 def _build_patched_qwen3_moe_block(config, device=_DEVICE, dtype=torch.float32):
-    from veomni.models.transformers.qwen3_moe.generated.patched_modeling_qwen3_moe_gpu import (
+    from veomni.models.transformers.qwen3_moe.modeling_qwen3_moe import (
         Qwen3MoeSparseMoeBlock as PatchedQwen3MoeSparseMoeBlock,
     )
 
@@ -246,7 +251,7 @@ def _build_vanilla_qwen3_moe_block(config, device=_DEVICE, dtype=torch.float32):
 
 
 def _build_patched_qwen3_5_moe_block(config, device=_DEVICE, dtype=torch.float32):
-    from veomni.models.transformers.qwen3_5_moe.generated.patched_modeling_qwen3_5_moe_gpu import (
+    from veomni.models.transformers.qwen3_5_moe.modeling_qwen3_5_moe import (
         Qwen3_5MoeSparseMoeBlock as PatchedQwen3_5MoeSparseMoeBlock,
     )
 
@@ -273,15 +278,10 @@ def _moe_block_hidden(output):
 
 
 def _build_patched_qwen4_exp_block(config, backend="gpu", device=_DEVICE, dtype=torch.float32):
-    """Build either generated Qwen4-Exp block with an instance-local eager expert op."""
-    if backend == "npu":
-        from veomni.models.transformers.qwen4_exp.generated.patched_modeling_qwen4_exp_npu import (
-            Qwen4ExpTextSparseMoeBlock as PatchedQwen4ExpTextSparseMoeBlock,
-        )
-    else:
-        from veomni.models.transformers.qwen4_exp.generated.patched_modeling_qwen4_exp_gpu import (
-            Qwen4ExpTextSparseMoeBlock as PatchedQwen4ExpTextSparseMoeBlock,
-        )
+    """Build the Qwen4-Exp block with an instance-local eager expert op."""
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextSparseMoeBlock as PatchedQwen4ExpTextSparseMoeBlock,
+    )
 
     block = PatchedQwen4ExpTextSparseMoeBlock(config).to(device=device, dtype=dtype)
     assert block.experts.veomni_moe.impl == "eager"
@@ -518,6 +518,37 @@ def test_qwen3_5_moe_replay_native_matches_vanilla_hf_at_expert_input():
     assert torch.equal(idx_alt, alt)
 
 
+@pytest.mark.parametrize("path", ["veomni", "replay", "hf"])
+def test_qwen3_5_monitor_counts_the_experts_used_by_dispatch(path):
+    config = _make_qwen3_5_moe_config()
+    h = _make_hidden_states(config)
+    patched = _build_patched_qwen3_5_moe_block(config)
+    block = _build_vanilla_qwen3_5_moe_block(config) if path == "hf" else patched
+    monitor = MoERouterMonitor(num_experts=config.num_experts)
+    assert attach_moe_router_monitor(block, monitor) == 1
+    if path == "replay":
+        controller = _IndexController()
+        controller.replay_target = torch.tensor([0, 1]).repeat(h.shape[0] * h.shape[1], 1)
+        set_active_replay(controller)
+    set_active_monitor(monitor)
+    try:
+        if path == "veomni":
+            # DPO forwards an unmonitored reference before the policy.
+            reference = _build_patched_qwen3_5_moe_block(config)
+            with torch.no_grad():
+                reference(h)
+        selected, _ = _capture_block_experts_inputs(block, h)
+        expected = torch.bincount(selected.flatten(), minlength=config.num_experts)
+        if path == "replay":
+            assert torch.equal(selected, controller.replay_target)
+            assert not torch.equal(
+                expected, torch.bincount(controller.recorded.flatten(), minlength=config.num_experts)
+            )
+        torch.testing.assert_close(monitor._stack_and_reduce(), expected.unsqueeze(0))
+    finally:
+        set_active_monitor(None)
+
+
 @pytest.mark.parametrize("norm_topk_prob", [False, True])
 @pytest.mark.parametrize("backend", ["gpu", "npu"])
 @pytest.mark.parametrize(("batch", "seq"), [(2, 16), (1, 7), (3, 5)])
@@ -564,3 +595,34 @@ def test_qwen4_exp_replay_native_matches_vanilla_hf_at_expert_input(
         expected_weights = expected_weights / expected_weights.sum(-1, keepdim=True)
     expected_weights = expected_weights.to(w_alt.dtype)
     assert torch.equal(w_alt, expected_weights)
+
+
+def test_qwen4_moe_replay_with_frozen_ple():
+    config = tiny_qwen4_moe_config()
+    config.head_dtype = "float32"
+    model = build_foundation_model(
+        config, torch_dtype="float32", init_device="cpu", ops_implementation=make_eager_ops_config()
+    ).eval()
+    validate_model_for_replay(model)
+    assert freeze_ple_embeddings(model) > 0
+    assert all(not p.requires_grad for name, p in model.named_parameters() if is_ple_table(name))
+    gates = set()
+
+    class ShiftRoutes:
+        def on_router_forward(self, module, scores, selected):
+            gates.add(module)
+            return (selected + 1) % scores.size(-1)
+
+    inputs = dict(input_ids=torch.tensor([[1, 7, 8, 9]]), position_ids=torch.arange(4).unsqueeze(0), use_cache=False)
+    with torch.no_grad():
+        baseline = model(**inputs).logits
+    set_active_replay(ShiftRoutes())
+    logits = model(**inputs).logits
+    assert not torch.equal(logits, baseline)
+    logits.square().mean().backward()
+    assert len(gates) == model.config.text_config.num_hidden_layers
+    for gate in gates:
+        assert gate.weight.grad is not None and torch.isfinite(gate.weight.grad).all()
+    assert any(
+        p.grad is not None for name, p in model.named_parameters() if ".ple." in name and not is_ple_table(name)
+    )

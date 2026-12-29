@@ -377,7 +377,7 @@ def _eager_ops_config():
         moe_implementation="eager",
         cross_entropy_loss_implementation="eager",
         rms_norm_implementation="eager",
-        swiglu_mlp_implementation="eager",
+        gated_mlp_implementation="eager",
         rotary_pos_emb_implementation="eager",
         load_balancing_loss_implementation="eager",
     )
@@ -396,8 +396,14 @@ def _build_qwen3_moe(device: torch.device) -> nn.Module:
     )
 
 
-def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict) -> dict:
-    """Single-process golden Muon step on the full Qwen3-MoE toy."""
+def _qwen3_moe_golden_state(
+    device: torch.device,
+    full_shapes: dict,
+    *,
+    nesterov: bool = True,
+    steps: int = 1,
+) -> dict:
+    """Single-process golden Muon step(s) on the full Qwen3-MoE toy."""
     model = _build_qwen3_moe(device)
     _force_reinit(model, SEED, device)
 
@@ -409,15 +415,16 @@ def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict) -> dict:
         lr=5e-3,
         weight_decay=0.0,
         momentum=0.9,
-        nesterov=True,
+        nesterov=nesterov,
         adjust_lr_fn="match_rms_adamw",
     )
     name_to_param = dict(zip(muon_names, muon_params))
-    for fqn, p in name_to_param.items():
-        full = _full_grad(fqn, full_shapes[fqn], step=0)
-        p.grad = full.to(device)
-    opt.step()
-    opt.zero_grad()
+    for step_idx in range(steps):
+        for fqn, p in name_to_param.items():
+            full = _full_grad(fqn, full_shapes[fqn], step=step_idx)
+            p.grad = full.to(device)
+        opt.step()
+        opt.zero_grad()
 
     out: dict[str, torch.Tensor] = {}
     name_set = set(muon_names)
@@ -427,7 +434,45 @@ def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict) -> dict:
     return out
 
 
-def _run_qwen3_moe(use_zero_comm: bool, *, init_dist: bool = True) -> None:
+def _one_param_budget_for(optimizer):
+    """Swap budget equal to the next parameter's state, so a batch holds one non-empty parameter.
+
+    Returning the *next* parameter's size (not the largest one) is what makes the
+    budget admit exactly one parameter: the second candidate always satisfies
+    ``bytes_moved + param_bytes > budget``. A largest-parameter budget would let
+    several small parameters share a batch.
+    """
+
+    def budget(params=None):
+        for p in params or ():
+            size = optimizer._param_bytes[p]
+            if size:
+                return size
+        return 0
+
+    return budget
+
+
+def _one_param_batch_assertion(swap_batches, param_bytes):
+    """Wrap a swap-batch generator, asserting one non-empty parameter per batch."""
+
+    def batches(params):
+        for batch in swap_batches(params):
+            non_empty = sum(1 for p in batch if param_bytes[p])
+            assert non_empty == 1, f"swap budget must admit one non-empty parameter per batch, got {non_empty}"
+            yield batch
+
+    return batches
+
+
+def _run_qwen3_moe(
+    use_zero_comm: bool,
+    *,
+    init_dist: bool = True,
+    offload: bool = False,
+    nesterov: bool = True,
+    steps: int = 1,
+) -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     device_type = get_device_type()
     if init_dist:
@@ -484,32 +529,49 @@ def _run_qwen3_moe(use_zero_comm: bool, *, init_dist: bool = True) -> None:
         from veomni.optim.muon import split_muon_adamw_params
 
         muon_params, _, muon_names, _ = split_muon_adamw_params(model)
-        opt = DistributedMuon(
-            muon_params,
+        muon_kwargs = dict(
             lr=5e-3,
             weight_decay=0.0,
             momentum=0.9,
-            nesterov=True,
+            nesterov=nesterov,
             adjust_lr_fn="match_rms_adamw",
         )
+        if offload:
+            opt = DistributedMuon(muon_params, state_offload=True, **muon_kwargs)
+            # The budget admits one parameter per offloaded batch, so the entries
+            # of an all-to-all bucket (one per fsdp rank) land in separate batches
+            # and the bucket outlives the batch that started it. A CPU-only run
+            # would otherwise report an infinite budget and never exercise the
+            # bucketed release, including the ``nesterov=False`` case where
+            # ``update`` aliases the momentum buffer that is about to be swapped
+            # out.
+            opt._batch_budget_bytes = _one_param_budget_for(opt)
+            # Pin the batch composition this scenario depends on. Without the
+            # assertion a future change to ``_swap_in_batch`` could silently let
+            # several small parameters share a batch, and the bucket would flush
+            # inside one batch again.
+            opt._swap_batches = _one_param_batch_assertion(opt._swap_batches, opt._param_bytes)
+        else:
+            opt = DistributedMuon(muon_params, **muon_kwargs)
         name_to_param = dict(zip(muon_names, muon_params))
         ep_rank = ps.extra_parallel_rank("ep")
-        for fqn, p in name_to_param.items():
-            full = _full_grad(fqn, full_shapes[fqn], step=0)
-            if isinstance(p, DTensor):
-                ep_factor = full.shape[0] // p.shape[0]
-                local_full = _ep_local_slice(full, ep_factor, ep_rank) if ep_factor > 1 else full
-                full_dt = DTensor.from_local(
-                    local_full.to(device),
-                    device_mesh=p.device_mesh,
-                    placements=[Replicate()] * p.device_mesh.ndim,
-                    run_check=False,
-                )
-                p.grad = full_dt.redistribute(device_mesh=p.device_mesh, placements=p.placements)
-            else:
-                p.grad = full.to(device)
-        opt.step()
-        opt.zero_grad()
+        for step_idx in range(steps):
+            for fqn, p in name_to_param.items():
+                full = _full_grad(fqn, full_shapes[fqn], step=step_idx)
+                if isinstance(p, DTensor):
+                    ep_factor = full.shape[0] // p.shape[0]
+                    local_full = _ep_local_slice(full, ep_factor, ep_rank) if ep_factor > 1 else full
+                    full_dt = DTensor.from_local(
+                        local_full.to(device),
+                        device_mesh=p.device_mesh,
+                        placements=[Replicate()] * p.device_mesh.ndim,
+                        run_check=False,
+                    )
+                    p.grad = full_dt.redistribute(device_mesh=p.device_mesh, placements=p.placements)
+                else:
+                    p.grad = full.to(device)
+            opt.step()
+            opt.zero_grad()
 
         ep_group = ep_mesh.get_group()
         fsdp_state: dict[str, torch.Tensor] = {}
@@ -533,7 +595,7 @@ def _run_qwen3_moe(use_zero_comm: bool, *, init_dist: bool = True) -> None:
             device_backend.empty_cache()
 
         if rank == 0:
-            golden = _qwen3_moe_golden_state(device, full_shapes)
+            golden = _qwen3_moe_golden_state(device, full_shapes, nesterov=nesterov, steps=steps)
             common = set(fsdp_state.keys()) & set(golden.keys())
             assert common, (
                 f"no common keys between fsdp ({list(fsdp_state)[:4]}...) and golden ({list(golden)[:4]}...)"
@@ -557,11 +619,12 @@ def _run_qwen3_moe(use_zero_comm: bool, *, init_dist: bool = True) -> None:
             if first_failure is not None:
                 raise AssertionError(
                     f"FSDP2+EP Muon update for {first_failure[0]!r} diverges from "
-                    f"single-device Muon (use_zero_comm={use_zero_comm}): {first_failure[1]}"
+                    f"single-device Muon (use_zero_comm={use_zero_comm}, offload={offload}, "
+                    f"nesterov={nesterov}): {first_failure[1]}"
                 )
             print(
                 f"[rank0] Qwen3-MoE FSDP2+EP / single-device parity OK "
-                f"(use_zero_comm={use_zero_comm}) across {len(common)} param(s)"
+                f"(use_zero_comm={use_zero_comm}, offload={offload}, nesterov={nesterov}) across {len(common)} param(s)"
             )
 
         dist.barrier()
@@ -609,7 +672,7 @@ def _run_qwen3_moe_smoke(use_zero_comm: bool, *, init_dist: bool = True) -> None
             moe_implementation="fused_triton",
             cross_entropy_loss_implementation="eager",
             rms_norm_implementation="eager",
-            swiglu_mlp_implementation="eager",
+            gated_mlp_implementation="eager",
             rotary_pos_emb_implementation="eager",
             load_balancing_loss_implementation="eager",
         )
@@ -744,6 +807,11 @@ def _run_moe_all() -> None:
     scenarios = [
         lambda: _run_qwen3_moe(use_zero_comm=False, init_dist=False),
         lambda: _run_qwen3_moe(use_zero_comm=True, init_dist=False),
+        # Offloaded Muon with a one-parameter budget over two steps: a bucket
+        # spans swap batches, ``nesterov=False`` aliases the momentum buffer
+        # being swapped out, and step 2 verifies the momentum written back to
+        # host memory on step 1 matches the resident reference.
+        lambda: _run_qwen3_moe(use_zero_comm=False, init_dist=False, offload=True, nesterov=False, steps=2),
         lambda: _run_qwen3_moe_smoke(use_zero_comm=False, init_dist=False),
         lambda: _run_qwen3_moe_smoke(use_zero_comm=True, init_dist=False),
     ]
@@ -796,7 +864,7 @@ def test_dense_parity_4gpu():
 @pytest.mark.launch_plan(provider=_CI_LAUNCH)
 @pytest.mark.skipif(not _has_devices(4), reason="device_count should be >= 4")
 def test_qwen3_moe_parity_4gpu():
-    """Fused 4-rank worker covering default Shard(1) all-gather and zero-comm Shard(0) backends."""
+    """Fused 4-rank worker covering default Shard(1) all-gather, zero-comm Shard(0), and an offloaded Muon run whose all-to-all buckets span swap batches."""
     cmd = _torchrun_cmd(nproc=_CI_LAUNCH.nproc, mode="moe_all")
     env = os.environ.copy()
     env.setdefault("NCCL_DEBUG", "WARN")
@@ -819,6 +887,7 @@ if __name__ == "__main__":
             "dense_mixed_dtype",
             "dense_head_split",
             "moe",
+            "moe_offload",
             "smoke",
         ],
         required=True,
@@ -840,6 +909,8 @@ if __name__ == "__main__":
     elif args.mode == "dense_head_split":
         # up is [64, 32] and down is [32, 64], so 4 blocks divide both evenly.
         _run_dense(head_blocks=4)
+    elif args.mode == "moe_offload":
+        _run_qwen3_moe(use_zero_comm=False, offload=True, nesterov=False, steps=2)
     elif args.mode == "smoke":
         _run_qwen3_moe_smoke(use_zero_comm=bool(args.zero_comm))
     else:

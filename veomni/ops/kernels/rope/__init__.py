@@ -18,12 +18,14 @@ Variants: ``full`` (rotate every channel for text or rank-3 vision layouts),
 ``partial`` (rotate a prefix), ``interleave`` (interleaved pairs in, rotate-half
 out), ``mrope`` (remix 3-axis multimodal tables, then rotate-half),
 ``deepseek_v4`` (trailing interleaved slice), and ``wan`` (complex
-multiply by freqs). Each variant registers an eager row plus optional CUDA /
-NPU adapters. ``full`` and ``partial`` also expose ``liger_kernel``.
+multiply by freqs, also accepting a diffusers real pair). Each variant
+registers an eager row plus optional CUDA / NPU adapters. ``full`` and
+``partial`` also expose ``liger_kernel``.
 """
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from .deepseek_v4 import cann as dsv4_cann
 from .deepseek_v4 import eager as dsv4_eager
 from .deepseek_v4 import triton as dsv4_triton
 from .full import eager as full_eager
@@ -167,6 +169,17 @@ register_op(
     description="Triton DeepSeek-V4 rotary embedding over a trailing interleaved slice",
     requirement=_GPU,
     requires=("triton",),
+)
+
+register_op(
+    "rope",
+    "deepseek_v4",
+    "cann",
+    dsv4_cann.forward,
+    dsv4_cann.backward,
+    description="Ascend CANN DeepSeek-V4 rotary embedding over a trailing interleaved slice",
+    requirement=dsv4_cann.AscendCannRopeRequirement(),
+    requires=("cann_ops_transformer",),
 )
 
 register_op(

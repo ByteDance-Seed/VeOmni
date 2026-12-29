@@ -16,17 +16,41 @@ from typing import Any
 
 import torch.nn as nn
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....modeling_omni import LOSS_KEY
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import FakeModuleBConfig
 
 
-class FakeModuleB(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Take ``hidden`` off the batch and emit the chain's loss.
+
+    A squared-magnitude loss has a nonzero gradient for any nonzero ``hidden``,
+    so both modules' weights receive one on every step.
+    """
+
+    @pre_forward("forward")
+    def forward_pre(self, hidden: Any, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {"hidden": hidden}
+
+    @post_forward("forward")
+    def forward_post(self, hidden: Any = None, **outputs: Any) -> dict[str, Any]:
+        if hidden is not None:
+            outputs["hidden"] = hidden
+            outputs[LOSS_KEY] = hidden.float().pow(2).mean()
+        return outputs
+
+
+class FakeModuleB(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Identity-sized linear map: ``hidden → hidden``. No preprocessor / conversation."""
 
     config_class = FakeModuleBConfig
     base_model_prefix = "fake_module_b"
     supports_gradient_checkpointing = False
-    _no_split_modules = ["FakeModuleB"]
+    _no_split_modules: list[str] = []
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
         # This fixture module only projects hidden states and executes no attention.

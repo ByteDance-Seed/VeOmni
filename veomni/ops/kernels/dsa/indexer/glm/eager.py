@@ -52,28 +52,39 @@ def wrapper(
     where ``K = min(top_k, T)``. Invisible keys, including future positions
     after the causal fill, are ``-1``. The ReLU / weighted-sum scores follow
     HuggingFace ``GlmMoeDsaIndexer.forward``. Causal masking through
-    ``attention_mask`` or ``position_ids`` is VeOmni, not a copy of that
-    module. HuggingFace still returns future indices when fewer than ``K``
-    keys remain visible; fused attention here requires the ``-1`` sentinel.
+    ``attention_mask`` (or the cache-relative causal triangle when
+    ``attention_mask`` is ``None``) is VeOmni, not a copy of that
+    module. The mask is boolean (``True`` means visible) or additive.
+    HuggingFace still returns future indices when fewer than ``K`` keys
+    remain visible; fused attention here requires the ``-1`` sentinel.
     ``ratio`` is accepted for API parity with cuDNN. The eager
-    path applies causality through ``attention_mask``, not ``ratio``.
-    ``qhead_per_kv_head`` is unused.
+    path applies causality through ``attention_mask`` or sequence shape,
+    not ``ratio``. ``qhead_per_kv_head`` and ``position_ids`` are unused.
     """
-    del ratio, qhead_per_kv_head, use_cache
+    del ratio, qhead_per_kv_head, position_ids, use_cache
     if k.dim() == 4:
         k = k.squeeze(2)
     # Copied from GlmMoeDsaIndexer.forward (transformers glm_moe_dsa).
     scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1)) * sm_scale
     scores = F.relu(scores)
     index_scores = torch.matmul(w.float().unsqueeze(-2), scores).squeeze(-2)
-    if attention_mask is not None:
-        index_scores = index_scores + attention_mask
-    else:
-        if position_ids is None:
-            raise ValueError("position_ids is required when attention_mask is None.")
-        key_positions = torch.arange(index_scores.shape[-1], device=index_scores.device)
-        causal = key_positions[None, None, :] > position_ids[:, :, None]
+    q_len, kv_len = index_scores.shape[-2], index_scores.shape[-1]
+    if attention_mask is None:
+        q_positions = torch.arange(q_len, device=index_scores.device)[:, None] + (kv_len - q_len)
+        key_positions = torch.arange(kv_len, device=index_scores.device)[None, :]
+        causal = (key_positions > q_positions)[None, :, :]
         index_scores = index_scores.masked_fill(causal, float("-inf"))
-    top_k = min(int(top_k), index_scores.shape[-1])
+    else:
+        attention_mask = attention_mask[..., :kv_len]
+        if attention_mask.dtype == torch.bool:
+            index_scores = index_scores.masked_fill(~attention_mask, float("-inf"))
+        else:
+            index_scores = index_scores + attention_mask
+            if attention_mask.dtype.is_floating_point:
+                # A finite mask sentinel otherwise survives the top-k validity check,
+                # and ``(+inf) + (-inf) -> NaN`` would otherwise hijack a top-k slot.
+                blocked = ~(attention_mask > torch.finfo(attention_mask.dtype).min)
+                index_scores = index_scores.masked_fill(blocked, float("-inf"))
+    top_k = min(int(top_k), kv_len)
     topk_out = index_scores.topk(top_k, dim=-1)
     return mask_unselectable_topk_indices(topk_out.values, topk_out.indices).to(torch.int32)

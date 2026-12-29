@@ -20,8 +20,14 @@ import torch
 from torch import Tensor
 
 from .....distributed.parallel_state import get_parallel_state
-from ...moe_experts.shared.dispatch import expert_histogram, moe_gather, moe_scatter
-from ...moe_experts.shared.group_gemm import group_gemm_same_mn, group_gemm_same_nk
+from ...moe_experts.shared.dispatch import (
+    expert_histogram,
+    moe_gather,
+    moe_scatter,
+    moe_weighted_gather,
+    moe_weighted_gather_backward,
+)
+from ...moe_experts.shared.group_gemm import group_gemm_same_mn, group_gemm_same_nk, same_nk_tile_schedule
 
 
 def _per_expert_lora_half_forward(
@@ -32,6 +38,8 @@ def _per_expert_lora_half_forward(
     cumsum: torch.Tensor,
     max_t: int,
     scale: float,
+    tile_cumsum: torch.Tensor | None = None,
+    tile_total_M: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One per-expert LoRA forward chain (one of gate / up / down).
 
@@ -45,6 +53,8 @@ def _per_expert_lora_half_forward(
         cumsum_M=cumsum,
         max_M=max_t,
         transpose_b=True,
+        tile_cumsum=tile_cumsum,
+        tile_total_M=tile_total_M,
     )
     delta = group_gemm_same_nk(
         a=tmp,
@@ -52,6 +62,8 @@ def _per_expert_lora_half_forward(
         cumsum_M=cumsum,
         max_M=max_t,
         transpose_b=True,
+        tile_cumsum=tile_cumsum,
+        tile_total_M=tile_total_M,
     )
     return tmp, delta * scale
 
@@ -66,6 +78,8 @@ def _per_expert_lora_half_backward(
     cumsum: torch.Tensor,
     max_t: int,
     scale: float,
+    tile_cumsum: torch.Tensor | None = None,
+    tile_total_M: int | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """Closed-form backward for one per-expert LoRA half (gate / up / down).
 
@@ -82,6 +96,8 @@ def _per_expert_lora_half_backward(
         cumsum_M=cumsum,
         max_M=max_t,
         transpose_b=False,
+        tile_cumsum=tile_cumsum,
+        tile_total_M=tile_total_M,
     )
     grad_tmp = grad_tmp * scale
 
@@ -118,6 +134,8 @@ def _per_expert_lora_half_backward(
         cumsum_M=cumsum,
         max_M=max_t,
         transpose_b=False,
+        tile_cumsum=tile_cumsum,
+        tile_total_M=tile_total_M,
     )
     return grad_lora_a, grad_lora_b, grad_inp_lora
 
@@ -179,6 +197,7 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
         max_t = scatter_output.shape[0]
 
         # Base fc1 (group-gemm): [T, 2I]
+        tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum_t, scatter_output.shape[0])
         fc1_output = group_gemm_same_nk(
             a=scatter_output,
             b=fc1_1_2_weight,
@@ -186,6 +205,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             max_M=max_t,
             transpose_a=False,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # Per-expert LoRA on each half — independent rank-r adapters,
@@ -199,6 +220,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum=cumsum_t,
             max_t=max_t,
             scale=lora_scale_gate,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T, r], [T, I]
         tmp_up, delta_up = _per_expert_lora_half_forward(
             scatter_output=scatter_output,
@@ -207,6 +230,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum=cumsum_t,
             max_t=max_t,
             scale=lora_scale_up,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T, r], [T, I]
         fc1_output = fc1_output + torch.cat([delta_gate, delta_up], dim=-1)
 
@@ -214,10 +239,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
         fc1_1_output, fc1_2_output = fc1_output.chunk(2, dim=-1)  # views, no copy
         fc1_1_activation = torch.ops.aten.silu(fc1_1_output)
         fc1_activation = fc1_1_activation * fc1_2_output  # mid in eager terms — [T, I]
-
-        reshaped_gate_weight = gate_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
 
         # Base fc2 (group-gemm): [T, H]. Keep fc2 and down-LoRA unweighted so
         # non-EP matches EP's post-fc2 routing-weight order and zero-init
@@ -229,6 +250,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             max_M=max_t,
             transpose_a=False,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # LoRA fc2 delta on down (per-expert).
@@ -238,6 +261,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum_M=cumsum_t,
             max_M=max_t,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T, r]
         lora_delta_down = group_gemm_same_nk(
             a=tmp_down,
@@ -245,18 +270,20 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum_M=cumsum_t,
             max_M=max_t,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T, H]
         lora_delta_down = lora_delta_down * lora_scale_down
         fc2_output = fc2_output + lora_delta_down
-        weighted_fc2_output = fc2_output * scattered_gate_weight
 
-        expert_output = moe_gather(weighted_fc2_output, scatter_index)
+        expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
 
         ctx.num_experts = num_experts
         ctx.lora_scale_gate = lora_scale_gate
         ctx.lora_scale_up = lora_scale_up
         ctx.lora_scale_down = lora_scale_down
+        ctx.tile_prefix_total = tile_total_M
         ctx.save_for_backward(
             gate_weights,
             fc1_1_2_weight,
@@ -268,7 +295,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             lora_a_gate,
             lora_b_gate,
@@ -279,6 +305,7 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             tmp_gate,
             tmp_up,
             tmp_down,
+            tile_cumsum,
         )
 
         return output
@@ -297,7 +324,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             lora_a_gate,
             lora_b_gate,
@@ -308,21 +334,25 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             tmp_gate,
             tmp_up,
             tmp_down,
+            tile_cumsum,
         ) = ctx.saved_tensors
+        tile_total_M = ctx.tile_prefix_total
         scale_gate = ctx.lora_scale_gate
         scale_up = ctx.lora_scale_up
         scale_down = ctx.lora_scale_down
 
         hidden_dim = grad_output.shape[-1]
-        grad_output = grad_output.view(-1, hidden_dim)
+        grad_output = grad_output.reshape(-1, hidden_dim)
 
-        # MoE step 10: undo gather → grad on per-(token,slot) weighted fc2 output.
-        grad_unweighted_output = moe_scatter(grad_output, scatter_index)  # [T, H]
-        max_t = grad_unweighted_output.shape[0]
-        grad_fc2_output = grad_unweighted_output * scattered_gate_weight
-        grad_scattered_gate_weight = torch.sum(fc2_output * grad_unweighted_output, dim=-1)
-        grad_gate_weight = grad_scattered_gate_weight[scatter_index.flatten()]
-        grad_gate_weight = grad_gate_weight.reshape(gate_weights.shape)
+        # MoE step 8-10: fused weighted-gather backward matches base fused MoE.
+        grad_fc2_output, grad_gate_weight = moe_weighted_gather_backward(
+            grad_output,
+            fc2_output,
+            gate_weights,
+            scatter_index,
+            need_weights_grad=ctx.needs_input_grad[1],
+        )
+        max_t = grad_fc2_output.shape[0]
 
         # ---- LoRA fc2 backward (per-expert closed form). ----------------
         grad_lora_a_down, grad_lora_b_down, grad_fc1_activation_lora = _per_expert_lora_half_backward(
@@ -334,6 +364,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum=cumsum_t,
             max_t=max_t,
             scale=scale_down,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # MoE step 9 (base) — dgrad of fc2 wrt fc1_activation.
@@ -343,6 +375,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum_M=cumsum_t,
             max_M=max_t,
             transpose_b=False,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T, I]
         grad_fc1_activation = grad_fc1_activation + grad_fc1_activation_lora
 
@@ -385,6 +419,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum=cumsum_t,
             max_t=max_t,
             scale=scale_gate,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         grad_lora_a_up, grad_lora_b_up, grad_scatter_output_up = _per_expert_lora_half_backward(
             grad_delta=grad_delta_up,
@@ -395,6 +431,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum=cumsum_t,
             max_t=max_t,
             scale=scale_up,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # MoE step 4 (base) — single dgrad for merged fc1, accumulated
@@ -405,6 +443,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             cumsum_M=cumsum_t,
             max_M=max_t,
             transpose_b=False,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         grad_scatter_output = grad_scatter_output + grad_scatter_output_gate + grad_scatter_output_up
 
@@ -496,6 +536,7 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
         max_t = permute_tokens.shape[0]
 
         # Base fc1: [T_local, 2I]
+        tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum, permute_tokens.shape[0])
         fc1_output = group_gemm_same_nk(
             a=permute_tokens,
             b=fc1_1_2_weight,
@@ -503,6 +544,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             max_M=max_t,
             transpose_a=False,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # Per-local-expert LoRA on each half — independent rank-r adapters,
@@ -515,6 +558,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum=cumsum,
             max_t=max_t,
             scale=lora_scale_gate,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         tmp_up, delta_up = _per_expert_lora_half_forward(
             scatter_output=permute_tokens,
@@ -523,6 +568,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum=cumsum,
             max_t=max_t,
             scale=lora_scale_up,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         fc1_output = fc1_output + torch.cat([delta_gate, delta_up], dim=-1)
 
@@ -539,6 +586,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             max_M=max_t,
             transpose_a=False,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # Per-local-expert LoRA delta on down.
@@ -548,6 +597,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum_M=cumsum,
             max_M=max_t,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T_local, r]
         lora_delta_down = group_gemm_same_nk(
             a=tmp_down,
@@ -555,6 +606,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum_M=cumsum,
             max_M=max_t,
             transpose_b=True,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )  # [T_local, H]
         lora_delta_down = lora_delta_down * lora_scale_down
         fc2_output = fc2_output + lora_delta_down
@@ -562,6 +615,7 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
         ctx.lora_scale_gate = lora_scale_gate
         ctx.lora_scale_up = lora_scale_up
         ctx.lora_scale_down = lora_scale_down
+        ctx.tile_prefix_total = tile_total_M
         ctx.save_for_backward(
             permute_tokens,
             cumsum,
@@ -579,6 +633,7 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             tmp_gate,
             tmp_up,
             tmp_down,
+            tile_cumsum,
         )
 
         return fc2_output
@@ -603,7 +658,9 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             tmp_gate,
             tmp_up,
             tmp_down,
+            tile_cumsum,
         ) = ctx.saved_tensors
+        tile_total_M = ctx.tile_prefix_total
         scale_gate = ctx.lora_scale_gate
         scale_up = ctx.lora_scale_up
         scale_down = ctx.lora_scale_down
@@ -620,6 +677,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum=cumsum,
             max_t=max_t,
             scale=scale_down,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # Base fc2 dgrad + LoRA contribution.
@@ -629,6 +688,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum_M=cumsum,
             max_M=max_t,
             transpose_b=False,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         grad_fc1_act = grad_fc1_act + grad_fc1_act_lora
 
@@ -667,6 +728,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum=cumsum,
             max_t=max_t,
             scale=scale_gate,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         grad_lora_a_up, grad_lora_b_up, grad_permute_up = _per_expert_lora_half_backward(
             grad_delta=grad_delta_up,
@@ -677,6 +740,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum=cumsum,
             max_t=max_t,
             scale=scale_up,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
 
         # Base fc1 dgrad + both half-LoRA contributions.
@@ -686,6 +751,8 @@ class EPMergedFc1IndependentLoRAGroupGemm(torch.autograd.Function):
             cumsum_M=cumsum,
             max_M=max_t,
             transpose_b=False,
+            tile_cumsum=tile_cumsum,
+            tile_total_M=tile_total_M,
         )
         grad_permute = grad_permute + grad_permute_gate + grad_permute_up
 
@@ -768,6 +835,11 @@ def group_gemm_fused_independent_lora_moe_forward(
           with :class:`EPMergedFc1IndependentLoRAGroupGemm` (mirrors the
           non-LoRA EP fused path).
     """
+    if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
+        raise ValueError(
+            "routing_weights must have 2-D shape [B*S, topk] matching selected_experts "
+            f"{tuple(selected_experts.shape)}, got {tuple(routing_weights.shape)}."
+        )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     if get_parallel_state().ep_enabled:
         from .....distributed.moe import dispatch_to_ep_class

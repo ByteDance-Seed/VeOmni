@@ -1,9 +1,9 @@
-.PHONY: build commit quality style test patchgen check-patchgen check-agent-docs
+.PHONY: build commit quality style test check-agent-docs
 
-check_dirs := tasks tests veomni docs
+check_dirs := tasks tests veomni docs scripts
 
 build:
-	python3 setup.py sdist bdist_wheel
+	uv run --no-project --with build python -m build
 
 commit:
 	pre-commit install
@@ -19,12 +19,6 @@ style:
 
 test:
 	pytest tests/
-
-patchgen:
-	patchgen --all --diff
-
-check-patchgen:
-	patchgen --check
 
 check-agent-docs:
 	python3 scripts/ci/docs/check_agent_doc_paths.py
