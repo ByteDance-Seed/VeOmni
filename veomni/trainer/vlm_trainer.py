@@ -38,6 +38,7 @@ from .base import (
     VeOmniIter,
     _accumulate_step_scalar,
     _materialize_step_metrics,
+    _StepStageTimer,
     mean_aux_metrics,
 )
 from .callbacks import TrainerState
@@ -387,12 +388,13 @@ class VLMTrainer:
 
         # Forward and backward for each micro batch
         self.base.state.phase = "fwd_bwd"
-        fwd_bwd_start = time.perf_counter()
+        stage_timer = _StepStageTimer()
         self.base.sync_before_train_step()
 
         total_loss_acc: Any = None
         total_loss_dict_acc: Dict[str, Any] = {}
         total_aux_acc: Dict[str, Any] = {}
+        self.base._zero_token_nonzero_loss = {}
 
         # token num for fixed_ce_loss in postforward
         self.base.micro_batches_token_len = count_loss_token(micro_batches)
@@ -417,11 +419,10 @@ class VLMTrainer:
                 for k, v in aux_metrics.items():
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        stage_timer.mark_fwd_bwd_end()
 
         # Gradient clipping and optimizer/scheduler step
         self.base.state.phase = "optimizer"
-        optim_start = time.perf_counter()
         with torch.profiler.record_function("veomni/clip_grad_norm"):
             grad_norm = self.base.model.clip_grad_norm()
 
@@ -430,10 +431,14 @@ class VLMTrainer:
             self.base.model.lr_scheduler.step()
             self.base.model.optimizer.zero_grad()
 
+        stage_timer.mark_optim_end()
         total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
-            total_loss_acc, total_loss_dict_acc, total_aux_acc
+            total_loss_acc,
+            total_loss_dict_acc,
+            total_aux_acc,
+            zero_token_error_flags=self.base._zero_token_nonzero_loss,
         )
-        optim_s = time.perf_counter() - optim_start
+        fwd_bwd_s, optim_s = stage_timer.resolve()
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s
         step_timing["optim_s"] = optim_s

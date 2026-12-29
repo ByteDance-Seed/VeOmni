@@ -24,4 +24,15 @@ if changed \
     args+=("--include-conditional=moe-ep-balance-$2")
 fi
 
+if [[ $2 == unit ]] && changed \
+    veomni/utils/loss_utils.py veomni/utils/startup_timer.py \
+    veomni/distributed/clip_grad_norm.py veomni/distributed/fsdp2/clip_grad_norm.py \
+    veomni/trainer/base.py veomni/trainer/text_trainer.py veomni/trainer/vlm_trainer.py \
+    veomni/trainer/dit_trainer.py veomni/trainer/text_dpo_trainer.py veomni/trainer/omni/omni_trainer.py \
+    tests/trainer/test_sync_and_startup.py \
+    scripts/ci/accelerator/{run_suite.sh,runner.py} \
+    "scripts/ci/accelerator/suites/$manifest.json"; then
+    args+=(--include-conditional=rsi-sync-startup-unit)
+fi
+
 exec uv run --frozen python -m scripts.ci.accelerator "${args[@]}"

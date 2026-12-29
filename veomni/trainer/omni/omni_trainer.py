@@ -91,7 +91,7 @@ from ...utils.startup_timer import (
     get_active_startup_timer,
     track_active_dataloader_init,
 )
-from ..base import VeOmniIter
+from ..base import VeOmniIter, _StepStageTimer
 from ..callbacks import (
     CheckpointCallback,
     EvaluateCallback,
@@ -621,7 +621,7 @@ class OmniTrainer:
         self.on_step_begin(micro_batches=micro_batches)
 
         self.state.phase = "fwd_bwd"
-        fwd_bwd_start = time.perf_counter()
+        stage_timer = _StepStageTimer()
         self.sync_before_train_step()
 
         loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
@@ -644,10 +644,9 @@ class OmniTrainer:
                 accumulator.update(loss, loss_dict, token_counts)
 
         grad_scale = accumulator.finalize_grad_scale()
-        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        stage_timer.mark_fwd_bwd_end()
 
         self.state.phase = "optimizer"
-        optim_start = time.perf_counter()
         if grad_scale is not None:
             self._scale_optimizer_grads(grad_scale)
 
@@ -664,8 +663,9 @@ class OmniTrainer:
             self.model.lr_scheduler.step()
             self.model.optimizer.zero_grad()
 
+        stage_timer.mark_optim_end()
         total_loss, total_loss_dict = accumulator.finalize_metrics()
-        optim_s = time.perf_counter() - optim_start
+        fwd_bwd_s, optim_s = stage_timer.resolve()
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s
         step_timing["optim_s"] = optim_s
@@ -689,7 +689,7 @@ class OmniTrainer:
 
         self.on_step_begin(micro_batches=micro_batches)
         self.state.phase = "fwd_bwd"
-        fwd_bwd_start = time.perf_counter()
+        stage_timer = _StepStageTimer()
         self.sync_before_train_step()
 
         num_micro_steps = len(micro_batches)
@@ -704,9 +704,10 @@ class OmniTrainer:
                 result: Dict[str, Any] = self.model.forward(micro_batch)
             self.offline_cache_writer.save_conversation_list(result["conversation_list"])
 
-        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        stage_timer.mark_fwd_bwd_end()
+        fwd_bwd_s, optim_s = stage_timer.resolve()
         step_timing["fwd_bwd_s"] = fwd_bwd_s
-        step_timing["optim_s"] = 0.0
+        step_timing["optim_s"] = optim_s
         step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s
 
         self.state.phase = "step_end"

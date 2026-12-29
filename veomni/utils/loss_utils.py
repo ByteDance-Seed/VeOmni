@@ -77,7 +77,7 @@ def _reduce_scalar_sum_device(
     is_float = isinstance(value, float) or (isinstance(value, torch.Tensor) and value.is_floating_point())
     dtype = torch.float32 if is_float else torch.int64
     if isinstance(value, torch.Tensor):
-        tensor = value.detach().to(device=device, dtype=dtype).reshape(())
+        tensor = value.detach().to(device=device, dtype=dtype, copy=True).reshape(())
     else:
         tensor = torch.tensor(value, device=device, dtype=dtype)
     dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
@@ -89,6 +89,7 @@ def mean_global_loss(
     micro_batch_token_len: dict[str, torch.Tensor],
     micro_batches_token_len: dict[str, torch.Tensor],
     global_micro_batches_token_len: dict[str, Union[float, torch.Tensor]] | None = None,
+    zero_token_error_flags: dict[str, torch.Tensor] | None = None,
 ):
     """Calcuate the global mean loss. Avg on all_reduced_token_num instead of on dp_size.
     - cur_losses[key] = cur_loss * cur_token_num / global_batches_token_num * get_parallel_state().fsdp_size
@@ -131,6 +132,11 @@ def mean_global_loss(
                 if isinstance(cur_token_len, torch.Tensor)
                 else float(cur_token_len)
             )
+            if zero_token_error_flags is not None:
+                loss_f = cur_loss.detach().float()
+                invalid_zero = (denom == 0) & ((loss_f.abs() > 1e-8) | ~torch.isfinite(loss_f))
+                prev = zero_token_error_flags.get(loss_name)
+                zero_token_error_flags[loss_name] = invalid_zero if prev is None else (prev | invalid_zero)
             weight = torch.where(
                 denom > 0,
                 cur_tok / denom.clamp_min(1.0) * float(ps.fsdp_size),
@@ -292,15 +298,17 @@ class OmniLossAccumulator:
                     v_w if k not in self._total_loss_dict_tensors else (self._total_loss_dict_tensors[k] + v_w)
                 )
                 self._total_tokens_dict[k] = (
-                    tok_k if k not in self._total_tokens_dict else (self._total_tokens_dict[k] + tok_k)
+                    tok_k.clone() if k not in self._total_tokens_dict else (self._total_tokens_dict[k] + tok_k)
                 )
         else:
             loss_w = loss.detach().float()
-            self._total_loss_tensor = loss_w if self._total_loss_tensor is None else (self._total_loss_tensor + loss_w)
+            self._total_loss_tensor = (
+                loss_w.clone() if self._total_loss_tensor is None else (self._total_loss_tensor + loss_w)
+            )
             for k, v in loss_dict.items():
                 v_w = v.detach().float()
                 self._total_loss_dict_tensors[k] = (
-                    v_w if k not in self._total_loss_dict_tensors else (self._total_loss_dict_tensors[k] + v_w)
+                    v_w.clone() if k not in self._total_loss_dict_tensors else (self._total_loss_dict_tensors[k] + v_w)
                 )
 
     def finalize_grad_scale(self) -> float | None:

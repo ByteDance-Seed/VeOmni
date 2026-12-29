@@ -34,7 +34,7 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 import veomni.utils.loss_utils as loss_utils
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.clip_grad_norm import _omni_model_clip_grad_norm_with_details
-from veomni.trainer.base import _materialize_step_metrics
+from veomni.trainer.base import _accumulate_step_scalar, _materialize_step_metrics
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -54,8 +54,14 @@ def test_materialize_step_metrics_batches_tensors_into_single_transfer(monkeypat
 
     monkeypatch.setattr(torch.Tensor, "cpu", _spy_cpu)
 
+    # First detached FP32 contribution must clone so mutating the producer buffer cannot corrupt acc.
+    reused = torch.tensor(2.0, dtype=torch.float32)
+    acc = _accumulate_step_scalar(None, reused)
+    reused.fill_(99.0)
+    acc = _accumulate_step_scalar(acc, torch.tensor(1.5, dtype=torch.float32))
+
     total, loss_dict, aux_dict = _materialize_step_metrics(
-        torch.tensor(3.5),
+        acc,
         {"ce_loss": torch.tensor(3.0), "aux_loss": torch.tensor(0.5)},
         {"router_cv": torch.tensor(0.25), "plain_float": 1.25},
     )
@@ -94,32 +100,51 @@ def test_mean_global_loss_sp_device_tensor_avoids_item_sync(monkeypatch):
     global_tokens = loss_utils.reduce_global_loss_token({"foundation_tokens": torch.tensor(5)})
     assert isinstance(global_tokens["foundation_tokens"], torch.Tensor)
 
+    local_tok = torch.tensor(2)
     loss = torch.tensor(6.0, requires_grad=True)
     out = loss_utils.mean_global_loss(
         {"foundation_loss": loss},
-        {"foundation_tokens": torch.tensor(2)},
+        {"foundation_tokens": local_tok},
         {"foundation_tokens": torch.tensor(5)},
         global_tokens,
     )
     out["foundation_loss"].backward()
 
-    monkeypatch.setattr(torch.Tensor, "item", real_item)
-    # cur_token_len = 2 * 2 = 4, global = 5 * 2 = 10, fsdp = 4, sp = 2 -> 6 * 4 / 10 * 4 / 2 = 4.8
-    assert out["foundation_loss"].item() == pytest.approx(4.8)
-    assert loss.grad.item() == pytest.approx(0.8)
-    assert len(all_reduce_calls) == 2
-
-    # Zero global token denominator must return 0 without NaN in forward or backward.
-    loss_zero = torch.tensor(3.0, requires_grad=True)
+    # Valid all-padding zero-token batch returns 0 without setting an error flag or syncing.
+    zero_flags: dict[str, torch.Tensor] = {}
+    loss_zero = torch.tensor(0.0, requires_grad=True)
     out_zero = loss_utils.mean_global_loss(
         {"foundation_loss": loss_zero},
         {"foundation_tokens": torch.tensor(0)},
         {"foundation_tokens": torch.tensor(0)},
         {"foundation_tokens": torch.tensor(0.0)},
+        zero_token_error_flags=zero_flags,
     )
     out_zero["foundation_loss"].backward()
+
+    # Non-zero loss with zero global tokens records a deferred error flag with zero `.item()` sync.
+    bad_flags: dict[str, torch.Tensor] = {}
+    loss_bad = torch.tensor(3.0, requires_grad=True)
+    loss_utils.mean_global_loss(
+        {"foundation_loss": loss_bad},
+        {"foundation_tokens": torch.tensor(0)},
+        {"foundation_tokens": torch.tensor(0)},
+        {"foundation_tokens": torch.tensor(0.0)},
+        zero_token_error_flags=bad_flags,
+    )
+
+    monkeypatch.setattr(torch.Tensor, "item", real_item)
+    # In-place all_reduce must not mutate the caller's local token tensor.
+    assert local_tok.item() == 2
+    # cur_token_len = 2 * 2 = 4, global = 5 * 2 = 10, fsdp = 4, sp = 2 -> 6 * 4 / 10 * 4 / 2 = 4.8
+    assert out["foundation_loss"].item() == pytest.approx(4.8)
+    assert loss.grad.item() == pytest.approx(0.8)
+    assert len(all_reduce_calls) == 4
     assert out_zero["foundation_loss"].item() == 0.0
     assert loss_zero.grad.item() == 0.0
+    assert _materialize_step_metrics(out_zero["foundation_loss"], {}, zero_token_error_flags=zero_flags)[0] == 0.0
+    with pytest.raises(ValueError, match="foundation_tokens is 0"):
+        _materialize_step_metrics(loss_bad, {}, zero_token_error_flags=bad_flags)
 
 
 @dataclass

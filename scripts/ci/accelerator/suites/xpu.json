@@ -294,6 +294,7 @@
   {
     "name": "rsi-sync-startup-unit",
     "suite": "unit",
+    "conditional": true,
     "args": [
       "-v",
       "-s",

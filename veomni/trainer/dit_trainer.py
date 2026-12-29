@@ -47,6 +47,7 @@ from .base import (
     VeOmniIter,
     _accumulate_step_scalar,
     _materialize_step_metrics,
+    _StepStageTimer,
 )
 from .callbacks import TrainerState
 
@@ -606,7 +607,7 @@ class DiTTrainer:
         self.on_step_begin(micro_batches=micro_batches)
 
         self.base.state.phase = "fwd_bwd"
-        fwd_bwd_start = time.perf_counter()
+        stage_timer = _StepStageTimer()
         self.base.sync_before_train_step()
 
         total_loss_acc: Any = None
@@ -636,10 +637,9 @@ class DiTTrainer:
                     for k, v in loss_dict.items():
                         total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
-        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        stage_timer.mark_fwd_bwd_end()
 
         self.base.state.phase = "optimizer"
-        optim_start = time.perf_counter()
         if self.training_task != "offline_embedding":
             with torch.profiler.record_function("veomni/clip_grad_norm"):
                 grad_norm = self.base.model.clip_grad_norm()
@@ -647,9 +647,10 @@ class DiTTrainer:
                 self.base.model.optimizer.step()
                 self.base.model.lr_scheduler.step()
                 self.base.model.optimizer.zero_grad()
+            stage_timer.mark_optim_end()
 
         total_loss, total_loss_dict, _ = _materialize_step_metrics(total_loss_acc, total_loss_dict_acc)
-        optim_s = time.perf_counter() - optim_start
+        fwd_bwd_s, optim_s = stage_timer.resolve()
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s
         step_timing["optim_s"] = optim_s

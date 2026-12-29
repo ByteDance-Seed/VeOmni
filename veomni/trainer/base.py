@@ -213,8 +213,62 @@ def _resolve_model_offload_config(model) -> OffloadConfig:
 
 def _accumulate_step_scalar(acc: Any, value: Any) -> Any:
     """Accumulate detached scalar tensors on device without per-micro-step host sync."""
-    detached = value.detach().float() if isinstance(value, torch.Tensor) else float(value)
-    return detached if acc is None else acc + detached
+    if isinstance(value, torch.Tensor):
+        detached = value.detach().float()
+        if acc is None:
+            # Clone the first contribution so FP32 values do not alias a producer buffer.
+            return detached.clone()
+        return acc + detached
+    val = float(value)
+    return val if acc is None else acc + val
+
+
+class _StepStageTimer:
+    """Measure ``fwd_bwd_s`` and ``optim_s`` using device timing events on accelerators.
+
+    Host ``perf_counter`` stops immediately after kernel dispatch, so pending backward
+    work would be charged to ``optim_s`` when end-of-step scalar materialization syncs.
+    Recording device events at stage boundaries and resolving them at the existing
+    end-of-step sync point attributes async accelerator work to the stage that launched it.
+    """
+
+    def __init__(self) -> None:
+        self._use_events = get_device_type() != "cpu"
+        self._has_optim = False
+        if self._use_events:
+            device_api = get_torch_device()
+            self._fwd_start = device_api.Event(enable_timing=True)
+            self._fwd_end = device_api.Event(enable_timing=True)
+            self._optim_end = device_api.Event(enable_timing=True)
+            self._fwd_start.record()
+        else:
+            self._fwd_start_t = time.perf_counter()
+            self._fwd_end_t = self._fwd_start_t
+            self._optim_end_t = self._fwd_start_t
+
+    def mark_fwd_bwd_end(self) -> None:
+        if self._use_events:
+            self._fwd_end.record()
+        else:
+            self._fwd_end_t = time.perf_counter()
+
+    def mark_optim_end(self) -> None:
+        self._has_optim = True
+        if self._use_events:
+            self._optim_end.record()
+        else:
+            self._optim_end_t = time.perf_counter()
+
+    def resolve(self) -> tuple[float, float]:
+        if self._use_events:
+            end_event = self._optim_end if self._has_optim else self._fwd_end
+            end_event.synchronize()
+            fwd_bwd_s = max(0.0, float(self._fwd_start.elapsed_time(self._fwd_end)) / 1000.0)
+            optim_s = max(0.0, float(self._fwd_end.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
+            return fwd_bwd_s, optim_s
+        fwd_bwd_s = max(0.0, self._fwd_end_t - self._fwd_start_t)
+        optim_s = max(0.0, self._optim_end_t - self._fwd_end_t) if self._has_optim else 0.0
+        return fwd_bwd_s, optim_s
 
 
 def _materialize_step_scalar(acc: Any) -> float:
@@ -251,12 +305,14 @@ def _materialize_step_metrics(
     total_loss_acc: Any,
     total_loss_dict_acc: Dict[str, Any],
     total_aux_acc: Dict[str, Any] | None = None,
+    zero_token_error_flags: Dict[str, Any] | None = None,
 ) -> tuple[float, Dict[str, float], Dict[str, float]]:
     """Materialize accumulated step scalars in a single batched transfer after optimizer dispatch."""
     aux_acc = total_aux_acc or {}
     total_loss = 0.0
     loss_dict: Dict[str, float] = {}
     aux_dict: Dict[str, float] = {}
+    zero_token_errors: Dict[str, float] = {}
 
     by_device: Dict[torch.device, List[tuple[str, str, torch.Tensor]]] = {}
     if isinstance(total_loss_acc, torch.Tensor):
@@ -279,6 +335,13 @@ def _materialize_step_metrics(
         else:
             aux_dict[k] = float(v)
 
+    for k, v in (zero_token_error_flags or {}).items():
+        if isinstance(v, torch.Tensor):
+            t = v.detach().float().reshape(())
+            by_device.setdefault(t.device, []).append(("zero_err", k, t))
+        else:
+            zero_token_errors[k] = float(v)
+
     for entries in by_device.values():
         if len(entries) == 1:
             vals = [float(entries[0][2].item())]
@@ -289,8 +352,14 @@ def _materialize_step_metrics(
                 total_loss = fv
             elif kind == "loss":
                 loss_dict[key] = fv
+            elif kind == "zero_err":
+                zero_token_errors[key] = fv
             else:
                 aux_dict[key] = fv
+
+    for loss_name, flag in zero_token_errors.items():
+        if flag > 0.0:
+            raise ValueError(f"The all_reduced_len for {loss_name}_tokens is 0, but the cur_loss is not 0.")
 
     return total_loss, loss_dict, aux_dict
 
@@ -759,6 +828,7 @@ class BaseTrainer(Stateful, ABC):
             self.micro_batch_token_len,
             self.micro_batches_token_len,
             getattr(self, "global_micro_batches_token_len", None),
+            zero_token_error_flags=getattr(self, "_zero_token_nonzero_loss", None),
         )
         loss = torch.stack(list(loss_dict.values())).sum()
         aux_metrics: Dict[str, torch.Tensor] = {}
@@ -888,12 +958,13 @@ class BaseTrainer(Stateful, ABC):
 
         # Forward and backward for each micro batch
         self.state.phase = "fwd_bwd"
-        fwd_bwd_start = time.perf_counter()
+        stage_timer = _StepStageTimer()
         self.sync_before_train_step()
 
         total_loss_acc: Any = None
         total_loss_dict_acc: Dict[str, Any] = {}
         total_aux_acc: Dict[str, Any] = {}
+        self._zero_token_nonzero_loss: Dict[str, torch.Tensor] = {}
 
         # token num for fixed_ce_loss in postforward
         self.micro_batches_token_len = count_loss_token(micro_batches)
@@ -918,11 +989,10 @@ class BaseTrainer(Stateful, ABC):
                 for k, v in aux_metrics.items():
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        stage_timer.mark_fwd_bwd_end()
 
         # Gradient clipping and optimizer/scheduler step
         self.state.phase = "optimizer"
-        optim_start = time.perf_counter()
         with torch.profiler.record_function("veomni/clip_grad_norm"):
             grad_norm = self.model.clip_grad_norm()
 
@@ -931,10 +1001,14 @@ class BaseTrainer(Stateful, ABC):
             self.model.lr_scheduler.step()
             self.model.optimizer.zero_grad()
 
+        stage_timer.mark_optim_end()
         total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
-            total_loss_acc, total_loss_dict_acc, total_aux_acc
+            total_loss_acc,
+            total_loss_dict_acc,
+            total_aux_acc,
+            zero_token_error_flags=self._zero_token_nonzero_loss,
         )
-        optim_s = time.perf_counter() - optim_start
+        fwd_bwd_s, optim_s = stage_timer.resolve()
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s
         step_timing["optim_s"] = optim_s
