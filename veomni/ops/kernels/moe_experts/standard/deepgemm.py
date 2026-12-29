@@ -313,15 +313,30 @@ def all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op):
     if dtype != "fp8":
         return None
 
-    from .....distributed.fsdp2.low_precision_all_gather import build_deepgemm_fp8_expert_hook
+    from .....distributed.fsdp2.low_precision_all_gather import (
+        build_deepgemm_fp8_expert_hook,
+        build_fp32_all_gather_hook,
+    )
     from ....registry import AllGatherSpec
 
+    params = [(name, p) for name, p in owner.named_parameters(recurse=False) if p.ndim == 3 and p.is_floating_point()]
+    if len(params) == 3:
+        # Split fc1_1 / fc1_2 / fc2 experts concatenate fc1 before quantizing, so transport raw FP32.
+        prefix = f"{path}." if path else ""
+        targets = tuple((f"{prefix}{param_name}", param) for param_name, param in params)
+        return AllGatherSpec(
+            dtype="fp32",
+            collect_targets=lambda: targets,
+            build_hook=build_fp32_all_gather_hook,
+            key=("deepgemm_moe", "fp32"),
+        )
+
     def collect_targets():
-        params = list(owner.named_parameters(recurse=False))
-        if len(params) != 2 or any(p.ndim != 3 for _, p in params):
+        all_params = list(owner.named_parameters(recurse=False))
+        if len(all_params) != 2 or any(p.ndim != 3 for _, p in all_params):
             raise ValueError(f"FP8 all-gather requires two merged expert weights: {path}.")
         prefix = f"{path}." if path else ""
-        return tuple((f"{prefix}{param_name}", param) for param_name, param in params)
+        return tuple((f"{prefix}{param_name}", param) for param_name, param in all_params)
 
     return AllGatherSpec(
         dtype="fp8",
