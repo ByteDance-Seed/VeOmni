@@ -358,6 +358,23 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         )
 
 
+def _use_blackwell_etap_tail(rows: Tensor, gate_up: Tensor, down: Tensor) -> bool:
+    """Allow per-tile ETAP on eager SM100 BF16 merged non-EP same-NK projections.
+
+    Requires H % 128 == 0, I % 128 == 0, and a compact prefix (<= 256 experts)
+    so only forward and dgrad same-NK tiles with <= 32 final rows swap operands.
+    """
+    from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
+
+    return (
+        rows.dtype == gate_up.dtype == down.dtype == torch.bfloat16
+        and rows.shape[-1] % 128 == 0
+        and down.shape[-1] % 128 == 0
+        and is_nvidia_cuda_device(rows.device)
+        and get_gpu_compute_capability(rows.device) == 100
+    )
+
+
 class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
     """Fused MoE autograd function that natively accepts a merged fc1_1_2 weight [E, 2I, H].
 
@@ -397,6 +414,9 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
 
         # Single fc1 gemm: output shape [T, 2I]
         tile_cumsum, tile_total_M = same_nk_tile_schedule(cumsum_t, scatter_output.shape[0])
+        ctx.etap_tail = tile_cumsum is not None and _use_blackwell_etap_tail(
+            scatter_output, fc1_1_2_weight, fc2_weight
+        )
         fc1_output = group_gemm_same_nk(
             a=scatter_output,
             b=fc1_1_2_weight,
@@ -406,6 +426,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             transpose_a=False,
             transpose_b=True,
             tile_total_M=tile_total_M,
+            etap_tail=ctx.etap_tail,
         )
 
         # chunk is a view, no copy
@@ -436,6 +457,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             transpose_a=False,
             transpose_b=True,
             tile_total_M=tile_total_M,
+            etap_tail=ctx.etap_tail,
         )
         expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
@@ -513,6 +535,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             transpose_b=False,
             tile_total_M=tile_total_M,
+            etap_tail=ctx.etap_tail,
         )
 
         if is_silu(ctx.activation):
@@ -562,6 +585,7 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
             tile_cumsum=tile_cumsum,
             transpose_b=False,
             tile_total_M=tile_total_M,
+            etap_tail=ctx.etap_tail,
         )
 
         # MOE Step 4 - single wgrad for merged fc1

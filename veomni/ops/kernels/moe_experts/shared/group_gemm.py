@@ -23,7 +23,7 @@ import triton
 import triton.language as tl
 
 from .....utils import logging
-from .....utils.device import get_torch_device, is_nvidia_cuda_device
+from .....utils.device import get_gpu_compute_capability, get_torch_device, is_nvidia_cuda_device
 from . import scheduling
 
 
@@ -187,6 +187,36 @@ def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional
     return prefix
 
 
+@triton.jit
+def _same_nk_etap_tail(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    row,
+    col,
+    rows,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+):
+    """Compute up to 32 final token rows using the narrower MMA N axis."""
+    offs_m = row + tl.arange(0, 32)
+    offs_n = col + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    a = a_ptr + (offs_m % rows.to(tl.int64))[:, None] * K + offs_k[None, :]
+    stride_bk, stride_bn = (N, 1) if not TRANSPOSE_B else (1, K)
+    b = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+    acc = tl.zeros((BLOCK_N, 32), dtype=tl.float32)
+    for _ in range(K // BLOCK_K):
+        acc = tl.dot(tl.trans(tl.load(b)), tl.trans(tl.load(a)), acc)
+        a += BLOCK_K
+        b += BLOCK_K * stride_bk
+    # Store the transposed accumulator directly in the original token-major layout.
+    tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], tl.trans(acc), offs_m[:, None] < rows)
+
+
 @triton.heuristics(
     values={
         "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
@@ -221,6 +251,7 @@ def group_gemm_same_nk_kernel(
     HAS_ACTIVATION: tl.constexpr,
     SAVE_ACTIVATION: tl.constexpr,
     COMPACT_SCHEDULE: tl.constexpr,
+    ETAP_TAIL: tl.constexpr = False,
     b_extra_ptr=None,
     LOCAL_G: tl.constexpr = 0,
     HAS_EXTRA: tl.constexpr = False,
@@ -266,11 +297,22 @@ def group_gemm_same_nk_kernel(
         b_ptr += gid * K * N
     c_ptr += gtid_start * N
 
-    offs_m = m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row = m * BLOCK_M
+    col = n * BLOCK_N
+    if ETAP_TAIL:
+        tl.static_assert(COMPACT_SCHEDULE and N_ALIGNED and K_ALIGNED)
+        tl.static_assert(not TRANSPOSE_A and not ACCUMULATE_TO_C and not HAS_ACTIVATION and not HAS_EXTRA)
+        # Keep the original row/column grid and expert prefix; only the math
+        # inside a short last tile changes orientation and token width.
+        if m_size - row <= 32:
+            _same_nk_etap_tail(a_ptr, b_ptr, c_ptr, row, col, m_size, N, K, BLOCK_N, BLOCK_K, TRANSPOSE_B)
+            return
+
+    offs_m = row + tl.arange(0, BLOCK_M)
+    offs_n = col + tl.arange(0, BLOCK_N)
 
     offs_am = offs_m % m_size.to(tl.int64)
-    offs_bn = offs_n % N
+    offs_bn = offs_n if N_ALIGNED else offs_n % N
 
     blk_k = tl.arange(0, BLOCK_K)
 
@@ -279,11 +321,10 @@ def group_gemm_same_nk_kernel(
 
     a_ptrs = a_ptr + (offs_am[:, None] * stride_am + blk_k[None, :] * stride_ak)
     b_ptrs = b_ptr + (blk_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-    c_ptrs = c_ptr + N * offs_m[:, None] + 1 * offs_n[None, :]
 
     if ACCUMULATE_TO_C:
         c = load_with_pred_2d(
-            c_ptrs,
+            c_ptr + N * offs_m[:, None] + offs_n[None, :],
             False,
             N_ALIGNED,
             offs_m[:, None] < m_size,
@@ -301,6 +342,8 @@ def group_gemm_same_nk_kernel(
 
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
+
+    c_ptrs = c_ptr + N * offs_m[:, None] + offs_n[None, :]
 
     if HAS_ACTIVATION:
         # Makes GELU_APPROX faster, not sure why..
@@ -349,6 +392,7 @@ def group_gemm_same_nk(
     tile_total_M: Optional[int] = None,
     *,
     b_extra: Optional[torch.Tensor] = None,
+    etap_tail: bool = False,
 ):
     """Grouped gemm for same nk
 
@@ -366,6 +410,7 @@ def group_gemm_same_nk(
     tile_total_M -- host integer row total used to build tile_cumsum; required
                     with a prefix and equal to a.shape[0]
     b_extra -- dense extra weight groups for the trailing physical expert slots
+    etap_tail -- allow eligible compact CTAs to swap operands only for a short final tile
     """
     if transpose_b:
         G, N, K = b.shape
@@ -414,7 +459,28 @@ def group_gemm_same_nk(
     if save_activation:
         act = torch.empty_like(c)
 
-    use_compact = tile_cumsum is not None and _GROUP_GEMM_BLOCK["BLOCK_M"] == 128
+    block_config = _GROUP_GEMM_BLOCK
+    launch_kwargs: dict[str, int] = {}
+    if (
+        block_config["BLOCK_M"] == 128
+        and block_config["BLOCK_N"] == 128
+        and block_config["BLOCK_K"] == 32
+        and a.dtype == b.dtype == torch.bfloat16
+        and N % 128 == 0
+        and K % 64 == 0
+        and is_nvidia_cuda_device(a.device)
+        and get_gpu_compute_capability(a.device) == 100
+    ):
+        # Blackwell SM100 tcgen05 BF16 benefits from 128B-swizzled BLOCK_K=64
+        # with 3 pipeline stages (~98 KiB SMEM -> 2 CTAs/SM) and 8 warps.
+        block_config = {**block_config, "BLOCK_K": 64}
+        launch_kwargs = {"num_stages": 3, "num_warps": 8}
+
+    use_compact = tile_cumsum is not None and block_config["BLOCK_M"] == 128
+    if etap_tail:
+        assert use_compact and c_is_none and activation is None and b_extra is None
+        assert a.dtype == b.dtype == torch.bfloat16
+        assert N % block_config["BLOCK_N"] == 0 and K % block_config["BLOCK_K"] == 0
 
     def grid(meta):
         """Bound the launch using shapes only, including when a prefix exists."""
@@ -445,7 +511,9 @@ def group_gemm_same_nk(
             ACTIVATION=activation,
             SAVE_ACTIVATION=save_activation,
             COMPACT_SCHEDULE=use_compact,
-            **_GROUP_GEMM_BLOCK,
+            ETAP_TAIL=etap_tail,
+            **block_config,
+            **launch_kwargs,
         )
 
     if save_activation:
