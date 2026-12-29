@@ -142,13 +142,14 @@ class CustomizedModelingLoader(BaseModelLoader):
 
 
 def get_loader(model_config, modeling_backend: str | None = None):
-    """Return a plugin, HuggingFace, or customized loader for ``model_config``."""
+    """Return a HuggingFace, plugin, or customized loader for ``model_config``."""
+    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    if resolved_backend == "hf":
+        model_cls = get_model_class(model_config, modeling_backend=resolved_backend)
+        return HuggingfaceLoader(model_cls=model_cls)
     load_plugins()
     custom_loader = resolve_modeling_loader(model_config)
     if custom_loader is not None:
         return custom_loader
-    model_cls = get_model_class(model_config, modeling_backend=modeling_backend)
-    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
-    if resolved_backend == "hf":
-        return HuggingfaceLoader(model_cls=model_cls)
+    model_cls = get_model_class(model_config, modeling_backend=resolved_backend)
     return CustomizedModelingLoader(model_cls=model_cls)
