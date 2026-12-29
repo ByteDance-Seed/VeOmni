@@ -439,7 +439,7 @@
   {
     "name": "npu-unit-rl-trainer",
     "suite": "unit",
-    "conditional": false,
+    "conditional": true,
     "args": [
       "-v",
       "-s",

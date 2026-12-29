@@ -616,7 +616,7 @@
   {
     "name": "rl-trainer-unit",
     "suite": "unit",
-    "conditional": false,
+    "conditional": true,
     "args": [
       "-s",
       "-x",

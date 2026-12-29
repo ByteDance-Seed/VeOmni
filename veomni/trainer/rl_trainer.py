@@ -526,6 +526,8 @@ class VeOmniRLTrainer:
                     dist_backend=self.args.model.accelerator.fsdp_config.fsdp_mode,
                     ckpt_manager=self.args.train.checkpoint.manager,
                 )
+                if self.args.train.checkpoint.load_path:
+                    self.load_checkpoint(self.args.train.checkpoint.load_path)
 
             if self._enable_prefetch:
                 self._prefetcher = self.build_prefetcher(resolve_fn=self._resolve_fn)
@@ -622,12 +624,11 @@ class VeOmniRLTrainer:
         else:
             if model:
                 load_model_to_gpu(self.model, device=target)
-            if (
-                optimizer
-                and self.optimizer is not None
-                and not getattr(self.model, "_fsdp_cpu_offload_enabled", False)
-            ):
-                load_optimizer(self.optimizer, device=target)
+            if optimizer and self.optimizer is not None:
+                cpu_offload = bool(getattr(self.model, "_fsdp_cpu_offload_enabled", False)) or (
+                    bool(self.args.model.accelerator.fsdp_config.offload) if self.args is not None else False
+                )
+                load_optimizer(self.optimizer, device=target, cpu_offload=cpu_offload)
             if grad:
                 load_gradients(self.model, device=target)
 
@@ -1258,18 +1259,19 @@ class VeOmniRLTrainer:
             eff_clip = float(self.args.model.optimizer.max_grad_norm)
 
         grad_norm = 0.0
-        if eff_clip is not None and eff_clip > 0:
+        if self._should_parallelize():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            if self._should_parallelize():
-                gn = veomni_clip_grad_norm(self.model, eff_clip)
+            # Always invoke veomni_clip_grad_norm on parallelized models even when
+            # eff_clip <= 0: under DDP+SP it owns mandatory dp_sp gradient sync.
+            gn = veomni_clip_grad_norm(self.model, float(eff_clip or 0.0))
+            grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
+        elif eff_clip is not None and eff_clip > 0:
+            params = [p for p in self.model.parameters() if p.grad is not None]
+            if params:
+                gn = torch.nn.utils.clip_grad_norm_(params, eff_clip)
                 grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
-            else:
-                params = [p for p in self.model.parameters() if p.grad is not None]
-                if params:
-                    gn = torch.nn.utils.clip_grad_norm_(params, eff_clip)
-                    grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
-        elif not self._should_parallelize():
+        else:
             grads = [p.grad.detach().float() for p in self.model.parameters() if p.grad is not None]
             if grads:
                 grad_norm = float(torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).item())

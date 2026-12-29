@@ -26,14 +26,14 @@ from veomni.rl import RLRuntimeConfig
 from veomni.trainer.rl_trainer import VeOmniRLTrainer
 
 actor = VeOmniRLTrainer.from_yaml(
-    pretrain_yaml="configs/pretrain/qwen3_5.yaml",
+    pretrain_yaml="configs/text/qwen3_5_sft.yaml",
     rl_runtime_yaml="configs/rl_runtime.yaml",  # optional
     role="actor",
     overrides={"model.model_path": "/path/to/Qwen3.5-27B"},
 )
 
 ref = VeOmniRLTrainer.from_yaml(
-    pretrain_yaml="configs/pretrain/qwen3_5.yaml",
+    pretrain_yaml="configs/text/qwen3_5_sft.yaml",
     role="ref",
     build_optimizer=False,
 )
@@ -72,7 +72,10 @@ def grpo_loss_fn(outputs, ctx):
 
 # 1. Forward-only log-probs (e.g. ref or actor old_log_probs)
 with ref.eval_mode():
-    ref_outputs = ref.forward_minibatch(micro_batches)
+    ref_log_probs = ref.forward_minibatch(
+        micro_batches,
+        lambda out, _ctx: out["log_probs"].detach(),
+    )
 
 # 2. Actor forward + backward + grad clip + optimizer step + zero_grad
 with actor.train_mode():
