@@ -26,7 +26,6 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_h3_image_dit_config_validates_effective_condition_type(tmp_path, monkeypatch):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     saved = tiny_minimax_h3_config()
     saved.save_pretrained(tmp_path)
     ops = make_eager_ops_config()
@@ -84,7 +83,6 @@ def native_release(tmp_path):
 
 
 def test_prepared_h3_image_checkpoint_loads_through_foundation_model(tmp_path, monkeypatch, native_release):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     model_dir, state, pdd = native_release
     transformer_dir = model_dir / "transformer"
     before = {file: file.read_bytes() for file in model_dir.rglob("*") if file.is_file()}

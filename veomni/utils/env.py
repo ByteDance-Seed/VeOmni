@@ -20,9 +20,7 @@ from . import logging
 logger = logging.get_logger(__name__)
 
 
-ENV_DEFAULTS = {
-    "MODELING_BACKEND": "veomni",
-}
+ENV_DEFAULTS: dict[str, str] = {}
 
 
 def get_env(name: str):

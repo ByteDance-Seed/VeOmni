@@ -167,8 +167,9 @@ uv sync --extra gpu --extra magi --dev
 
 The opt-in `deepgemm` MoE backend uses native FP8 grouped GEMMs
 for forward, input gradients and weight gradients on Hopper and Blackwell SM100.
-Its hidden states and weight interface remain BF16; optional FSDP2
-`low_precision_all_gather: [fp8]` supplies block-quantized expert payloads directly. Routing
+Its hidden states and weight interface remain BF16; under native FSDP2 with
+BF16 mixed precision, automatic FP8 parameter all-gather supplies
+block-quantized expert payloads directly from FP32 master shards. Routing
 weights retain their supplied dtype. Hopper uses a bounded FP32 wgrad workspace; SM100 writes BF16
 gradients directly from the FP32 accumulator in the GEMM epilogue. Recomputing
 Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/low_precision_training.md)
@@ -300,7 +301,7 @@ variant's device default.
 
 The `veomni_eager` row implements pure-PyTorch eager attention with Ulysses SP
 support under `veomni/ops/kernels/attention/standard/eager.py`. Under
-`MODELING_BACKEND=veomni`, `OpsImplementationConfig` normalizes `eager` to
+`modeling_backend="veomni"`, `OpsImplementationConfig` normalizes `eager` to
 `veomni_eager`, while direct `eager` lookup runs the same pure-PyTorch kernel
 locally with `skip_ulysses=True`.
 
@@ -355,9 +356,9 @@ when callers enable skip hints. Transformers still checks padding before any
 permitted elision. Eager shape masks always request an explicit mask.
 
 `install.py` contains idempotent process-wide integration only. Currently it
-registers VeOmni attention names and mask builders on Transformers registries
+registers `veomni_*` attention names and mask builders on Transformers registries
 and patches the Transformers hub-kernel loader for local FlashAttention
-implementations. It is skipped when `MODELING_BACKEND=hf`.
+implementations without overriding native HuggingFace attention names.
 
 `batch_invariant/` is deliberately separate from `kernels/`: it temporarily
 patches ATen implementations through `set_batch_invariant_mode(...)` and is not

@@ -60,7 +60,7 @@ def fp8_weight_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2D bfloat16 weight tensor to block-scaled FP8 on SM90+ CUDA or AMD gfx942/gfx950 GPUs."""
+    """Quantize a 2D BF16/FP32 weight tensor to block-scaled FP8 on SM90+ CUDA, AMD gfx942/gfx950, or Ascend NPUs."""
     if fp8_quantizer_backend(x.device) == "triton":
         from veomni.ops.qat.triton_quant import fp8_weight_quant as impl
     else:
