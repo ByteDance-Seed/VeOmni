@@ -46,10 +46,23 @@ def _uses_ue8m0(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) == (10, 0)
 
 
+def validate_deepgemm_block_size(block_size: int | None, device: torch.device) -> int:
+    """Validate and resolve the DeepGEMM blockwise FP8 tile size (128 on SM90/SM100, or 32 on SM100)."""
+    width = 128 if block_size is None else block_size
+    if type(width) is not int or width not in (32, 128):
+        raise ValueError(f"deepgemm supports block_size in (32, 128), got {block_size!r}.")
+    if width == 32 and not _uses_ue8m0(device):
+        raise ValueError(
+            "deepgemm with block_size=32 requires NVIDIA Blackwell SM100 (UE8M0 microscaling). "
+            "Pass block_size=128 explicitly to override on SM90."
+        )
+    return width
+
+
 @triton.jit
-def _quant_ue8m0_exp_and_scale(amax):
+def _quant_ue8m0_exp_and_scale(amax, SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0):
     """Return the clamped UE8M0 exponent byte and its FP32 power-of-two scale."""
-    scale = tl.maximum(amax, 1.0e-4) / 448.0
+    scale = tl.maximum(amax, 1.0e-4) * SCALE_DIV_INV
     bits = scale.to(tl.int32, bitcast=True)
     exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
     exponent = tl.minimum(tl.maximum(exponent, 1), 254)
@@ -57,13 +70,13 @@ def _quant_ue8m0_exp_and_scale(amax):
 
 
 @triton.jit
-def _quant_scale(amax, USE_UE8M0: tl.constexpr):
+def _quant_scale(amax, USE_UE8M0: tl.constexpr, SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0):
     if USE_UE8M0:
         # Match DeepGEMM ceil_to_ue8m0 before quantizing the payload. Rounding
         # only the GEMM scale would change the values represented by that payload.
-        _, scale = _quant_ue8m0_exp_and_scale(amax)
+        _, scale = _quant_ue8m0_exp_and_scale(amax, SCALE_DIV_INV)
         return scale
-    return tl.maximum(amax, 1.0e-4) / 448.0
+    return tl.maximum(amax, 1.0e-4) * SCALE_DIV_INV
 
 
 @triton.jit
@@ -109,8 +122,13 @@ class GroupedLayout:
     psum: torch.Tensor | None = None
 
     @classmethod
-    def from_counts(cls, counts: torch.Tensor, device: torch.device) -> GroupedLayout:
-        """Create group-local padding without mixing tokens from different experts."""
+    def from_counts(cls, counts: torch.Tensor, device: torch.device, *, block_size: int = 128) -> GroupedLayout:
+        """Create group-local padding without mixing tokens from different experts.
+
+        SM100 layouts with ``block_size=128`` omit the per-row ``groups`` buffer
+        because the packed UE8M0 path dispatches through ``psum``; other tile
+        sizes keep ``groups`` for the row-ID GEMM API.
+        """
         logical = tuple(int(n) for n in counts.tolist())
         if any(n < 0 for n in logical):
             raise ValueError("Expert token counts must be nonnegative.")
@@ -122,6 +140,8 @@ class GroupedLayout:
         if alignment < 128 or alignment % 128:
             raise ValueError("Blockwise FP8 MoE requires a DeepGEMM group alignment divisible by 128.")
         use_ue8m0 = _uses_ue8m0(device)
+        need_groups = block_size != 128
+        write_groups = not use_ue8m0 or need_groups
         padded = [triton.cdiv(n, alignment) * alignment for n in logical]
         num_groups = len(logical)
         flat = array.array("i")
@@ -136,7 +156,8 @@ class GroupedLayout:
             target += p
         meta_elems = num_blocks * 6
         flat.extend(padded)
-        if use_ue8m0:
+        use_psum = use_ue8m0 and block_size == 128
+        if use_psum:
             flat.extend(psum_ends)
         if flat:
             # Stage metadata, ks, and optional psum into one stream-safe pinned
@@ -146,17 +167,17 @@ class GroupedLayout:
             dev_buf = pinned.to(device, non_blocking=True)
             metadata = dev_buf[:meta_elems].view(num_blocks, 6)
             ks = dev_buf[meta_elems : meta_elems + num_groups]
-            psum = dev_buf[meta_elems + num_groups :] if use_ue8m0 else None
+            psum = dev_buf[meta_elems + num_groups :] if use_psum else None
         else:
             metadata = torch.empty((0, 6), dtype=torch.int32, device=device)
             ks = torch.empty((0,), dtype=torch.int32, device=device)
-            psum = torch.empty((0,), dtype=torch.int32, device=device) if use_ue8m0 else None
+            psum = torch.empty((0,), dtype=torch.int32, device=device) if use_psum else None
         rows = torch.empty(target, dtype=torch.int32, device=device)
         unpad = torch.empty(source, dtype=torch.int64, device=device)
-        groups = None if use_ue8m0 else torch.empty_like(rows)
+        groups = torch.empty_like(rows) if write_groups else None
         if target:
             with torch.cuda.device(device):
-                _layout_kernel[(num_blocks,)](metadata, rows, unpad, groups, not use_ue8m0, BLOCK=128)
+                _layout_kernel[(num_blocks,)](metadata, rows, unpad, groups, write_groups, BLOCK=128)
         # ``unpad`` gathers padded rows back to the source order. It is a slice
         # rather than a gather when there is one group, or when every group was
         # already a multiple of the alignment.
@@ -164,8 +185,8 @@ class GroupedLayout:
         return cls(logical, padded, metadata, rows, unpad, groups, ks, use_ue8m0, is_identity_unpad, psum)
 
 
-_UNIFORM_LAYOUT_CACHE: OrderedDict[tuple[int, int, int, int], GroupedLayout] = OrderedDict()
-#: Distinct ``(rows, groups, device, stream)`` combinations a *step* actually meets.
+_UNIFORM_LAYOUT_CACHE: OrderedDict[tuple[int, int, int, int, int], GroupedLayout] = OrderedDict()
+#: Distinct ``(rows, groups, device, stream, block_size)`` combinations a *step* actually meets.
 #: ``dyn_bsz`` defaults on, so ``n_rows`` changes almost every micro-batch and an
 #: unbounded cache would fill with shapes that never return. A handful of entries
 #: covers what is live within one step (dense + grouped per layer, one row count
@@ -184,14 +205,14 @@ _UNIFORM_LAYOUT_CACHE: OrderedDict[tuple[int, int, int, int], GroupedLayout] = O
 _UNIFORM_LAYOUT_CACHE_LIMIT = 8
 
 
-def get_uniform_layout(n_rows: int, n_groups: int, device: torch.device) -> GroupedLayout:
+def get_uniform_layout(n_rows: int, n_groups: int, device: torch.device, *, block_size: int = 128) -> GroupedLayout:
     """Return a cached :class:`GroupedLayout` for ``n_groups`` groups of ``n_rows`` rows.
 
     ``from_counts`` reads its counts on the host and JIT-compiles a layout kernel per
     distinct shape, so a dense projection paying that every step was a visible
     per-layer cost. The layout depends only on the shape, so caching it is exact.
 
-    The cache key includes the current CUDA stream, because ``_layout_kernel`` writes
+    The cache key includes the block size and the current CUDA stream, because ``_layout_kernel`` writes
     ``rows`` / ``unpad`` / ``groups`` asynchronously on whatever stream is current
     when a layout is built. A cache hit hands those tensors back without ordering
     them against the caller's stream, so a second stream could read them before the
@@ -210,7 +231,7 @@ def get_uniform_layout(n_rows: int, n_groups: int, device: torch.device) -> Grou
     # hashes on. ``stream_id`` is a per-device slot index and two distinct external
     # streams can share one, which would let a hit return a layout built on another
     # stream -- exactly the cross-stream hazard the key exists to prevent.
-    key = (n_rows, n_groups, index, stream.cuda_stream)
+    key = (n_rows, n_groups, index, stream.cuda_stream, block_size)
     cached = _UNIFORM_LAYOUT_CACHE.get(key)
     if cached is not None:
         # ``index`` is already in the key, so the entry is necessarily for this
@@ -221,7 +242,7 @@ def get_uniform_layout(n_rows: int, n_groups: int, device: torch.device) -> Grou
         _UNIFORM_LAYOUT_CACHE.move_to_end(key)
         return cached
     counts = torch.full((n_groups,), n_rows, dtype=torch.int64)
-    layout = GroupedLayout.from_counts(counts, device)
+    layout = GroupedLayout.from_counts(counts, device, block_size=block_size)
     _UNIFORM_LAYOUT_CACHE[key] = layout
     if len(_UNIFORM_LAYOUT_CACHE) > _UNIFORM_LAYOUT_CACHE_LIMIT:
         _UNIFORM_LAYOUT_CACHE.popitem(last=False)
@@ -293,7 +314,11 @@ def _row_quant_packed_ue8m0_kernel(
 
 
 def quantize_rows(
-    x: torch.Tensor, layout: GroupedLayout, *, packed_ue8m0: bool = False
+    x: torch.Tensor,
+    layout: GroupedLayout,
+    block_size: int = 128,
+    *,
+    packed_ue8m0: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize BF16 rows with FP32 scales, or TMA-aligned packed UE8M0 int32 scales on SM100."""
     p, h = layout.rows.numel(), x.shape[1]
@@ -301,6 +326,8 @@ def quantize_rows(
     if packed_ue8m0:
         if not layout.use_ue8m0:
             raise ValueError("Packed UE8M0 row scales require an SM100 layout.")
+        if block_size != 128:
+            raise ValueError("Packed UE8M0 row scales require block_size=128.")
         k_packed = triton.cdiv(h, 512)
         scales = torch.empty_strided((p, k_packed), (1, p), dtype=torch.int32, device=x.device)
         if p:
@@ -317,10 +344,10 @@ def quantize_rows(
                     16,
                 )
         return q, scales
-    scales = torch.empty_strided((p, h // 128), (1, p), dtype=torch.float32, device=x.device)
+    scales = torch.empty_strided((p, h // block_size), (1, p), dtype=torch.float32, device=x.device)
     if p:
         with torch.cuda.device(x.device):
-            _row_quant_kernel[(triton.cdiv(p, 16), h // 128)](
+            _row_quant_kernel[(triton.cdiv(p, 16), h // block_size)](
                 x,
                 q,
                 scales,
@@ -330,7 +357,7 @@ def quantize_rows(
                 h,
                 p,
                 16,
-                128,
+                block_size,
                 layout.use_ue8m0,
             )
     return q, scales
@@ -351,6 +378,7 @@ def _weight_quant_kernel(
     STORE_TRANSPOSE: tl.constexpr,
     ROUND_BF16: tl.constexpr,
     STORE_U8_EXP: tl.constexpr,
+    SCALE_DIV_INV: tl.constexpr = 1.0 / 448.0,
 ):
     mb, kb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     m = mb * BLOCK + tl.arange(0, BLOCK)
@@ -366,17 +394,17 @@ def _weight_quant_kernel(
         w = w.to(tl.bfloat16).to(tl.float32)
     amax = tl.max(tl.max(tl.abs(w), 1), 0)
     if STORE_U8_EXP:
-        exp, scale = _quant_ue8m0_exp_and_scale(amax)
+        exp, scale = _quant_ue8m0_exp_and_scale(amax, SCALE_DIV_INV)
         stored_scale = exp.to(tl.uint8)
     else:
-        scale = _quant_scale(amax, USE_UE8M0)
+        scale = _quant_scale(amax, USE_UE8M0, SCALE_DIV_INV)
         stored_scale = scale
     if STORE_NORMAL:
-        tl.store(Q + offsets, w / scale)
+        tl.store(Q + offsets, tl.clamp(w / scale, -448.0, 448.0))
         tl.store(S + (expert.to(tl.int64) * (N // BLOCK) + mb) * (K // BLOCK) + kb, stored_scale)
     if STORE_TRANSPOSE:
         transposed = expert.to(tl.int64) * N * K + k[None, :] * N + m[:, None]
-        tl.store(QT + transposed, w / scale)
+        tl.store(QT + transposed, tl.clamp(w / scale, -448.0, 448.0))
         tl.store(ST + (expert.to(tl.int64) * (K // BLOCK) + kb) * (N // BLOCK) + mb, stored_scale)
 
 
@@ -410,6 +438,52 @@ def _pack_u8_weight_scales(u8_scales: torch.Tensor, m_dim: int) -> torch.Tensor:
     return packed
 
 
+def _quantize_weights_raw(
+    w: torch.Tensor,
+    *,
+    use_ue8m0: bool,
+    store_normal: bool,
+    store_transpose: bool,
+    round_bf16: bool,
+    block_size: int,
+    packed_ue8m0: bool,
+    scale_div: float,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    e, n, k = w.shape
+    q = torch.empty_like(w, dtype=torch.float8_e4m3fn) if store_normal else None
+    qt = torch.empty((e, k, n), dtype=torch.float8_e4m3fn, device=w.device) if store_transpose else None
+    scale_dtype = torch.uint8 if packed_ue8m0 else torch.float32
+    scales = (
+        torch.empty((e, n // block_size, k // block_size), dtype=scale_dtype, device=w.device)
+        if store_normal
+        else None
+    )
+    scales_t = (
+        torch.empty((e, k // block_size, n // block_size), dtype=scale_dtype, device=w.device)
+        if store_transpose
+        else None
+    )
+    with torch.cuda.device(w.device):
+        _weight_quant_kernel[(n // block_size, k // block_size, e)](
+            w,
+            q,
+            qt,
+            scales,
+            scales_t,
+            n,
+            k,
+            block_size,
+            use_ue8m0,
+            store_normal,
+            store_transpose,
+            round_bf16,
+            packed_ue8m0,
+            1.0 / scale_div,
+            num_warps=4 if block_size < 128 else 8,
+        )
+    return q, scales, qt, scales_t
+
+
 def quantize_weights(
     w: torch.Tensor,
     *,
@@ -417,10 +491,11 @@ def quantize_weights(
     store_normal: bool = True,
     store_transpose: bool = True,
     round_bf16: bool = False,
+    block_size: int = 128,
     packed_ue8m0: bool = False,
     defer_transpose_pack: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Quantize 128x128 weight tiles into the requested GEMM orientations.
+    """Quantize ``block_size x block_size`` weight tiles into the requested GEMM orientations.
 
     ``round_bf16`` preserves the FSDP BF16-cast recipe when the source is an
     FP32 master shard, without materializing a separate BF16 temporary.
@@ -430,40 +505,54 @@ def quantize_weights(
     scales are returned in their compact ``uint8`` exponent form so autograd
     can retain minimal saved state and pack them only in backward.
     """
+    from ....qat.scale import resolve_fp8_scale_divisor
+
     if not (store_normal or store_transpose):
         raise ValueError("At least one quantized weight orientation must be requested.")
     if use_ue8m0 is None:
         use_ue8m0 = _uses_ue8m0(w.device)
     if packed_ue8m0 and not use_ue8m0:
         raise ValueError("Packed UE8M0 weight scales require use_ue8m0=True.")
-    e, n, k = w.shape
-    q = torch.empty_like(w, dtype=torch.float8_e4m3fn) if store_normal else None
-    qt = torch.empty((e, k, n), dtype=torch.float8_e4m3fn, device=w.device) if store_transpose else None
-    scale_dtype = torch.uint8 if packed_ue8m0 else torch.float32
-    scales = torch.empty((e, n // 128, k // 128), dtype=scale_dtype, device=w.device) if store_normal else None
-    scales_t = torch.empty((e, k // 128, n // 128), dtype=scale_dtype, device=w.device) if store_transpose else None
-    with torch.cuda.device(w.device):
-        _weight_quant_kernel[(n // 128, k // 128, e)](
+    if packed_ue8m0 and block_size != 128:
+        raise ValueError("Packed UE8M0 weight scales require block_size=128.")
+    src_dtype = torch.bfloat16 if round_bf16 else w.dtype
+    scale_div = resolve_fp8_scale_divisor(src_dtype, "ue8m0" if use_ue8m0 else None)
+    if store_normal and store_transpose:
+        # Triton 3.6 on Blackwell SM100 miscompiles dual-layout 2D stores of the
+        # same quantized tile inside one kernel (corrupting every row % 4 == 1
+        # of QT). Quantize once into Q and derive QT via the byte-exact tiled
+        # transpose kernel.
+        q, scales, _, _ = _quantize_weights_raw(
             w,
-            q,
-            qt,
-            scales,
-            scales_t,
-            n,
-            k,
-            128,
-            use_ue8m0,
-            store_normal,
-            store_transpose,
-            round_bf16,
-            packed_ue8m0,
-            num_warps=8,
+            use_ue8m0=use_ue8m0,
+            store_normal=True,
+            store_transpose=False,
+            round_bf16=round_bf16,
+            block_size=block_size,
+            packed_ue8m0=packed_ue8m0,
+            scale_div=scale_div,
         )
+        qt, scales_t = transpose_fp8_weight(q, scales)
         if packed_ue8m0:
-            if store_normal:
-                scales = _pack_u8_weight_scales(scales, n)
-            if store_transpose and not defer_transpose_pack:
-                scales_t = _pack_u8_weight_scales(scales_t, k)
+            scales = _pack_u8_weight_scales(scales, w.shape[1])
+            if not defer_transpose_pack:
+                scales_t = _pack_u8_weight_scales(scales_t, w.shape[2])
+        return q, scales, qt, scales_t
+    q, scales, qt, scales_t = _quantize_weights_raw(
+        w,
+        use_ue8m0=use_ue8m0,
+        store_normal=store_normal,
+        store_transpose=store_transpose,
+        round_bf16=round_bf16,
+        block_size=block_size,
+        packed_ue8m0=packed_ue8m0,
+        scale_div=scale_div,
+    )
+    if packed_ue8m0:
+        if store_normal:
+            scales = _pack_u8_weight_scales(scales, w.shape[1])
+        if store_transpose and not defer_transpose_pack:
+            scales_t = _pack_u8_weight_scales(scales_t, w.shape[2])
     return q, scales, qt, scales_t
 
 
@@ -483,10 +572,16 @@ def _weight_transpose_kernel(Q, QT, N: tl.constexpr, K: tl.constexpr, BLOCK: tl.
 def transpose_fp8_weight(qdata: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Transpose square-block FP8 weights without dequantization or requantization."""
     e, n, k = qdata.shape
+    block_size = n // scale.shape[1]
     qt = torch.empty((e, k, n), device=qdata.device, dtype=qdata.dtype)
     with torch.cuda.device(qdata.device):
-        _weight_transpose_kernel[(n // 128, k // 128, e)](
-            qdata.view(torch.uint8), qt.view(torch.uint8), n, k, 128, num_warps=8
+        _weight_transpose_kernel[(n // block_size, k // block_size, e)](
+            qdata.view(torch.uint8),
+            qt.view(torch.uint8),
+            n,
+            k,
+            block_size,
+            num_warps=4 if block_size < 128 else 8,
         )
     return qt, scale.transpose(1, 2).contiguous()
 
@@ -505,11 +600,14 @@ def _column_quant_kernel(
     USE_UE8M0: tl.constexpr,
 ):
     block, cb = tl.program_id(0), tl.program_id(1)
-    source = tl.load(Meta + block * 6).to(tl.int64)
-    count = tl.load(Meta + block * 6 + 1)
-    group_start = tl.load(Meta + block * 6 + 3).to(tl.int64)
-    group_size = tl.load(Meta + block * 6 + 4)
-    group_offset = tl.load(Meta + block * 6 + 5)
+    sub_blocks: tl.constexpr = 128 // BK
+    meta_idx = block // sub_blocks
+    sub_off = (block % sub_blocks) * BK
+    source = tl.load(Meta + meta_idx * 6).to(tl.int64) + sub_off
+    count = tl.maximum(tl.load(Meta + meta_idx * 6 + 1) - sub_off, 0)
+    group_start = tl.load(Meta + meta_idx * 6 + 3).to(tl.int64)
+    group_size = tl.load(Meta + meta_idx * 6 + 4)
+    group_offset = tl.load(Meta + meta_idx * 6 + 5) + sub_off
     r = tl.arange(0, BK)
     c = (cb * BN + tl.arange(0, BN)).to(tl.int64)
     x = tl.load(
@@ -524,21 +622,16 @@ def _column_quant_kernel(
     tl.store(S + block.to(tl.int64) * H + c, scale, mask=c < H)
 
 
-def quantize_columns(x: torch.Tensor, layout: GroupedLayout) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize along tokens into the device's native K-grouped wgrad layout.
-
-    The flat FP8 payload concatenates ``[H,padded_tokens_e]`` matrices. Scales
-    have logical shape ``[H,sum(padded_tokens_e)/128]`` with MN-major strides.
-    Every padding value is zero and every padding scale is finite and nonzero.
-    On SM100 the payload is contiguous ``[sum(padded_tokens_e),H]`` for TN,
-    with contiguous ``[sum(padded_tokens_e)/128,H]`` power-of-two scales.
-    """
+def quantize_columns(
+    x: torch.Tensor, layout: GroupedLayout, block_size: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along tokens into the device's native K-grouped wgrad layout."""
     p, h = layout.rows.numel(), x.shape[1]
     q = torch.empty(p * h, dtype=torch.float8_e4m3fn, device=x.device)
-    scales = torch.empty_strided((h, p // 128), (1, h), dtype=torch.float32, device=x.device)
+    scales = torch.empty_strided((h, p // block_size), (1, h), dtype=torch.float32, device=x.device)
     if p:
         with torch.cuda.device(x.device):
-            _column_quant_kernel[(p // 128, triton.cdiv(h, 32))](
+            _column_quant_kernel[(p // block_size, triton.cdiv(h, 32))](
                 x,
                 q,
                 scales,
@@ -546,7 +639,7 @@ def quantize_columns(x: torch.Tensor, layout: GroupedLayout) -> tuple[torch.Tens
                 h,
                 x.stride(0),
                 x.stride(1),
-                128,
+                block_size,
                 32,
                 layout.use_ue8m0,
             )
@@ -555,11 +648,13 @@ def quantize_columns(x: torch.Tensor, layout: GroupedLayout) -> tuple[torch.Tens
     return q, scales
 
 
-def _weight_gradient(x, grad_output, layout, shape, dtype):
-    return _weight_gradient_quantized_input(*quantize_columns(x, layout), grad_output, layout, shape, dtype)
+def _weight_gradient(x, grad_output, layout, shape, dtype, block_size: int = 128):
+    return _weight_gradient_quantized_input(
+        *quantize_columns(x, layout, block_size), grad_output, layout, shape, dtype, block_size
+    )
 
 
-def _weight_gradient_quantized_input(qb, sb, grad_output, layout, shape, dtype):
+def _weight_gradient_quantized_input(qb, sb, grad_output, layout, shape, dtype, block_size: int = 128):
     """Write SM100 gradients directly; bound the mandatory SM90 FP32 workspace.
 
     Chunk only the expert dimension, never an expert's token reduction. The
@@ -572,7 +667,7 @@ def _weight_gradient_quantized_input(qb, sb, grad_output, layout, shape, dtype):
     dw = torch.empty(shape, device=grad_output.device, dtype=dtype)
     if not layout.rows.numel():
         return dw.zero_()
-    qa, sa = quantize_columns(grad_output, layout)
+    qa, sa = quantize_columns(grad_output, layout, block_size)
     if layout.use_ue8m0:
         # The SM100 scale-packing kernel supports at most 128 groups per call.
         begin = 0
@@ -583,13 +678,13 @@ def _weight_gradient_quantized_input(qb, sb, grad_output, layout, shape, dtype):
             output = dw[expert:end_expert]
             if end > begin:
                 deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
-                    (qa[begin:end], sa[begin // 128 : end // 128]),
-                    (qb[begin:end], sb[begin // 128 : end // 128]),
+                    (qa[begin:end], sa[begin // block_size : end // block_size]),
+                    (qb[begin:end], sb[begin // block_size : end // block_size]),
                     output,
                     ks,
                     layout.ks[expert:end_expert],
                     None,
-                    recipe=(1, 1, 128),
+                    recipe=(1, 1, block_size),
                     use_psum_layout=False,
                 )
             else:
@@ -722,7 +817,7 @@ class GroupedLinear(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, weight, layout, recompute_weight=True, free_input=False):
+    def forward(ctx, x, weight, layout, recompute_weight=True, free_input=False, block_size=128):
         """Return BF16 output and save independently quantized token-axis inputs.
 
         When ``free_input=True``, ``x`` must be a private, single-consumer
@@ -731,46 +826,50 @@ class GroupedLinear(torch.autograd.Function):
         FP8 operands are materialized (unless BF16 ``x`` itself is retained for
         wgrad).
         """
+        use_packed_ue8m0 = layout.use_ue8m0 and block_size == 128
         with torch.cuda.device(x.device):
             import deep_gemm
 
-            from .fp8_weight import FP8ExpertWeight
+            from .....distributed.fsdp2.low_precision_weight import GatheredWeight
 
-            if isinstance(weight, FP8ExpertWeight):
-                qw, sw, qwt, swt = weight.qdata, weight.scale, None, None
+            if isinstance(weight, GatheredWeight) and weight.fmt == "fp8":
+                qw, sw = weight.payload
+                qwt, swt = None, None
                 recompute_weight = True
             else:
                 qw, sw, qwt, swt = quantize_weights(
                     weight,
                     use_ue8m0=layout.use_ue8m0,
                     store_transpose=ctx.needs_input_grad[0] and not recompute_weight,
-                    packed_ue8m0=layout.use_ue8m0,
+                    block_size=block_size,
+                    packed_ue8m0=use_packed_ue8m0,
                     defer_transpose_pack=True,
                 )
             ctx.layout = layout
+            ctx.block_size = block_size
             ctx.weight_shape = weight.shape
             ctx.weight_dtype = weight.dtype
             ctx.input_shape = x.shape
             ctx.input_dtype = x.dtype
             n_padded = layout.rows.numel()
-            rq = quantize_rows(x, layout, packed_ue8m0=layout.use_ue8m0) if n_padded else None
+            rq = quantize_rows(x, layout, block_size, packed_ue8m0=use_packed_ue8m0) if n_padded else None
             # Wgrad needs token-axis quantization, not a transpose of the forward
             # row quantization. Produce it from BF16 now so autograd need not
             # retain that larger source activation until backward.
             # Sparse expert groups can expand substantially when padded. Keep
             # BF16 instead when it is smaller than the FP8 payload plus scales.
-            column_bytes = n_padded * (x.shape[1] + 4 * (x.shape[1] // 128))
+            column_bytes = n_padded * (x.shape[1] + 4 * (x.shape[1] // block_size))
             ctx.quantized_input = column_bytes < x.numel() * x.element_size()
             qx, sx = None, None
             if ctx.needs_input_grad[1]:
-                qx, sx = quantize_columns(x, layout) if ctx.quantized_input else (x, None)
+                qx, sx = quantize_columns(x, layout, block_size) if ctx.quantized_input else (x, None)
             if free_input and (ctx.quantized_input or not ctx.needs_input_grad[1]):
                 x.untyped_storage().resize_(0)
+            output = x.new_empty((n_padded, weight.shape[1]))
             del x
-            output = weight.new_empty((n_padded, weight.shape[1]))
             if n_padded:
-                use_psum = layout.use_ue8m0 and layout.psum is not None
-                recipe = (1, 1, 128) if sw.dtype == torch.int32 else (1, 128, 128)
+                use_psum = use_packed_ue8m0 and layout.psum is not None
+                recipe = (1, 1, 128) if sw.dtype == torch.int32 else (1, block_size, block_size)
                 deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
                     rq,
                     (qw, sw),
@@ -817,20 +916,23 @@ class GroupedLinear(torch.autograd.Function):
             # Local references keep operands alive until their last use below.
             ctx.maybe_clear_saved_tensors()
             layout = ctx.layout
+            block_size = ctx.block_size
+            use_packed_ue8m0 = layout.use_ue8m0 and block_size == 128
             dx = dw = None
             if ctx.needs_input_grad[0]:
                 if source_weight is not None:
-                    from .fp8_weight import FP8ExpertWeight
+                    from .....distributed.fsdp2.low_precision_weight import GatheredWeight
 
-                    if isinstance(source_weight, FP8ExpertWeight):
+                    if isinstance(source_weight, GatheredWeight) and source_weight.fmt == "fp8":
                         # Square blocks preserve the exact quantization under transpose.
-                        qwt, swt = transpose_fp8_weight(source_weight.qdata, source_weight.scale)
+                        qwt, swt = transpose_fp8_weight(*source_weight.payload)
                     else:
                         _, _, qwt, swt = quantize_weights(
                             source_weight,
                             use_ue8m0=layout.use_ue8m0,
                             store_normal=False,
-                            packed_ue8m0=layout.use_ue8m0,
+                            block_size=block_size,
+                            packed_ue8m0=use_packed_ue8m0,
                         )
                 elif swt is not None and swt.dtype == torch.uint8:
                     swt = _pack_u8_weight_scales(swt, ctx.input_shape[1])
@@ -838,10 +940,10 @@ class GroupedLinear(torch.autograd.Function):
                     (layout.rows.numel(), ctx.input_shape[1]), device=grad_output.device, dtype=ctx.input_dtype
                 )
                 if padded_dx.shape[0]:
-                    use_psum = layout.use_ue8m0 and layout.psum is not None
-                    recipe = (1, 1, 128) if swt.dtype == torch.int32 else (1, 128, 128)
+                    use_psum = use_packed_ue8m0 and layout.psum is not None
+                    recipe = (1, 1, 128) if swt.dtype == torch.int32 else (1, block_size, block_size)
                     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                        quantize_rows(grad_output, layout, packed_ue8m0=layout.use_ue8m0),
+                        quantize_rows(grad_output, layout, block_size, packed_ue8m0=use_packed_ue8m0),
                         (qwt, swt),
                         padded_dx,
                         layout.psum if use_psum else layout.groups,
@@ -866,11 +968,13 @@ class GroupedLinear(torch.autograd.Function):
             if ctx.needs_input_grad[1]:
                 if ctx.quantized_input:
                     dw = _weight_gradient_quantized_input(
-                        qx, sx, grad_output, layout, ctx.weight_shape, ctx.weight_dtype
+                        qx, sx, grad_output, layout, ctx.weight_shape, ctx.input_dtype, block_size
                     )
                 else:
-                    dw = _weight_gradient(qx, grad_output, layout, ctx.weight_shape, ctx.weight_dtype)
-            return dx, dw, None, None, None
+                    dw = _weight_gradient(qx, grad_output, layout, ctx.weight_shape, ctx.input_dtype, block_size)
+                if dw.dtype != ctx.weight_dtype:
+                    dw = dw.to(ctx.weight_dtype)
+            return dx, dw, None, None, None, None
 
 
 @triton.jit

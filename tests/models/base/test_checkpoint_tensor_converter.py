@@ -1143,8 +1143,8 @@ class TestDeepseekV4ConverterConvert:
 
         exported = dict(DeepseekV4CheckpointTensorConverter(num_experts=NUM_EXPERTS).export_weights(model))
 
-        assert fp4_calls == [(torch.bfloat16, 32)]
-        assert fp8_calls == [(torch.bfloat16, 32, "ue8m0", torch.float8_e8m0fnu)]
+        assert fp4_calls == [(torch.float32, 32)]
+        assert fp8_calls == [(torch.float32, 32, "ue8m0", torch.float8_e8m0fnu)]
         assert exported[expert_origin].dtype == torch.int8
         assert exported[expert_origin].shape == (4, 16)
         assert exported["layers.0.ffn.experts.0.w1.scale"].dtype == torch.float8_e8m0fnu
@@ -2981,3 +2981,137 @@ def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path, thinker_t
     )
     with pytest.raises(ValueError, match="Unexpected fused expert layout"):
         moe_split.main(str(transposed_dir), str(tmp_path / "vl_transposed_out"))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_export_name_mapper_parity():
+    """Verify get_export_name_mapper matches export_weights naming, FP32 retention, and frozen table skips."""
+    from veomni.models.checkpoint import get_export_name_mapper
+    from veomni.models.transformers.deepseek_v41.checkpoint_tensor_converter import (
+        DeepseekV41ReleaseSourceConverter,
+        _build_release_key_map,
+    )
+
+    # 1) Kimi-K3: fused MoE experts expand to w1/w3/w2, and frozen PLE shard tables are skipped
+    class _KimiStub(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.ple = torch.nn.Module()
+            self.model.ple.ple_embedding = torch.nn.Module()
+            self.model.ple.ple_embedding.ngram_embedding = torch.nn.Module()
+            self.model.ple.ple_embedding.ngram_embedding.shard_0 = torch.nn.Linear(4, 4, bias=False)
+            self.model.ple.ple_embedding.ngram_embedding.shard_0.weight.requires_grad_(False)
+
+        @staticmethod
+        def _create_checkpoint_tensor_converter(_model=None):
+            return KimiK3CheckpointTensorConverter(num_experts=2)
+
+    kimi_mapper = get_export_name_mapper(_KimiStub())
+    assert "model.ple.ple_embedding.ngram_embedding.shard_0.weight" in kimi_mapper.skip_names
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.A_log") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.dt_bias") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.block_sparse_moe.gate.e_score_correction_bias") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.q_proj.weight") is False
+    assert kimi_mapper.map_expert("model.layers.0.block_sparse_moe.experts.gate_up_proj", 1) == [
+        ("model.layers.0.block_sparse_moe.experts.1.w1.weight", "gate"),
+        ("model.layers.0.block_sparse_moe.experts.1.w3.weight", "up"),
+    ]
+    assert kimi_mapper.map_expert("model.layers.0.block_sparse_moe.experts.down_proj", 1) == [
+        ("model.layers.0.block_sparse_moe.experts.1.w2.weight", "down"),
+    ]
+
+    # 2) DeepSeek-V4: release reverse mapping, wrapper lookup, fused-key expansion, and disabled MTP skip
+    dsv4_conv = DeepseekV4CheckpointTensorConverter(num_experts=2, enable_mtp=False)
+
+    class _DSV4Inner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="deepseek_v4")
+
+        @staticmethod
+        def _create_checkpoint_tensor_converter(_model=None):
+            return dsv4_conv
+
+    class _DDPWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.module = inner
+
+    dsv4_mapping = {
+        "layers.0.attn.wq_a.weight": 1,
+        "layers.0.attn.wq_a.weight.scale": 1,
+        "layers.0.attn.compressor.norm.weight": 1,
+        "layers.0.attn.kv_norm.weight": 1,
+        "model.layers.0.mlp.experts.gate_up_proj": 1,
+        "model.layers.0.mlp.experts.down_proj": 1,
+    }
+    outer_wrapped = _DDPWrapper(_DSV4Inner())
+    outer_wrapped._veomni_fqn_to_index_mapping = dict(dsv4_mapping)
+    dsv4_mapper = get_export_name_mapper(outer_wrapped)
+    # Must not mutate caller's fqn_to_index_mapping when expanding fused expert keys.
+    assert "model.layers.0.mlp.experts.gate_up_proj" in outer_wrapped._veomni_fqn_to_index_mapping
+    assert dsv4_mapper.map_dense("model.layers.0.self_attn.q_a_proj.weight") == "layers.0.attn.wq_a.weight"
+    assert dsv4_mapper.map_dense("model.layers.0.self_attn.compressor.kv_norm.weight") == (
+        "layers.0.attn.compressor.norm.weight"
+    )
+    assert dsv4_mapper.map_dense("model.layers.0.self_attn.kv_norm.weight") == "layers.0.attn.kv_norm.weight"
+    assert dsv4_mapper.map_dense("lm_head.weight") is None
+    assert dsv4_mapper.keep_fp32("layers.0.attn.attn_sink") is True
+    assert dsv4_mapper.keep_fp32("layers.0.ffn.gate.bias") is True
+    assert dsv4_mapper.keep_fp32("layers.0.attn.wq_a.weight") is False
+    assert dsv4_mapper.map_expert("model.layers.0.mlp.experts.gate_up_proj", 0) == [
+        ("layers.0.ffn.experts.0.w1.weight", "gate"),
+        ("layers.0.ffn.experts.0.w3.weight", "up"),
+    ]
+    assert dsv4_mapper.map_expert("model.layers.0.mlp.experts.down_proj", 0) == [
+        ("layers.0.ffn.experts.0.w2.weight", "down"),
+    ]
+    # Unmapped / disabled MTP expert stacks return [] instead of falling back to raw keys.
+    assert dsv4_mapper.map_expert("model.mtp.0.mlp.experts.gate_up_proj", 0) == []
+    assert dsv4_mapper.map_expert("model.mtp.0.mlp.experts.down_proj", 0) == []
+
+    # Direct converter call on a wrapped model also discovers _veomni_fqn_to_index_mapping on .module.
+    inner_with_map = _DSV4Inner()
+    inner_with_map._veomni_fqn_to_index_mapping = dict(dsv4_mapping)
+    inner_mapper = dsv4_conv.get_export_name_mapper(_DDPWrapper(inner_with_map))
+    assert inner_mapper.map_dense("model.layers.0.self_attn.q_a_proj.weight") == "layers.0.attn.wq_a.weight"
+
+    # 3) DeepSeek-V4.1: skip only frozen ngram params (keep trainable ngram params), preserve FP32 suffixes
+    v41_cfg = SimpleNamespace(
+        model_type="deepseek_v41",
+        text_config=SimpleNamespace(
+            num_hidden_layers=1, num_nextn_predict_layers=0, engram_layer_ids=[], compress_ratios=[0]
+        ),
+        enable_vision=False,
+    )
+    exact_map, expert_prefixes = _build_release_key_map(v41_cfg, bare_backbone=False)
+
+    class _DSV41Stub(torch.nn.Module):
+        def __init__(self, *, engram_trainable: bool):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.ngram = torch.nn.Module()
+            self.model.ngram.table = torch.nn.Parameter(torch.zeros(4, 4), requires_grad=engram_trainable)
+            self.model.ngram.register_buffer("table_scale", torch.ones(4, 1))
+
+        def _create_checkpoint_tensor_converter(self, _model=None):
+            return DeepseekV41ReleaseSourceConverter(
+                v41_cfg, inner=None, bare_backbone=False, exact_map=exact_map, expert_prefixes=expert_prefixes
+            )
+
+    frozen_mapper = get_export_name_mapper(_DSV41Stub(engram_trainable=False), skip_frozen_engram=True)
+    assert "model.ngram.table" in frozen_mapper.skip_names
+    assert "model.ngram.table_scale" in frozen_mapper.skip_names
+    assert frozen_mapper.map_dense("model.layers.0.self_attn.wq_a.weight") == "layers.0.attn.wq_a.weight"
+    assert frozen_mapper.keep_fp32("layers.0.attn.attn_sink") is True
+    assert frozen_mapper.keep_fp32("layers.0.attn.wq_a.weight") is False
+    assert frozen_mapper.map_expert("model.mtp.0.mlp.experts.gate_up_proj", 0) == []
+
+    trainable_mapper = get_export_name_mapper(_DSV41Stub(engram_trainable=True), skip_frozen_engram=True)
+    assert "model.ngram.table" not in trainable_mapper.skip_names
+    assert "model.ngram.table_scale" in trainable_mapper.skip_names
+
+    all_engram_mapper = get_export_name_mapper(_DSV41Stub(engram_trainable=False), skip_frozen_engram=False)
+    assert "model.ngram.table" not in all_engram_mapper.skip_names
+    assert "model.ngram.table_scale" not in all_engram_mapper.skip_names

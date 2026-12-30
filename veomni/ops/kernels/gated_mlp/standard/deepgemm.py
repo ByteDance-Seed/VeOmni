@@ -83,42 +83,49 @@ def wrapper(
             f"gated_mlp/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "
             "DeepGEMM ships blockwise FP8 kernels only."
         )
-    if block_size is not None and block_size != _BLOCK:
-        raise ValueError(
-            f"gated_mlp/standard/deepgemm supports only block_size={_BLOCK}, got {block_size}. "
-            "The block width is part of DeepGEMM's blockwise FP8 recipe, not a per-call choice. "
-            "``None`` means the row's own recipe."
-        )
+    if block_size is not None and (type(block_size) is not int or block_size not in (32, 128)):
+        raise ValueError(f"gated_mlp/standard/deepgemm supports block_size in (32, 128), got {block_size!r}.")
     gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="deepgemm", activation=activation).weights
 
     if not is_nvidia_cuda_device(x.device) or get_gpu_compute_capability(x.device) not in (90, 100):
         raise RuntimeError("deepgemm requires NVIDIA Hopper SM90 or Blackwell SM100.")
+    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+    from ...moe_experts.shared.deepgemm import (
+        GroupedLinear,
+        RecomputedSwiGLU,
+        get_uniform_layout,
+        validate_deepgemm_block_size,
+    )
+
+    width = validate_deepgemm_block_size(block_size, x.device)
     if x.ndim < 2 or x.dtype != torch.bfloat16:
         raise ValueError("deepgemm requires BF16 input with at least 2 dimensions.")
     intermediate, hidden = gate_w.shape
     if up_w.shape != (intermediate, hidden) or down_w.shape != (hidden, intermediate) or x.shape[-1] != hidden:
         raise ValueError("Incompatible gated-MLP weight shapes or hidden dimension.")
-    if min(hidden, intermediate) == 0 or hidden % _BLOCK or intermediate % _BLOCK:
-        raise ValueError("FP8 gated-MLP requires positive dimensions and hidden/intermediate multiples of 128.")
+    if min(hidden, intermediate) == 0 or hidden % width or intermediate % width:
+        raise ValueError(f"FP8 gated-MLP requires positive dimensions and hidden/intermediate multiples of {width}.")
     for weight in (gate_w, up_w, down_w):
-        if weight.dtype != torch.bfloat16 or weight.device != x.device:
-            raise ValueError("FP8 gated-MLP weights must be BF16 and on the same device as input.")
+        if weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != x.device:
+            raise ValueError("FP8 gated-MLP weights must be BF16 or FP32 and on the same device as input.")
     for bias, expected in ((gate_b, intermediate), (up_b, intermediate), (down_b, hidden)):
         if bias.numel() != 0 and (bias.shape != (expected,) or bias.device != x.device):
             raise ValueError("Non-empty gated-MLP bias must match its projection output width and device.")
 
-    from ...moe_experts.shared.deepgemm import GroupedLinear, RecomputedSwiGLU, get_uniform_layout
+    gate_w_src = unwrap_gathered_weight(gate_w)
+    up_w_src = unwrap_gathered_weight(up_w)
+    down_w_src = unwrap_gathered_weight(down_w)
 
     x_2d = x.reshape(-1, hidden)
-    layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
+    layout = get_uniform_layout(x_2d.shape[0], 1, x.device, block_size=width)
     # gate and up share one GEMM: their operands are the same activation, so
     # concatenating them along the output axis halves the launch count and the
     # activation quantization.
-    fc1 = torch.cat((gate_w, up_w), dim=0).unsqueeze(0).contiguous()
-    fc2 = down_w.contiguous().unsqueeze(0)
-    recompute_fc2 = isinstance(down_w, torch.nn.Parameter) and down_w.is_contiguous()
+    fc1 = torch.cat((gate_w_src, up_w_src), dim=0).unsqueeze(0).contiguous()
+    fc2 = down_w_src.contiguous().unsqueeze(0)
+    recompute_fc2 = isinstance(down_w, torch.nn.Parameter) and down_w_src.is_contiguous()
 
-    projected = GroupedLinear.apply(x_2d, fc1, layout, False)
+    projected = GroupedLinear.apply(x_2d, fc1, layout, False, False, width)
     if gate_b.numel() > 0 or up_b.numel() > 0:
         gb = gate_b.to(projected.dtype) if gate_b.numel() > 0 else projected.new_zeros(intermediate)
         ub = up_b.to(projected.dtype) if up_b.numel() > 0 else projected.new_zeros(intermediate)
@@ -139,7 +146,7 @@ def wrapper(
             "GEMM's forward and backward, so another activation needs its own kernel."
         )
     activated = RecomputedSwiGLU.apply(projected, swiglu_limit)
-    out_2d = GroupedLinear.apply(activated, fc2, layout, recompute_fc2)
+    out_2d = GroupedLinear.apply(activated, fc2, layout, recompute_fc2, False, width)
     if down_b.numel() > 0:
         out_2d = out_2d + down_b.to(out_2d.dtype)
     return out_2d.reshape(*x.shape[:-1], hidden)

@@ -190,7 +190,6 @@ class OmniModuleRuntime(VeOmniModelRuntime):
                 self.args = deepcopy(args)
                 fsdp_config = self.args.accelerator.fsdp_config
                 fsdp_config.mixed_precision.enable = False
-                fsdp_config.low_precision_all_gather = []
                 if self.wrap_omni_model:
                     # The composed parent owns this module's wrap, so it reads the
                     # top-level mixed precision; the per-module copy above cannot
