@@ -691,7 +691,6 @@ class TestGlm5NextConverter:
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_per_expert_checkpoint_loads_into_fused_experts(self, tmp_path, monkeypatch):
         """Released Flash checkpoints may ship per-expert routed experts under language_model."""
-        monkeypatch.setenv("MODELING_BACKEND", "veomni")
         from safetensors.torch import save_file
 
         from tests.models.tiny_configs import tiny_glm5_next_config

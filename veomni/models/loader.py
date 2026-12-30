@@ -30,7 +30,6 @@ from veomni.models.configuration_base import as_hf_config
 from veomni.models.registry import get_model_class
 from veomni.plugins import load_plugins, resolve_modeling_loader
 from veomni.utils import logging
-from veomni.utils.env import get_env
 
 
 logger = logging.get_logger(__name__)
@@ -143,7 +142,9 @@ class CustomizedModelingLoader(BaseModelLoader):
 
 def get_loader(model_config, modeling_backend: str | None = None):
     """Return a HuggingFace, plugin, or customized loader for ``model_config``."""
-    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    from ..arguments.arguments_types import _resolve_modeling_backend
+
+    resolved_backend = _resolve_modeling_backend(modeling_backend)
     if resolved_backend == "hf":
         model_cls = get_model_class(model_config, modeling_backend=resolved_backend)
         return HuggingfaceLoader(model_cls=model_cls)

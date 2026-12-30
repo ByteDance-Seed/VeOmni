@@ -252,7 +252,6 @@ def test_the_class_the_omni_registry_builds_decides_the_meta_build(monkeypatch, 
     """The class the registry resolves (as BAGEL's VAE does) decides the meta build."""
     from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 
-    monkeypatch.delenv("MODELING_BACKEND", raising=False)
     model_type = "offline_cache_marker_test"
     OMNI_MODEL_REGISTRY[model_type] = (lambda: module_cls) if module_cls is not None else (lambda: nn.Linear)
     try:

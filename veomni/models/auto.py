@@ -249,13 +249,12 @@ def build_foundation_model(
 
     from copy import copy
 
-    from ..arguments.arguments_types import use_modeling_backend
+    from ..arguments.arguments_types import _resolve_modeling_backend, use_modeling_backend
     from ..ops.install import apply_veomni_attention_patch
-    from ..utils.env import get_env
     from .configuration_base import as_veomni_config
 
-    effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
-    if effective_backend == "veomni" and get_env("MODELING_BACKEND") == "hf":
+    effective_backend = _resolve_modeling_backend(modeling_backend)
+    if effective_backend == "veomni":
         apply_veomni_attention_patch()
 
     if ops_implementation is not None and modeling_backend is not None:

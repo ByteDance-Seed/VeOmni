@@ -45,7 +45,6 @@ except ImportError:
 
 from veomni.plugins import load_plugins, resolve_modeling_config
 from veomni.utils import logging
-from veomni.utils.env import get_env
 from veomni.utils.registry import Registry
 
 
@@ -78,15 +77,16 @@ def raise_unsupported_veomni_modeling(model_name: str) -> None:
     supported = ", ".join(sorted(MODELING_REGISTRY.valid_keys())) or "none"
     raise RuntimeError(
         f"{model_name} is not registered in veomni.models; registered model types: {supported}. "
-        "Set MODELING_BACKEND=hf to load the upstream HuggingFace class without VeOmni model kernels."
+        "Pass modeling_backend='hf' to load the upstream HuggingFace class without VeOmni model kernels."
     )
 
 
 def get_model_config(config_path: str, modeling_backend: str | None = None, **kwargs):
     """Load a config, replacing it with a registered class when one exists."""
+    from ..arguments.arguments_types import _resolve_modeling_backend
     from .configuration_base import get_veomni_config_class
 
-    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    resolved_backend = _resolve_modeling_backend(modeling_backend)
     if resolved_backend != "hf":
         load_plugins()
         custom_cfg = resolve_modeling_config(config_path, **kwargs)
@@ -130,10 +130,11 @@ def get_model_config(config_path: str, modeling_backend: str | None = None, **kw
     return get_veomni_config_class(config_class).from_pretrained(config_path, **kwargs)
 
 
-def get_model_processor(processor_path: str, **kwargs):
+def get_model_processor(processor_path: str, modeling_backend: str | None = None, **kwargs):
     """Load a processor, replacing it with a registered class when one exists."""
-    modeling_backend = get_env("MODELING_BACKEND")
-    if modeling_backend == "hf":
+    from ..arguments.arguments_types import _resolve_modeling_backend
+
+    if _resolve_modeling_backend(modeling_backend) == "hf":
         logger.info_rank0("[PROCESSOR] Force loading model processor from Huggingface.")
         return AutoProcessor.from_pretrained(processor_path, **kwargs)
 
@@ -192,9 +193,11 @@ def get_model_class(model_config: PretrainedConfig, modeling_backend: str | None
             arch_name = arch_name[0]
         return arch_name
 
+    from ..arguments.arguments_types import _resolve_modeling_backend
+
     arch_name = get_model_arch_from_config(model_config)
     model_type = model_config.model_type
-    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    resolved_backend = _resolve_modeling_backend(modeling_backend)
     if resolved_backend != "hf":
         # A SeedOmni module is one class: it carries its own graph hooks, so the
         # registry lookup is the whole story.

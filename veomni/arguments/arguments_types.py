@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, 
 
 from ..ops.registry import OpsSelection
 from ..utils import logging
-from ..utils.env import get_env
 
 
 if TYPE_CHECKING:
@@ -1774,7 +1773,7 @@ def _resolve_modeling_backend(modeling_backend: Optional[str] = None) -> str:
     override = _MODELING_BACKEND_OVERRIDE.get()
     if override is not None:
         return override
-    return get_env("MODELING_BACKEND")
+    return "veomni"
 
 
 @contextmanager
@@ -2128,7 +2127,7 @@ class OpsImplementationConfig:
             )
         effective_backend = _resolve_modeling_backend(modeling_backend)
         if effective_backend != "veomni":
-            raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
+            raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
 
     @staticmethod
     def validate_attention_backend(implementation: Optional[str], *, modeling_backend: Optional[str] = None) -> None:
@@ -2142,7 +2141,7 @@ class OpsImplementationConfig:
             raise ValueError(f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend.")
         effective_backend = _resolve_modeling_backend(modeling_backend)
         if effective_backend != "veomni":
-            raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
+            raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
         if implementation == "veomni_flash_attention_aiter_with_sp":
             raise ValueError(
                 "veomni_flash_attention_aiter_with_sp is not a supported attention implementation; "

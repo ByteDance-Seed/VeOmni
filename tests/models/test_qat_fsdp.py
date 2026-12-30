@@ -265,6 +265,5 @@ def test_qwen3_torchao_qat_two_gpu_fsdp2_checkpoint_resume(tmp_path, monkeypatch
     if emulated is False and any(get_gpu_compute_capability(rank) < 100 for rank in range(_LAUNCH.nproc)):
         pytest.skip("Native MXFP8 requires two NVIDIA SM100+ devices.")
     pytest.importorskip("torchao")
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     kwargs = {"dtype": dtype} if emulated is None else {"dtype": dtype, "emulated": emulated}
     torchrun(_fsdp_worker, _LAUNCH.nproc, str(tmp_path), {"name": "torchao", "kwargs": kwargs})

@@ -107,9 +107,10 @@ def test_glm_moe_dsa_eager_matches_hf():
 
 
 @pytest.fixture(params=("sdpa", "veomni_sdpa"))
-def sdpa_mask_models(request, monkeypatch, index_topk):
+def sdpa_mask_models(request, index_topk):
+    from veomni.arguments.arguments_types import use_modeling_backend
+
     # Keep the HF and VeOmni SDPA names distinct while constructing the VeOmni model directly.
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
     torch.manual_seed(0)
 
     def build(implementation):
@@ -117,9 +118,10 @@ def sdpa_mask_models(request, monkeypatch, index_topk):
         config.index_topk = index_topk
         # Changing unrelated tokens can change MoE expert batch sizes and linear rounding.
         config.mlp_layer_types = ["dense"] * config.num_hidden_layers
-        ops = eager_ops_config()
-        ops.attn_implementation = implementation
-        model = _build_ours(config, ops).eval()
+        with use_modeling_backend("hf"):
+            ops = eager_ops_config()
+            ops.attn_implementation = implementation
+            model = _build_ours(config, ops).eval()
         assert model.config._attn_implementation == implementation
         assert model.model.layers[0].self_attn.veomni_attn.impl == implementation
         return model
