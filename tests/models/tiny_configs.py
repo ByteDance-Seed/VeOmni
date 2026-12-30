@@ -604,6 +604,36 @@ def tiny_ltx2_3_condition_config(architecture: str = "LTXVideoConditionModel", *
     return LTXVideoConditionModelConfig(**kwargs)
 
 
+def tiny_magi2_config(architecture: str = "Magi2Transformer") -> PretrainedConfig:
+    """One modality-specific dense block and one multi-head MoE block."""
+    from veomni.models.diffusers.magi2.configuration_magi2 import Magi2Config
+
+    return Magi2Config(
+        architectures=[architecture],
+        num_layers=2,
+        hidden_size=32,
+        head_dim=16,
+        num_heads_q=4,
+        num_heads_kv=2,
+        video_in_channels=4,
+        audio_in_channels=8,
+        text_in_channels=12,
+        intermediate_size=48,
+        mm_layers=[0],
+        mhc_config={"num_stream": 4},
+        moe_config={
+            "num_experts": 4,
+            "top_k": 2,
+            "num_heads": 2,
+            "moe_layers": [1],
+            "expert_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+            "modality_specific_expert_intermediate_size": 16,
+            "split_merge_intermediate_size": 32,
+        },
+    )
+
+
 def tiny_minimax_h3_config(architecture: str = "MiniMaxH3DiTModel", **overrides) -> PretrainedConfig:
     from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.configuration_minimax_h3_transformer import (
         MiniMaxH3DiTModelConfig,
