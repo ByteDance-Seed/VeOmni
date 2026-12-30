@@ -143,7 +143,8 @@ def build_mxfp4_qat_expert_hook(param, fqn: str) -> _MXFP4ExpertAllGather:
     local = param._sharded_local_tensor
     shape, dim, world = tuple(param._orig_size), param.fsdp_placement.dim, param.shard_mesh_from_root.size()
     if (
-        dim not in (0, 1)
+        param.is_dtensor
+        or dim not in (0, 1)
         or local.dtype not in (torch.float32, torch.bfloat16)
         or not local.is_contiguous()
         or shape[dim] % world
@@ -179,13 +180,16 @@ class _FP32AllGather:
         src = src.view(self.shape)
         if out is not None:
             if out.data_tensor.data_ptr() != src.data_ptr():
-                out.data_tensor.copy_(src)
+                with torch.autograd._unsafe_preserve_version_counter(out.data_tensor):
+                    out.data_tensor.copy_(src)
             return None
         return GatheredWeight(src, fmt="fp32"), ()
 
 
 def build_fp32_all_gather_hook(param, fqn: str) -> _FP32AllGather:
     """Build FP32 pass-through all-gather hook for an FSDP2-managed weight."""
+    if param.is_dtensor:
+        raise ValueError(f"FP32 all-gather does not support nested DTensor parameters: {fqn}.")
     local = param._sharded_local_tensor
     shape, padded_size, dim = tuple(param._orig_size), tuple(param.padded_sharded_param_size), param.fsdp_placement.dim
     if local.dtype != torch.float32 or not local.is_contiguous() or (dim != 0 and tuple(local.shape) != padded_size):
@@ -530,6 +534,14 @@ def register_low_precision_all_gather(
                     raise ValueError(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
                 skipped += 1
                 continue
+            if param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info:
+                if not allow_fallback:
+                    raise ValueError(f"{spec.dtype} all-gather does not support partial FSDP2 resharding: {fqn}.")
+                logger.warning_rank0(
+                    f"Skipping automatic low-precision all-gather on {fqn}: partial FSDP2 resharding is unsupported."
+                )
+                skipped += 1
+                continue
             param.reset_sharded_param()
             local = param._sharded_local_tensor
             if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
@@ -575,6 +587,8 @@ def reattach_low_precision_all_gather(model: nn.Module) -> int:
             if hook is None:
                 continue
             local = param._sharded_local_tensor
+            if not param.offload_to_cpu and local.device.type == "cpu":
+                continue
             if not hasattr(local, "fsdp_pre_all_gather"):
                 param.reset_sharded_param()
                 _bind_param_all_gather_hooks(param, hook)

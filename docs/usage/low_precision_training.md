@@ -297,12 +297,13 @@ Together they carry 2.0625 bytes per weight element before collective padding,
 compared with 2 bytes for BF16. This moves weight quantization onto the local
 shard and avoids quantizing the gathered weight on each rank.
 
-Requires eager native FSDP2 with BF16 mixed precision (including
-`CPUOffloadPolicy`). Pre-quantized MXFP8 transport requires even dim-0 sharding
-with both local dimensions divisible by 32 (otherwise falling back automatically
-to FP32 pass-through `fp32`).
+Requires native FSDP2 with BF16 mixed precision (including `CPUOffloadPolicy`).
+Pre-quantized MXFP8 transport requires even dim-0 sharding with both local
+dimensions divisible by 32 (otherwise falling back automatically to FP32
+pass-through `fp32`).
 Unselected tied embeddings and heads keep their ordinary FSDP behavior.
-Partial resharding and model compilation are unsupported with this option.
+Partial FSDP2 resharding is unsupported (parameters using partial resharding
+automatically fall back to ordinary BF16 all-gather).
 Per-site MXFP8 selections still apply.
 
 ---
@@ -377,7 +378,7 @@ See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yam
 for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
 for DeepGEMM requirements, `expert_fsdp_shard_dim`, and automatic FSDP2
 low-precision all-gather (quantizing bound QAT, DeepGEMM, and TorchAO FP32
-master weights directly without BF16 intermediate rounding under eager FSDP2
+master weights directly without BF16 intermediate rounding under native FSDP2
 mixed precision). When quantizing FP32 master weights directly with UE8M0
 scales, QAT and DeepSeek-V4 / V4.1 export default to Even/RTNE anti-cliff
 divisors (`7.0` for FP4 and `464.0` for FP8) so Step-0 checkpoints remain

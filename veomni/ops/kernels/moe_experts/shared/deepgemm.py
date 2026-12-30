@@ -51,7 +51,10 @@ def validate_deepgemm_block_size(block_size: int | None, device: torch.device) -
     if type(width) is not int or width not in (32, 128):
         raise ValueError(f"deepgemm supports block_size in (32, 128), got {block_size!r}.")
     if width == 32 and not _uses_ue8m0(device):
-        raise ValueError("deepgemm with block_size=32 requires NVIDIA Blackwell SM100 (UE8M0 microscaling).")
+        raise ValueError(
+            "deepgemm with block_size=32 requires NVIDIA Blackwell SM100 (UE8M0 microscaling). "
+            "Pass block_size=128 explicitly to override on SM90."
+        )
     return width
 
 

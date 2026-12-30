@@ -80,7 +80,7 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     # Reuse only the parameter's storage: a cast, a dequantization or a
     # ``contiguous()`` copy would keep a second BF16 weight alive across backward,
     # which is the largest temporary this row can create.
-    recompute_weight = isinstance(w, torch.nn.Parameter) and w.is_contiguous()
+    recompute_weight = isinstance(weight, torch.nn.Parameter) and w.is_contiguous()
     w_3d = w.contiguous().unsqueeze(0)
     out_2d = GroupedLinear.apply(x_2d, w_3d, layout, recompute_weight, False, width)
     if bias.numel() > 0:

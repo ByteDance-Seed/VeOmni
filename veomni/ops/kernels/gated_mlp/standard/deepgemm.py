@@ -123,7 +123,7 @@ def wrapper(
     # activation quantization.
     fc1 = torch.cat((gate_w_src, up_w_src), dim=0).unsqueeze(0).contiguous()
     fc2 = down_w_src.contiguous().unsqueeze(0)
-    recompute_fc2 = isinstance(down_w_src, torch.nn.Parameter) and down_w_src.is_contiguous()
+    recompute_fc2 = isinstance(down_w, torch.nn.Parameter) and down_w_src.is_contiguous()
 
     projected = GroupedLinear.apply(x_2d, fc1, layout, False, False, width)
     if gate_b.numel() > 0 or up_b.numel() > 0:

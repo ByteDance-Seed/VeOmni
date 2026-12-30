@@ -18,12 +18,22 @@ def is_tensorwise_fp8_weight(tensor: torch.Tensor) -> bool:
     return isinstance(tensor, Float8TrainingTensor) and role is GemmInputRole.WEIGHT
 
 
+_UNWRAP_VIEW_BACKWARDS = frozenset({"UnsqueezeBackward0", "ViewBackward0", "UnsafeViewBackward0", "AliasBackward0"})
+
+
 def is_low_precision_gathered_weight(tensor: torch.Tensor) -> bool:
     """Return whether ``tensor`` aliases an FSDP2-managed low-precision gathered weight."""
     if isinstance(tensor, GatheredWeight) or is_tensorwise_fp8_weight(tensor):
         return True
     grad_fn = getattr(tensor, "grad_fn", None)
-    return grad_fn is not None and type(grad_fn).__name__ == "_UnwrapGatheredWeightBackward"
+    while grad_fn is not None:
+        name = type(grad_fn).__name__
+        if name == "_UnwrapGatheredWeightBackward":
+            return True
+        if name not in _UNWRAP_VIEW_BACKWARDS or not grad_fn.next_functions:
+            return False
+        grad_fn = grad_fn.next_functions[0][0]
+    return False
 
 
 class GatheredWeight(torch.Tensor):

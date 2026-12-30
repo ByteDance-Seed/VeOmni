@@ -291,7 +291,10 @@ def wrapper(
     # Reuse only parameter storage: casts, QAT, concat and contiguous copies
     # can otherwise keep a larger BF16 temporary alive than the FP8 cache.
     # FSDP2 repopulates its unsharded Parameter before the backward hook.
-    recompute_weights = tuple(isinstance(w, torch.nn.Parameter) and w.is_contiguous() for w in (fc1_src, fc2_src))
+    recompute_weights = (
+        merged and isinstance(fc1_1_2_weight, torch.nn.Parameter) and fc1_src.is_contiguous(),
+        isinstance(fc2_weight, torch.nn.Parameter) and fc2_src.is_contiguous(),
+    )
     fc1, fc2 = fc1_src.contiguous(), fc2_src.contiguous()
     if get_parallel_state().ep_enabled:
         if e * get_parallel_state().ep_size != num_experts:
