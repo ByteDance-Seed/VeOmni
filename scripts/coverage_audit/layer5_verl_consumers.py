@@ -53,7 +53,8 @@ class _SimpleReplayManager:
     def reset_step(self, mode: str) -> None:
         self.mode = mode
 
-    def on_router_forward(self, module: torch.nn.Module, top_indices: torch.Tensor) -> torch.Tensor:
+    def on_router_forward(self, module: torch.nn.Module, top_indices: torch.Tensor, *args: Any) -> torch.Tensor:
+        del args
         key = id(module)
         if self.mode == "record":
             self.recorded[key] = top_indices.detach().clone()
