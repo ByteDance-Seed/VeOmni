@@ -33,9 +33,15 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+    Glm5NextTextLinearAttention,
     Glm5NextTextMLP,
     Glm5NextTextModel,
 )
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.import_utils import is_package_available
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _glm5_cls(architecture: str):
@@ -365,6 +371,38 @@ def test_glm5_next_text_registry_binds_checkpoint_hooks():
     glm5_pkg.register_glm5_next_text_modeling("Glm5NextTextModel")
     assert callable(Glm5NextTextModel._create_checkpoint_tensor_converter)
     assert callable(Glm5NextTextModel._convert_fqn_to_index_mapping)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")
+@pytest.mark.skipif(not is_package_available("triton_ascend_kernels"), reason="Requires Triton-Ascend KDA")
+def test_glm5_next_triton_kda_external_gates():
+    """Compare the model's externally gated KDA on a partial final chunk."""
+    torch.manual_seed(1234)
+    config = _tiny_config()
+    config.linear_head_dim = 128
+    ops = eager_ops_config()
+    config._set_ops_implementation(ops)
+    ref = Glm5NextTextLinearAttention(config, 0)
+    ops.chunk_kda_implementation = "triton"
+    config._set_ops_implementation(ops)
+    layer = Glm5NextTextLinearAttention(config, 0)
+    assert layer.veomni_chunk_kda.impl == "triton"
+    shape = (1, 67, config.linear_num_heads, config.linear_head_dim)
+    inputs = [torch.randn(shape, device=get_device_type(), dtype=torch.bfloat16) for _ in range(3)]
+    inputs += [
+        -torch.rand(shape, device=get_device_type()),
+        torch.rand(shape[:-1], device=get_device_type(), dtype=torch.bfloat16),
+    ]
+    inputs = [x.requires_grad_() for x in inputs]
+    dy = torch.randn_like(inputs[0])
+
+    def run(module):
+        y, _ = module._chunk_kda(*inputs, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True)
+        return (y, *torch.autograd.grad(y, inputs, dy))
+
+    for actual, expected in zip(run(layer), run(ref), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.01)
 
 
 def test_chunk_kda_full_chunk_keeps_finite_grads():

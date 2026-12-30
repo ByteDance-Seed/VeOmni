@@ -272,13 +272,14 @@ def test_fla_row_accepts_builds_with_the_full_contract(monkeypatch):
     assert "transpose_state_layout" not in captured
 
 
-def test_ascendc_row_is_device_gated_to_npu():
-    """The fused AscendC row must not resolve off Ascend NPUs."""
+@pytest.mark.parametrize("impl", ["ascendc", "triton"])
+def test_kda_npu_rows_are_device_gated(impl):
+    """NPU rows must not resolve off Ascend NPUs."""
     npu = getattr(torch, "npu", None)
     if npu is not None and npu.is_available():
         pytest.skip("contract is the non-npu raise; npu hosts resolve the row")
     with pytest.raises(RuntimeError, match="not registered for device"):
-        resolve_op("chunk_kda", "kimi_k3", "ascendc")
+        resolve_op("chunk_kda", "kimi_k3", impl)
 
 
 def test_default_resolution_prefers_the_platform_row():

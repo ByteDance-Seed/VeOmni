@@ -936,6 +936,10 @@ class Glm5NextTextLinearAttention(nn.Module):
         )
 
         self.forget_gate = Glm5NextTextForgetGate(config)
+        kda_impl = config.ops_config.chunk_kda_implementation
+        if kda_impl not in (None, "eager", "triton"):
+            raise ValueError(f"GLM-5.3-Flash supports eager or triton chunk KDA, got {kda_impl!r}.")
+        self.veomni_chunk_kda = VeomniOp("chunk_kda", "kimi_k3", kda_impl) if kda_impl == "triton" else None
         self.b_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
 
         self.g_a_proj = nn.Linear(self.hidden_size, self.head_dim, bias=False)
@@ -944,6 +948,30 @@ class Glm5NextTextLinearAttention(nn.Module):
         self.o_proj = nn.Linear(self.qkv_dim, self.hidden_size, bias=False)
 
         self.layer_type = config.layer_types[layer_idx]
+
+    def _chunk_kda(self, query, key, value, g, beta, initial_state, output_final_state, **kwargs):
+        # Only stateless calls use the NPU kernel. GLM already applied both gates outside KDA.
+        if self.veomni_chunk_kda is not None and initial_state is None and not output_final_state:
+            return self.veomni_chunk_kda(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=False,
+                use_beta_sigmoid_in_kernel=False,
+            )
+        return chunk_kimi_delta_attention(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            **kwargs,
+        )
 
     def _forget_gate_from_pre(self, forget_pre: torch.Tensor, head_slice: slice) -> torch.Tensor:
         """Apply A_log / dt_bias / softplus on a head-sharded forget projection."""
@@ -1042,7 +1070,7 @@ class Glm5NextTextLinearAttention(nn.Module):
             "safe_gate": False,
             "lower_bound": None,
         }
-        core_attn_out, _ = chunk_kimi_delta_attention(
+        core_attn_out, _ = self._chunk_kda(
             query,
             key,
             value,
@@ -1166,7 +1194,7 @@ class Glm5NextTextLinearAttention(nn.Module):
                 **_kda_gate_kwargs,
             )
         else:
-            core_attn_out, last_recurrent_state = chunk_kimi_delta_attention(
+            core_attn_out, last_recurrent_state = self._chunk_kda(
                 query,
                 key,
                 value,
