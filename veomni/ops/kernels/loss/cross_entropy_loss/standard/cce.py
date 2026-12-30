@@ -35,10 +35,12 @@ def forward(
     """Project only supervised rows and stream the vocabulary in 8192-column tiles."""
     from . import _cce_npu
 
+    if weight.numel() == 0:
+        raise RuntimeError("cce requires a nonempty ``weight`` (fused-linear path)")
     if hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise TypeError("Ascend CCE requires BF16 hidden states and weights")
-    if weight.ndim != 2 or weight.numel() == 0 or hidden.shape[-1] != weight.shape[1]:
-        raise ValueError("Ascend CCE expects hidden states and a nonempty [vocab, hidden] weight")
+    if weight.ndim != 2 or hidden.shape[-1] != weight.shape[1]:
+        raise ValueError("Ascend CCE expects hidden states and a [vocab, hidden] weight")
     x = hidden.reshape(-1, hidden.shape[-1])
     target = labels.flatten()
     if target.dtype != torch.long or target.numel() != x.shape[0]:
@@ -73,8 +75,10 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, Non
     dx = rows.new_zeros(shape) if dx_needed else None
     if not target.numel():
         return dx, None, torch.zeros_like(weight) if dw_needed else None
-    dh, dw = _cce_npu.backward(rows, weight, target, lse, 8192, ignore_index, dx_needed=dx_needed, dw_needed=dw_needed)
     factor = grad_output / denom
+    dh, dw = _cce_npu.backward(
+        rows, weight, target, lse, 8192, ignore_index, factor=factor, dx_needed=dx_needed, dw_needed=dw_needed
+    )
     if dx is not None:
-        dx.view(-1, shape[-1]).index_copy_(0, valid, dh * factor)
+        dx.view(-1, shape[-1]).index_copy_(0, valid, dh)
     return dx, None, dw.mul_(factor) if dw_needed else None

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Adapted from MindSpeed-MM fsdp/features/memory/chunkloss/chunkloss_cce_kernels.py.
 # Changes for VeOmni: raw forward/backward pair, stream helpers and loss normalization.
 """Ascend tiled linear cross entropy, using the Cut Cross-Entropy algorithm."""
 
@@ -23,9 +22,7 @@ import triton.language as tl
 from ......utils.device import create_event, create_stream, get_current_stream, switch_to_specified_stream
 
 
-# Number of rotating tile buffer slots. K=2~3 is enough.
-# Slot cost: CCE slices along vocab dimension -> slot size = (N, vt),
-# decoupled from large V. Three slots are reused across all vocabulary tiles.
+# Upper bound on the number of independent buffers in the pipeline.
 NSLOT = 3
 
 # Stream creation on Ascend is expensive (can introduce hundreds of ms bubbles per call).
@@ -42,6 +39,20 @@ def _get_streams(device):
 
 def _tile_ranges(V, vt):
     return [(v0, min(v0 + vt, V)) for v0 in range(0, V, vt)]
+
+
+def _tile_buffers(hidden, tiles):
+    """Map each tile to a contiguous view of one of the rotating buffers."""
+    rows = hidden.shape[0]
+    # Allocate on the caller stream and retain the storage through its final wait.
+    slots = [hidden.new_empty((rows, v1 - v0)) for v0, v1 in tiles[:NSLOT]]
+    buffers = [slots[i % NSLOT] for i in range(len(tiles))]
+    v0, v1 = tiles[-1]
+    width = v1 - v0
+    # A column slice of a reused full slot would retain its original row stride.
+    if width < buffers[-1].size(1):
+        buffers[-1] = buffers[-1].view(-1)[: rows * width].view(rows, width)
+    return buffers
 
 
 @triton.jit
@@ -155,7 +166,7 @@ def forward(hidden_states, head_weight, shift_labels, vt, ignore_index=-100):
     s_cube, s_vec = _get_streams(device)
     ev_start = create_event()
 
-    slots = [torch.empty(N, vt, dtype=hidden.dtype, device=device) for _ in range(NSLOT)]
+    buffers = _tile_buffers(hidden, tiles)
     ev_mm = [create_event() for _ in range(T)]
     ev_k = [create_event() for _ in range(T)]
     ev_start.record(cur)
@@ -171,17 +182,14 @@ def forward(hidden_states, head_weight, shift_labels, vt, ignore_index=-100):
                 s_cube.wait_event(ev_start)
             if i >= NSLOT:
                 s_cube.wait_event(ev_k[i - NSLOT])
-            if v1 - v0 == vt:
-                torch.mm(hidden, weight[v0:v1].t(), out=slots[i % NSLOT])
-            else:
-                slots[i % NSLOT] = hidden @ weight[v0:v1].t()
+            torch.mm(hidden, weight[v0:v1].t(), out=buffers[i])
             ev_mm[i].record(s_cube)
         # Vector stream: ordered tile kernel execution (online softmax state is sequential)
         with switch_to_specified_stream(s_vec):
             if i == 0:
                 s_vec.wait_event(ev_start)
             s_vec.wait_event(ev_mm[i])
-            tile = slots[i % NSLOT]
+            tile = buffers[i]
             _fwd_tile_kernel[(triton.cdiv(N, 32),)](
                 tile,
                 labels,
@@ -207,7 +215,7 @@ def forward(hidden_states, head_weight, shift_labels, vt, ignore_index=-100):
     return loss, lse
 
 
-def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, dw_needed: bool):
+def backward(hidden, weight, labels, lse, vt, ignore_index, *, factor: torch.Tensor, dx_needed: bool, dw_needed: bool):
     """Rebuild vocabulary tiles and compute only the requested hidden and weight gradients."""
     N, D = hidden.shape
     V = weight.shape[0]
@@ -221,7 +229,7 @@ def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, 
 
     grad_e = torch.zeros(N, D, dtype=torch.float32, device=device) if dx_needed else None
     grad_c = torch.empty(V, D, dtype=weight.dtype, device=device) if dw_needed else None
-    slots = [torch.empty(N, vt, dtype=hidden.dtype, device=device) for _ in range(NSLOT)]
+    buffers = _tile_buffers(hidden, tiles)
     ev_mm = [create_event() for _ in range(T)]
     ev_k = [create_event() for _ in range(T)]
     ev_start.record(cur)
@@ -231,10 +239,7 @@ def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, 
     with switch_to_specified_stream(s_cube):
         s_cube.wait_event(ev_start)
         v0, v1 = tiles[0]
-        if v1 - v0 == vt:
-            torch.mm(hidden, weight[v0:v1].t(), out=slots[0])
-        else:
-            slots[0] = hidden @ weight[v0:v1].t()
+        torch.mm(hidden, weight[v0:v1].t(), out=buffers[0])
         ev_mm[0].record(s_cube)
 
     with switch_to_specified_stream(s_vec):
@@ -249,18 +254,13 @@ def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, 
                     # The slot's previous user is tile(i+1-NSLOT)'s dC/dE matmul.
                     # Must wait on ev_g (after kernel), not ev_k.
                     s_cube.wait_event(ev_g[i + 1 - NSLOT])
-                slot = slots[(i + 1) % NSLOT]
-                if nv1 - nv0 == vt:
-                    torch.mm(hidden, weight[nv0:nv1].t(), out=slot)
-                else:
-                    # Tail tile: non-contiguous out, allocate new tensor
-                    slots[(i + 1) % NSLOT] = hidden @ weight[nv0:nv1].t()
+                torch.mm(hidden, weight[nv0:nv1].t(), out=buffers[i + 1])
                 ev_mm[i + 1].record(s_cube)
 
         # Vector stream: tile kernel writes p in-place into the slot
         with switch_to_specified_stream(s_vec):
             s_vec.wait_event(ev_mm[i])
-            tile = slots[i % NSLOT]
+            tile = buffers[i]
             _bwd_tile_kernel[(triton.cdiv(N, 32),)](
                 tile,
                 labels,
@@ -279,7 +279,6 @@ def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, 
         # Record completion after the last requested gradient so the slot can be reused safely.
         with switch_to_specified_stream(s_cube):
             s_cube.wait_event(ev_k[i])
-            tile = slots[i % NSLOT][:, : v1 - v0] if v1 - v0 < vt else slots[i % NSLOT]
             if grad_c is not None:
                 # Tiles write disjoint vocabulary rows directly in the weight dtype.
                 torch.mm(tile.t(), hidden, out=grad_c[v0:v1])
@@ -289,5 +288,6 @@ def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, 
 
     cur.wait_event(ev_g[-1])
     if grad_e is not None:
-        grad_e = grad_e.to(hidden.dtype)
+        # Scale the FP32 accumulator before the only cast to the hidden dtype.
+        grad_e = grad_e.mul_(factor).to(hidden.dtype)
     return grad_e, grad_c

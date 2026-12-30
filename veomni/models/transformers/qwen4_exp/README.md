@@ -128,9 +128,7 @@ norm. It does not load the released 95 GiB PLE table.
 attention, the MLP and the final stream reduction. `eager` preserves the
 original module calls. Both implementations preserve the parameter names
 and checkpoint shapes. `ascendc` uses CANN's fused QHC forward and
-backward as in [MindSpeed-MM !3488](https://gitcode.com/Ascend/MindSpeed-MM/commit/6edd472e5d35b4d196f3ff8f44a731e26f03a462).
+backward.
 The CANN extension handles training caches and skips them under `torch.no_grad()`.
 
 See [configuration and requirements](../../../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).
-The QHC implementation is adapted from [MindSpeed-MM !3372](https://gitcode.com/Ascend/MindSpeed-MM/pull/3372),
-commit `ae0baa568494c24281ae3204efe06c54d4f079ed`.

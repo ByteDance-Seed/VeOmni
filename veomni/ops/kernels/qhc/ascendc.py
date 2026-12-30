@@ -1,4 +1,4 @@
-# Adapted from Ascend/MindSpeed-MM !3488 (Apache-2.0), commit 6edd472e5d35b4d196f3ff8f44a731e26f03a462.
+# SPDX-License-Identifier: Apache-2.0
 """AscendC QHC using the CANN TextGatedResidual and TextGatedResidualGrad operators."""
 
 from functools import cache

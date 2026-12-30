@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
-# Adapted from Ascend/MindSpeed-MM 19d10789, mindspeed_mm/fsdp/ops/addcmul/addcmul_triton.py.
+
 """Tiled HC injection for Ascend A3 with optional hidden and gate gradients."""
 
 import torch

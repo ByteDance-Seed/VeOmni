@@ -342,6 +342,28 @@ def test_gated_triton_forward_backward(activation, dtype, shape, fp32_weight, no
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
+@pytest.mark.parametrize("need_x", [True, False])
+def test_gated_triton_partial_gradients(need_x):
+    """Request only one activation gradient and check that neither input is overwritten."""
+    require_triton_ascend()
+    torch.manual_seed(17)
+    x = torch.randn(129, 128, device="npu", requires_grad=need_x)
+    gate = torch.randn_like(x, requires_grad=not need_x)
+    weight = torch.randn(128, device="npu")
+    original = (x.detach().clone(), gate.detach().clone())
+    op = resolve_op("rms_norm_gated", "standard", "triton").wrapper
+    output = op(x, gate, weight, eps=1e-5, activation="silu")
+    expected = F.rms_norm(x, (128,), weight, eps=1e-5) * F.silu(gate)
+    grad = torch.randn_like(output)
+    target = x if need_x else gate
+    (got,) = torch.autograd.grad(output, target, grad)
+    (want,) = torch.autograd.grad(expected, target, grad)
+    torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close((x, gate), original, atol=0, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
 def test_gated_triton_empty_and_invalid_width():
     """Empty batches preserve zero gradients; unsupported widths are explicit."""
     require_triton_ascend()

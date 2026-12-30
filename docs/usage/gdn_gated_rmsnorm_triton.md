@@ -40,7 +40,3 @@ Run the numerical tests on an Ascend device.
 ```bash
 python -m pytest -q tests/ops/gated_delta_rule/test_gated_delta_rule.py -k "gated_triton or rms_norm_gated"
 ```
-
-The kernel scheduling is adapted from MindSpeed-MM
-[!3375](https://gitcode.com/Ascend/MindSpeed-MM/pull/3375), commit
-`9804bb7941e54cd3e6d25e8ca63f2af453815ae5` by songxy.

@@ -1703,6 +1703,7 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
+    "cross_entropy_loss_implementation": frozenset({"cce"}),
     "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
@@ -2321,6 +2322,8 @@ class OpsImplementationConfig:
                 qsa.kwargs.get("use_triton_mask", False), bool
             ):
                 raise ValueError("qsa_attention_implementation.kwargs only accepts a boolean use_triton_mask.")
+        elif qsa not in (None, "eager", "tilelang", "torch_npu"):
+            raise ValueError(f"qsa_attention_implementation={qsa!r} must be 'eager', 'tilelang', 'torch_npu' or None.")
 
         for field_name in (
             "dllm_hole_attention_implementation",

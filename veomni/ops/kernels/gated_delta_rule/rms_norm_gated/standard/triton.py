@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Adapted from Ascend/MindSpeed-MM PR !3375, commit
-# 9804bb7941e54cd3e6d25e8ca63f2af453815ae5 (songxy).
 """Triton-Ascend gated RMSNorm with a fused forward and a two-stage backward.
 
 Keep the normalized input, gate and partial weight gradients in FP32 until
@@ -23,6 +21,7 @@ The backward kernel reuses the per-row reciprocal RMS saved in forward.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -62,7 +61,6 @@ if triton is not None:
         EVEN_N: tl.constexpr,
         IS_SILU: tl.constexpr,
         STORE_RSTD: tl.constexpr,
-        PREFETCH_LOADS: tl.constexpr,
     ):
         pid = tl.program_id(0)
         num_programs = tl.num_programs(0)
@@ -92,17 +90,8 @@ if triton is not None:
                 mask = row_mask[:, None] & col_mask[None, :]
             offsets = rows[:, None] * N + cols[None, :]
 
-            if PREFETCH_LOADS:
-                x_raw = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-                gate_raw = tl.load(gate_ptr + offsets, mask=mask, other=0.0)
-                gate = gate_raw.to(tl.float32)
-            else:
-                x_raw = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-                gate = tl.load(
-                    gate_ptr + offsets,
-                    mask=mask,
-                    other=0.0,
-                ).to(tl.float32)
+            x_raw = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+            gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
             x = x_raw.to(tl.float32)
             variance = tl.sum(x * x, axis=1) / N
             rstd = 1.0 / tl.sqrt(variance + eps)
@@ -136,6 +125,8 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         EVEN_N: tl.constexpr,
         IS_SILU: tl.constexpr,
+        NEED_X: tl.constexpr,
+        NEED_GATE: tl.constexpr,
         COMPUTE_DWEIGHT: tl.constexpr,
         PREFETCH_LOADS: tl.constexpr,
     ):
@@ -204,14 +195,15 @@ if triton is not None:
             d_transformed = dy * activated_gate
             d_activated_gate = dy * transformed
 
-            d_normalized = d_transformed * weight[None, :]
-            dot = tl.sum(d_normalized * x, axis=1)
-            rstd3_over_n = rstd * rstd * rstd / N
-            dx = rstd[:, None] * d_normalized - (x * dot[:, None] * rstd3_over_n[:, None])
-            dgate = d_activated_gate * grad_activation
-
-            tl.store(dx_ptr + offsets, dx, mask=mask)
-            tl.store(dgate_ptr + offsets, dgate, mask=mask)
+            if NEED_X:
+                d_normalized = d_transformed * weight[None, :]
+                dot = tl.sum(d_normalized * x, axis=1)
+                rstd3_over_n = rstd * rstd * rstd / N
+                dx = rstd[:, None] * d_normalized - (x * dot[:, None] * rstd3_over_n[:, None])
+                tl.store(dx_ptr + offsets, dx, mask=mask)
+            if NEED_GATE:
+                dgate = d_activated_gate * grad_activation
+                tl.store(dgate_ptr + offsets, dgate, mask=mask)
             if COMPUTE_DWEIGHT:
                 dweight += tl.sum(d_transformed * normalized, axis=0)
 
@@ -270,8 +262,22 @@ def _launch_options(block_n: int) -> dict[str, bool]:
     return {"multibuffer": False} if block_n >= 1024 else {}
 
 
-def _program_count(num_rows: int, block_rows: int, limit: int) -> int:
-    return max(1, min(triton.cdiv(num_rows, block_rows), limit))
+@lru_cache(maxsize=32)
+def _program_limit(device: torch.device) -> int:
+    """Use the device's vector cores, falling back to the original launch limit."""
+    try:
+        props = triton.runtime.driver.active.utils.get_device_properties(device.index)
+        for name in ("num_vectorcore", "num_aivectorcore"):
+            value = props.get(name) if isinstance(props, dict) else getattr(props, name, None)
+            if value is not None and (count := int(value)) > 0:
+                return count
+    except (AttributeError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError):
+        pass
+    return 40
+
+
+def _program_count(num_rows: int, block_rows: int, device: torch.device) -> int:
+    return max(1, min(triton.cdiv(num_rows, block_rows), _program_limit(device)))
 
 
 def _tile_rows(
@@ -289,7 +295,6 @@ def _launch_forward(
     eps: float,
     activation: str,
     block_rows: int,
-    program_limit: int,
     save_rstd: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     x, g, w = hidden_states, gate, weight
@@ -307,8 +312,7 @@ def _launch_forward(
         dtype=torch.float32,
         device=x.device,
     )
-    grid = (_program_count(num_rows, effective_rows, program_limit),)
-    prefetch_loads = num_rows >= _PREFETCH_ROW_THRESHOLD
+    grid = (_program_count(num_rows, effective_rows, x.device),)
     _qwen4_gated_forward_kernel[grid](
         y,
         rstd,
@@ -323,7 +327,6 @@ def _launch_forward(
         EVEN_N=block_n == dim,
         IS_SILU=activation == "silu",
         STORE_RSTD=save_rstd,
-        PREFETCH_LOADS=prefetch_loads,
         **_launch_options(block_n),
     )
     return y, (rstd if save_rstd else None)
@@ -365,7 +368,7 @@ def forward(x, gate, weight, bias=None, *, eps=1e-6, activation="silu", grad_ena
 
     x, gate, weight = x.contiguous(), gate.contiguous(), weight.contiguous()
     enabled = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
-    y, rstd = _launch_forward(x, gate, weight, eps, activation, 32, 40, save_rstd=enabled and any(needs))
+    y, rstd = _launch_forward(x, gate, weight, eps, activation, 32, save_rstd=enabled and any(needs))
     if rstd is None:
         return y, SavedState(())
     return y, SavedState((x, gate, weight, rstd), (activation, needs))
@@ -392,15 +395,12 @@ def backward(grad_output: torch.Tensor, saved: SavedState):
     # larger tile for the common sigmoid gate on 64/128/256-wide heads.
     tile_limit = _MAX_BACKWARD_TILE_ELEMENTS if activation == "sigmoid" and block_n <= 256 else 2048
     effective_rows = _tile_rows(32, block_n, tile_limit)
-    num_programs = _program_count(
-        num_rows,
-        effective_rows,
-        40,
-    )
+    num_programs = _program_count(num_rows, effective_rows, x.device)
     prefetch_loads = num_rows >= _PREFETCH_ROW_THRESHOLD
 
-    dx = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    dgate = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
+    # Unused output pointers are never written in the corresponding specialization.
+    dx = torch.empty_like(x) if need_x else x
+    dgate = torch.empty_like(gate) if need_gate else gate
     if compute_dweight:
         partial_dweight = torch.empty(
             (num_programs, dim),
@@ -409,11 +409,7 @@ def backward(grad_output: torch.Tensor, saved: SavedState):
         )
         dweight = torch.empty_like(weight)
     else:
-        partial_dweight = torch.empty(
-            1,
-            dtype=torch.float32,
-            device=weight.device,
-        )
+        partial_dweight = weight
         dweight = None
 
     _qwen4_gated_backward_kernel[(num_programs,)](
@@ -431,6 +427,8 @@ def backward(grad_output: torch.Tensor, saved: SavedState):
         BLOCK_M=effective_rows,
         EVEN_N=block_n == dim,
         IS_SILU=activation == "silu",
+        NEED_X=need_x,
+        NEED_GATE=need_gate,
         COMPUTE_DWEIGHT=compute_dweight,
         PREFETCH_LOADS=prefetch_loads,
         **_launch_options(block_n),

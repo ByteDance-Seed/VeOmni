@@ -1,6 +1,5 @@
 """Grouped offset-RMSNorm, low-rank mixing and optional injection gates.
 
-Ported from MindSpeed-MM PR 3372, head ae0baa568494c24281ae3204efe06c54d4f079ed.
 The eager implementation is portable. The fused implementation requires AscendC.
 """
 

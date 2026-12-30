@@ -1019,6 +1019,15 @@ def test_for_causal_lm_loss_forwards_chunk_size_only_to_chunk_loss():
 @pytest.mark.parametrize(
     ("impl", "device"),
     (
+        pytest.param(
+            "cce",
+            "npu",
+            marks=[
+                pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU"),
+                pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator")),
+            ],
+            id="cce",
+        ),
         pytest.param("chunk_loss", "cpu", id="chunk-loss"),
         pytest.param(
             "liger_kernel",
@@ -1029,6 +1038,8 @@ def test_for_causal_lm_loss_forwards_chunk_size_only_to_chunk_loss():
     ),
 )
 def test_hidden_state_implementations_require_weight(impl: str, device: str):
+    if impl == "cce":
+        require_triton_ascend()
     if impl == "liger_kernel":
         pytest.importorskip("liger_kernel")
     with pytest.raises(RuntimeError, match="nonempty ``weight``"):
@@ -1037,6 +1048,23 @@ def test_hidden_state_implementations_require_weight(impl: str, device: str):
             torch.zeros(4, dtype=torch.long, device=device),
             _empty_weight(device),
         )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_npu_cce_scales_fp32_hidden_gradient_before_cast():
+    """Uniform logits make the unscaled gradient exactly halfway between BF16 values."""
+    require_triton_ascend()
+    hidden = torch.zeros(1, 128, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    weight = hidden.new_zeros((256, 128))
+    weight[0] = 1
+    weight[1] = 1 / 256
+    labels = torch.tensor([255], device="npu")
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    loss = impl(hidden, labels, weight, num_items_in_batch=4)
+    (grad,) = torch.autograd.grad(3 * loss, hidden)
+    expected = (weight.float().mean(dim=0, keepdim=True) * 0.75).bfloat16()
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
@@ -1063,17 +1091,24 @@ def test_npu_cce_sparse_labels_and_partial_vocab_tile(case):
 
     # A discarded gradient is invisible to autograd.grad, so also check backward allocations.
     allocations = set()
+    tile_outputs = []
 
     class TrackGradBuffers(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             output = func(*args, **(kwargs or {}))
             if func in (torch.ops.aten.empty.memory_format, torch.ops.aten.zeros.default):
                 allocations.add(output.shape)
+            if func == torch.ops.aten.mm.out and output.shape[1] in (tile, 256):
+                assert output.is_contiguous()
+                tile_outputs.append(output.data_ptr())
             return output
 
     inputs = tuple(t for t in (hidden, weight) if t.requires_grad)
     with TrackGradBuffers():
         actual = torch.autograd.grad(loss, inputs)
+    if case != "all_ignored":
+        # The two final recomputations must reuse the first two buffers, including the tail.
+        assert len(tile_outputs) == 5 and tile_outputs[3:] == tile_outputs[:2]
     if not weight.requires_grad:
         assert weight.shape not in allocations
     if not hidden.requires_grad:
