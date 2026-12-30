@@ -155,8 +155,8 @@ def test_rl_trainer_fused_vs_eager_parity_and_skip_mtp():
         return -(lp * ctx["advantages"] * m).sum() / m.sum().clamp_min(1.0)
 
     for batch in _make_batches(num_steps=2):
-        r_f = t_fused.train_minibatch([batch], loss_fn=_loss, max_grad_norm=1.0)
-        r_e = t_eager.train_minibatch([batch], loss_fn=_loss, max_grad_norm=1.0)
+        r_f = t_fused.train_minibatch([(batch, {}, batch)], loss_fn=_loss, max_grad_norm=1.0)
+        r_e = t_eager.train_minibatch([(batch, {}, batch)], loss_fn=_loss, max_grad_norm=1.0)
         assert isinstance(r_f, RLStepResult)
         torch.testing.assert_close(torch.tensor(r_f.grad_norm), torch.tensor(r_e.grad_norm), atol=1e-4, rtol=1e-4)
     for (n1, p1), (n2, p2) in zip(m_fused.named_parameters(), m_eager.named_parameters()):
@@ -219,19 +219,19 @@ def test_minibatch_checkpoint_export_and_prefetch_lifecycle(tmp_path):
     assert isinstance(trainer.build_preprocessor(), RLMicroBatchPreprocessor)
 
     batches = _make_batches(num_steps=2)
+    triples = [(b, {}, b) for b in batches]
     with trainer.eval_mode():
-        ref_lps = trainer.forward_minibatch(batches, lambda out, _ctx: out["log_probs"].detach())
+        ref_lps = trainer.forward_minibatch(triples, lambda out, _ctx: out["log_probs"].detach())
     assert len(ref_lps) == 2 and ref_lps[0].shape == (1, 10)
 
-    prefetcher = RLMicroBatchPrefetcher(device="cpu", pin_memory=False)
-    prefetched = list(prefetcher.iter_batches(batches))
-    assert len(prefetched) == 2
+    prefetcher = trainer.build_prefetcher()
+    assert isinstance(prefetcher, RLMicroBatchPrefetcher)
 
     def _loss(out, ctx):
         return -(out["log_probs"] * ctx["response_mask"]).mean()
 
-    with trainer.train_mode():
-        res = trainer.train_minibatch(prefetched, loss_fn=_loss, max_grad_norm=1.0)
+    with trainer.train_mode(), prefetcher.start(batches) as (stream, release):
+        res = trainer.train_minibatch(stream, loss_fn=_loss, release=release, max_grad_norm=1.0)
         assert res.grad_norm > 0.0
         trainer.lr_scheduler_step()
 

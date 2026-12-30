@@ -27,7 +27,6 @@ from veomni.trainer.rl_trainer import VeOmniRLTrainer
 
 actor = VeOmniRLTrainer.from_yaml(
     pretrain_yaml="configs/text/qwen3_5_sft.yaml",
-    rl_runtime_yaml="configs/rl_runtime.yaml",  # optional
     role="actor",
     overrides={"model.model_path": "/path/to/Qwen3.5-27B"},
 )
@@ -69,6 +68,9 @@ def grpo_loss_fn(outputs, ctx):
     pg_loss1 = -advantages * ratio
     pg_loss2 = -advantages * ratio.clamp(0.8, 1.2)
     return (pg_loss1.maximum(pg_loss2) * mask).sum() / mask.sum().clamp_min(1.0)
+
+# Without built-in prefetch, pass (batch, options, context) triples:
+micro_batches = [(batch, {}, batch) for batch in raw_batches]
 
 # 1. Forward-only log-probs (e.g. ref or actor old_log_probs)
 with ref.eval_mode():

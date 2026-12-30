@@ -71,7 +71,7 @@ from ..rl.weight_export import (
 )
 from ..utils import helper, logging
 from ..utils.checkpoint_utils import should_skip_hf_weight_load
-from ..utils.device import get_device_type, get_dist_comm_backend, get_torch_device
+from ..utils.device import empty_cache, get_device_type, get_dist_comm_backend, get_torch_device
 from ..utils.moe_router_replay import (
     MoERouterReplay,
     RouterReplayAction,
@@ -211,7 +211,7 @@ class VeOmniRLTrainer:
 
         if device is not None:
             self.device = torch.device(device)
-        elif torch.cuda.is_available():
+        elif get_device_type() != "cpu":
             local_rank = args.train.local_rank if args is not None else 0
             self.device = torch.device(f"{get_device_type()}:{local_rank}")
         else:
@@ -294,11 +294,20 @@ class VeOmniRLTrainer:
     def _build_parallelized_model(self) -> None:
         assert self.model is not None
         if not self._should_parallelize():
+            if any(p.is_meta for p in self.model.parameters()):
+                raise ValueError(
+                    "Single-process VeOmniRLTrainer cannot materialize a meta-initialized model without "
+                    "parallelization; set model.accelerator.init_device to 'cuda', 'npu', or 'cpu'."
+                )
             self.model.to(self.device)
             return
 
         assert self.args is not None
         args = self.args
+        if bool(args.model.lora_config):
+            raise NotImplementedError(
+                "LoRA (model.lora_config) is not yet supported in VeOmniRLTrainer; leave model.lora_config empty."
+            )
         offload_config = _resolve_offload_config(args)
         if offload_config.enable_async_activation:
             apply_async_activation_offload(
@@ -310,9 +319,6 @@ class VeOmniRLTrainer:
         kwargs: dict[str, Any] = {}
         if hasattr(self.model, "get_parallel_plan"):
             kwargs["cpu_load_param_name"] = getattr(self.model.get_parallel_plan(), "cpu_load_param_name", None)
-        if bool(args.model.lora_config):
-            kwargs["adapter_path"] = args.model.lora_config.get("lora_adapter", None)
-            kwargs["is_peft_model"] = True
         if args.model.fqn_to_index_mapping is not None:
             kwargs["fqn_to_index_mapping"] = args.model.fqn_to_index_mapping
 
@@ -378,7 +384,13 @@ class VeOmniRLTrainer:
                 )
                 self.optimizer.register_step_pre_hook(hook)
 
-            total_steps = max(1, int(getattr(self.args, "train_steps", 0) or self.args.train.max_steps or 1000))
+            raw_train_steps = getattr(self.args.train, "_train_steps", -1)
+            total_steps = max(
+                1,
+                int(
+                    raw_train_steps if raw_train_steps and raw_train_steps > 0 else (self.args.train.max_steps or 1000)
+                ),
+            )
             self.lr_scheduler = build_lr_scheduler(
                 self.optimizer,
                 train_steps=total_steps * max(1, int(self.args.train.num_train_epochs)),
@@ -555,8 +567,8 @@ class VeOmniRLTrainer:
         if not self._rl_role_prepared:
             raise RuntimeError("move_role_memory requires successful initialize/prepare_rl_role")
         self.to(device, model=model, optimizer=optimizer, grad=False)
-        if empty_cache and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if empty_cache and get_device_type() != "cpu":
+            empty_cache()
 
     @property
     def supports_activation_buffer_release(self) -> bool:
@@ -580,8 +592,8 @@ class VeOmniRLTrainer:
             self._prefetcher = None
         if self.router_replay is not None:
             self.router_replay.clear()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if get_device_type() != "cpu":
+            empty_cache()
 
     def restore_rl_step(self, step: int) -> None:
         """Restore the externally coordinated RL global step."""
@@ -1259,24 +1271,26 @@ class VeOmniRLTrainer:
             eff_clip = float(self.args.model.optimizer.max_grad_norm)
 
         grad_norm = 0.0
-        if self._should_parallelize():
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            # Always invoke veomni_clip_grad_norm on parallelized models even when
-            # eff_clip <= 0: under DDP+SP it owns mandatory dp_sp gradient sync.
-            gn = veomni_clip_grad_norm(self.model, float(eff_clip or 0.0))
-            grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
-        elif eff_clip is not None and eff_clip > 0:
-            params = [p for p in self.model.parameters() if p.grad is not None]
-            if params:
-                gn = torch.nn.utils.clip_grad_norm_(params, eff_clip)
+        ps_ctx = use_parallel_state(self.parallel_state_name) if self._should_parallelize() else nullcontext()
+        with ps_ctx:
+            if self._should_parallelize():
+                if get_device_type() != "cpu":
+                    empty_cache()
+                # Always invoke veomni_clip_grad_norm on parallelized models even when
+                # eff_clip <= 0: under DDP+SP it owns mandatory dp_sp gradient sync.
+                gn = veomni_clip_grad_norm(self.model, float(eff_clip or 0.0))
                 grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
-        else:
-            grads = [p.grad.detach().float() for p in self.model.parameters() if p.grad is not None]
-            if grads:
-                grad_norm = float(torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).item())
+            elif eff_clip is not None and eff_clip > 0:
+                params = [p for p in self.model.parameters() if p.grad is not None]
+                if params:
+                    gn = torch.nn.utils.clip_grad_norm_(params, eff_clip)
+                    grad_norm = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
+            else:
+                grads = [p.grad.detach().float() for p in self.model.parameters() if p.grad is not None]
+                if grads:
+                    grad_norm = float(torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).item())
 
-        self.optimizer.step()
+            self.optimizer.step()
         return {"grad_norm": grad_norm}
 
     def optimizer_step_and_zero_grad(self, max_grad_norm: float | None = None) -> tuple[float, dict[str, Any]]:
@@ -1316,13 +1330,18 @@ class VeOmniRLTrainer:
     def get_per_tensor_param(
         self,
         *,
-        dtype: torch.dtype | None = torch.bfloat16,
+        dtype: torch.dtype | None = None,
         device: str | torch.device | None = None,
         converter: WeightConverter | None = None,
         split_fused_gate_up: bool = False,
         skip_predicate: Callable[[str, nn.Parameter], bool] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Stream full HF-named ``(name, tensor)`` pairs for inference weight sync."""
+        """Stream full HF-named ``(name, tensor)`` pairs for inference weight sync.
+
+        Defaults ``dtype=None`` to preserve each parameter's native precision
+        (e.g. FP32 linear-attention ``A_log`` / ``dt_bias`` in Qwen3.5) so the
+        rollout engine casts each parameter to its own target dtype.
+        """
         assert self.model is not None
         return export_hf_weights(
             self.model,
@@ -1385,7 +1404,7 @@ class VeOmniRLTrainer:
             merged_extra["_lr_scheduler_state_dict"] = self.lr_scheduler.state_dict()
         merged_extra["_rng_state"] = {
             "cpu": torch.get_rng_state(),
-            "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+            "device": get_torch_device().get_rng_state() if get_device_type() != "cpu" else None,
         }
         if self.checkpointer is not None and self._should_parallelize():
             state = {"model": self.model, "optimizer": self.optimizer, "extra_state": merged_extra}
@@ -1422,8 +1441,9 @@ class VeOmniRLTrainer:
         if isinstance(rng_state, dict):
             if rng_state.get("cpu") is not None:
                 torch.set_rng_state(rng_state["cpu"])
-            if rng_state.get("cuda") is not None and torch.cuda.is_available():
-                torch.cuda.set_rng_state(rng_state["cuda"])
+            dev_rng = rng_state.get("device") if "device" in rng_state else rng_state.get("cuda")
+            if dev_rng is not None and get_device_type() != "cpu":
+                get_torch_device().set_rng_state(dev_rng)
         return extra
 
     def save_role_checkpoint(

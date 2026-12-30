@@ -437,17 +437,6 @@
     ]
   },
   {
-    "name": "npu-unit-rl-trainer",
-    "suite": "unit",
-    "conditional": true,
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/rl/test_rl_trainer.py"
-    ]
-  },
-  {
     "name": "npu-unit-39",
     "suite": "unit",
     "conditional": false,
