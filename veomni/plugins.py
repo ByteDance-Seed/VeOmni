@@ -71,9 +71,16 @@ def load_plugins(*, force: bool = False) -> list[str]:
     if _plugins_loaded and not force:
         return list(_loaded_plugin_names)
 
-    eps = importlib.metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP)
+    eps = sorted(
+        importlib.metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP),
+        key=lambda ep: ep.name,
+    )
+    seen_ep_names: set[str] = set()
 
     for ep in eps:
+        if ep.name in seen_ep_names:
+            raise RuntimeError(f"Duplicate VeOmni plugin entry point name {ep.name!r}")
+        seen_ep_names.add(ep.name)
         if ep.name in _loaded_plugin_names and not force:
             continue
         try:
@@ -109,6 +116,10 @@ def register_modeling_resolver(
     provided, it must return a VeOmni-compatible config exposing ``ops_config``
     (or ``None`` to fall through to default config resolution).
     """
+    if name in _modeling_resolvers:
+        raise ValueError(
+            f"Modeling resolver {name!r} is already registered; call unregister_modeling_resolver({name!r}) first."
+        )
     _modeling_resolvers[name] = ModelingResolverSpec(
         name=name,
         can_handle=can_handle,
@@ -124,7 +135,7 @@ def unregister_modeling_resolver(name: str) -> None:
 
 
 def _sorted_modeling_resolvers() -> list[ModelingResolverSpec]:
-    return sorted(_modeling_resolvers.values(), key=lambda spec: spec.priority, reverse=True)
+    return sorted(_modeling_resolvers.values(), key=lambda spec: (-spec.priority, spec.name))
 
 
 def resolve_modeling_loader(model_config: Any) -> Any | None:
