@@ -625,6 +625,8 @@ class GptOssForCausalLM(GptOssPreTrainedModel, GenerationMixin):
                 self.num_experts,
                 self.num_experts_per_tok,
                 attention_mask,
+                gather_sequence_parallel=True,
+                tail_padding_length=kwargs.get("tail_padding_length_host", 0),
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
                 loss += self.router_aux_loss_coef * aux_loss.to(loss.device)

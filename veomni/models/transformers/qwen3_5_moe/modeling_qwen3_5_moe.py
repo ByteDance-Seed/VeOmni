@@ -2869,6 +2869,8 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
                 self.config.num_experts,
                 self.config.num_experts_per_tok,
                 router_attention_mask,
+                gather_sequence_parallel=True,
+                tail_padding_length=kwargs.get("tail_padding_length_host", 0),
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
                 loss = loss + self.config.router_aux_loss_coef * aux_loss.to(loss.device)
@@ -3074,6 +3076,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
                     self.config.text_config.num_experts,
                     self.config.text_config.num_experts_per_tok,
                     attention_mask,
+                    gather_sequence_parallel=True,
+                    tail_padding_length=kwargs.get("tail_padding_length_host", 0),
                 )
             if labels is not None and isinstance(aux_loss, torch.Tensor):
                 loss = loss + self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)

@@ -21,8 +21,38 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from ...distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ...distributed.sequence_parallel import gather_outputs
+
 
 GateLogits = Tensor | tuple[Tensor, ...] | None
+
+
+def _full_sequence(
+    gate_logits: tuple[Tensor, ...], attention_mask: Tensor | None, tail_padding_length: int
+) -> tuple[tuple[Tensor, ...], Tensor | None]:
+    """Router logits (and mask) over the whole sequence under Ulysses SP.
+
+    The balancing term is a product of two batch-level means, so averaging its
+    per-rank values does not give its value over the whole sequence: every rank
+    gathers the full rows first and drops the SP pad tail, as the SeedOmni
+    ``qwen3omni`` LLM module does. The mask may cover the full sequence or only
+    this rank's shard.
+    """
+    if not is_parallel_state_initialized() or not get_parallel_state().sp_enabled:
+        return gate_logits, attention_mask
+    group = get_parallel_state().sp_group
+    batch = attention_mask.shape[0] if attention_mask is not None and attention_mask.ndim == 2 else 1
+    layers = tuple(layer.reshape(batch, -1, layer.shape[-1]) for layer in gate_logits)
+    if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[-1] == layers[0].shape[1]:
+        attention_mask = gather_outputs(attention_mask, gather_dim=1, group=group)
+    full_len = layers[0].shape[1] * get_parallel_state().sp_size - tail_padding_length
+    layers = tuple(
+        gather_outputs(layer, gather_dim=1, padding_dim=1, unpad_dim_size=full_len, group=group) for layer in layers
+    )
+    if attention_mask is not None and attention_mask.ndim == 2:
+        attention_mask = attention_mask[:, :full_len]
+    return tuple(layer.reshape(-1, layer.shape[-1]) for layer in layers), attention_mask
 
 
 def load_balancing_loss(
@@ -32,6 +62,8 @@ def load_balancing_loss(
     attention_mask: Tensor | None = None,
     *,
     op: Callable,
+    gather_sequence_parallel: bool = False,
+    tail_padding_length: int = 0,
 ) -> Tensor | int:
     """Adapt HF per-layer router logits to the unified ``[N, E]`` op.
 
@@ -39,9 +71,15 @@ def load_balancing_loss(
     Otherwise concatenate the per-layer logits, validate ``num_experts`` when
     provided, and pass the attention mask (an empty tensor when absent) to
     ``op``. Backend selection stays on the instance-local ``op`` handle.
+    Callers that pass this rank's Ulysses shard set ``gather_sequence_parallel``
+    so the logits are gathered over the SP group first; ``tail_padding_length``
+    is the collator's SP pad (``tail_padding_length_host``).
     """
     if gate_logits is None or not isinstance(gate_logits, tuple):
         return 0
+
+    if gather_sequence_parallel:
+        gate_logits, attention_mask = _full_sequence(gate_logits, attention_mask, tail_padding_length)
 
     concatenated = torch.cat(
         [layer.reshape(-1, layer.shape[-1]) for layer in gate_logits],
