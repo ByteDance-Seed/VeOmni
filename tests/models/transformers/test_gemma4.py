@@ -53,7 +53,7 @@ from veomni.models.checkpoint.convert import (
     resolve_fqn_to_index_mapping_for_save,
 )
 from veomni.models.checkpoint.weights import load_model_weights
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -862,3 +862,31 @@ def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
     path.write_text(json.dumps({"model_type": "gemma4", "text_config": {"model_type": "other"}}))
     with pytest.raises(ValueError, match="gemma4_text"):
         build_config(str(tmp_path), text_only=True, ops_implementation=ops)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("packed", [False, True])
+def test_gemma4_npu_flash_sliding_window(packed):
+    config = _tiny_config()
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    layer = _build_ours(config, ops).model.layers[0].self_attn
+    device = get_device_type()
+    q = torch.zeros(1, config.num_attention_heads, 16, layer.head_dim, device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q[:, : config.per_layer_config[0].num_key_value_heads])
+    v = torch.zeros_like(k, requires_grad=True)
+    kwargs = {}
+    if packed:
+        cu = torch.tensor([0, 4, 16], dtype=torch.int32, device=device)
+        kwargs = dict(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=12, max_length_k=12)
+    out, _ = layer.veomni_attn(
+        layer, q, k, v, None, scaling=layer.scaling, sliding_window=layer.sliding_window, **kwargs
+    )
+    # With zero scores the V gradient is uniform over exactly the visible keys.
+    for pos in (4, 15):
+        grad = torch.autograd.grad(out[0, pos, 0, 0], v, retain_graph=pos == 4)[0][0, 0, :, 0]
+        first = max(4 if packed else 0, pos + 1 - layer.sliding_window)
+        expected = torch.zeros_like(grad)
+        expected[first : pos + 1] = 1 / (pos + 1 - first)
+        torch.testing.assert_close(grad, expected)

@@ -23,6 +23,7 @@ from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
 from .....distributed.parallel_state import get_parallel_state
 from .....utils import logging
+from .....utils.device import IS_NPU_AVAILABLE
 from ..helper import ensure_npu_host_cu_seqlens
 from ..ulysses import (
     prepare_ulysses_qkv,
@@ -122,6 +123,87 @@ def bind_flash_attention_forward(implementation: str) -> Callable[..., tuple[tor
     bound_flash_attention_forward.__name__ = f"flash_attention_forward_{implementation}"
     bound_flash_attention_forward.__qualname__ = bound_flash_attention_forward.__name__
     return bound_flash_attention_forward
+
+
+def _gemma4_npu_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    *,
+    sliding_window: int,
+    is_causal: bool,
+    dropout: float,
+    softmax_scale: Optional[float],
+    softcap: Optional[float],
+    target_dtype: Optional[torch.dtype],
+    cu_seq_lens_q: Optional[torch.Tensor] = None,
+    cu_seq_lens_k: Optional[torch.Tensor] = None,
+    position_ids: Optional[torch.Tensor] = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Ascend Band attention for Gemma4 causal self-attention after Ulysses redistribution."""
+    from torch_npu import npu_fusion_attention
+    from transformers.integrations.npu_flash_attention import get_attn_mask_npu
+    from transformers.modeling_flash_attention_utils import (
+        _get_unpad_data,
+        _is_packed_sequence,
+        _pad_input,
+        _prepare_from_posids,
+        fa_peft_integration_check,
+    )
+
+    batch, length, heads, dim = query.shape
+    if not is_causal or sliding_window < 1 or softcap is not None or kwargs.get("block_table") is not None:
+        raise ValueError("Gemma4 NPU sliding attention requires causal, non-paged attention without softcap.")
+    if query.shape[:2] != key.shape[:2] or key.shape != value.shape:
+        raise ValueError("Gemma4 NPU sliding attention requires equal query and KV sequence lengths.")
+    q, k, v = fa_peft_integration_check(query, key, value, target_dtype)
+    indices = None
+    if attention_mask is not None:
+        if attention_mask.shape != (batch, length) or cu_seq_lens_q is not None or cu_seq_lens_k is not None:
+            raise ValueError("Expected a 2D padding mask or packed sequence lengths, never both.")
+        indices, cu_seq_lens_q, _ = _get_unpad_data(attention_mask)
+        q, k, v = (x.flatten(0, 1)[indices] for x in (q, k, v))
+    elif cu_seq_lens_q is not None or cu_seq_lens_k is not None:
+        if cu_seq_lens_q is None or cu_seq_lens_k is None or not torch.equal(cu_seq_lens_q, cu_seq_lens_k):
+            raise ValueError("Gemma4 NPU sliding attention requires matching Q and KV segment boundaries.")
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+    elif _is_packed_sequence(position_ids, batch):
+        q, k, v, (cu_seq_lens_q, _), _ = _prepare_from_posids(q, k, v, position_ids)
+
+    packed = {}
+    if cu_seq_lens_q is not None:
+        # Explicit cu_seqlens are already on the host via ensure_npu_host_cu_seqlens.
+        boundaries = cu_seq_lens_q.tolist()
+        if (
+            len(boundaries) < 2
+            or boundaries[0] != 0
+            or boundaries[-1] != q.shape[0]
+            or any(left >= right for left, right in zip(boundaries, boundaries[1:]))
+        ):
+            raise ValueError("Expected non-empty segments covering the flattened Gemma4 tokens.")
+        ends = tuple(boundaries[1:])
+        packed = dict(actual_seq_qlen=ends, actual_seq_kvlen=ends)
+    # HF's NPU FA2 causal path ignores window_size. Band counts preceding tokens
+    # while the Gemma4 window includes the current token.
+    out = npu_fusion_attention(
+        q,
+        k,
+        v,
+        heads,
+        "TND" if packed else "BSND",
+        scale=dim**-0.5 if softmax_scale is None else softmax_scale,
+        keep_prob=1.0 - dropout,
+        atten_mask=get_attn_mask_npu(q.device),
+        sparse_mode=4,
+        pre_tockens=sliding_window - 1,
+        next_tockens=0,
+        **packed,
+    )[0]
+    if indices is not None:
+        return _pad_input(out, indices, batch, length)
+    return out.reshape(batch, length, heads, dim)
 
 
 def flash_attention_forward(
@@ -270,7 +352,18 @@ def flash_attention_forward(
     # both explicitly and through ``**kwargs`` raises a duplicate-keyword TypeError.
     deterministic = _flash_deterministic(kwargs)
 
-    attn_output = _flash_attention_forward(
+    forward = _flash_attention_forward
+    if (
+        IS_NPU_AVAILABLE
+        and query.device.type == "npu"
+        and fa_kernel_implementation == "flash_attention_2"
+        and sliding_window is not None
+        and getattr(getattr(module, "config", None), "model_type", None) == "gemma4_text"
+        and module.training
+    ):
+        forward = _gemma4_npu_sliding_attention
+
+    attn_output = forward(
         query,
         key,
         value,
