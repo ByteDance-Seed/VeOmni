@@ -318,7 +318,7 @@ def _build_with_indexer_objective(
     monkeypatch.setattr(
         auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=False, sp_enabled=False, global_rank=0)
     )
-    monkeypatch.setattr(auto, "get_loader", lambda config: loader)
+    monkeypatch.setattr(auto, "get_loader", lambda config, **_kw: loader)
     ops = eager_ops_config()
     ops.dsa_indexer_implementation = implementation
     ops.dsa_attention_implementation = implementation if attention_implementation is None else attention_implementation

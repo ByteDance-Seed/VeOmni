@@ -238,7 +238,7 @@ def test_only_a_cacheable_module_is_built_on_meta_for_offline_training(monkeypat
         return model
 
     monkeypatch.setattr("veomni.models.build_foundation_model", fake_build_foundation_model)
-    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config: model_cls)
+    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config, **_kw: model_cls)
     runtime = _offline_cache_runtime(training_task)
 
     assert runtime.reads_offline_cache is on_meta
@@ -279,7 +279,7 @@ def test_a_cache_reading_module_is_frozen_and_never_wrapped_trained_or_saved(mon
         self.model = nn.Linear(2, 2)
 
     monkeypatch.setattr(OmniModuleRuntime, "_build_model", fake_build_model)
-    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config: _CacheableModule)
+    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config, **_kw: _CacheableModule)
     train = SimpleNamespace(training_task="offline_training", checkpoint=SimpleNamespace(load_path=None))
 
     runtime = OmniModuleRuntime(

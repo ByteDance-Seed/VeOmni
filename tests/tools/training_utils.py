@@ -368,7 +368,7 @@ def build_hf_reference_model(config_path: str, *, torch_dtype: str, init_device:
         weights_path=None,
         torch_dtype=torch_dtype,
         init_device=init_device,
-        ops_implementation=make_eager_ops_config(),
+        ops_implementation=make_eager_ops_config(modeling_backend="hf"),
         modeling_backend="hf",
     )
 
