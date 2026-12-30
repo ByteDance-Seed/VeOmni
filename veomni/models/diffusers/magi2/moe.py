@@ -119,8 +119,12 @@ class Magi2Experts(nn.Module):
         sorted_ids, order = ids.flatten().sort(stable=True)
         expert_ids = torch.arange(self.W_gate_up.size(0), device=x.device)
         ends = torch.searchsorted(sorted_ids, expert_ids, right=True, out_int32=True)
-        source = order // ids.size(-1)
-        packed = rows.index_select(0, source)
+        top_k = ids.size(-1)
+        source = order // top_k
+        # Gather each (token-head, slot) once. Backward then reduces the slots together instead of
+        # rounding each addition into a shared BF16 gradient row.
+        slots = rows.unsqueeze(1).expand(-1, top_k, -1)
+        packed = slots[source, order % top_k]
         features = _grouped_linear(packed, self.W_gate_up, ends)
         values = _grouped_linear(_swiglu(features), self.W_down, ends)
         weighted = values.float() * weights.reshape(-1, 1).index_select(0, order)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU coverage for the MAGI-2 checkpoint layout and training path."""
+"""Coverage for the MAGI-2 checkpoint layout and training path."""
 
 import pytest
 import torch
@@ -25,10 +25,11 @@ from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RT
 from veomni.arguments import OpsImplementationConfig
 from veomni.models import build_foundation_model, load_model_weights
 from veomni.models.diffusers.magi2.attention import FourierRope, apply_rope
-from veomni.models.diffusers.magi2.configuration_magi2 import Magi2Config
+from veomni.models.diffusers.magi2.configuration_magi2 import Magi2Config, Magi2MoEConfig
 from veomni.models.diffusers.magi2.modeling_magi2 import Magi2Transformer
 from veomni.models.diffusers.magi2.moe import Magi2Experts
 from veomni.ops import VeomniOp
+from veomni.utils.device import get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -228,3 +229,23 @@ def test_magi2_routed_experts(frozen):
     reference = torch.autograd.grad(expected, wrt, probe)
     assert grads[0].abs().sum() > 0
     torch.testing.assert_close(grads, reference, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_magi2_top8_input_gradient_preserves_small_contributions():
+    device = get_device_type()
+    config = Magi2MoEConfig(num_heads=1, num_experts=8, top_k=8, route_scale=8, expert_intermediate_size=16)
+    module = Magi2Experts(16, config).bfloat16().requires_grad_(False)
+    module.router.float()
+    module.router.weight.zero_()
+    module.router.expert_bias.copy_(torch.arange(8))
+    module.W_gate_up.zero_()
+    module.W_down.zero_()
+    # With uniform weights and a zero gate, the gate derivative is 1/2. Each expert contributes
+    # its down-projection coefficient to dx. BF16 additions can lose the units next to either sign of 512.
+    module.W_gate_up[:, 0, 0] = 2
+    module.W_down[:, 0, 0] = torch.tensor([512, 1, 1, 1, 1, 1, 1, -512])
+    module.to(device)
+    x = torch.zeros(1, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+    module(x)[0, 0].backward()
+    assert x.grad[0, 0] == 6
