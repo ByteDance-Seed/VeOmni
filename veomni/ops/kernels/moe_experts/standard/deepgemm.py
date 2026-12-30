@@ -49,6 +49,8 @@ def _deepgemm_expert_math(tokens, cumsum, fc1, fc2, swiglu_limit, recompute_weig
         )
     else:
         counts = cumsum_to_counts(cumsum)
+    if block_size == 128:
+        return _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights)
     return _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights, block_size=block_size)
 
 
