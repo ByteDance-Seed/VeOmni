@@ -38,10 +38,14 @@ from . import fp8_blockwise
 from ._hardware import require_tilelang_sm90
 from .fp4_blockwise import (
     FP4_BLOCK_SIZE,
+    FP4_SHIFTED_SCALE_DIVISOR,
+    fp4_dequant_weight,
     fp4_fake_quant_weight,
+    fp4_unpack_nibbles,
 )
 from .fp8_blockwise import (
     DEFAULT_SCALE_FMT,
+    FP8_SHIFTED_SCALE_DIVISOR,
     fp8_fake_quant_act,
     fp8_fake_quant_act_prefix,
     fp8_fake_quant_stacked_weight,
@@ -70,9 +74,13 @@ def fp8_weight_quant(*args, **kwargs):
 __all__ = [
     "DEFAULT_SCALE_FMT",
     "FP4_BLOCK_SIZE",
+    "FP4_SHIFTED_SCALE_DIVISOR",
+    "FP8_SHIFTED_SCALE_DIVISOR",
     "act_quant",
     "fp4_act_quant",
+    "fp4_dequant_weight",
     "fp4_fake_quant_weight",
+    "fp4_unpack_nibbles",
     "fp8_fake_quant_act",
     "fp8_fake_quant_act_prefix",
     "fp8_fake_quant_stacked_weight",

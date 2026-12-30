@@ -521,7 +521,6 @@ class VeOmniModelRuntime:
             extra_parallel_stream_load=args.extra_parallel_stream_load,
             max_load_broadcast_size=args.accelerator.fsdp_config.max_load_broadcast_size,
             muon_expert_zero_comm=muon_expert_zero_comm,
-            low_precision_all_gather=args.accelerator.fsdp_config.low_precision_all_gather,
             expert_fsdp_shard_dim=args.accelerator.fsdp_config.expert_fsdp_shard_dim,
             singleton_grad_scaling_groups=getattr(self.train_args, "_singleton_grad_scaling_groups", ()),
             low_precision_reduce_scatter_comm=args.accelerator.fsdp_config.low_precision_reduce_scatter_comm,

@@ -25,8 +25,15 @@ from __future__ import annotations
 
 from torch import Tensor
 
+from .....distributed.fsdp2.low_precision_weight import GatheredWeight, unwrap_gathered_weight
 from ....activation import supported_activations, supports
-from ....qat import FP4_BLOCK_SIZE, fp4_fake_quant_weight, fp8_fake_quant_act, fp8_fake_quant_stacked_weight
+from ....qat import (
+    DEFAULT_SCALE_FMT,
+    FP4_BLOCK_SIZE,
+    fp4_fake_quant_weight,
+    fp8_fake_quant_act,
+    fp8_fake_quant_stacked_weight,
+)
 from . import npu as standard_npu
 from . import triton as standard_triton
 
@@ -40,6 +47,9 @@ def quantize_expert_operands(
     *,
     dtype: str = "fp8",
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
+    act_dtype: str | None = "fp8",
+    act_block_size: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Apply this row's rounding to the activations and expert weights.
 
@@ -70,17 +80,26 @@ def quantize_expert_operands(
     """
     if dtype not in ("fp8", "fp4"):
         raise ValueError(f"dtype must be 'fp8' or 'fp4', got {dtype!r}")
+    if act_dtype not in ("fp8", None):
+        raise ValueError(f"act_dtype must be 'fp8' or None, got {act_dtype!r}")
 
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
             return weight
+        if isinstance(weight, GatheredWeight) and weight.fmt != "fp32":
+            return unwrap_gathered_weight(weight)
         if dtype == "fp4":
             # FP4 group width is fixed by the checkpoint's scale layout, which is
             # one scale per 32 input channels; ``block_size`` is the FP8 tile.
             return fp4_fake_quant_weight(weight, block_size=FP4_BLOCK_SIZE)
-        return fp8_fake_quant_stacked_weight(weight, block_size=block_size)
+        return fp8_fake_quant_stacked_weight(weight, block_size=block_size, scale_fmt=scale_fmt)
 
-    hidden_q = fp8_fake_quant_act(hidden_states, block_size=block_size) if hidden_states.numel() > 0 else hidden_states
+    act_width = block_size if act_block_size is None else act_block_size
+    hidden_q = (
+        fp8_fake_quant_act(hidden_states, block_size=act_width, scale_fmt=scale_fmt)
+        if act_dtype == "fp8" and hidden_states.numel() > 0
+        else hidden_states
+    )
     return (
         hidden_q,
         _quant_weight(fc1_1_weight),
@@ -103,7 +122,10 @@ def wrapper(
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
     dtype: str = "fp8",
+    act_dtype: str | None = "fp8",
+    act_block_size: int | None = None,
     activation: str = "silu",
 ) -> Tensor:
     """Run fused MoE experts with fake-quantized activations and expert weights.
@@ -135,6 +157,9 @@ def wrapper(
         fc1_1_2_weight,
         dtype=dtype,
         block_size=block_size,
+        scale_fmt=scale_fmt,
+        act_dtype=act_dtype,
+        act_block_size=act_block_size,
     )
     backend = standard_npu if hidden_states.device.type == "npu" else standard_triton
     return backend.wrapper(
@@ -149,4 +174,51 @@ def wrapper(
         swiglu_limit=swiglu_limit,
         assume_distinct_experts=assume_distinct_experts,
         activation=activation,
+    )
+
+
+def all_gather_spec(owner, path: str, attr: str, op):
+    """Declare FSDP2 parameter all-gather for QAT routed experts.
+
+    * ``dtype="fp4"`` (resolved from ``op.kwargs`` or ``owner.expert_dtype``):
+      uses ``dtype="mxfp4"`` (Order A: local FP32 -> packed MXFP4 + UE8M0 scale
+      -> FSDP2 all-gather -> lossless BF16 dequantization).
+    * ``dtype="fp8"``: uses ``dtype="fp32"`` (Order B: FP32 pass-through
+      all-gather -> direct FP32 fake-quantization in forward).
+    """
+    expert_dtype = op.kwargs.get("dtype") or getattr(owner, "expert_dtype", None) or "fp8"
+    if expert_dtype not in ("fp4", "fp8"):
+        return None
+
+    from .....distributed.fsdp2.low_precision_all_gather import (
+        build_fp32_all_gather_hook,
+        build_mxfp4_qat_expert_hook,
+    )
+    from ....registry import AllGatherSpec
+
+    def collect_targets():
+        prefix = f"{path}." if path else ""
+        params = [
+            (f"{prefix}{name}", param)
+            for name, param in owner.named_parameters(recurse=False)
+            if param.ndim == 3 and param.is_floating_point()
+        ]
+        if not params:
+            raise ValueError(f"QAT expert all-gather found no 3D floating expert weights at {path}.")
+        return tuple(params)
+
+    from .....utils.device import IS_NPU_AVAILABLE
+
+    if expert_dtype == "fp4" and not IS_NPU_AVAILABLE:
+        return AllGatherSpec(
+            dtype="mxfp4",
+            collect_targets=collect_targets,
+            build_hook=build_mxfp4_qat_expert_hook,
+            key=("qat_moe", "mxfp4"),
+        )
+    return AllGatherSpec(
+        dtype="fp32",
+        collect_targets=collect_targets,
+        build_hook=build_fp32_all_gather_hook,
+        key=("qat_moe", "fp32"),
     )

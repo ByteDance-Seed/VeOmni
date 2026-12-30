@@ -1142,8 +1142,8 @@ class TestDeepseekV4ConverterConvert:
 
         exported = dict(DeepseekV4CheckpointTensorConverter(num_experts=NUM_EXPERTS).export_weights(model))
 
-        assert fp4_calls == [(torch.bfloat16, 32)]
-        assert fp8_calls == [(torch.bfloat16, 32, "ue8m0", torch.float8_e8m0fnu)]
+        assert fp4_calls == [(torch.float32, 32)]
+        assert fp8_calls == [(torch.float32, 32, "ue8m0", torch.float8_e8m0fnu)]
         assert exported[expert_origin].dtype == torch.int8
         assert exported[expert_origin].shape == (4, 16)
         assert exported["layers.0.ffn.experts.0.w1.scale"].dtype == torch.float8_e8m0fnu
