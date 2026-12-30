@@ -65,7 +65,49 @@ def test_disjoint_equal_length_resave_and_epoch_reset(world_size: int):
 
     restored.load_state_dict(state)
     restored.set_epoch(1)
+    assert restored.state_dict() == {"yielded": 0, "epoch": 1}
     assert len(list(restored)) == len(per_rank[0])
+
+    # Exhausting epoch 0 then calling set_epoch(1) resets the live cursor before iteration.
+    live = ComputeBalancedDistributedSampler(ds, num_replicas=world_size, rank=0, seed=5)
+    _ = list(live)
+    live.set_epoch(1)
+    snap = live.state_dict()
+    assert snap == {"yielded": 0, "epoch": 1}
+    fresh = ComputeBalancedDistributedSampler(ds, num_replicas=world_size, rank=0, seed=5)
+    fresh.load_state_dict(snap)
+    assert list(fresh) == list(live)
+
+
+def test_reserves_incomplete_batch_tail_and_stable_shuffle_ties():
+    # 6 packs across 2 DP ranks (3 packs/rank) with batch_size=2:
+    # tail reservation prevents cost sorting from always dropping the 2 light packs.
+    ds = _make_cu_dataset([[8], [8], [8], [8], [2, 2, 2, 2], [2, 2, 2, 2]])
+    dropped_tails = set()
+    for seed in (0, 7):
+        for epoch in (0, 1, 2):
+            samplers = [
+                ComputeBalancedDistributedSampler(ds, batch_size=2, num_replicas=2, rank=r, seed=seed) for r in range(2)
+            ]
+            for s in samplers:
+                s.set_epoch(epoch)
+            per_rank = [list(s) for s in samplers]
+            assert Counter(i for xs in per_rank for i in xs) == Counter(range(6))
+            dropped_tails.add(frozenset(xs[2] for xs in per_rank))
+    assert len(dropped_tails) > 1
+
+    # Equal-cost ties preserve shuffled order rather than collapsing to dataset index order.
+    eq_ds = _make_cu_dataset([[8]] * 4)
+    schedules = set()
+    for seed in (0, 1, 2, 3):
+        for epoch in (0, 1):
+            pair = []
+            for r in range(2):
+                s = ComputeBalancedDistributedSampler(eq_ds, num_replicas=2, rank=r, seed=seed, shuffle=True)
+                s.set_epoch(epoch)
+                pair.append(tuple(s))
+            schedules.add(tuple(pair))
+    assert len(schedules) > 1
 
 
 def test_empty_and_small_dataset_drop_last_false():

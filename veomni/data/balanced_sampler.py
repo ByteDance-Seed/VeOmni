@@ -147,6 +147,7 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
         self,
         dataset: Dataset[Any],
         *,
+        batch_size: int = 1,
         num_replicas: int | None = None,
         rank: int | None = None,
         window_steps: int = 4,
@@ -159,6 +160,8 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
             num_replicas = dist.get_world_size() if dist.is_initialized() else 1
         if rank is None:
             rank = dist.get_rank() if dist.is_initialized() else 0
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if num_replicas < 1:
             raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
         if not 0 <= rank < num_replicas:
@@ -167,6 +170,7 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
             raise ValueError(f"window_steps must be >= 1, got {window_steps}")
 
         self.dataset = dataset
+        self.batch_size = batch_size
         self.num_replicas = num_replicas
         self.rank = rank
         self.window_steps = window_steps
@@ -189,10 +193,11 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
 
     def set_epoch(self, epoch: int) -> None:
         if epoch != self.epoch:
+            self.yielded = 0
             self._next_yielded = None
         self.epoch = epoch
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, int]:
         yielded = self._next_yielded if self._next_yielded is not None else self.yielded
         return {"yielded": yielded, "epoch": self.epoch}
 
@@ -222,11 +227,19 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
         if world == 1:
             return indices
 
+        # Reserve any trailing partial local batch from the epoch order before sorting by cost
+        # so DataLoader(drop_last=True) does not systematically drop the lowest-cost samples.
+        complete_per_rank = (self._num_samples // self.batch_size) * self.batch_size
+        complete_total = complete_per_rank * world
+        body = indices[:complete_total]
+        tail = indices[complete_total:]
+
         win_size = world * self.window_steps
         rank_slots: list[int] = []
         costs = self.costs
-        for start in range(0, len(indices), win_size):
-            window = sorted(indices[start : start + win_size], key=lambda idx: (-costs[idx], idx))
+        for start in range(0, len(body), win_size):
+            # Stable sort preserves incoming (shuffled or source) order among equal-cost ties.
+            window = sorted(body[start : start + win_size], key=lambda idx: -costs[idx])
             totals = [0] * world
             for offset in range(0, len(window), world):
                 wave = window[offset : offset + world]
@@ -235,6 +248,9 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
                     if r == self.rank:
                         rank_slots.append(sample_idx)
                     totals[r] += costs[sample_idx]
+
+        if tail:
+            rank_slots.extend(tail[self.rank :: world])
         return rank_slots
 
     def __iter__(self) -> Iterator[int]:
