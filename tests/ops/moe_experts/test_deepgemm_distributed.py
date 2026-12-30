@@ -110,14 +110,14 @@ def _worker(
             assert register_deepgemm_fp8_all_gather(module) == 2
         expected_weights = []
         if expert_weight_fp8_all_gather:
+            from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight
             from veomni.ops.kernels.moe_experts.shared.deepgemm import quantize_weights
-            from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 
             def check_gathered_weights(mod, args):
                 for weight, (qdata, scale, _, _) in zip((mod.fc1, mod.fc2), expected_weights):
-                    assert isinstance(weight, FP8ExpertWeight)
-                    torch.testing.assert_close(weight.qdata.float(), qdata.float(), rtol=0, atol=0)
-                    torch.testing.assert_close(weight.scale, scale, rtol=0, atol=0)
+                    assert isinstance(weight, GatheredWeight) and weight.fmt == "fp8"
+                    torch.testing.assert_close(weight.payload[0].float(), qdata.float(), rtol=0, atol=0)
+                    torch.testing.assert_close(weight.payload[1], scale, rtol=0, atol=0)
 
             module.register_forward_pre_hook(check_gathered_weights)
         opt = torch.optim.SGD(module.parameters(), lr=0.01)
@@ -128,8 +128,7 @@ def _worker(
             opt.zero_grad(set_to_none=True)
             if expert_weight_fp8_all_gather:
                 expected_weights[:] = [
-                    quantize_weights(p.full_tensor().bfloat16(), store_transpose=False)
-                    for p in (module.fc1, module.fc2)
+                    quantize_weights(p.full_tensor(), store_transpose=False) for p in (module.fc1, module.fc2)
                 ]
             with forward_context:
                 y = module(xi, ri, indices[rank])
@@ -265,8 +264,8 @@ def _builder_worker(rank, world, shard_dim, directory, rendezvous):
         _ExtraParallelSavePlanner,
         _ModelStrictLoadPlanner,
     )
+    from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight
     from veomni.distributed.torch_parallelize import build_parallelize_model
-    from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
     from veomni.optim import build_optimizer
 
     torch.cuda.set_device(rank)
@@ -282,7 +281,6 @@ def _builder_worker(rank, world, shard_dim, directory, rendezvous):
         model = build_parallelize_model(
             model,
             init_device="meta",
-            low_precision_all_gather=["fp8"],
             expert_fsdp_shard_dim=shard_dim,
             enable_gradient_checkpointing=False,
         )
@@ -303,7 +301,7 @@ def _builder_worker(rank, world, shard_dim, directory, rendezvous):
             y.float().square().mean().backward()
             for param in model.parameters():
                 assert param.dtype == torch.float32 and torch.isfinite(param.grad.to_local()).all()
-                assert not isinstance(param.to_local(), FP8ExpertWeight)
+                assert not isinstance(param.to_local(), GatheredWeight)
             if expected is not None:
                 torch.testing.assert_close(y, expected, rtol=0, atol=0)
             if step == 0:
@@ -351,7 +349,6 @@ def _builder_worker(rank, world, shard_dim, directory, rendezvous):
         restored = build_parallelize_model(
             restored,
             init_device="meta",
-            low_precision_all_gather=["fp8"],
             expert_fsdp_shard_dim=1 - shard_dim,
             enable_gradient_checkpointing=False,
         )

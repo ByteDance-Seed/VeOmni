@@ -191,11 +191,12 @@ def test_rl_postforward_restores_zigzag_order(monkeypatch):
 
 
 def test_usp_rejects_upstream_modeling_backend(monkeypatch):
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
     monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag"))
-    with pytest.raises(NotImplementedError, match="MODELING_BACKEND"):
-        auto.check_context_parallel_supported(SimpleNamespace(model_type="qwen3"), "flash_attention_2")
+    with pytest.raises(NotImplementedError, match="modeling_backend"):
+        auto.check_context_parallel_supported(
+            SimpleNamespace(model_type="qwen3"), "flash_attention_2", modeling_backend="hf"
+        )
 
 
 @pytest.mark.parametrize("env_value", ["1", "true"])
@@ -287,7 +288,6 @@ def test_contiguous_cp_keeps_standard_flash_path(monkeypatch, layout):
 
 @pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_4"])
 def test_model_ops_cannot_bypass_usp_with_plain_attention(monkeypatch, backend):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(auto, "IS_NPU_AVAILABLE", False)
     monkeypatch.setattr(

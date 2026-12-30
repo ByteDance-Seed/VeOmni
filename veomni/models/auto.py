@@ -31,7 +31,6 @@ from veomni.models.loader import get_loader
 from veomni.models.registry import get_model_config, get_model_processor
 from veomni.utils import logging
 from veomni.utils.device import IS_NPU_AVAILABLE
-from veomni.utils.env import get_env
 
 
 if TYPE_CHECKING:
@@ -114,7 +113,11 @@ def check_model_build_prerequisites(config: PretrainedConfig) -> None:
         validate()
 
 
-def check_context_parallel_supported(config: PretrainedConfig, attn_implementation: str | None = None) -> None:
+def check_context_parallel_supported(
+    config: PretrainedConfig,
+    attn_implementation: str | None = None,
+    modeling_backend: Literal["veomni", "hf"] = "veomni",
+) -> None:
     """Raise unless this model type implements context parallelism.
 
     A no-op when context parallelism is off, which is every other configuration.
@@ -131,8 +134,8 @@ def check_context_parallel_supported(config: PretrainedConfig, attn_implementati
 
     state = get_parallel_state()
     if getattr(state, "cp_layout", "contiguous") == "zigzag":
-        if get_env("MODELING_BACKEND") != "veomni":
-            raise NotImplementedError("USP requires MODELING_BACKEND=veomni for its attention and shifted loss.")
+        if modeling_backend != "veomni":
+            raise NotImplementedError("USP requires modeling_backend='veomni' for its attention and shifted loss.")
         if IS_NPU_AVAILABLE or getattr(state, "device_type", "cuda") != "cuda":
             raise NotImplementedError("GPU USP requires a CUDA parallel state.")
         implementation = (
@@ -184,10 +187,14 @@ def build_processor(processor_path: str, **kwargs) -> ProcessorMixin:
     return get_model_processor(processor_path, padding_side="right", trust_remote_code=True, **kwargs)
 
 
-def build_config(config_path: str, **config_kwargs) -> PretrainedConfig:
+def build_config(
+    config_path: str, modeling_backend: Literal["veomni", "hf"] = "veomni", **config_kwargs
+) -> PretrainedConfig:
     """Build a model config from ``config_path``."""
     trust_remote_code = config_kwargs.pop("trust_remote_code", True)
-    return get_model_config(config_path, trust_remote_code=trust_remote_code, **config_kwargs)
+    return get_model_config(
+        config_path, modeling_backend=modeling_backend, trust_remote_code=trust_remote_code, **config_kwargs
+    )
 
 
 def _iter_configs(config: PretrainedConfig) -> list[PretrainedConfig]:
@@ -254,6 +261,7 @@ def build_foundation_model(
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
     ops_implementation: OpsImplementationConfig | None = None,
+    modeling_backend: Literal["veomni", "hf"] = "veomni",
 ) -> PreTrainedModel:
     """Build a foundation model from the models registry.
 
@@ -272,12 +280,17 @@ def build_foundation_model(
         )
 
     from .configuration_base import as_veomni_config
+    from .registry import validate_modeling_backend
+
+    modeling_backend = validate_modeling_backend(modeling_backend)
 
     if isinstance(config_path, PretrainedConfig):
         config_path = as_veomni_config(config_path, validate=False)
 
     if attn_implementation is not None:
-        attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(attn_implementation)
+        attn_implementation = OpsImplementationConfig.resolve_attention_backend(
+            attn_implementation, modeling_backend=modeling_backend, veomni_names=False
+        )
         _validate_attention_parallelism(attn_implementation)
 
     if ops_implementation is not None:
@@ -285,27 +298,29 @@ def build_foundation_model(
             attn_implementation if attn_implementation is not None else ops_implementation.attn_implementation
         )
         _validate_attention_parallelism(effective_attn)
-    else:
+    elif attn_implementation is None:
         for cfg in _iter_configs(config_path):
-            _validate_attention_parallelism(
-                attn_implementation if attn_implementation is not None else cfg.ops_config.attn_implementation
-            )
+            _validate_attention_parallelism(cfg.ops_config.attn_implementation)
 
     if config_kwargs is None:
         config_kwargs = {}
 
     if isinstance(config_path, PretrainedConfig):
         config = config_path
-        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+        config._apply_ops_overrides(
+            ops_implementation=ops_implementation,
+            attn_implementation=attn_implementation,
+            modeling_backend=modeling_backend,
+        )
     else:
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:
             load_kwargs["attn_implementation"] = attn_implementation
-        config = build_config(config_path, **load_kwargs)
+        config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
     effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
-    check_context_parallel_supported(config, effective_attn)
+    check_context_parallel_supported(config, effective_attn, modeling_backend=modeling_backend)
     check_model_build_prerequisites(config)
 
     if encoder_data_balance:
@@ -329,7 +344,7 @@ def build_foundation_model(
     else:
         config.encoder_data_balance = False
 
-    loader = get_loader(config)
+    loader = get_loader(config, modeling_backend=modeling_backend)
 
     init_kwargs = {
         "config": config,

@@ -160,7 +160,6 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         # policy (any low-precision op rows configured there also apply to the
         # reference model unless changed explicitly in the caller's config).
         args.accelerator.fsdp_config.mixed_precision.enable = False
-        args.accelerator.fsdp_config.low_precision_all_gather = []
         args.accelerator.gradient_checkpointing.enable = False
         args.accelerator.torch_compile.enable = False
         # A second PinnedBufferPool on the frozen copy is wasted host RAM.
@@ -198,6 +197,7 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
             init_device=args.accelerator.init_device,
             ops_implementation=args.ops_implementation,
             config_kwargs=args.model_config,
+            modeling_backend=args.modeling_backend,
         )
         self.model_config = self.model.config
 

@@ -286,8 +286,8 @@ def test_fake_quant_rejects_non_bfloat16_operands():
     # reinterpreted rather than converted.
     with pytest.raises(TypeError, match="bfloat16 activation"):
         fp8_fake_quant_act(torch.zeros(2, 128))
-    with pytest.raises(TypeError, match="bfloat16 weight"):
-        fp8_fake_quant_weight(torch.zeros(128, 128))
+    with pytest.raises(TypeError, match="bfloat16 or float32 weight"):
+        fp8_fake_quant_weight(torch.zeros(128, 128, dtype=torch.float16))
     with pytest.raises(TypeError, match="bfloat16 activation"):
         fp8_fake_quant_act_prefix(torch.zeros(2, 512), 128)
 

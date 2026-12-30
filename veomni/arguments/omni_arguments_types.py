@@ -957,16 +957,6 @@ def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, O
         )
     if fsdp_config.fsdp_mode == "eager":
         return
-    conflicting = [
-        name
-        for name, module in modules.items()
-        if module.accelerator.fsdp_config.low_precision_all_gather != fsdp_config.low_precision_all_gather
-    ]
-    if conflicting:
-        raise ValueError(
-            f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
-            f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
-        )
     if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so top-level "

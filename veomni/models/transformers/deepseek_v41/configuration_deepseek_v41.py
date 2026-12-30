@@ -186,6 +186,11 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         # Monolithic BF16/FP32 training shell: always clear static weight_quantization
         # on text_config so parameters allocate in BF16/FP32 and the release checkpoint's
         # FP8/FP4 tensors are dequantized on load by DeepseekV41LlmConverter.
+        ckpt_text_quant = (
+            deepcopy(quantization_config)
+            if quantization_config is not None
+            else deepcopy(text_dict.get("weight_quantization"))
+        )
         text_dict["weight_quantization"] = None
         if not enable_engram:
             text_dict["engram_layer_ids"] = []
@@ -206,6 +211,8 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
                 text_dict.setdefault("dspark_target_layer_ids", [])
 
         self.text_config = DeepseekV41LlmConfig(**text_dict)
+        if ckpt_text_quant is not None:
+            self.text_config._checkpoint_weight_quantization = ckpt_text_quant
 
         vision_dict.setdefault("out_hidden_size", self.text_config.hidden_size)
         vision_dict["enable_vision"] = enable_vision

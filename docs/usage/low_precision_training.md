@@ -94,25 +94,26 @@ model:
 
 ### Tensorwise FP8 parameter AllGather
 
-Set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
-projections above and add `low_precision_all_gather: [fp8]` under
-`model.accelerator.fsdp_config`. The `auto` mode also selects these weights.
-With an empty list, FSDP2 keeps ordinary mixed-precision AllGather.
-The rowwise recipes keep ordinary AllGather.
+With `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
+projections above, native FSDP2 with BF16 mixed precision automatically
+uses tensorwise FP8 parameter AllGather directly from FP32 master weights (no
+extra FSDP config required). The rowwise recipes automatically use FP32-direct
+(`fp32`) AllGather so weights quantize directly from FP32 without BF16
+intermediate rounding.
 
-For each unshard, each rank casts its local master weight to BF16. A
-scalar MAX AllReduce on the shard mesh gives all ranks the same absolute
-maximum for that projection. Each rank quantizes with the common scale
-and gathers one E4M3 byte per element. Forward and input gradients share
-the same weights and scalar scale. This halves the weight payload relative
-to BF16 before padding.
+For each unshard, each rank computes the local absolute maximum from its FP32
+master shard. A scalar MAX AllReduce on the shard mesh gives all ranks the same
+absolute maximum for that projection. Each rank quantizes directly from FP32
+with the common scale and gathers one E4M3 byte per element. Forward and input
+gradients share the same weights and scalar scale. This halves the weight
+payload relative to BF16 before padding.
 
 The extra MAX AllReduce per projection adds latency on every unshard.
 For short sequences, that latency can outweigh the savings from the
 smaller payload. Benchmark against BF16 AllGather on your target workload.
 
-Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
-no tensor parallelism, no partial resharding and no parameter offload.
+Use native FSDP2 with BF16 mixed precision (including `CPUOffloadPolicy`),
+even dim-0 sharding, no tensor parallelism, and no partial resharding.
 Shared consumers must use the same recipe and emulation mode in the same
 FSDP unit. Optimizers and checkpoints still use the original master shards.
 
@@ -279,36 +280,30 @@ MXFP8 on a Janus LLM with variable-length inputs, keep that module eager to
 avoid Dynamo's recompilation limit. CPU Inductor lacks the E8M0 scale lowering. See the
 [compiler measurements and reproducer](../key_features/torch_compile.md#what-stays-refused).
 
-### Optional FSDP2 AllGather
+### Automatic FSDP2 AllGather
 
-To quantize weights before the collective, add this setting alongside the
-MXFP8 op selections above.
+Under native FSDP2 with BF16 mixed precision, weights consumed by a
+selected MXFP8 linear or gated MLP automatically quantize directly from FP32
+master shards before the collective (no extra FSDP config needed). Biases,
+embeddings, the LM head and eager projections use ordinary FSDP. The optimizer,
+distributed checkpoints and HF export see the original master parameters. The
+frozen DPO reference and inference runs disable mixed precision and use
+ordinary AllGather.
 
-```yaml
-model:
-  accelerator:
-    fsdp_config:
-      low_precision_all_gather: [mxfp8]   # or [auto] to match all supported low-precision ops
-```
+Each rank independently quantizes rows of its FP32 master shard and its
+transpose without BF16 rounding. Forward uses the row layout, and the input
+gradient uses the transposed layout. Both are gathered with their E8M0 scales.
+Together they carry 2.0625 bytes per weight element before collective padding,
+compared with 2 bytes for BF16. This moves weight quantization onto the local
+shard and avoids quantizing the gathered weight on each rank.
 
-Only the dense weights consumed by a selected MXFP8 linear or gated MLP use
-this transport. Biases, embeddings, the LM head and eager projections use
-ordinary FSDP. The optimizer, distributed checkpoints and HF export see the
-original master parameters. The frozen DPO reference uses ordinary AllGather.
-
-Each rank rounds its local master shard to BF16 and independently quantizes
-rows of the weight and its transpose. Forward uses the row layout, and the
-input gradient uses the transposed layout. Both are gathered with their E8M0
-scales. Together they carry 2.0625 bytes per weight element before collective
-padding, compared with 2 bytes for BF16. This moves weight quantization onto
-the local shard and avoids quantizing the gathered weight on each rank.
-
-Use eager native FSDP2 (`fsdp_size > 1`) with BF16 mixed precision and
-accelerator-resident parameters. Each weight must be evenly sharded on dimension
-0, with both local dimensions divisible by 32. All aliases of a shared projection weight
-must belong to the same FSDP unit and use MXFP8 with the same emulation setting.
+Requires native FSDP2 with BF16 mixed precision (including `CPUOffloadPolicy`).
+Pre-quantized MXFP8 transport requires even dim-0 sharding with both local
+dimensions divisible by 32 (otherwise falling back automatically to FP32
+pass-through `fp32`).
 Unselected tied embeddings and heads keep their ordinary FSDP behavior.
-Partial resharding and model compilation are unsupported with this option.
+Partial FSDP2 resharding is unsupported (parameters using partial resharding
+automatically fall back to ordinary BF16 all-gather).
 Per-site MXFP8 selections still apply.
 
 ---
@@ -381,8 +376,14 @@ For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 
 See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yaml)
 for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
-for DeepGEMM requirements, `expert_fsdp_shard_dim`, and optional
-`low_precision_all_gather: [fp8]` (or `[auto]`; requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
+for DeepGEMM requirements, `expert_fsdp_shard_dim`, and automatic FSDP2
+low-precision all-gather (quantizing bound QAT, DeepGEMM, and TorchAO FP32
+master weights directly without BF16 intermediate rounding under native FSDP2
+mixed precision). When quantizing FP32 master weights directly with UE8M0
+scales, QAT and DeepSeek-V4 / V4.1 export default to Even/RTNE anti-cliff
+divisors (`7.0` for FP4 and `464.0` for FP8) so Step-0 checkpoints remain
+bit-identical while small optimizer steps do not trigger mass power-of-two scale
+flips.
 
 ---
 
