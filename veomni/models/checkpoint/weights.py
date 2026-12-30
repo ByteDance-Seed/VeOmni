@@ -1495,23 +1495,25 @@ def rank0_load_and_broadcast_weights(
         world_size = dist.get_world_size()
 
         is_dtensor = hasattr(orig_tensor, "device_mesh") and hasattr(orig_tensor, "placements")
-        is_1d_shard0 = (
+        shard0_dims = [i for i, p in enumerate(orig_tensor.placements) if p.is_shard(0)] if is_dtensor else []
+        is_dim0_sharded = (
             is_dtensor
-            and len(orig_tensor.placements) == 1
-            and orig_tensor.placements[0].is_shard(0)
-            and orig_tensor.device_mesh.ndim == 1
+            and len(shard0_dims) == 1
+            and all(p.is_replicate() or p.is_shard(0) for p in orig_tensor.placements)
             and len(shape) >= 1
         )
         is_all_replicated = is_dtensor and all(p.is_replicate() for p in orig_tensor.placements)
+        broadcast_as_bytes = _requires_byte_broadcast(orig_tensor.dtype)
         chunk_budget_bytes = 256 * 1024 * 1024
         row_elems = math.prod(shape[1:]) if len(shape) > 1 else 1
         chunk_rows = max(1, chunk_budget_bytes // max(1, row_elems * orig_tensor.dtype.itemsize))
 
-        if is_1d_shard0:
+        if is_dim0_sharded:
+            shard_mesh_dim = shard0_dims[0]
             local_tensor = orig_tensor._local_tensor
             local_rows = int(local_tensor.shape[0])
-            mesh_rank = int(orig_tensor.device_mesh.get_local_rank())
-            mesh_size = int(orig_tensor.device_mesh.size())
+            mesh_rank = int(orig_tensor.device_mesh.get_local_rank(shard_mesh_dim))
+            mesh_size = int(orig_tensor.device_mesh.size(shard_mesh_dim))
             # Gather (mesh_rank, local_rows) across all global ranks to compute exact row ranges.
             meta_local = torch.tensor([mesh_rank, local_rows], dtype=torch.long, device=torch_device)
             meta_all = [torch.empty_like(meta_local) for _ in range(world_size)]
@@ -1535,6 +1537,7 @@ def rank0_load_and_broadcast_weights(
                     continue
                 for off in range(row_start, row_end, chunk_rows):
                     n = min(chunk_rows, row_end - off)
+                    chunk_shape = (n, *shape[1:])
                     if dst_rank == 0:
                         if global_rank == 0:
                             chunk = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=local_tensor.device)
@@ -1543,11 +1546,20 @@ def rank0_load_and_broadcast_weights(
                         continue
                     if global_rank == 0:
                         chunk = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=torch_device).contiguous()
-                        dist.send(chunk, dst=dst_rank)
+                        dist.send(_view_as_bytes(chunk) if broadcast_as_bytes else chunk, dst=dst_rank)
                         del chunk
                     elif global_rank == dst_rank:
-                        buf = torch.empty((n, *shape[1:]), dtype=orig_tensor.dtype, device=torch_device)
-                        dist.recv(buf, src=0)
+                        if broadcast_as_bytes:
+                            raw_buf = torch.empty(
+                                _num_storage_bytes(chunk_shape, orig_tensor.dtype),
+                                dtype=torch.uint8,
+                                device=torch_device,
+                            )
+                            dist.recv(raw_buf, src=0)
+                            buf = _view_from_bytes(raw_buf, orig_tensor.dtype, chunk_shape)
+                        else:
+                            buf = torch.empty(chunk_shape, dtype=orig_tensor.dtype, device=torch_device)
+                            dist.recv(buf, src=0)
                         local_tensor[off - row_start : off - row_start + n].copy_(buf.to(local_tensor.device))
                         del buf
             parameter_names_to_load.discard(name)
@@ -1555,11 +1567,23 @@ def rank0_load_and_broadcast_weights(
             dst_tensor = orig_tensor._local_tensor if is_all_replicated else orig_tensor
             for off in range(0, shape[0], chunk_rows):
                 n = min(chunk_rows, shape[0] - off)
+                chunk_shape = (n, *shape[1:])
                 if global_rank == 0:
                     buf = tensor[off : off + n].to(dtype=orig_tensor.dtype, device=torch_device).contiguous()
+                    send_buf = _view_as_bytes(buf) if broadcast_as_bytes else buf
                 else:
-                    buf = torch.empty((n, *shape[1:]), dtype=orig_tensor.dtype, device=torch_device)
-                dist.broadcast(buf, src=0)
+                    if broadcast_as_bytes:
+                        send_buf = torch.empty(
+                            _num_storage_bytes(chunk_shape, orig_tensor.dtype),
+                            dtype=torch.uint8,
+                            device=torch_device,
+                        )
+                    else:
+                        buf = torch.empty(chunk_shape, dtype=orig_tensor.dtype, device=torch_device)
+                        send_buf = buf
+                dist.broadcast(send_buf, src=0)
+                if broadcast_as_bytes and global_rank != 0:
+                    buf = _view_from_bytes(send_buf, orig_tensor.dtype, chunk_shape)
                 dst_tensor[off : off + n].copy_(buf.to(dst_tensor.device))
                 del buf
             parameter_names_to_load.discard(name)
@@ -1571,12 +1595,24 @@ def rank0_load_and_broadcast_weights(
             )
             for off in range(0, shape[0], chunk_rows):
                 n = min(chunk_rows, shape[0] - off)
+                chunk_shape = (n, *shape[1:])
                 if global_rank == 0:
                     buf = full_cpu[off : off + n].to(torch_device, non_blocking=True).contiguous()
+                    send_buf = _view_as_bytes(buf) if broadcast_as_bytes else buf
                 else:
-                    buf = torch.empty((n, *shape[1:]), dtype=orig_tensor.dtype, device=torch_device)
-                dist.broadcast(buf, src=0)
+                    if broadcast_as_bytes:
+                        send_buf = torch.empty(
+                            _num_storage_bytes(chunk_shape, orig_tensor.dtype),
+                            dtype=torch.uint8,
+                            device=torch_device,
+                        )
+                    else:
+                        buf = torch.empty(chunk_shape, dtype=orig_tensor.dtype, device=torch_device)
+                        send_buf = buf
+                dist.broadcast(send_buf, src=0)
                 if global_rank != 0:
+                    if broadcast_as_bytes:
+                        buf = _view_from_bytes(send_buf, orig_tensor.dtype, chunk_shape)
                     full_cpu[off : off + n].copy_(buf.cpu())
                 del buf
             parameter_names_to_load.discard(name)

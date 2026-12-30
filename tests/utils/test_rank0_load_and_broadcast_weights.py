@@ -709,6 +709,8 @@ def _rank0_chunked_broadcast_worker(rank: int, world_size: int, weights_root: st
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
+        expected_sharded = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+        expected_rep = expected_sharded * 2.0 + 1.0
         with use_parallel_state(_init_parallel_state(dp_size=world_size, dp_mode="fsdp2")):
 
             class _ChunkedModel(nn.Module):
@@ -718,21 +720,23 @@ def _rank0_chunked_broadcast_worker(rank: int, world_size: int, weights_root: st
                     self.replicated = nn.Parameter(torch.zeros(16, 8))
 
             model = _ChunkedModel()
+            # max_load_broadcast_size is in GiB; 0 forces _chunked_fsdp_broadcast_and_dispatch.
             rank0_load_and_broadcast_weights(
-                model, os.path.join(weights_root, "ok"), init_device="cpu", max_load_broadcast_size=64
+                model, os.path.join(weights_root, "ok"), init_device="cpu", max_load_broadcast_size=0
             )
-            sharded_local = model.sharded.data._local_tensor.clone()
-            replicated_local = model.replicated.data.clone()
+            torch.testing.assert_close(model.sharded.data._local_tensor, expected_sharded[rank * 8 : (rank + 1) * 8])
+            torch.testing.assert_close(model.replicated.data, expected_rep)
 
             bad_model = _ChunkedModel()
             try:
                 rank0_load_and_broadcast_weights(
-                    bad_model, os.path.join(weights_root, "bad"), init_device="cpu", max_load_broadcast_size=64
+                    bad_model, os.path.join(weights_root, "bad"), init_device="cpu", max_load_broadcast_size=0
                 )
                 err = "no-error"
             except Exception as exc:
                 err = f"{type(exc).__name__}: {exc}"
-            queue.put((rank, sharded_local, replicated_local, err))
+            assert err.startswith("ValueError:") and "shape mismatch" in err, err
+            queue.put((rank, "ok"))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -763,10 +767,7 @@ def test_rank0_chunked_broadcast_streams_sharded_and_replicated_weights(tmp_path
     for proc in procs:
         proc.start()
     try:
-        out = {}
-        for _ in procs:
-            rank, sharded_local, replicated_local, err = queue.get(timeout=60)
-            out[rank] = (sharded_local, replicated_local, err)
+        results = dict(queue.get(timeout=60) for _ in procs)
         for proc in procs:
             proc.join(timeout=60)
             assert proc.exitcode == 0
@@ -776,11 +777,7 @@ def test_rank0_chunked_broadcast_streams_sharded_and_replicated_weights(tmp_path
                 proc.terminate()
                 proc.join()
 
-    for rank in range(2):
-        sharded_local, replicated_local, err = out[rank]
-        torch.testing.assert_close(sharded_local, expected_sharded[rank * 8 : (rank + 1) * 8])
-        torch.testing.assert_close(replicated_local, expected_rep)
-        assert err.startswith("ValueError:") and "shape mismatch" in err
+    assert results == {0: "ok", 1: "ok"}
 
 
 if __name__ == "__main__":
