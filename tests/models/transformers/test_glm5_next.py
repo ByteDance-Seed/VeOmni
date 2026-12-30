@@ -38,7 +38,6 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextTextModel,
 )
 from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
-from veomni.utils.import_utils import is_package_available
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -375,9 +374,9 @@ def test_glm5_next_text_registry_binds_checkpoint_hooks():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")
-@pytest.mark.skipif(not is_package_available("triton_ascend_kernels"), reason="Requires Triton-Ascend KDA")
 def test_glm5_next_triton_kda_external_gates():
     """Compare the model's externally gated KDA on a partial final chunk."""
+    pytest.importorskip("triton_ascend_kernels")
     torch.manual_seed(1234)
     config = _tiny_config()
     config.linear_head_dim = 128
