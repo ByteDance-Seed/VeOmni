@@ -237,15 +237,20 @@ def build_native_dataloader(
         collate_fn = MakeMicroBatchCollator(num_micro_batch=num_micro_batch, internal_data_collator=collate_fn)
 
     sampler = None
+    if balance_dp_ranks and (isinstance(dataset, IterableDataset) or dyn_bsz):
+        logger.warning_rank0(
+            "balance_dp_ranks=True applies only to map-style datasets without dynamic batching; "
+            "falling back to the standard path."
+        )
     if not isinstance(dataset, IterableDataset):
-        if balance_dp_ranks:
+        if balance_dp_ranks and not dyn_bsz:
             from .balanced_sampler import ComputeBalancedDistributedSampler
 
             sampler = ComputeBalancedDistributedSampler(
                 dataset,
                 num_replicas=parallel_state.dp_size,
                 rank=parallel_state.dp_rank,
-                window_steps=max(1, num_micro_batch),
+                window_steps=max(1, num_micro_batch * micro_batch_size),
                 shuffle=shuffle,
                 seed=seed,
                 drop_last=drop_last,

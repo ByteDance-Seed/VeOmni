@@ -20,7 +20,7 @@ deterministic wave-aligned assignment:
 
 - Zero extra collective communication: every rank computes the identical
   assignment from ``(seed, epoch)``.
-- Strict disjointness and equal per-rank sample count.
+- Strict disjointness (when ``drop_last=True``) and equal per-rank sample count.
 - Stateful ``state_dict()`` / ``load_state_dict()`` and ``set_epoch()``
   compatibility with ``StatefulDataLoader``.
 """
@@ -28,36 +28,80 @@ deterministic wave-aligned assignment:
 from __future__ import annotations
 
 import itertools
-from collections import Counter
+from collections.abc import Sequence
 from typing import Any, Iterator
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, Sampler
 
 
-def _sample_attention_cost(sample: Any) -> int:
-    """Estimate quadratic attention cost ``sum(L_i^2)`` for one packed or unpacked sample."""
-    if not isinstance(sample, dict):
+def _to_numpy(val: Any) -> np.ndarray:
+    return np.asarray(val.detach().cpu() if isinstance(val, torch.Tensor) else val)
+
+
+def _cu_seqlens_cost(cu: Any) -> int:
+    arr = _to_numpy(cu).reshape(-1).astype(np.int64, copy=False)
+    if arr.size < 2:
         return 0
+    a, b = arr[:-1], arr[1:]
+    valid = (a >= 0) & (b > a)
+    diffs = b[valid] - a[valid]
+    return int((diffs * diffs).sum())
+
+
+def _seq_lens_cost(seq_lens: Any) -> int:
+    arr = _to_numpy(seq_lens).reshape(-1)
+    pos = arr[arr > 0].astype(np.int64, copy=False)
+    return int((pos * pos).sum())
+
+
+def _position_ids_cost(position_ids: Any) -> int | None:
+    arr = _to_numpy(position_ids)
+    if arr.ndim != 1 or arr.size == 0:
+        return None
+    starts = np.flatnonzero(arr == 0)
+    if starts.size == 0:
+        return int(arr.size * arr.size)
+    ends = np.append(starts[1:], arr.size)
+    lens = (ends - starts).astype(np.int64, copy=False)
+    return int((lens * lens).sum())
+
+
+def _mask_cost(mask: Any) -> int | None:
+    arr = _to_numpy(mask)
+    if arr.ndim != 1:
+        return None
+    pos = arr[arr > 0]
+    if pos.size == 0:
+        return 0
+    counts = np.bincount(pos.astype(np.int64, copy=False))
+    return int((counts * counts).sum())
+
+
+def _dict_attention_cost(sample: dict[str, Any]) -> int:
     cu = sample.get("cu_seq_lens_q")
     if cu is None:
         cu = sample.get("cu_seqlens")
     if cu is not None:
-        vals = cu.tolist() if isinstance(cu, torch.Tensor) else list(cu)
-        return sum((int(b) - int(a)) ** 2 for a, b in zip(vals, vals[1:]) if int(b) > int(a))
+        return _cu_seqlens_cost(cu)
 
     seq_lens = sample.get("seq_lens")
     if seq_lens is not None:
-        vals = seq_lens.tolist() if isinstance(seq_lens, torch.Tensor) else seq_lens
-        return sum(int(v) * int(v) for v in vals if int(v) > 0)
+        return _seq_lens_cost(seq_lens)
+
+    pos_ids = sample.get("position_ids")
+    if pos_ids is not None:
+        cost = _position_ids_cost(pos_ids)
+        if cost is not None:
+            return cost
 
     mask = sample.get("attention_mask")
     if mask is not None:
-        vals = mask.tolist() if isinstance(mask, torch.Tensor) else mask
-        counts = Counter(int(v) for v in vals if int(v) > 0)
-        if counts:
-            return sum(c * c for c in counts.values())
+        cost = _mask_cost(mask)
+        if cost is not None:
+            return cost
 
     ids = sample.get("input_ids")
     if ids is not None:
@@ -66,15 +110,33 @@ def _sample_attention_cost(sample: Any) -> int:
     return 0
 
 
+def _sample_attention_cost(sample: Any) -> int:
+    """Estimate ``sum(L_i^2)`` for a dict or a VeOmni ``MappingDataset`` ``list[dict]`` item."""
+    if isinstance(sample, dict):
+        return _dict_attention_cost(sample)
+    if isinstance(sample, (list, tuple)):
+        return sum(_dict_attention_cost(item) for item in sample if isinstance(item, dict))
+    return 0
+
+
 def _compute_costs(dataset: Dataset[Any]) -> list[int]:
-    n = len(dataset)  # type: ignore[arg-type]
     column_names = getattr(dataset, "column_names", None)
-    if column_names and "seq_lens" in column_names:
-        col = dataset["seq_lens"]  # type: ignore[index]
-        return [
-            sum(int(v) * int(v) for v in (row.tolist() if isinstance(row, torch.Tensor) else row) if int(v) > 0)
-            for row in col
-        ]
+    if column_names:
+        for col, fn in (
+            ("cu_seq_lens_q", _cu_seqlens_cost),
+            ("cu_seqlens", _cu_seqlens_cost),
+            ("seq_lens", _seq_lens_cost),
+        ):
+            if col in column_names:
+                return [fn(row) for row in dataset[col]]
+        for col, fn in (("position_ids", _position_ids_cost), ("attention_mask", _mask_cost)):
+            if col in column_names:
+                costs: list[int] = []
+                for i, row in enumerate(dataset[col]):
+                    c = fn(row)
+                    costs.append(_sample_attention_cost(dataset[i]) if c is None else c)
+                return costs
+    n = len(dataset)
     return [_sample_attention_cost(dataset[i]) for i in range(n)]
 
 
@@ -91,6 +153,7 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
         shuffle: bool = True,
         seed: int = 0,
         drop_last: bool = True,
+        costs: Sequence[int] | None = None,
     ) -> None:
         if num_replicas is None:
             num_replicas = dist.get_world_size() if dist.is_initialized() else 1
@@ -114,16 +177,24 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
         self.yielded = 0
         self._next_yielded: int | None = None
 
-        self.costs = _compute_costs(dataset)
+        if costs is not None:
+            if len(costs) != len(dataset):
+                raise ValueError(f"costs length ({len(costs)}) must match dataset length ({len(dataset)})")
+            self.costs = [int(c) for c in costs]
+        else:
+            self.costs = _compute_costs(dataset)
         n = len(self.costs)
         self._usable = (n // num_replicas) * num_replicas if drop_last else n
         self._num_samples = self._usable // num_replicas if drop_last else (n + num_replicas - 1) // num_replicas
 
     def set_epoch(self, epoch: int) -> None:
+        if epoch != self.epoch:
+            self._next_yielded = None
         self.epoch = epoch
 
     def state_dict(self) -> dict[str, Any]:
-        return {"yielded": self.yielded, "epoch": self.epoch}
+        yielded = self._next_yielded if self._next_yielded is not None else self.yielded
+        return {"yielded": yielded, "epoch": self.epoch}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self._next_yielded = int(state_dict["yielded"])
@@ -145,8 +216,7 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
             indices = order[: self._usable]
         else:
             total = self._num_samples * self.num_replicas
-            pad = total - n
-            indices = order + order[:pad] if pad > 0 else order
+            indices = list(itertools.islice(itertools.cycle(order), total))
 
         world = self.num_replicas
         if world == 1:
@@ -161,7 +231,7 @@ class ComputeBalancedDistributedSampler(Sampler[int]):
             for offset in range(0, len(window), world):
                 wave = window[offset : offset + world]
                 rank_order = sorted(range(world), key=lambda r: (totals[r], r))
-                for r, sample_idx in zip(rank_order, wave):
+                for r, sample_idx in zip(rank_order, wave, strict=True):
                     if r == self.rank:
                         rank_slots.append(sample_idx)
                     totals[r] += costs[sample_idx]
