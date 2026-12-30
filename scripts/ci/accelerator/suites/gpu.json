@@ -227,7 +227,8 @@
     "args": [
       "-s",
       "-x",
-      "tests/trainer/test_trainer_model_runtime.py"
+      "tests/trainer/test_trainer_model_runtime.py",
+      "tests/trainer/test_turbo_trainer.py"
     ]
   },
   {
