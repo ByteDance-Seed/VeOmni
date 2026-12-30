@@ -76,6 +76,8 @@ def preprocess(
     Without it (``torch_npu``), one row is dispatched per ``(token, slot)`` entry, so
     ``bincount`` matches the permuted row counts directly.
     """
+    if selected_experts.ndim != 2:
+        raise ValueError(f"preprocess expects selected_experts [N, top_k], got {tuple(selected_experts.shape)}.")
     if routing_map is not None:
         num_local_tokens_per_expert = routing_map.ne(0).sum(dim=1)
     else:

@@ -339,3 +339,6 @@ def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
     weights_idx.scatter_add_(1, selected, probs)
     expected_out = unpermute(ref_entries, weights_idx, hidden.shape, ref_mapping, expected, top_k)
     assert torch.equal(out, expected_out)
+    # the default fallback derives the same map from selected_experts + num_experts
+    fallback = unpermute_eager(entries, mapping, probs, selected_experts=selected, num_experts=num_experts)
+    assert torch.equal(fallback, expected_out)

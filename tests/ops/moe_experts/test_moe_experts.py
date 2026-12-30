@@ -2610,6 +2610,58 @@ def test_moe_layer_preprocess_single_host_transfer():
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_dispatch_to_ep_class_eager_reaches_permute_eager_with_routing_map():
+    """The eager EP dispatch threads its routing map through the real permute/unpermute ops.
+
+    ``test_dispatch_to_ep_class_calls_the_expert_math_in_cumsum_order`` stubs both
+    ``preprocess`` and ``token_pre_all2all``, so a broken kwarg or a lost routing map
+    between them would only surface on accelerator EP CI. Here the collectives are
+    stubbed for a single EP rank and the real ops run end to end on CPU tensors,
+    including a duplicate slot that must be deduplicated before the expert math.
+    """
+    from unittest import mock
+
+    from veomni.distributed.moe import moe_layer
+
+    num_experts = 4
+    selected = torch.tensor([[0, 0], [0, 2], [3, 3]])
+    # Dyadic values keep every product and sum exact in float32, so the check can be
+    # bit-exact instead of tolerance-based.
+    routing_weights = torch.tensor([[0.5, 0.5], [0.5, 0.25], [0.25, 0.125]])
+    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+
+    class _Scale(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, tokens, cumsum):
+            return 2.0 * tokens
+
+        @staticmethod
+        def backward(ctx, grad):
+            return 2.0 * grad, None
+
+    ep_group = mock.MagicMock()
+    ep_group.size.return_value = 1
+
+    def fake_gather(dst, src, group=None):
+        dst.copy_(src.unsqueeze(0))
+
+    with (
+        mock.patch.object(moe_layer, "get_parallel_state", lambda: mock.MagicMock(ep_group=ep_group)),
+        mock.patch.object(moe_layer.dist, "get_rank", return_value=0),
+        mock.patch.object(moe_layer.dist, "get_world_size", return_value=1),
+        mock.patch.object(moe_layer.dist, "all_gather_into_tensor", side_effect=fake_gather),
+    ):
+        out = moe_layer.dispatch_to_ep_class(
+            _Scale, num_experts, routing_weights, selected, hidden, token_permute_impl="eager"
+        )
+
+    weights_idx = torch.zeros((3, num_experts), dtype=routing_weights.dtype)
+    weights_idx.scatter_add_(1, selected, routing_weights)
+    expected = hidden * (2.0 * weights_idx.sum(dim=1, keepdim=True))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_the_eager_row_has_one_reference_loop_not_two():
     """`eager` must delegate, not carry a second copy of the expert loop.
 
