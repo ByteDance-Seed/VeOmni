@@ -95,7 +95,7 @@ model:
 ### Tensorwise FP8 parameter AllGather
 
 With `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
-projections above, eager native FSDP2 with BF16 mixed precision automatically
+projections above, native FSDP2 with BF16 mixed precision automatically
 uses tensorwise FP8 parameter AllGather directly from FP32 master weights (no
 extra FSDP config required). The rowwise recipes automatically use FP32-direct
 (`fp32`) AllGather so weights quantize directly from FP32 without BF16
@@ -112,7 +112,7 @@ The extra MAX AllReduce per projection adds latency on every unshard.
 For short sequences, that latency can outweigh the savings from the
 smaller payload. Benchmark against BF16 AllGather on your target workload.
 
-Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
+Use native FSDP2 with BF16 mixed precision, even dim-0 sharding,
 no tensor parallelism, no partial resharding and no parameter offload.
 Shared consumers must use the same recipe and emulation mode in the same
 FSDP unit. Optimizers and checkpoints still use the original master shards.
@@ -282,7 +282,7 @@ avoid Dynamo's recompilation limit. CPU Inductor lacks the E8M0 scale lowering. 
 
 ### Automatic FSDP2 AllGather
 
-Under eager native FSDP2 with BF16 mixed precision, weights consumed by a
+Under native FSDP2 with BF16 mixed precision, weights consumed by a
 selected MXFP8 linear or gated MLP automatically quantize directly from FP32
 master shards before the collective (no extra FSDP config needed). Biases,
 embeddings, the LM head and eager projections use ordinary FSDP. The optimizer,

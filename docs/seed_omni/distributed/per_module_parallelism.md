@@ -50,7 +50,7 @@ when `"ep"` is absent from `extra_parallel_names`, so:
 The build's error message names the dimensions it saw enabled.
 
 
-Under eager FSDP2 with BF16 mixed precision, low-precision parameter AllGather
+Under native FSDP2 with BF16 mixed precision, low-precision parameter AllGather
 activates automatically on every module whose bound ops declare an AllGather
 provider (QAT, DeepGEMM, and TorchAO) under both `fsdp_scope: module` and
 `fsdp_scope: model`. Modules without matching ops use ordinary BF16 AllGather.

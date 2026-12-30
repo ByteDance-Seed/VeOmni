@@ -102,7 +102,7 @@ This backend supports BF16 SwiGLU experts with merged gate/up weights and no cla
       moe_implementation: qat
       kv_round_implementation: triton
   ```
-- **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; eager FSDP2 with BF16 mixed precision automatically enables direct FP32-to-FP8 expert parameter all-gather).
+- **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; native FSDP2 with BF16 mixed precision automatically enables direct FP32-to-FP8 expert parameter all-gather).
 - **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
 
 ## Attention Adapter Contract

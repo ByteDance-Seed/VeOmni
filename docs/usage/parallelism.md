@@ -20,7 +20,7 @@ Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequ
 
 ### Low-Precision FSDP2 Parameter All-Gather
 
-Under eager native FSDP2 with BF16 mixed precision, VeOmni automatically enables quantized / FP32-direct all-gather transports for every bound QAT, DeepGEMM, and TorchAO op (no user config needed) so FP32 master weights quantize directly without BF16 intermediate rounding:
+Under native FSDP2 with BF16 mixed precision, VeOmni automatically enables quantized / FP32-direct all-gather transports for every bound QAT, DeepGEMM, and TorchAO op (no user config needed) so FP32 master weights quantize directly without BF16 intermediate rounding:
 
 - **`fp8` (dense torchao projections)**: enables [tensorwise FP8](low_precision_training.md#tensorwise-fp8-parameter-allgather) on `linear` and `gated_mlp` directly from FP32 master shards. A scalar MAX reduction across shards lets forward and input gradients share a single E4M3 layout.
 - **`fp8` (DeepGEMM routed experts)**: transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) directly from FP32 master shards across FSDP2 all-gathers as FP8 `uint8` views with separate block scales (works with both `Shard(0)` and default `Shard(1)`).
