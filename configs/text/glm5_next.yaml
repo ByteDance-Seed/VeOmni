@@ -50,6 +50,7 @@ model:
   #   linear_conv_kernel_dim: 4
   #   linear_lower_bound: -5.0
   ops_implementation:
+    # causal_conv1d_implementation: triton  # Stateless short convolution on NPU
     attn_implementation: eager
     moe_implementation: eager
     cross_entropy_loss_implementation: chunk_loss
