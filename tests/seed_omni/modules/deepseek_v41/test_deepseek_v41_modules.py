@@ -1415,10 +1415,13 @@ class TestReviewRegressions:
 )
 def test_cann_two_stage_indexer_modules_on_npu():
     """The indexer modules drive both CANN stages through ``shared.candidates`` for a packed batch."""
+    from types import SimpleNamespace
     from unittest.mock import patch
 
+    from veomni.models.seed_omni.modules.deepseek_v41.llm import modeling as llm_modeling
     from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
         DeepseekV41Indexer,
+        DeepseekV41Llm,
         SharedAttentionState,
         build_compression_plans,
     )
@@ -1446,11 +1449,23 @@ def test_cann_two_stage_indexer_modules_on_npu():
     )
     device = torch.device(get_device_type())
     lengths = [2048, 2048]
-    slices = ((0, 2048), (2048, 4096))
-    pos = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0).to(device)
-    pos._sequence_slices = slices
-    pos._unit_stride_slices = True
     cfg = tiny_llm_config(**overrides)
+    # Take the position ids from the packed pre-forward so the CANN run mark comes from the model
+    # path instead of being set by hand.
+    inputs_embeds = torch.randn(1, sum(lengths), cfg.hidden_size, device=device)
+    raw_pos = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0).to(device)
+    with patch.object(
+        llm_modeling,
+        "get_parallel_state",
+        lambda: SimpleNamespace(cp_size=1, cp_rank=0, cp_group=None, skip_sp_gather_between_modules=True),
+    ):
+        pos = (
+            DeepseekV41Llm(cfg)
+            .to(device)
+            .packed_forward_pre(inputs_embeds=inputs_embeds, position_ids=raw_pos)["position_ids"]
+        )
+    slices = pos._sequence_slices
+    assert getattr(pos, "_unit_stride_slices", False)
     plan = build_compression_plans(cfg, pos, slices)[ratio]
     seq_len, compressed_len = pos.numel(), plan.compressed_len
     torch.manual_seed(3)
