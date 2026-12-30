@@ -162,21 +162,24 @@ def veomni_omni_module_clip_grad_norm(
             reduce_groups = [] if getattr(ps, "extra_parallel_only", False) else [("fsdp", ps.fsdp_group)]
             pth_sums.append(_fsdp2_reduce_group(non_ep, norm_type, reduce_groups))
             groups_to_clip.append(non_ep)
+        replicated_ids = getattr(model, "_ep_replicated_lora_param_ids", set())
         for para in ps.extra_parallel_names:
             if not ps.extra_parallel_enabled(para):
                 continue
-            ep_params = [p for p in ep_param_groups.get(para, []) if p.grad is not None]
-            if not ep_params:
-                continue
             ep_fsdp_group = ps.extra_parallel_fsdp_device_mesh[para][f"{para}_fsdp"].get_group()
-            pth_sums.append(
-                _fsdp2_reduce_group(
-                    ep_params,
-                    norm_type,
-                    [(f"{para}_fsdp", ep_fsdp_group), (para, ps.extra_parallel_group(para))],
-                )
-            )
-            groups_to_clip.append(ep_params)
+            # ``LoraSharedExperts`` LoRA params sit in this bucket but are replicated over
+            # ``para``: reducing them over it would count each one once per ``para`` rank
+            # (see ``extra_parallel_fsdp2_clip_grad_norm``).
+            with_grad = [p for p in ep_param_groups.get(para, []) if p.grad is not None]
+            sliced = [p for p in with_grad if id(p) not in replicated_ids]
+            replicated = [p for p in with_grad if id(p) in replicated_ids]
+            for ep_params, reduce_groups in (
+                (sliced, [(f"{para}_fsdp", ep_fsdp_group), (para, ps.extra_parallel_group(para))]),
+                (replicated, [(f"{para}_fsdp", ep_fsdp_group)]),
+            ):
+                if ep_params:
+                    pth_sums.append(_fsdp2_reduce_group(ep_params, norm_type, reduce_groups))
+                    groups_to_clip.append(ep_params)
     else:
         params = [p for p in model.parameters() if p.grad is not None]
         if params:
