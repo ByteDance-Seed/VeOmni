@@ -1121,6 +1121,7 @@ def test_build_foundation_model_preserves_subconfig_independent_attention():
 def test_hf_backend_build_uses_native_config_without_mutating_adapter():
     from transformers import Qwen3Config
 
+    from tests.tools.training_utils import make_eager_ops_config
     from veomni.models.configuration_base import VeOmniPretrainedConfig
 
     config = _tiny_qwen3_config()
@@ -1128,7 +1129,7 @@ def test_hf_backend_build_uses_native_config_without_mutating_adapter():
         config,
         torch_dtype="float32",
         init_device="cpu",
-        ops_implementation=eager_ops_config(),
+        ops_implementation=make_eager_ops_config(modeling_backend="hf"),
         modeling_backend="hf",
     )
     assert type(model.config) is Qwen3Config

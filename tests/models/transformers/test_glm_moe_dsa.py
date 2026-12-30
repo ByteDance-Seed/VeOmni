@@ -60,8 +60,13 @@ def _build_ours(
     config: GlmMoeDsaConfig,
     ops: SimpleNamespace | None = None,
     architecture: str = "GlmMoeDsaForCausalLM",
+    *,
+    modeling_backend: str | None = None,
 ):
-    config._set_ops_implementation(ops if ops is not None else eager_ops_config())
+    config._set_ops_implementation(
+        ops if ops is not None else eager_ops_config(),
+        modeling_backend=modeling_backend,
+    )
     return _glm_cls(architecture)(config)
 
 
@@ -118,7 +123,7 @@ def sdpa_mask_models(request, index_topk):
         config.mlp_layer_types = ["dense"] * config.num_hidden_layers
         ops = eager_ops_config()
         ops.attn_implementation = implementation
-        model = _build_ours(config, ops).eval()
+        model = _build_ours(config, ops, modeling_backend="hf").eval()
         assert model.config._attn_implementation == implementation
         assert model.model.layers[0].self_attn.veomni_attn.impl == implementation
         return model
