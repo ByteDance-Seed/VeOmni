@@ -55,6 +55,11 @@ class DynBszBuffer:
         self._get_length_fn = get_length_fn
         self._get_physical_length_fn = get_physical_length_fn
 
+    def __setstate__(self, state: Dict[str, Any]):
+        self.__dict__.update(state)
+        if not isinstance(self.del_idxs, set):
+            self.del_idxs = set(self.del_idxs)
+
     def append(self, item: Dict[str, Any]):
         """
         Append a sample to the buffer.
