@@ -88,7 +88,7 @@ def test_fp32_direct_mxfp4_and_mxfp8_training_export_bit_parity():
     # Validate strict dtype rejection on fp4_dequant_weight.
     with pytest.raises(TypeError, match="fp4_dequant_weight expects"):
         fp4_dequant_weight(torch.zeros(4, 16, device=device, dtype=torch.int32), s4_tl[0, :4, :1])
-    with pytest.raises(TypeError, match="float8_e8m0fnu or uint8 scale"):
+    with pytest.raises(TypeError, match="UE8M0 scale"):
         fp4_dequant_weight(p4_tl[0, :4, :16], torch.ones(4, 1, device=device, dtype=torch.float32))
 
     # 2. MXFP8 (both 32x32 for DeepSeek-V4.1 and 128x128 for DeepSeek-V4) with default divisor resolution.

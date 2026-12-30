@@ -307,6 +307,21 @@ def quantize_weights(
 
     if not (store_normal or store_transpose):
         raise ValueError("At least one quantized weight orientation must be requested.")
+    if store_normal and store_transpose:
+        # Triton 3.6 on Blackwell SM100 miscompiles dual-layout 2D stores of the
+        # same quantized tile inside one kernel (corrupting every row % 4 == 1
+        # of QT). Quantize once into Q and derive QT via the byte-exact tiled
+        # transpose kernel.
+        q, scales, _, _ = quantize_weights(
+            w,
+            use_ue8m0=use_ue8m0,
+            store_normal=True,
+            store_transpose=False,
+            round_bf16=round_bf16,
+            block_size=block_size,
+        )
+        qt, scales_t = transpose_fp8_weight(q, scales)
+        return q, scales, qt, scales_t
     e, n, k = w.shape
     q = torch.empty_like(w, dtype=torch.float8_e4m3fn) if store_normal else None
     qt = torch.empty((e, k, n), dtype=torch.float8_e4m3fn, device=w.device) if store_transpose else None
