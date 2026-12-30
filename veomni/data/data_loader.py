@@ -90,6 +90,7 @@ def build_native_dataloader(
     persistent_workers: bool = False,
     in_order: bool = True,
     shuffle: bool = True,
+    balance_dp_ranks: bool = False,
     seed: int = 0,
     collate_fn: Optional[Callable] = None,
     build_collate_fn: bool = True,
@@ -237,13 +238,26 @@ def build_native_dataloader(
 
     sampler = None
     if not isinstance(dataset, IterableDataset):
-        sampler = StatefulDistributedSampler(
-            dataset,
-            num_replicas=parallel_state.dp_size,
-            rank=parallel_state.dp_rank,
-            shuffle=shuffle,
-            seed=seed,
-        )
+        if balance_dp_ranks:
+            from .balanced_sampler import ComputeBalancedDistributedSampler
+
+            sampler = ComputeBalancedDistributedSampler(
+                dataset,
+                num_replicas=parallel_state.dp_size,
+                rank=parallel_state.dp_rank,
+                window_steps=max(1, num_micro_batch),
+                shuffle=shuffle,
+                seed=seed,
+                drop_last=drop_last,
+            )
+        else:
+            sampler = StatefulDistributedSampler(
+                dataset,
+                num_replicas=parallel_state.dp_size,
+                rank=parallel_state.dp_rank,
+                shuffle=shuffle,
+                seed=seed,
+            )
 
     worker_init_fn = _build_worker_init_fn(worker_num_threads) if worker_num_threads is not None else None
     if not in_order and num_workers > 0:
