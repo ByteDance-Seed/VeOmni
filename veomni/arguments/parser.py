@@ -184,7 +184,14 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):
             child_path = f"{path}.{field_name}" if path else field_name
-            field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
+            backend_override = config_dict.get("modeling_backend") if isinstance(config_dict, dict) else None
+            if isinstance(backend_override, str):
+                from .arguments_types import use_modeling_backend
+
+                with use_modeling_backend(backend_override):
+                    field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
+            else:
+                field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
         else:
             field_values[field_name] = raw_value
 

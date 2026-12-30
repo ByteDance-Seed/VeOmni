@@ -15,6 +15,8 @@
 import math
 import os
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from operator import index
 from pathlib import Path
@@ -1763,6 +1765,31 @@ _REJECTED_IMPLEMENTATION_VALUES: Dict[str, Dict[str, str]] = {
 }
 
 
+_MODELING_BACKEND_OVERRIDE: ContextVar[Optional[str]] = ContextVar("_MODELING_BACKEND_OVERRIDE", default=None)
+
+
+def _resolve_modeling_backend(modeling_backend: Optional[str] = None) -> str:
+    if modeling_backend is not None:
+        return modeling_backend
+    override = _MODELING_BACKEND_OVERRIDE.get()
+    if override is not None:
+        return override
+    return get_env("MODELING_BACKEND")
+
+
+@contextmanager
+def use_modeling_backend(modeling_backend: Optional[str]):
+    """Temporarily bind the effective modeling backend for nested ops/config construction."""
+    if modeling_backend is None:
+        yield
+        return
+    token = _MODELING_BACKEND_OVERRIDE.set(modeling_backend)
+    try:
+        yield
+    finally:
+        _MODELING_BACKEND_OVERRIDE.reset(token)
+
+
 @dataclass
 class OpsImplementationConfig:
     """model.ops_implementation.* — kernel backend selection per op.
@@ -2099,7 +2126,7 @@ class OpsImplementationConfig:
                 f"{implementation} is not supported on Ascend NPU; "
                 "select a supported non-Hub attention backend instead."
             )
-        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        effective_backend = _resolve_modeling_backend(modeling_backend)
         if effective_backend != "veomni":
             raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
 
@@ -2113,7 +2140,7 @@ class OpsImplementationConfig:
 
         if IS_NPU_AVAILABLE:
             raise ValueError(f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend.")
-        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        effective_backend = _resolve_modeling_backend(modeling_backend)
         if effective_backend != "veomni":
             raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
         if implementation == "veomni_flash_attention_aiter_with_sp":
@@ -2148,7 +2175,7 @@ class OpsImplementationConfig:
             "flash_attention_2_hub": "veomni_flash_attention_2_hub",
             "flash_attention_3_hub": "veomni_flash_attention_3_hub",
         }.get(implementation, implementation)
-        effective_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+        effective_backend = _resolve_modeling_backend(modeling_backend)
         if veomni_names and effective_backend == "veomni":
             return {
                 "eager": "veomni_eager",
@@ -2160,9 +2187,29 @@ class OpsImplementationConfig:
                 "sage_attention": "veomni_sage_attention",
                 "sdpa": "veomni_sdpa",
             }.get(implementation, implementation)
+        if veomni_names and effective_backend == "hf":
+            return {
+                "veomni_eager": "eager",
+                "veomni_flash_attention_2": "flash_attention_2",
+                "veomni_flash_attention_3": "flash_attention_3",
+                "veomni_flash_attention_4": "flash_attention_4",
+                "veomni_flex_attention": "flex_attention",
+                "veomni_magi_attention": "magi_attention",
+                "veomni_sage_attention": "sage_attention",
+                "veomni_sdpa": "sdpa",
+            }.get(implementation, implementation)
         return implementation
 
+    def reconcile_modeling_backend(self, modeling_backend: Optional[str]) -> "OpsImplementationConfig":
+        """Re-validate and normalize ``attn_implementation`` for ``modeling_backend``."""
+        raw_attn = getattr(self, "_raw_attn_implementation", self.attn_implementation)
+        self.validate_attention_backend(raw_attn, modeling_backend=modeling_backend)
+        self.validate_hub_attention_backend(raw_attn, modeling_backend=modeling_backend)
+        self.attn_implementation = self.normalize_attention_backend(raw_attn, modeling_backend=modeling_backend)
+        return self
+
     def __post_init__(self):
+        self._raw_attn_implementation = self.attn_implementation
         self._normalize_selections()
         self._apply_deprecated_aliases()
         self.validate_attention_backend(self.attn_implementation)
@@ -2420,6 +2467,8 @@ class BaseModelArguments:
         self.safetensor_idx_path = _resolve_hdfs_path(self.safetensor_idx_path)
         if self.tokenizer_path is None:
             self.tokenizer_path = self.config_path
+        if self.modeling_backend is not None:
+            self.ops_implementation.reconcile_modeling_backend(self.modeling_backend)
 
     def _safetensor_idx_path(self) -> Optional[str]:
         """Honour an explicit index path, else the one under ``model_path``."""
