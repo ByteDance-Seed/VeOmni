@@ -132,6 +132,54 @@ def _fused_linear_lm_head_weight(lm_head: nn.Module) -> torch.Tensor:
     return weight
 
 
+def _gemma4_causal_lm_loss(
+    hidden_states: torch.Tensor,
+    labels: torch.Tensor,
+    lm_head: nn.Module,
+    loss_function: Callable,
+    *,
+    vocab_size: int,
+    ce_impl: str | None,
+    softcapping: float | None,
+    **kwargs,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, FusedLinearAuxOutput | None]:
+    """Shared Gemma4 causal-LM loss dispatch for text and multimodal forwards.
+
+    With softcapping enabled, ``chunk_loss`` applies the cap per chunk on the
+    fused-linear path unless ``return_log_probs`` requires materialized logits.
+    The LoRA guard runs only on weight-only paths; eager logits paths call
+    ``lm_head`` directly so adapters still apply.
+    """
+    if softcapping is not None:
+        if ce_impl == "chunk_loss" and not kwargs.get("return_log_probs", False):
+            return loss_function(
+                logits=None,
+                labels=labels,
+                vocab_size=vocab_size,
+                hidden_states=hidden_states,
+                weights=_fused_linear_lm_head_weight(lm_head),
+                softcapping=softcapping,
+                **kwargs,
+            )
+        logits = lm_head(hidden_states)
+        logits = logits / softcapping
+        logits = torch.tanh(logits)
+        logits = logits * softcapping
+        if kwargs.get("return_log_probs", False):
+            fused_linear_aux = Gemma4ForCausalLM._softcap_log_probs(logits, labels, **kwargs)
+            return None, None, fused_linear_aux
+        loss, _, _ = loss_function(logits=logits, labels=labels, vocab_size=vocab_size, **kwargs)
+        return loss, logits, None
+    return loss_function(
+        logits=None,
+        labels=labels,
+        vocab_size=vocab_size,
+        hidden_states=hidden_states,
+        weights=_fused_linear_lm_head_weight(lm_head),
+        **kwargs,
+    )
+
+
 def _is_ignored_shared_kv_key(name: str, layers) -> bool:
     """Whether ``name`` is a redundant k/v tensor for a KV-sharing reuse layer."""
     parts = name.split(".")
@@ -1158,38 +1206,16 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         logits = None
         fused_linear_aux = None
         if labels is not None:
-            if self.config.final_logit_softcapping is not None:
-                if self.veomni_ce.impl == "chunk_loss" and not kwargs.get("return_log_probs", False):
-                    loss, logits, fused_linear_aux = self.loss_function(
-                        logits=None,
-                        labels=labels,
-                        vocab_size=self.vocab_size,
-                        hidden_states=hidden_states,
-                        weights=_fused_linear_lm_head_weight(self.lm_head),
-                        softcapping=self.config.final_logit_softcapping,
-                        **kwargs,
-                    )
-                else:
-                    logits = self.lm_head(hidden_states)
-                    logits = logits / self.config.final_logit_softcapping
-                    logits = torch.tanh(logits)
-                    logits = logits * self.config.final_logit_softcapping
-                    if kwargs.get("return_log_probs", False):
-                        fused_linear_aux = self._softcap_log_probs(logits, labels, **kwargs)
-                        logits = None
-                    else:
-                        loss, _, _ = self.loss_function(
-                            logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs
-                        )
-            else:
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.vocab_size,
-                    hidden_states=hidden_states,
-                    weights=_fused_linear_lm_head_weight(self.lm_head),
-                    **kwargs,
-                )
+            loss, logits, fused_linear_aux = _gemma4_causal_lm_loss(
+                hidden_states,
+                labels,
+                self.lm_head,
+                self.loss_function,
+                vocab_size=self.vocab_size,
+                ce_impl=self.veomni_ce.impl,
+                softcapping=self.config.final_logit_softcapping,
+                **kwargs,
+            )
         else:
             logits = self.lm_head(hidden_states[:, slice_indices, :])
             if self.config.final_logit_softcapping is not None:
@@ -2151,36 +2177,16 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         logits = None
         fused_linear_aux = None
         if labels is not None:
-            if cap is not None:
-                if self.veomni_ce.impl == "chunk_loss" and not kwargs.get("return_log_probs", False):
-                    loss, logits, fused_linear_aux = self.loss_function(
-                        logits=None,
-                        labels=labels,
-                        vocab_size=self.config.text_config.vocab_size,
-                        hidden_states=hidden,
-                        weights=_fused_linear_lm_head_weight(self.lm_head),
-                        softcapping=cap,
-                        **kwargs,
-                    )
-                else:
-                    logits = self.lm_head(hidden)
-                    logits = torch.tanh(logits / cap) * cap
-                    if kwargs.get("return_log_probs", False):
-                        fused_linear_aux = Gemma4ForCausalLM._softcap_log_probs(logits, labels, **kwargs)
-                        logits = None
-                    else:
-                        loss, _, _ = self.loss_function(
-                            logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs
-                        )
-            else:
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.config.text_config.vocab_size,
-                    hidden_states=hidden,
-                    weights=_fused_linear_lm_head_weight(self.lm_head),
-                    **kwargs,
-                )
+            loss, logits, fused_linear_aux = _gemma4_causal_lm_loss(
+                hidden,
+                labels,
+                self.lm_head,
+                self.loss_function,
+                vocab_size=self.config.text_config.vocab_size,
+                ce_impl=self.veomni_ce.impl,
+                softcapping=cap,
+                **kwargs,
+            )
         else:
             logits = self.lm_head(hidden)
             if cap is not None:
