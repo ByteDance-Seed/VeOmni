@@ -359,7 +359,8 @@ def flash_attention_forward(
         and fa_kernel_implementation == "flash_attention_2"
         and sliding_window is not None
         and getattr(getattr(module, "config", None), "model_type", None) == "gemma4_text"
-        and module.training
+        # Uncached evaluation (e.g. a DPO reference) must use the same window as training.
+        and query.shape[1] == key.shape[1]
     ):
         forward = _gemma4_npu_sliding_attention
 

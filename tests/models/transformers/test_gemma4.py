@@ -866,12 +866,13 @@ def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.parametrize("packed", [False, True])
-def test_gemma4_npu_flash_sliding_window(packed):
+@pytest.mark.parametrize("packed, training", [(False, True), (True, True), (True, False)])
+def test_gemma4_npu_flash_sliding_window(packed, training):
     config = _tiny_config()
     ops = eager_ops_config()
     ops.attn_implementation = "veomni_flash_attention_2"
     layer = _build_ours(config, ops).model.layers[0].self_attn
+    layer.train(training)
     device = get_device_type()
     q = torch.zeros(1, config.num_attention_heads, 16, layer.head_dim, device=device, dtype=torch.bfloat16)
     k = torch.zeros_like(q[:, : config.per_layer_config[0].num_key_value_heads])
