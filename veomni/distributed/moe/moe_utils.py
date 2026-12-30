@@ -203,6 +203,8 @@ def build_routing_map(indices: torch.Tensor, num_experts: int) -> torch.Tensor:
     The ``scatter_add_`` accumulates integers, so the counts are exact regardless
     of atomic addition order.
     """
+    if indices.ndim != 2:
+        raise ValueError(f"build_routing_map expects indices [N, top_k], got {tuple(indices.shape)}.")
     idx = indices.transpose(0, 1).contiguous()
     routing_map = torch.zeros((num_experts, indices.shape[0]), dtype=torch.int32, device=indices.device)
     routing_map.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))

@@ -63,14 +63,12 @@ def _validate_npu_unpermute_inputs(permuted_tokens: Tensor, row_ids_map: Tensor,
 
 def permute_eager(
     tokens: Tensor,
-    indices: Tensor | None = None,
+    indices: Tensor,
     *,
     routing_map: Tensor | None = None,
     num_experts: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Permute tokens using the ``routing_map`` path in :mod:`veomni.distributed.moe.moe_utils`."""
-    if indices is None:
-        raise ValueError("moe_token_permute(eager) requires indices to validate routing_map.")
     _validate_permute_inputs(tokens, indices)
     if routing_map is None:
         if num_experts is None:

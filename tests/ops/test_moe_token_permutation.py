@@ -312,7 +312,8 @@ def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
 
     num_tokens, num_experts, top_k, hidden_dim = 17, 8, 4, 32
     gen = torch.Generator().manual_seed(19 if duplicate_slots else 23)
-    selected = torch.randint(0, num_experts, (num_tokens, top_k), generator=gen)
+    # distinct top-k slots per token, so the False case has no repeated expert within a token
+    selected = torch.argsort(torch.rand(num_tokens, num_experts, generator=gen), dim=1)[:, :top_k]
     if duplicate_slots:
         selected[::2, 1] = selected[::2, 0]
     probs = torch.softmax(torch.randn(num_tokens, top_k, generator=gen), dim=-1).to(torch.bfloat16)
@@ -342,3 +343,12 @@ def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
     # the default fallback derives the same map from selected_experts + num_experts
     fallback = unpermute_eager(entries, mapping, probs, selected_experts=selected, num_experts=num_experts)
     assert torch.equal(fallback, expected_out)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_build_routing_map_refuses_non_2d_indices():
+    """``build_routing_map`` (and ``preprocess``) name a 3-D mask instead of failing inside scatter_add_."""
+    from veomni.distributed.moe.moe_utils import build_routing_map
+
+    with pytest.raises(ValueError, match="indices"):
+        build_routing_map(torch.zeros(2, 3, 4, dtype=torch.long), 4)

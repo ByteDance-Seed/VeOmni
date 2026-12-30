@@ -73,8 +73,9 @@ def preprocess(
 
     ``routing_map`` is the eager path's 2-D ``[E, N]`` map: ``ne(0)`` counts unique
     tokens per expert so repeated top-k/hash slots do not overstate split sizes.
-    Without it (``torch_npu``), one row is dispatched per ``(token, slot)`` entry, so
-    ``bincount`` matches the permuted row counts directly.
+    Callers whose permute op dispatches one row per ``(token, slot)`` entry
+    (``torch_npu``) pass no ``routing_map``; ``bincount`` then matches the permuted
+    row counts directly.
     """
     if selected_experts.ndim != 2:
         raise ValueError(f"preprocess expects selected_experts [N, top_k], got {tuple(selected_experts.shape)}.")

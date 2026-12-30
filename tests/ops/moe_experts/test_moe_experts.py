@@ -2590,6 +2590,8 @@ def test_moe_layer_preprocess_single_host_transfer():
 
     ep_group = mock.MagicMock()
     ep_group.size.return_value = ep_size
+    with pytest.raises(ValueError, match="selected_experts"):
+        moe_layer.preprocess(torch.nn.functional.one_hot(selected_by_rank[0], num_experts), num_experts, ep_group)
     for rank in range(ep_size):
         with (
             mock.patch.object(moe_layer.dist, "get_rank", return_value=rank),
@@ -2611,13 +2613,12 @@ def test_moe_layer_preprocess_single_host_transfer():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_dispatch_to_ep_class_eager_reaches_permute_eager_with_routing_map():
-    """The eager EP dispatch threads its routing map through the real permute/unpermute ops.
+    """The eager EP dispatch threads its routing map through the real preprocess and ops.
 
     ``test_dispatch_to_ep_class_calls_the_expert_math_in_cumsum_order`` stubs both
-    ``preprocess`` and ``token_pre_all2all``, so a broken kwarg or a lost routing map
-    between them would only surface on accelerator EP CI. Here the collectives are
-    stubbed for a single EP rank and the real ops run end to end on CPU tensors,
-    including a duplicate slot that must be deduplicated before the expert math.
+    ``preprocess`` and ``token_pre_all2all``. Here the collectives are stubbed for a
+    single EP rank and the real eager ops run end to end on CPU tensors, including a
+    duplicate slot that ``preprocess`` must deduplicate before the expert math.
     """
     from unittest import mock
 
@@ -2630,14 +2631,8 @@ def test_dispatch_to_ep_class_eager_reaches_permute_eager_with_routing_map():
     routing_weights = torch.tensor([[0.5, 0.5], [0.5, 0.25], [0.25, 0.125]])
     hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
 
-    class _Scale(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, tokens, cumsum):
-            return 2.0 * tokens
-
-        @staticmethod
-        def backward(ctx, grad):
-            return 2.0 * grad, None
+    def scale(tokens, cumsum):
+        return 2.0 * tokens
 
     ep_group = mock.MagicMock()
     ep_group.size.return_value = 1
@@ -2652,7 +2647,7 @@ def test_dispatch_to_ep_class_eager_reaches_permute_eager_with_routing_map():
         mock.patch.object(moe_layer.dist, "all_gather_into_tensor", side_effect=fake_gather),
     ):
         out = moe_layer.dispatch_to_ep_class(
-            _Scale, num_experts, routing_weights, selected, hidden, token_permute_impl="eager"
+            scale, num_experts, routing_weights, selected, hidden, token_permute_impl="eager"
         )
 
     weights_idx = torch.zeros((3, num_experts), dtype=routing_weights.dtype)
