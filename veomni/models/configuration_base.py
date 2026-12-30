@@ -289,7 +289,11 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
 
     Priority: explicit user kwargs > checkpoint config > op defaults.
     """
-    raw_qcfg = getattr(config, "quantization_config", None) or getattr(config, "weight_quantization", None)
+    raw_qcfg = (
+        getattr(config, "quantization_config", None)
+        or getattr(config, "weight_quantization", None)
+        or getattr(config, "_checkpoint_weight_quantization", None)
+    )
     if raw_qcfg is None:
         qcfg: dict[str, Any] = {}
     elif isinstance(raw_qcfg, Mapping):
@@ -301,11 +305,22 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
 
     wbs = qcfg.get("weight_block_size")
     block_size = (
-        int(wbs[0])
-        if isinstance(wbs, (list, tuple)) and len(wbs) == 2 and all(isinstance(v, int) and v > 0 for v in wbs)
+        wbs[0]
+        if isinstance(wbs, (list, tuple))
+        and len(wbs) == 2
+        and all(type(v) is int and v > 0 for v in wbs)
+        and wbs[0] == wbs[1]
         else None
     )
-    has_scale_fmt = "scale_fmt" in qcfg
+    if "scale_fmt" in qcfg:
+        scale_fmt_val = qcfg["scale_fmt"]
+        has_scale_fmt = scale_fmt_val in (None, "ue8m0")
+    elif str(qcfg.get("quant_method", "")).lower() == "fp8":
+        scale_fmt_val = None
+        has_scale_fmt = True
+    else:
+        scale_fmt_val = None
+        has_scale_fmt = False
     top_expert_dtype = getattr(config, "expert_dtype", None)
     meta_expert_dtype = qcfg.get("expert_dtype")
     if top_expert_dtype is not None and meta_expert_dtype is not None and top_expert_dtype != meta_expert_dtype:
@@ -321,7 +336,7 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
             if block_size is not None:
                 d["block_size"] = block_size
             if has_scale_fmt:
-                d["scale_fmt"] = qcfg["scale_fmt"]
+                d["scale_fmt"] = scale_fmt_val
             if field == "moe_implementation" and expert_dtype:
                 d["dtype"] = expert_dtype
             return d
@@ -347,8 +362,11 @@ def _apply_ckpt_quant_defaults(config: PretrainedConfig, proposed: dict[str, Any
             new_overrides = []
             changed = new_kwargs != sel.kwargs
             for ov in sel.overrides:
-                ov_d = _defaults_for(ov.name or sel.name, field)
-                ov_kwargs = {**ov_d, **ov.kwargs}
+                ov_d = _defaults_for(ov.name, field) if (ov.name is not None and ov.name != sel.name) else {}
+                if ov_d:
+                    ov_kwargs: dict[str, Any] | None = {**ov_d, **(ov.kwargs or {})}
+                else:
+                    ov_kwargs = ov.kwargs
                 changed = changed or (ov_kwargs != ov.kwargs)
                 new_overrides.append(type(ov)(site=ov.site, name=ov.name, kwargs=ov_kwargs))
             if changed:

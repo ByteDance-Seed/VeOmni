@@ -112,8 +112,8 @@ The extra MAX AllReduce per projection adds latency on every unshard.
 For short sequences, that latency can outweigh the savings from the
 smaller payload. Benchmark against BF16 AllGather on your target workload.
 
-Use native FSDP2 with BF16 mixed precision, even dim-0 sharding,
-no tensor parallelism, no partial resharding and no parameter offload.
+Use native FSDP2 with BF16 mixed precision (including `CPUOffloadPolicy`),
+even dim-0 sharding, no tensor parallelism, and no partial resharding.
 Shared consumers must use the same recipe and emulation mode in the same
 FSDP unit. Optimizers and checkpoints still use the original master shards.
 

@@ -298,3 +298,87 @@ def test_deepseek_v41_export_weights_quantizes_fp32_directly(monkeypatch):
     assert fp4_dtypes and all(d == torch.float32 for d in fp4_dtypes)
     assert fp8_dtypes and all(d == torch.float32 for d in fp8_dtypes)
     assert any(k.endswith(".scale") for k in exported)
+
+
+def test_deepseek_v41_monolithic_and_seed_omni_inherit_ckpt_quant_defaults():
+    from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
+
+    base = _tiny_v41_config(enable_vision=True, enable_engram=False).to_dict()
+    base["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    monolithic = DeepseekV41Config.from_dict(
+        base,
+        ops_implementation={
+            "linear_implementation": "qat",
+            "gated_mlp_implementation": "qat",
+            "moe_implementation": "qat",
+        },
+    )
+    assert monolithic.text_config.ops_config.linear_implementation.kwargs == {
+        "block_size": 32,
+        "scale_fmt": "ue8m0",
+    }
+    assert monolithic.text_config.ops_config.gated_mlp_implementation.kwargs == {
+        "block_size": 32,
+        "scale_fmt": "ue8m0",
+    }
+    assert monolithic.text_config.ops_config.moe_implementation.kwargs == {
+        "block_size": 32,
+        "scale_fmt": "ue8m0",
+        "dtype": "fp4",
+    }
+    # Vision sub-config is unquantized and must not inherit text quantization metadata.
+    assert not hasattr(monolithic.vision_config, "_checkpoint_weight_quantization")
+    assert monolithic.vision_config.ops_config.linear_implementation == "qat"
+
+    # SeedOmni LLM config preserves checkpoint defaults even when training clears weight_quantization=None.
+    text_kwargs = dict(base["text_config"])
+    text_kwargs["weight_quantization"] = dict(base["quantization_config"])
+    llm_cfg = DeepseekV41LlmConfig(**text_kwargs)
+    llm_cfg._apply_composed_overwrites(
+        model_config={"weight_quantization": None},
+        processor_config=None,
+        ops_implementation={"linear_implementation": "qat", "moe_implementation": "qat"},
+        base_ops_implementation=None,
+    )
+    assert llm_cfg.weight_quantization is None
+    assert llm_cfg.ops_config.linear_implementation.kwargs == {"block_size": 32, "scale_fmt": "ue8m0"}
+    assert llm_cfg.ops_config.moe_implementation.kwargs == {
+        "block_size": 32,
+        "scale_fmt": "ue8m0",
+        "dtype": "fp4",
+    }
+
+
+def test_moe_qat_supports_w4a16_and_independent_act_block_size(monkeypatch):
+    from veomni.ops.kernels.moe_experts.standard import qat as moe_qat
+
+    seen: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        moe_qat,
+        "fp8_fake_quant_act",
+        lambda x, *, block_size, scale_fmt: (seen.append(("act", block_size)) or x),
+    )
+    monkeypatch.setattr(
+        moe_qat,
+        "fp4_fake_quant_weight",
+        lambda w, *, block_size: (seen.append(("w4", block_size)) or w),
+    )
+
+    x = torch.randn(4, 128, dtype=torch.bfloat16)
+    empty = x.new_empty(0)
+    w = torch.randn(2, 64, 128, dtype=torch.bfloat16)
+
+    # W4A16 (act_dtype=None): skip activation fake-quantization completely.
+    hq, *_ = moe_qat.quantize_expert_operands(x, empty, empty, w, w, dtype="fp4", block_size=32, act_dtype=None)
+    assert hq is x
+    assert seen == [("w4", 32), ("w4", 32)]
+
+    # Independent activation block size (1x128 FP8 act x 1x32 FP4 weight).
+    seen.clear()
+    moe_qat.quantize_expert_operands(x, empty, empty, w, w, dtype="fp4", block_size=32, act_block_size=128)
+    assert seen == [("act", 128), ("w4", 32), ("w4", 32)]

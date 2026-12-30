@@ -48,6 +48,8 @@ def quantize_expert_operands(
     dtype: str = "fp8",
     block_size: int = 128,
     scale_fmt: str | None = DEFAULT_SCALE_FMT,
+    act_dtype: str | None = "fp8",
+    act_block_size: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Apply this row's rounding to the activations and expert weights.
 
@@ -78,6 +80,8 @@ def quantize_expert_operands(
     """
     if dtype not in ("fp8", "fp4"):
         raise ValueError(f"dtype must be 'fp8' or 'fp4', got {dtype!r}")
+    if act_dtype not in ("fp8", None):
+        raise ValueError(f"act_dtype must be 'fp8' or None, got {act_dtype!r}")
 
     def _quant_weight(weight: Tensor) -> Tensor:
         if weight.numel() == 0:
@@ -90,9 +94,10 @@ def quantize_expert_operands(
             return fp4_fake_quant_weight(weight, block_size=FP4_BLOCK_SIZE)
         return fp8_fake_quant_stacked_weight(weight, block_size=block_size, scale_fmt=scale_fmt)
 
+    act_width = block_size if act_block_size is None else act_block_size
     hidden_q = (
-        fp8_fake_quant_act(hidden_states, block_size=block_size, scale_fmt=scale_fmt)
-        if hidden_states.numel() > 0
+        fp8_fake_quant_act(hidden_states, block_size=act_width, scale_fmt=scale_fmt)
+        if act_dtype == "fp8" and hidden_states.numel() > 0
         else hidden_states
     )
     return (
@@ -119,6 +124,8 @@ def wrapper(
     block_size: int = 128,
     scale_fmt: str | None = DEFAULT_SCALE_FMT,
     dtype: str = "fp8",
+    act_dtype: str | None = "fp8",
+    act_block_size: int | None = None,
     activation: str = "silu",
 ) -> Tensor:
     """Run fused MoE experts with fake-quantized activations and expert weights.
@@ -151,6 +158,8 @@ def wrapper(
         dtype=dtype,
         block_size=block_size,
         scale_fmt=scale_fmt,
+        act_dtype=act_dtype,
+        act_block_size=act_block_size,
     )
     backend = standard_npu if hidden_states.device.type == "npu" else standard_triton
     return backend.wrapper(

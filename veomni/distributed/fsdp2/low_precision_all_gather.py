@@ -281,7 +281,11 @@ def build_deepgemm_fp8_expert_hook(param, fqn: str, *, block_size: int = 128) ->
     compute_device = _param_compute_device(param)
     expected_local_device = "cpu" if param.offload_to_cpu else get_device_type()
     shape, dim, world = param._orig_size, param.fsdp_placement.dim, param.shard_mesh_from_root.size()
-    cc = get_torch_device().get_device_capability(compute_device) if IS_CUDA_AVAILABLE else None
+    cc = (
+        get_torch_device().get_device_capability(compute_device)
+        if IS_CUDA_AVAILABLE and compute_device.type == get_device_type() and torch.version.hip is None
+        else None
+    )
     allowed_blocks = (32, 128) if cc == (10, 0) else (128,)
     if (
         not IS_CUDA_AVAILABLE
