@@ -155,17 +155,15 @@ def test_apply_veomni_attention_patch_is_idempotent():
         assert ALL_ATTENTION_FUNCTIONS[name] is forward
 
 
-@pytest.mark.parametrize(("backend", "expected_calls"), (("veomni", (True,)), ("hf", ())))
-def test_apply_ops_patch_respects_modeling_backend(monkeypatch, backend, expected_calls):
+def test_apply_ops_patch_registers_veomni_attention(monkeypatch):
     from veomni.ops import install
 
     calls = []
-    monkeypatch.setattr(install, "get_env", lambda _name: backend)
     monkeypatch.setattr(install, "apply_veomni_attention_patch", lambda: calls.append(True))
 
     install.apply_ops_patch()
 
-    assert tuple(calls) == expected_calls
+    assert calls == [True]
 
 
 def eager_attention_forward(module, query, key, value, attention_mask, **kwargs):

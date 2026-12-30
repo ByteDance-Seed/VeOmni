@@ -107,9 +107,8 @@ def test_glm_moe_dsa_eager_matches_hf():
 
 
 @pytest.fixture(params=("sdpa", "veomni_sdpa"))
-def sdpa_mask_models(request, monkeypatch, index_topk):
+def sdpa_mask_models(request, index_topk):
     # Keep the HF and VeOmni SDPA names distinct while constructing the VeOmni model directly.
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
     torch.manual_seed(0)
 
     def build(implementation):

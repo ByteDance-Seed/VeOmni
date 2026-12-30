@@ -162,7 +162,6 @@ def test_qwen3_vl_npu_generated_attention_binds_ops_and_runs_eager_forward(monke
         Qwen3VLForConditionalGeneration,
     )
 
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     torch.manual_seed(0)
     config = _tiny_config()
     config._set_ops_implementation(eager_ops_config())

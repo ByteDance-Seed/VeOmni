@@ -60,12 +60,12 @@ def _forbid_config_load(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 def _stub_loader(monkeypatch: pytest.MonkeyPatch) -> Mock:
     load_model = Mock(return_value=torch.nn.Identity())
-    monkeypatch.setattr(auto, "get_loader", lambda config: SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(auto, "get_loader", lambda config, **_kw: SimpleNamespace(load_model=load_model))
     return load_model
 
 
-def _host(monkeypatch: pytest.MonkeyPatch, *, on_npu: bool, modeling_backend: str) -> None:
-    monkeypatch.setenv("MODELING_BACKEND", modeling_backend)
+def _host(monkeypatch: pytest.MonkeyPatch, *, on_npu: bool, modeling_backend: str = "veomni") -> None:
+    del modeling_backend
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", on_npu)
     monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
 
@@ -119,8 +119,8 @@ def test_hub_flash_config_maps_to_veomni_backend(monkeypatch: pytest.MonkeyPatch
 def test_hub_flash_config_rejects_huggingface_modeling_backend(monkeypatch: pytest.MonkeyPatch, implementation: str):
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
-    with pytest.raises(ValueError, match="requires MODELING_BACKEND=veomni"):
-        OpsImplementationConfig(attn_implementation=implementation)
+    with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
+        OpsImplementationConfig(attn_implementation=implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _HUB_FLASH_IMPLEMENTATIONS)
@@ -144,7 +144,7 @@ def test_local_flash_config_is_not_treated_as_hub(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("implementation", _HUB_FLASH_IMPLEMENTATIONS)
 @pytest.mark.parametrize(
     ("on_npu", "modeling_backend", "error"),
-    ((True, "veomni", "Ascend NPU"), (False, "hf", "MODELING_BACKEND")),
+    ((True, "veomni", "Ascend NPU"), (False, "hf", "modeling_backend='veomni'")),
 )
 def test_hub_flash_override_is_refused_before_config_load(
     monkeypatch: pytest.MonkeyPatch, implementation: str, on_npu: bool, modeling_backend: str, error: str
@@ -158,7 +158,12 @@ def test_hub_flash_override_is_refused_before_config_load(
     installed = eager_ops_config()
 
     with pytest.raises(ValueError, match=error):
-        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
+        auto.build_foundation_model(
+            "unused",
+            ops_implementation=installed,
+            attn_implementation=implementation,
+            modeling_backend=modeling_backend,
+        )
 
     build_config.assert_not_called()
     preload.assert_not_called()
@@ -254,14 +259,14 @@ def test_aiter_config_rejects_npu(monkeypatch: pytest.MonkeyPatch, implementatio
 def test_aiter_config_rejects_huggingface_modeling_backend(monkeypatch: pytest.MonkeyPatch, implementation: str):
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
-    with pytest.raises(ValueError, match="requires MODELING_BACKEND=veomni"):
-        OpsImplementationConfig(attn_implementation=implementation)
+    with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
+        OpsImplementationConfig(attn_implementation=implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _AITER_IMPLEMENTATIONS)
 @pytest.mark.parametrize(
     ("on_npu", "modeling_backend", "error"),
-    ((True, "veomni", "AMD ROCm-only"), (False, "hf", "MODELING_BACKEND")),
+    ((True, "veomni", "AMD ROCm-only"), (False, "hf", "modeling_backend='veomni'")),
 )
 def test_aiter_override_is_refused_before_config_load(
     monkeypatch: pytest.MonkeyPatch,
@@ -275,7 +280,12 @@ def test_aiter_override_is_refused_before_config_load(
     installed = eager_ops_config()
 
     with pytest.raises(ValueError, match=error):
-        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
+        auto.build_foundation_model(
+            "unused",
+            ops_implementation=installed,
+            attn_implementation=implementation,
+            modeling_backend=modeling_backend,
+        )
 
     build_config.assert_not_called()
 

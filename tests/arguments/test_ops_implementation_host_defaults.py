@@ -94,7 +94,6 @@ _EXPECTED_DEFAULTS: dict[str, dict[str, str]] = {
 
 
 def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = False, mlu_liger: bool = False) -> None:
-    monkeypatch.delenv("MODELING_BACKEND", raising=False)
     monkeypatch.setattr(VeomniOp, "_intern", {})
     monkeypatch.setattr(device, "IS_NPU_AVAILABLE", host == "npu")
     monkeypatch.setattr(import_utils, "is_torch_mlu_available", lambda: host == "mlu")
