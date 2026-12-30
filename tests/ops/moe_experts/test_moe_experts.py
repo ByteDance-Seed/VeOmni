@@ -2580,8 +2580,10 @@ def test_moe_layer_preprocess_single_host_transfer():
         torch.tensor([[1, 1], [0, 3], [2, 3]], dtype=torch.long),
         torch.tensor([[0, 2], [2, 3]], dtype=torch.long),
     ]
-    masks = [torch.nn.functional.one_hot(sel, num_classes=num_experts).permute(2, 1, 0) for sel in selected_by_rank]
-    per_rank_local = torch.stack([m.any(dim=1).sum(dim=1) for m in masks], dim=0)
+    from veomni.distributed.moe.moe_utils import build_routing_map
+
+    routing_maps = [build_routing_map(sel, num_experts) for sel in selected_by_rank]
+    per_rank_local = torch.stack([m.ne(0).sum(dim=1) for m in routing_maps], dim=0)
 
     def fake_all_gather(dst, src, group=None):
         dst.copy_(per_rank_local)
@@ -2594,7 +2596,7 @@ def test_moe_layer_preprocess_single_host_transfer():
             mock.patch.object(moe_layer.dist, "all_gather_into_tensor", side_effect=fake_all_gather),
         ):
             in_splits, out_splits, per_rank_local_exp, sum_local_exp = moe_layer.preprocess(
-                masks[rank], num_experts, ep_group
+                selected_by_rank[rank], num_experts, ep_group, routing_map=routing_maps[rank]
             )
         start, end = rank * 2, (rank + 1) * 2
         expected_in = per_rank_local[rank].reshape(ep_size, 2).sum(dim=1).tolist()

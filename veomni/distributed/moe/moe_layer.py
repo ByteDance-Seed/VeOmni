@@ -24,7 +24,7 @@ from .comm import all_to_all
 from .ep_load_balance import ExpertReplicaTransfer
 from .ep_load_balance.chunk_permutation import ChunkPermutation
 from .ep_load_balance.dispatch import _record_ep_balance, _validate_ep_balance_dispatch
-from .moe_utils import alias_permute, compact_permute, compact_unpermute, sort_chunks_by_idxs
+from .moe_utils import alias_permute, build_routing_map, compact_permute, compact_unpermute, sort_chunks_by_idxs
 
 
 def _gather_ep_splits(
@@ -63,38 +63,29 @@ def _gather_ep_splits(
 
 
 def preprocess(
-    expert_mask: Optional[torch.Tensor],
+    selected_experts: torch.Tensor,
     num_experts: int,
     ep_group: dist.ProcessGroup,
     *,
-    selected_experts: Optional[torch.Tensor] = None,
     routing_map: Optional[torch.Tensor] = None,
 ) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor]:
+    """Gather the per-expert token counts and all-to-all splits.
+
+    ``routing_map`` is the eager path's 2-D ``[E, N]`` map: ``ne(0)`` counts unique
+    tokens per expert so repeated top-k/hash slots do not overstate split sizes.
+    Without it (``torch_npu``), one row is dispatched per ``(token, slot)`` entry, so
+    ``bincount`` matches the permuted row counts directly.
+    """
     if routing_map is not None:
-        # One row per non-zero ``(expert, token)`` entry; ``ne(0)`` deduplicates
-        # repeated top-k/hash slots just as ``expert_mask.any(dim=1)`` did.
         num_local_tokens_per_expert = routing_map.ne(0).sum(dim=1)
-    elif expert_mask is not None:
-        # ``moe_token_permute(eager)`` folds top-k slots with ``expert_mask.sum(dim=1)``
-        # and dispatches one row per non-zero ``(expert, token)`` entry while
-        # ``moe_token_unpermute(eager)`` sums repeated slot weights via ``weights_idx``.
-        # Count unique tokens per expert so duplicate top-k/hash slots do not overstate
-        # split sizes.
-        num_local_tokens_per_expert = expert_mask.any(dim=1).sum(dim=1)
-    elif selected_experts is not None:
-        # ``moe_token_permute(torch_npu)`` dispatches one row per ``(token, slot)``
-        # entry without deduplicating repeated expert slots, so ``bincount`` matches
-        # the permuted row counts directly and avoids materializing a 3-D ``one_hot``.
-        num_local_tokens_per_expert = torch.bincount(selected_experts.reshape(-1), minlength=num_experts)
     else:
-        raise ValueError("preprocess requires either expert_mask, routing_map, or selected_experts.")
+        num_local_tokens_per_expert = torch.bincount(selected_experts.reshape(-1), minlength=num_experts)
 
     return _gather_ep_splits(num_local_tokens_per_expert, num_experts, ep_group)
 
 
 def token_pre_all2all(
     hidden_states: torch.Tensor,
-    expert_mask: Optional[torch.Tensor],
     num_experts: int,
     input_splits: torch.Tensor,
     output_splits: torch.Tensor,
@@ -111,12 +102,9 @@ def token_pre_all2all(
     hidden_states = hidden_states.reshape(-1, hidden_dim)
     org_hidden_states_shape = hidden_states.shape
 
-    permute_kwargs = {"expert_mask": expert_mask, "num_experts": num_experts}
-    if token_permute_impl == "eager":
-        permute_kwargs["routing_map"] = routing_map
     local_permuted_hidden_states, local_input_permutation_mapping, routing_map = VeomniOp(
         "moe_token_permute", "standard", token_permute_impl
-    )(hidden_states, selected_experts, **permute_kwargs)
+    )(hidden_states, selected_experts, routing_map=routing_map, num_experts=num_experts)
 
     global_permuted_hidden_states = all_to_all(ep_group, local_permuted_hidden_states, output_splits, input_splits)
 
@@ -216,31 +204,26 @@ def dispatch_to_ep_class(
         ``[B, S, H]`` (or ``[N, H]``) — same shape as ``hidden_states``.
     """
     ep_state = get_parallel_state()
-    from ...ops.kernels.moe_experts.shared.token_permute import build_routing_map
-
-    routing_map_seed = build_routing_map(selected_experts, num_experts) if token_permute_impl == "eager" else None
+    routing_map = build_routing_map(selected_experts, num_experts) if token_permute_impl == "eager" else None
     input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
         preprocess(
-            expert_mask=None,
+            selected_experts=selected_experts,
             num_experts=num_experts,
             ep_group=ep_state.ep_group,
-            selected_experts=selected_experts,
-            routing_map=routing_map_seed,
+            routing_map=routing_map,
         )
     )
     permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
         hidden_states=hidden_states,
-        expert_mask=None,
         num_experts=num_experts,
         input_splits=input_splits,
         output_splits=output_splits,
         num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
         ep_group=ep_state.ep_group,
         selected_experts=selected_experts,
-        routing_map=routing_map_seed,
+        routing_map=routing_map,
         token_permute_impl=token_permute_impl,
     )
-    del routing_map_seed
 
     cpu_cumsum = torch.cumsum(num_global_sum_tokens_per_local_expert, dim=0)
     cumsum = cpu_cumsum.to(permute_tokens.device, non_blocking=True)

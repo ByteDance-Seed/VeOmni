@@ -307,7 +307,8 @@ def test_a_top_k_the_routing_contradicts_is_refused_before_the_experts_run(devic
 @pytest.mark.parametrize("duplicate_slots", [False, True])
 def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
     """The 2-D ``scatter_add_`` routing map matches the 3-D one-hot sum, including duplicate slots."""
-    from veomni.ops.kernels.moe_experts.shared.token_permute import build_routing_map, permute_eager, unpermute_eager
+    from veomni.distributed.moe.moe_utils import build_routing_map
+    from veomni.ops.kernels.moe_experts.shared.token_permute import permute_eager, unpermute_eager
 
     num_tokens, num_experts, top_k, hidden_dim = 17, 8, 4, 32
     gen = torch.Generator().manual_seed(19 if duplicate_slots else 23)
@@ -325,6 +326,8 @@ def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
 
     hidden = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16, generator=gen)
     entries, mapping, returned_map = permute_eager(hidden, selected, routing_map=routing_map)
+    # the default eager path derives the same map from indices + num_experts
+    assert permute_eager(hidden, selected, num_experts=num_experts)[2].equal(routing_map)
     ref_entries, ref_mapping = permute(hidden, expected, top_k)
     assert torch.equal(returned_map, expected)
     assert torch.equal(entries, ref_entries) and torch.equal(mapping, ref_mapping)

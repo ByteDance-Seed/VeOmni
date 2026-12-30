@@ -194,6 +194,21 @@ def alias_permute(tokens: torch.Tensor, physical_experts: torch.Tensor, logical_
     return logical_tokens.index_select(0, physical_to_logical), (logical_order, logical_to_physical)
 
 
+def build_routing_map(indices: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Build the 2-D ``[num_experts, num_tokens]`` routing map without a 3-D one-hot.
+
+    Equivalent to ``F.one_hot(indices, num_classes=num_experts).permute(2, 1, 0).sum(dim=1)``,
+    including repeated expert slots from hash routing, while allocating one 2-D
+    ``int32`` tensor instead of a ``[num_tokens, top_k, num_experts]`` ``int64`` mask.
+    The ``scatter_add_`` accumulates integers, so the counts are exact regardless
+    of atomic addition order.
+    """
+    idx = indices.transpose(0, 1).contiguous()
+    routing_map = torch.zeros((num_experts, indices.shape[0]), dtype=torch.int32, device=indices.device)
+    routing_map.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))
+    return routing_map
+
+
 def permute(tokens: torch.Tensor, routing_map: torch.Tensor, top_k: int | None = None):
     """
     Permutes the tokens according to the routing map.
