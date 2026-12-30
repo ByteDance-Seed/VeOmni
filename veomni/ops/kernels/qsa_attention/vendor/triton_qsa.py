@@ -84,15 +84,6 @@ def _fwd_kernel(
     Q_KEY_START,
     Q_BITS,
     Q_ORDER,
-    LAST_KEY,
-    stride_qs,
-    stride_qh,
-    stride_ks,
-    stride_kh,
-    stride_vs,
-    stride_vh,
-    stride_os,
-    stride_oh,
     n_queries,
     n_keys,
     qk_scale,
@@ -113,11 +104,9 @@ def _fwd_kernel(
     query = tile * T + slot
     row_mask = (slot < T) & (query < n_queries)
     offs_d = tl.arange(0, D)
-    query64 = query[:, None].to(tl.int64)
-    q = tl.load(
-        Q + query64 * stride_qs + head[:, None] * stride_qh + offs_d[None, :], mask=row_mask[:, None], other=0.0
-    )
-    last_key = tl.load(LAST_KEY + query, mask=row_mask, other=-1)
+    row = query.to(tl.int64) * HQ + head
+    q_offsets = row[:, None] * D + offs_d[None, :]
+    q = tl.load(Q + q_offsets, mask=row_mask[:, None], other=0.0)
     lo = tl.load(Q_OFFSETS + tile)
     hi = tl.load(Q_OFFSETS + tile + 1)
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
@@ -132,18 +121,20 @@ def _fwd_kernel(
         bits = tl.load(Q_BITS + entry, mask=entry_mask, other=0)
         key = tl.load(Q_KEY_START + entry, mask=entry_mask, other=0) + key_in_block
         key_mask = entry_mask & (key < n_keys)
-        key64 = key[:, None].to(tl.int64)
-        k = tl.load(K + kv_head * stride_kh + key64 * stride_ks + offs_d[None, :], mask=key_mask[:, None], other=0.0)
+        kv_offsets = (key[:, None].to(tl.int64) * (HQ // G) + kv_head) * D + offs_d[None, :]
+        k = tl.load(K + kv_offsets, mask=key_mask[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k))
         allowed = ((bits[None, :] >> slot[:, None]) & 1) != 0
-        allowed = allowed & (key[None, :] <= last_key[:, None]) & key_mask[None, :]
+        if RATIO > 1:
+            allowed &= key[None, :] <= query[:, None]
+        allowed &= key_mask[None, :]
         qk = tl.where(allowed, qk * qk_scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(qk, 1))
         m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
         alpha = tl.math.exp2(m_i - m_use)
         p = tl.math.exp2(qk - m_use[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(V + kv_head * stride_vh + key64 * stride_vs + offs_d[None, :], mask=key_mask[:, None], other=0.0)
+        v = tl.load(V + kv_offsets, mask=key_mask[:, None], other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
     no_key = l_i == 0.0
@@ -151,35 +142,18 @@ def _fwd_kernel(
     acc = acc / l_safe[:, None]
     # a row without any key gets output 0 and an infinite LSE, so its backward is 0 too
     lse = tl.where(no_key, float("inf"), m_i + tl.math.log2(l_safe))
-    o_ptrs = OUT + query64 * stride_os + head[:, None] * stride_oh + offs_d[None, :]
-    tl.store(o_ptrs, acc.to(OUT.dtype.element_ty), mask=row_mask[:, None])
-    tl.store(LSE + query.to(tl.int64) * HQ + head, lse, mask=row_mask)
+    tl.store(OUT + q_offsets, acc, mask=row_mask[:, None])
+    tl.store(LSE + row, lse, mask=row_mask)
 
 
 @triton.jit
-def _delta_kernel(
-    OUT,
-    DO,
-    DELTA,
-    stride_os,
-    stride_oh,
-    stride_dos,
-    stride_doh,
-    n_rows,
-    HQ: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
+def _delta_kernel(OUT, DO, DELTA, n_rows, D: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row_mask = row < n_rows
-    query = (row // HQ).to(tl.int64)
-    head = row % HQ
-    offs_d = tl.arange(0, D)
-    o_ptrs = OUT + query[:, None] * stride_os + head[:, None] * stride_oh + offs_d[None, :]
-    do_ptrs = DO + query[:, None] * stride_dos + head[:, None] * stride_doh + offs_d[None, :]
-    o = tl.load(o_ptrs, mask=row_mask[:, None], other=0.0)
-    do = tl.load(do_ptrs, mask=row_mask[:, None], other=0.0)
-    tl.store(DELTA + row, tl.sum(o.to(tl.float32) * do.to(tl.float32), 1), mask=row_mask)
+    offsets = row[:, None].to(tl.int64) * D + tl.arange(0, D)[None, :]
+    o = tl.load(OUT + offsets, mask=row_mask[:, None], other=0.0)
+    do = tl.load(DO + offsets, mask=row_mask[:, None], other=0.0)
+    tl.store(DELTA + row, tl.sum(o * do.to(tl.float32), 1), mask=row_mask)
 
 
 @triton.jit
@@ -195,17 +169,6 @@ def _dq_kernel(
     Q_KEY_START,
     Q_BITS,
     Q_ORDER,
-    LAST_KEY,
-    stride_qs,
-    stride_qh,
-    stride_ks,
-    stride_kh,
-    stride_vs,
-    stride_vh,
-    stride_dos,
-    stride_doh,
-    stride_dqs,
-    stride_dqh,
     n_queries,
     n_keys,
     qk_scale,
@@ -227,15 +190,12 @@ def _dq_kernel(
     query = tile * T + slot
     row_mask = (slot < T) & (query < n_queries)
     offs_d = tl.arange(0, D)
-    query64 = query[:, None].to(tl.int64)
-    q = tl.load(
-        Q + query64 * stride_qs + head[:, None] * stride_qh + offs_d[None, :], mask=row_mask[:, None], other=0.0
-    )
-    do_ptrs = DO + query64 * stride_dos + head[:, None] * stride_doh + offs_d[None, :]
-    do = tl.load(do_ptrs, mask=row_mask[:, None], other=0.0)
-    lse = tl.load(LSE + query.to(tl.int64) * HQ + head, mask=row_mask, other=float("inf"))
-    delta = tl.load(DELTA + query.to(tl.int64) * HQ + head, mask=row_mask, other=0.0)
-    last_key = tl.load(LAST_KEY + query, mask=row_mask, other=-1)
+    row = query.to(tl.int64) * HQ + head
+    q_offsets = row[:, None] * D + offs_d[None, :]
+    q = tl.load(Q + q_offsets, mask=row_mask[:, None], other=0.0)
+    do = tl.load(DO + q_offsets, mask=row_mask[:, None], other=0.0)
+    lse = tl.load(LSE + row, mask=row_mask, other=float("inf"))
+    delta = tl.load(DELTA + row, mask=row_mask, other=0.0)
     lo = tl.load(Q_OFFSETS + tile)
     hi = tl.load(Q_OFFSETS + tile + 1)
     dq = tl.zeros([BLOCK_M, D], dtype=tl.float32)
@@ -248,18 +208,19 @@ def _dq_kernel(
         bits = tl.load(Q_BITS + entry, mask=entry_mask, other=0)
         key = tl.load(Q_KEY_START + entry, mask=entry_mask, other=0) + key_in_block
         key_mask = entry_mask & (key < n_keys)
-        key64 = key[:, None].to(tl.int64)
-        k = tl.load(K + kv_head * stride_kh + key64 * stride_ks + offs_d[None, :], mask=key_mask[:, None], other=0.0)
-        v = tl.load(V + kv_head * stride_vh + key64 * stride_vs + offs_d[None, :], mask=key_mask[:, None], other=0.0)
+        kv_offsets = (key[:, None].to(tl.int64) * (HQ // G) + kv_head) * D + offs_d[None, :]
+        k = tl.load(K + kv_offsets, mask=key_mask[:, None], other=0.0)
+        v = tl.load(V + kv_offsets, mask=key_mask[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k)) * qk_scale
         allowed = ((bits[None, :] >> slot[:, None]) & 1) != 0
-        allowed = allowed & (key[None, :] <= last_key[:, None]) & key_mask[None, :]
+        if RATIO > 1:
+            allowed &= key[None, :] <= query[:, None]
+        allowed &= key_mask[None, :]
         p = tl.where(allowed, tl.math.exp2(qk - lse[:, None]), 0.0)
         dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - delta[:, None])
         dq += tl.dot(ds.to(k.dtype), k)
-    dq_ptrs = DQ + query64 * stride_dqs + head[:, None] * stride_dqh + offs_d[None, :]
-    tl.store(dq_ptrs, (dq * sm_scale).to(DQ.dtype.element_ty), mask=row_mask[:, None])
+    tl.store(DQ + q_offsets, (dq * sm_scale).to(DQ.dtype.element_ty), mask=row_mask[:, None])
 
 
 @triton.jit
@@ -277,19 +238,6 @@ def _dkdv_kernel(
     K_BITS,
     BLOCK_START,
     BLOCK_LEN,
-    LAST_KEY,
-    stride_qs,
-    stride_qh,
-    stride_ks,
-    stride_kh,
-    stride_vs,
-    stride_vh,
-    stride_dos,
-    stride_doh,
-    stride_dks,
-    stride_dkh,
-    stride_dvs,
-    stride_dvh,
     n_blocks,
     qk_scale,
     sm_scale,
@@ -312,9 +260,9 @@ def _dkdv_kernel(
     key = tl.load(BLOCK_START + block, mask=block_mask, other=0) + key_in_block
     key_mask = block_mask & (key_in_block < tl.load(BLOCK_LEN + block, mask=block_mask, other=0))
     offs_d = tl.arange(0, D)
-    key64 = key[:, None].to(tl.int64)
-    k = tl.load(K + kv_head * stride_kh + key64 * stride_ks + offs_d[None, :], mask=key_mask[:, None], other=0.0)
-    v = tl.load(V + kv_head * stride_vh + key64 * stride_vs + offs_d[None, :], mask=key_mask[:, None], other=0.0)
+    kv_offsets = (key[:, None].to(tl.int64) * (HQ // G) + kv_head) * D + offs_d[None, :]
+    k = tl.load(K + kv_offsets, mask=key_mask[:, None], other=0.0)
+    v = tl.load(V + kv_offsets, mask=key_mask[:, None], other=0.0)
     dk = tl.zeros([BLOCK_N, D], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, D], dtype=tl.float32)
     lo = tl.load(K_OFFSETS + key_tile)
@@ -327,26 +275,24 @@ def _dkdv_kernel(
         entry_mask = (slot < TB) & (entry < hi)
         query = tl.load(K_QUERY + entry, mask=entry_mask, other=0)
         bits = tl.load(K_BITS + entry, mask=entry_mask, other=0)
-        query64 = query[:, None].to(tl.int64)
-        q_ptrs = Q + query64 * stride_qs + head[:, None] * stride_qh + offs_d[None, :]
-        do_ptrs = DO + query64 * stride_dos + head[:, None] * stride_doh + offs_d[None, :]
-        q = tl.load(q_ptrs, mask=entry_mask[:, None], other=0.0)
-        do = tl.load(do_ptrs, mask=entry_mask[:, None], other=0.0)
-        lse = tl.load(LSE + query.to(tl.int64) * HQ + head, mask=entry_mask, other=float("inf"))
-        delta = tl.load(DELTA + query.to(tl.int64) * HQ + head, mask=entry_mask, other=0.0)
-        last_key = tl.load(LAST_KEY + query, mask=entry_mask, other=-1)
+        row = query.to(tl.int64) * HQ + head
+        q_offsets = row[:, None] * D + offs_d[None, :]
+        q = tl.load(Q + q_offsets, mask=entry_mask[:, None], other=0.0)
+        do = tl.load(DO + q_offsets, mask=entry_mask[:, None], other=0.0)
+        lse = tl.load(LSE + row, mask=entry_mask, other=float("inf"))
+        delta = tl.load(DELTA + row, mask=entry_mask, other=0.0)
         qk = tl.dot(q, tl.trans(k)) * qk_scale
         allowed = ((bits[:, None] >> block_of_n[None, :]) & 1) != 0
-        allowed = allowed & (key[None, :] <= last_key[:, None]) & key_mask[None, :] & entry_mask[:, None]
+        if RATIO > 1:
+            allowed &= key[None, :] <= query[:, None]
+        allowed &= key_mask[None, :] & entry_mask[:, None]
         p = tl.where(allowed, tl.math.exp2(qk - lse[:, None]), 0.0)
         dv += tl.dot(tl.trans(p.to(do.dtype)), do)
         dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - delta[:, None])
         dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
-    dk_ptrs = DK + kv_head * stride_dkh + key64 * stride_dks + offs_d[None, :]
-    dv_ptrs = DV + kv_head * stride_dvh + key64 * stride_dvs + offs_d[None, :]
-    tl.store(dk_ptrs, (dk * sm_scale).to(DK.dtype.element_ty), mask=key_mask[:, None])
-    tl.store(dv_ptrs, dv.to(DV.dtype.element_ty), mask=key_mask[:, None])
+    tl.store(DK + kv_offsets, (dk * sm_scale).to(DK.dtype.element_ty), mask=key_mask[:, None])
+    tl.store(DV + kv_offsets, dv.to(DV.dtype.element_ty), mask=key_mask[:, None])
 
 
 def _query_rows(plan: _Plan, group: int) -> int:
@@ -369,11 +315,6 @@ def _forward(q: Tensor, k: Tensor, v: Tensor, index: BlockIndex, plan: _Plan, sc
         index.q_key_start,
         index.q_bits,
         index.q_order,
-        index.last_key,
-        *q.stride()[:2],
-        *k.stride()[:2],
-        *v.stride()[:2],
-        *out.stride()[:2],
         n_queries,
         k.shape[0],
         scale * _LOG2E,
@@ -398,10 +339,7 @@ def _backward_delta(out: Tensor, grad_out: Tensor) -> Tensor:
         out,
         grad_out,
         delta,
-        *out.stride()[:2],
-        *grad_out.stride()[:2],
         n_queries * num_heads,
-        HQ=num_heads,
         D=head_dim,
         BLOCK=rows_per_program,
     )
@@ -425,12 +363,6 @@ def _backward_dq(q, k, v, grad_out, lse, delta, index: BlockIndex, plan: _Plan, 
         index.q_key_start,
         index.q_bits,
         index.q_order,
-        index.last_key,
-        *q.stride()[:2],
-        *k.stride()[:2],
-        *v.stride()[:2],
-        *grad_out.stride()[:2],
-        *grad_q.stride()[:2],
         n_queries,
         k.shape[0],
         scale * _LOG2E,
@@ -455,9 +387,9 @@ def _backward_dkdv(
     num_kv_heads = k.shape[1]
     group = num_heads // num_kv_heads
     rows = plan.kv_rows
-    # keys outside every block (rows past the last sequence) get no gradient
-    grad_k = torch.zeros_like(k)
-    grad_v = torch.zeros_like(v)
+    # Each real key has one writer, including keys with an empty reverse list.
+    grad_k = torch.empty_like(k)
+    grad_v = torch.empty_like(v)
     _dkdv_kernel[(index.k_offsets.numel() - 1, num_kv_heads)](
         q,
         k,
@@ -472,13 +404,6 @@ def _backward_dkdv(
         index.k_bits,
         index.block_start,
         index.block_len,
-        index.last_key,
-        *q.stride()[:2],
-        *k.stride()[:2],
-        *v.stride()[:2],
-        *grad_out.stride()[:2],
-        *grad_k.stride()[:2],
-        *grad_v.stride()[:2],
         index.block_start.numel(),
         scale * _LOG2E,
         scale,
@@ -519,7 +444,7 @@ class _SparseAttention(torch.autograd.Function):
 
 
 def qsa_attention(query, key, value, indices, cu, ratio, scale, sp_size):
-    """Run independent THD batches and return a contiguous BSHD output."""
+    """Normalize each batch to contiguous THD for the kernels and return BSHD."""
     outputs = []
     for q, k, v, ids in zip(query, key, value, indices, strict=True):
         q, k, v = (t.transpose(0, 1).contiguous() for t in (q, k, v))

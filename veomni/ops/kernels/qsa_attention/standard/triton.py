@@ -42,10 +42,15 @@ def wrapper(
     By default ``selected_indices[B,S,K]`` contains global token IDs with
     -1 padding, just like TileLang. The Qwen indexer may instead pass complete
     packed block IDs with an explicit ``block_size``; only that form appends
-    the partial causal block. Never infer this distinction from K.
+    the partial causal block. Valid IDs must be unique within each row.
     """
     if attention_mask is not None:
         raise ValueError("Triton QSA requires no attention_mask")
+    if block_size == 1 and cu_seqlens is not None:
+        raise ValueError("Token selections already encode packed boundaries")
+    if dropout and block_size == 1:
+        logger.warning_once("Triton QSA has no dropout path; falling back to eager QSA.")
+        return eager.wrapper(query, key, value, selected_indices, scaling=scaling, dropout=dropout)
     if query.ndim != 4 or key.ndim != 4 or key.shape != value.shape:
         raise ValueError("Triton QSA requires rank-4 inputs and matching key/value shapes")
     batch, heads, rows, dim = query.shape
@@ -65,16 +70,7 @@ def wrapper(
         raise ValueError("Triton QSA requires colocated inputs")
     if not query.is_cuda or torch.version.hip is None:
         raise ValueError("Triton QSA requires an AMD ROCm GPU")
-    if block_size == 1:
-        if cu_seqlens is not None:
-            raise ValueError("Token selections already encode packed boundaries")
-        if dropout:
-            logger.warning_once("Triton QSA has no dropout path; falling back to eager QSA.")
-            return eager.wrapper(query, key, value, selected_indices, scaling=scaling, dropout=dropout)
-        torch._assert_async(
-            ((selected_indices >= -1) & (selected_indices < key.size(2))).all(), "Invalid QSA token index"
-        )
-    else:
+    if block_size != 1:
         if block_size not in (2, 4) or batch != 1 or rows != key.size(2) or dropout:
             raise ValueError("Packed QSA needs one full sequence, block size 2 or 4 and zero dropout")
         if cu_seqlens is None:
@@ -89,6 +85,12 @@ def wrapper(
             "Invalid packed QSA boundaries",
         )
         cu_seqlens = cu_seqlens.int().contiguous()
+
+    # Packed int32 IDs are filtered against the segment in the kernel. Check
+    # int64 before narrowing and avoid allocating a full [B, S, K] mask.
+    if selected_indices.numel() and (block_size == 1 or selected_indices.dtype == torch.int64):
+        low, high = torch.aminmax(selected_indices)
+        torch._assert_async((low >= -1) & (high < key.size(2)), "Invalid QSA index")
 
     from ..vendor.triton_qsa import qsa_attention
 

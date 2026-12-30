@@ -26,7 +26,6 @@ query. The reverse list holds each query once per key tile, with a bit per
 block. Prefix popcounts give entries their rank without sorting pairs.
 """
 
-from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
@@ -50,7 +49,6 @@ class BlockIndex(NamedTuple):
     k_bits: Tensor
     block_start: Tensor
     block_len: Tensor
-    last_key: Tensor
 
 
 @triton.jit
@@ -88,8 +86,6 @@ def _grid_kernel(
     BLOCK_START,
     BLOCK_LEN,
     TAIL,
-    LAST_KEY,
-    INSIDE,
     ROW_FIRST,
     ROW_WHOLE,
     n_seqs,
@@ -99,21 +95,17 @@ def _grid_kernel(
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Per row: its own block when that block is incomplete, its last key, its sequence's first block and how many
-    whole blocks precede it; per block: first key and length."""
+    """Map queries to their causal blocks and blocks to their packed token spans."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     last_seq = tl.maximum(n_seqs - 1, 0)
     row_mask = offs < n_queries
     seq = _count_not_above(CU + 1, offs, n_seqs, n_steps)
-    inside = row_mask & (seq < n_seqs)
     seq = tl.minimum(seq, last_seq)
     pos = offs - tl.load(CU + seq, mask=row_mask, other=0)
     first = tl.load(FIRST_BLOCK + seq, mask=row_mask, other=0)
-    tl.store(TAIL + offs, tl.where(inside & ((pos + 1) % RATIO != 0), first + pos // RATIO, -1), mask=row_mask)
-    tl.store(LAST_KEY + offs, tl.where(inside, offs, -1), mask=row_mask)
-    tl.store(INSIDE + offs, inside.to(tl.int8), mask=row_mask)
-    tl.store(ROW_FIRST + offs, tl.where(inside, first, -1), mask=row_mask)
-    tl.store(ROW_WHOLE + offs, tl.where(inside, (pos + 1) // RATIO, 0), mask=row_mask)
+    tl.store(TAIL + offs, tl.where((pos + 1) % RATIO != 0, first + pos // RATIO, -1), mask=row_mask)
+    tl.store(ROW_FIRST + offs, first, mask=row_mask)
+    tl.store(ROW_WHOLE + offs, (pos + 1) // RATIO, mask=row_mask)
     block_mask = offs < block_cap
     seq = _count_not_above(FIRST_BLOCK + 1, offs, n_seqs, n_steps)
     real = block_mask & (seq < n_seqs)
@@ -140,20 +132,17 @@ def _selectable(block, first, whole):
     return (block >= first) & (block < first + whole)
 
 
-# Not specialized on stride_b: a stride divisible by 16 (512 blocks per query) let Triton vectorize the row load of
-# BLOCKS, and on B300 the fill kernel built that way faulted ("misaligned address") at query tiles of 21 and 32 rows.
+# The row stride alone does not guarantee alignment for vectorized loads.
 @triton.jit(do_not_specialize=["stride_b"])
 def _mark_kernel(
     BLOCKS,
     TAIL,
-    INSIDE,
     ROW_FIRST,
     ROW_WHOLE,
     QMAP,
     KMAP,
     DENSE,
     stride_b,
-    PACKED: tl.constexpr,
     q_words,
     k_words,
     K: tl.constexpr,
@@ -162,24 +151,22 @@ def _mark_kernel(
     QT: tl.constexpr,
     NUK: tl.constexpr,
 ):
-    """Sets, for each block a query attends, bit ``block % 32`` of its tile's word ``block // 32`` in QMAP and
-    bit ``query % 32`` of word ``query // 32`` of the block's key tile in KMAP. A row that selected every whole
-    block before it (the first ``budget`` rows of a sequence) attends one range of blocks: it sets words and key
-    tiles of that range at once, and is flagged in DENSE."""
+    """Mark selected (query tile, block) and (key tile, query) pairs."""
     query = tl.program_id(0)
-    if tl.load(INSIDE + query) != 0:
-        offs = tl.arange(0, KP)
-        block = tl.load(BLOCKS + query.to(tl.int64) * stride_b + offs, mask=offs < K, other=-1)
+    offs = tl.arange(0, KP)
+    block = tl.load(BLOCKS + query.to(tl.int64) * stride_b + offs, mask=offs < K, other=-1)
+    q_row = QMAP + (query // QT).to(tl.int64) * q_words
+    k_bit = 1 << (query % 32)
+    k_word = query // 32
+    if TAIL is not None:
         first = tl.load(ROW_FIRST + query)
         whole = tl.load(ROW_WHOLE + query)
         valid = _selectable(block, first, whole)
-        dense = (tl.sum(valid.to(tl.int32), 0) == whole) & PACKED
+        # The indexer returns distinct IDs, so a full prefix is a single range.
+        dense = tl.sum(valid.to(tl.int32), 0) == whole
         tl.store(DENSE + query, dense.to(tl.int8))
         tail = tl.load(TAIL + query)
         end = first + whole + (tail >= 0).to(tl.int32)  # a dense row attends blocks [first, end)
-        q_row = QMAP + (query // QT).to(tl.int64) * q_words
-        k_bit = 1 << (query % 32)
-        k_word = query // 32
         if dense:
             word = first // 32 + tl.arange(0, WP)
             bits = _span_bits(first, end, word * 32, 32)
@@ -188,13 +175,15 @@ def _mark_kernel(
                 kt = kt0 + offs
                 kt_mask = kt <= (end - 1) // NUK
                 tl.atomic_or(KMAP + kt.to(tl.int64) * k_words + k_word, k_bit, mask=kt_mask, sem="relaxed")
-        else:
-            block = tl.where(valid, block, 0)
-            tl.atomic_or(q_row + block // 32, 1 << (block % 32), mask=valid, sem="relaxed")
-            tl.atomic_or(KMAP + (block // NUK).to(tl.int64) * k_words + k_word, k_bit, mask=valid, sem="relaxed")
-            if tail >= 0:
-                tl.atomic_or(q_row + tail // 32, 1 << (tail % 32), sem="relaxed")
-                tl.atomic_or(KMAP + (tail // NUK).to(tl.int64) * k_words + k_word, k_bit, sem="relaxed")
+            return
+        if tail >= 0:
+            tl.atomic_or(q_row + tail // 32, 1 << (tail % 32), sem="relaxed")
+            tl.atomic_or(KMAP + (tail // NUK).to(tl.int64) * k_words + k_word, k_bit, sem="relaxed")
+    else:
+        valid = block >= 0
+    block = tl.where(valid, block, 0)
+    tl.atomic_or(q_row + block // 32, 1 << (block % 32), mask=valid, sem="relaxed")
+    tl.atomic_or(KMAP + (block // NUK).to(tl.int64) * k_words + k_word, k_bit, mask=valid, sem="relaxed")
 
 
 @triton.jit
@@ -261,8 +250,11 @@ def _fill_query_side(block, query, BLOCK_START, QMAP, Q_BEFORE, Q_OFFSETS, Q_KEY
     valid = block >= 0
     block = tl.where(valid, block, 0)
     pos = _rank_in(QMAP, Q_BEFORE, Q_OFFSETS, query // QT + tl.zeros_like(block), block, q_words, valid)
+    # Every contributor ORs the same key start (or query on the reverse
+    # side) into a zeroed entry, but contributes a different mask bit.
     tl.atomic_or(Q_BITS + pos, 1 << (query % QT), mask=valid, sem="relaxed")
-    tl.store(Q_KEY_START + pos, tl.load(BLOCK_START + block, mask=valid, other=0), mask=valid)
+    start = tl.load(BLOCK_START + block, mask=valid, other=0)
+    tl.atomic_or(Q_KEY_START + pos, start, mask=valid, sem="relaxed")
 
 
 @triton.jit
@@ -271,14 +263,13 @@ def _fill_key_side(block, query, KMAP, K_BEFORE, K_OFFSETS, K_QUERY, K_BITS, k_w
     block = tl.where(valid, block, 0)
     pos = _rank_in(KMAP, K_BEFORE, K_OFFSETS, block // NUK, query + tl.zeros_like(block), k_words, valid)
     tl.atomic_or(K_BITS + pos, 1 << (block % NUK), mask=valid, sem="relaxed")
-    tl.store(K_QUERY + pos, query + tl.zeros_like(block), mask=valid)
+    tl.atomic_or(K_QUERY + pos, query + tl.zeros_like(block), mask=valid, sem="relaxed")
 
 
 @triton.jit(do_not_specialize=["stride_b"])  # as _mark_kernel
 def _fill_kernel(
     BLOCKS,
     TAIL,
-    INSIDE,
     ROW_FIRST,
     ROW_WHOLE,
     DENSE,
@@ -303,18 +294,21 @@ def _fill_kernel(
     QTP: tl.constexpr,
     NUK: tl.constexpr,
 ):
-    """Writes each (query, block) pair into both lists: its bit (OR, all pairs of an entry meet there) and the
-    entry's first key / query. A dense row writes its key-side entries whole; a query tile of dense rows of one
-    sequence, whose union is one range of blocks, is written whole by its first row."""
+    """Fill both lists. A single leader writes a tile of dense rows in one sequence."""
     query = tl.program_id(0)
-    if tl.load(INSIDE + query) != 0:
-        offs = tl.arange(0, KP)
+    offs = tl.arange(0, KP)
+    block = tl.load(BLOCKS + query.to(tl.int64) * stride_b + offs, mask=offs < K, other=-1)
+    q_lists = (BLOCK_START, QMAP, Q_BEFORE, Q_OFFSETS, Q_KEY_START, Q_BITS, q_words, QT)
+    k_lists = (KMAP, K_BEFORE, K_OFFSETS, K_QUERY, K_BITS, k_words, NUK)
+    if TAIL is None:
+        _fill_query_side(block, query, *q_lists)
+        _fill_key_side(block, query, *k_lists)
+    else:
         first = tl.load(ROW_FIRST + query)
         whole = tl.load(ROW_WHOLE + query)
         tail = tl.load(TAIL + query)
         end = first + whole + (tail >= 0).to(tl.int32)
         dense = tl.load(DENSE + query) != 0
-        block = tl.load(BLOCKS + query.to(tl.int64) * stride_b + offs, mask=offs < K, other=-1)
         block = tl.where(_selectable(block, first, whole), block, -1)
         tail_lane = tl.where(offs == 0, tail, -1)
         # the query tile: dense rows of one sequence?
@@ -322,18 +316,16 @@ def _fill_kernel(
         slot = tl.arange(0, QTP)
         row = tile * QT + slot
         row_mask = (slot < QT) & (row < n_queries)
-        row_inside = tl.load(INSIDE + row, mask=row_mask, other=0) != 0
         row_dense = tl.load(DENSE + row, mask=row_mask, other=0) != 0
         row_first = tl.load(ROW_FIRST + row, mask=row_mask, other=-1)
         row_end = row_first + tl.load(ROW_WHOLE + row, mask=row_mask, other=0)
         row_end += (tl.load(TAIL + row, mask=row_mask, other=-1) >= 0).to(tl.int32)
-        tile_dense = tl.sum((row_inside & ~(row_dense & (row_first == first))).to(tl.int32), 0) == 0
-        leader = tl.min(tl.where(row_inside, slot, QTP), 0) == query % QT
+        tile_dense = tl.sum((row_mask & ~(row_dense & (row_first == first))).to(tl.int32), 0) == 0
         if tile_dense:
-            if leader:
-                for e0 in range(0, tl.max(tl.where(row_inside, row_end - first, 0), 0), KP):
+            if query % QT == 0:
+                for e0 in range(0, tl.max(tl.where(row_mask, row_end - first, 0), 0), KP):
                     e = e0 + offs
-                    covered = row_inside[None, :] & (e[:, None] < (row_end - first)[None, :])
+                    covered = row_mask[None, :] & (e[:, None] < (row_end - first)[None, :])
                     bits = tl.sum(covered.to(tl.int32) << slot[None, :], 1)
                     pos = tl.load(Q_OFFSETS + tile) + e
                     tl.store(Q_BITS + pos, bits, mask=bits != 0)
@@ -341,7 +333,6 @@ def _fill_kernel(
                         Q_KEY_START + pos, tl.load(BLOCK_START + first + e, mask=bits != 0, other=0), mask=bits != 0
                     )
         else:
-            q_lists = (BLOCK_START, QMAP, Q_BEFORE, Q_OFFSETS, Q_KEY_START, Q_BITS, q_words, QT)
             if dense:
                 for b0 in range(first, end, KP):
                     _fill_query_side(tl.where(b0 + offs < end, b0 + offs, -1), query, *q_lists)
@@ -357,165 +348,34 @@ def _fill_kernel(
                 tl.store(K_BITS + pos, _span_bits(first, end, kt * NUK, NUK), mask=kt_mask)
                 tl.store(K_QUERY + pos, query + tl.zeros_like(kt), mask=kt_mask)
         else:
-            k_lists = (KMAP, K_BEFORE, K_OFFSETS, K_QUERY, K_BITS, k_words, NUK)
             _fill_key_side(block, query, *k_lists)
             if tail >= 0:
                 _fill_key_side(tail_lane, query, *k_lists)
 
 
-@dataclass(frozen=True)
-class _ListShape:
-    query_tile: int
-    key_tile: int
-    n_q_tiles: int
-    n_k_tiles: int  # key tiles of the block cap; the ones past the real blocks stay empty
-    q_words: int  # 32-bit words per query tile's block bitmap
-
-    def k_words(self, n_queries: int) -> int:
-        return -(-n_queries // 32)
-
-
-def _block_grid(cu: Tensor, n_queries: int, block_cap: int, ratio: int) -> dict:
+def _block_grid(cu: Tensor, n_queries: int, block_cap: int, ratio: int):
     n_seqs = cu.numel() - 1
-    i32 = dict(dtype=torch.int32, device=cu.device)
-    first_block = torch.empty(n_seqs + 1, **i32)
+    first_block = cu.new_empty(n_seqs + 1)
     _seq_blocks_kernel[(1,)](cu, first_block, n_seqs, RATIO=ratio, CH=_SCAN_CHUNK)
-    buf = torch.empty(2 * block_cap + 4 * n_queries, **i32)
-    rows = buf[2 * block_cap :].view(4, n_queries)
-    flags = torch.empty(2, n_queries, dtype=torch.int8, device=cu.device)
-    grid = {
-        "block_start": buf[:block_cap],
-        "block_len": buf[block_cap : 2 * block_cap],
-        "tail": rows[0],
-        "last_key": rows[1],
-        "row_first": rows[2],
-        "row_whole": rows[3],
-        "inside": flags[0],
-        "dense": flags[1],
-    }
-    span = max(n_queries, block_cap)
-    if span:
-        _grid_kernel[(triton.cdiv(span, 1024),)](
-            cu,
-            first_block,
-            grid["block_start"],
-            grid["block_len"],
-            grid["tail"],
-            grid["last_key"],
-            grid["inside"],
-            grid["row_first"],
-            grid["row_whole"],
-            n_seqs,
-            n_queries,
-            block_cap,
-            max(1, n_seqs.bit_length()),
-            RATIO=ratio,
-            BLOCK=1024,
-        )
-    return grid
-
-
-def _mark(blocks: Tensor, grid: dict, shape: _ListShape, packed: bool) -> tuple[Tensor, Tensor]:
-    n_queries, width = blocks.shape
-    k_words = shape.k_words(n_queries)
-    q_size = shape.n_q_tiles * shape.q_words
-    maps = torch.zeros(q_size + shape.n_k_tiles * k_words, dtype=torch.int32, device=blocks.device)
-    if n_queries:
-        _mark_kernel[(n_queries,)](
-            blocks,
-            grid["tail"],
-            grid["inside"],
-            grid["row_first"],
-            grid["row_whole"],
-            maps[:q_size],
-            maps[q_size:],
-            grid["dense"],
-            blocks.stride(0),
-            packed,
-            shape.q_words,
-            k_words,
-            K=width,
-            KP=triton.next_power_of_2(max(width, 1)),
-            WP=triton.next_power_of_2(width // 32 + 3),
-            QT=shape.query_tile,
-            NUK=shape.key_tile,
-        )
-    return maps[:q_size], maps[q_size:]
-
-
-def _rank(maps: tuple[Tensor, Tensor], shape: _ListShape) -> tuple[Tensor, tuple[Tensor, Tensor]]:
-    qmap, kmap = maps
-    before = torch.empty(qmap.numel() + kmap.numel(), dtype=torch.int32, device=qmap.device)
-    counts = torch.empty(shape.n_q_tiles + shape.n_k_tiles, dtype=torch.int32, device=qmap.device)
-    k_words = kmap.numel() // max(shape.n_k_tiles, 1)
-    if counts.numel():
-        _rank_kernel[(counts.numel(),)](
-            qmap,
-            before[: qmap.numel()],
-            counts[: shape.n_q_tiles],
-            kmap,
-            before[qmap.numel() :],
-            counts[shape.n_q_tiles :],
-            shape.n_q_tiles,
-            shape.q_words,
-            k_words,
-            CH=_SCAN_CHUNK,
-        )
-    return counts, (before[: qmap.numel()], before[qmap.numel() :])
-
-
-def _fill(blocks, grid, shape: _ListShape, maps, before, offsets, n_q: int, n_k: int) -> dict:
-    n_queries, width = blocks.shape
-    buf = torch.empty(2 * (n_q + n_k), dtype=torch.int32, device=blocks.device)
-    bits = buf[n_q + n_k :]
-    bits.zero_()
-    lists = {"q_key_start": buf[:n_q], "k_query": buf[n_q : n_q + n_k], "q_bits": bits[:n_q], "k_bits": bits[n_q:]}
-    if n_queries:
-        _fill_kernel[(n_queries,)](
-            blocks,
-            grid["tail"],
-            grid["inside"],
-            grid["row_first"],
-            grid["row_whole"],
-            grid["dense"],
-            grid["block_start"],
-            maps[0],
-            before[0],
-            offsets[: shape.n_q_tiles + 1],
-            lists["q_key_start"],
-            lists["q_bits"],
-            maps[1],
-            before[1],
-            offsets[shape.n_q_tiles + 1 :],
-            lists["k_query"],
-            lists["k_bits"],
-            blocks.stride(0),
-            n_queries,
-            shape.q_words,
-            shape.k_words(n_queries),
-            K=width,
-            KP=triton.next_power_of_2(max(width, 1)),
-            QT=shape.query_tile,
-            QTP=triton.next_power_of_2(shape.query_tile),
-            NUK=shape.key_tile,
-        )
-    return lists
-
-
-def _token_grid(blocks, n_keys):
-    # In the public token contract the indexer already imposed every mask,
-    # including causality and packing. Any key in [0, n_keys) is addressable.
-    rows = blocks.size(0)
-    return {
-        "block_start": torch.arange(n_keys, dtype=torch.int32, device=blocks.device),
-        "block_len": blocks.new_ones(n_keys),
-        "last_key": blocks.new_full((rows,), n_keys - 1),
-        "tail": blocks.new_full((rows,), -1),
-        "row_first": blocks.new_zeros(rows),
-        "row_whole": blocks.new_full((rows,), n_keys),
-        "inside": blocks.new_ones(rows, dtype=torch.int8),
-        "dense": blocks.new_empty(rows, dtype=torch.int8),
-    }
+    # Only the spans survive until backward; keep the row scratch separate.
+    start, length = cu.new_empty((2, block_cap))
+    tail, first, whole = cu.new_empty((3, n_queries))
+    _grid_kernel[(triton.cdiv(max(n_queries, block_cap), _SCAN_CHUNK),)](
+        cu,
+        first_block,
+        start,
+        length,
+        tail,
+        first,
+        whole,
+        n_seqs,
+        n_queries,
+        block_cap,
+        n_seqs.bit_length(),
+        RATIO=ratio,
+        BLOCK=_SCAN_CHUNK,
+    )
+    return start, length, tail, first, whole
 
 
 def build_index(blocks, n_keys, cu, ratio, query_tile, key_tile):
@@ -524,26 +384,77 @@ def build_index(blocks, n_keys, cu, ratio, query_tile, key_tile):
     packed = ratio != 1
     cap = (n_keys + (ratio - 1) * (cu.numel() - 1)) // ratio if packed else n_keys
     nq, nk = triton.cdiv(n, query_tile), triton.cdiv(cap, key_tile)
-    shape = _ListShape(query_tile, key_tile, nq, nk, triton.cdiv(cap, 32))
     # Bound allocations from shapes; reading the actual list lengths back to
     # the host would synchronize every layer. Offsets bound all kernel reads.
     pairs = n * (width + int(packed))
     q_cap, k_cap = min(nq * cap, pairs), min(nk * n, pairs)
     if max(q_cap, k_cap) >= 2**31:
         raise ValueError("QSA tile lists exceed int32 offsets")
-    grid = _block_grid(cu, n, cap, ratio) if packed else _token_grid(blocks, n_keys)
-    maps = _mark(blocks, grid, shape, packed)
-    counts, before = _rank(maps, shape)
-    order = torch.argsort(counts[:nq], descending=True, stable=True).int()
-    offsets = blocks.new_empty(nq + nk + 2)
-    _offsets_kernel[(1,)](counts[:nq], offsets[: nq + 1], counts[nq:], offsets[nq + 1 :], nq, nk, CH=_SCAN_CHUNK)
-    lists = _fill(blocks, grid, shape, maps, before, offsets, q_cap, k_cap)
-    return BlockIndex(
-        q_offsets=offsets[: nq + 1],
-        q_order=order,
-        k_offsets=offsets[nq + 1 :],
-        block_start=grid["block_start"],
-        block_len=grid["block_len"],
-        last_key=grid["last_key"],
-        **lists,
+    if packed:
+        start, length, tail, first, whole = _block_grid(cu, n, cap, ratio)
+        dense = blocks.new_empty(n, dtype=torch.int8)
+    else:
+        # Token IDs already encode visibility, including noncausal rows.
+        start = torch.arange(n_keys, dtype=torch.int32, device=blocks.device)
+        length = blocks.new_ones(n_keys)
+        tail = first = whole = dense = None
+
+    # One bitmap per direction, then a prefix scan for each tile's CSR list.
+    qw, kw = triton.cdiv(cap, 32), triton.cdiv(n, 32)
+    sizes = (nq * qw, nk * kw)
+    qmap, kmap = blocks.new_zeros(sum(sizes)).split(sizes)
+    padded = triton.next_power_of_2(max(width, 1))
+    _mark_kernel[(n,)](
+        blocks,
+        tail,
+        first,
+        whole,
+        qmap,
+        kmap,
+        dense,
+        blocks.stride(0),
+        qw,
+        kw,
+        K=width,
+        KP=padded,
+        WP=triton.next_power_of_2(width // 32 + 3),
+        QT=query_tile,
+        NUK=key_tile,
     )
+    q_before, k_before = blocks.new_empty(sum(sizes)).split(sizes)
+    q_count, k_count = blocks.new_empty(nq + nk).split((nq, nk))
+    _rank_kernel[(nq + nk,)](qmap, q_before, q_count, kmap, k_before, k_count, nq, qw, kw, CH=_SCAN_CHUNK)
+    order = torch.argsort(q_count, descending=True, stable=True).int()
+    q_offsets, k_offsets = blocks.new_empty(nq + nk + 2).split((nq + 1, nk + 1))
+    _offsets_kernel[(1,)](q_count, q_offsets, k_count, k_offsets, nq, nk, CH=_SCAN_CHUNK)
+
+    lists = blocks.new_zeros(2 * (q_cap + k_cap))
+    q_start, k_query, q_bits, k_bits = lists.split((q_cap, k_cap, q_cap, k_cap))
+    _fill_kernel[(n,)](
+        blocks,
+        tail,
+        first,
+        whole,
+        dense,
+        start,
+        qmap,
+        q_before,
+        q_offsets,
+        q_start,
+        q_bits,
+        kmap,
+        k_before,
+        k_offsets,
+        k_query,
+        k_bits,
+        blocks.stride(0),
+        n,
+        qw,
+        kw,
+        K=width,
+        KP=padded,
+        QT=query_tile,
+        QTP=triton.next_power_of_2(query_tile),
+        NUK=key_tile,
+    )
+    return BlockIndex(q_offsets, q_start, q_bits, order, k_offsets, k_query, k_bits, start, length)

@@ -1144,15 +1144,10 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             )
 
         if return_block_ids:
-            # The indexer counts only complete blocks. The packed kernel also
-            # reserves a block for each preceding segment's incomplete tail.
             ids = selected_local.int()
-            if cu_seq_lens_q is None:
-                cu_seq_lens_q = qsa_metadata.cu_seq_lens_q
-            if cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2:
-                partial = (cu_seq_lens_q.diff() % self.compress_ratio != 0).int()
-                before = partial.cumsum(0, dtype=torch.int32) - partial
-                ids = torch.where(ids >= 0, ids + before[local_segment_ids].unsqueeze(-1), -1)
+            if qsa_metadata.preceding_tails is not None:
+                offsets = qsa_metadata.preceding_tails[local_segment_ids]
+                ids = torch.where(ids >= 0, ids + offsets.unsqueeze(-1), -1)
             if ids.size(-1) < self.block_topk:
                 ids = F.pad(ids, (0, self.block_topk - ids.size(-1)), value=-1)
             return ids.contiguous()
@@ -1261,19 +1256,19 @@ class Qwen4ExpTextAttention(nn.Module):
         )
         metadata = kwargs.pop("qsa_metadata", None)
         cu = kwargs.get("cu_seq_lens_q")
-        if use_blocks and metadata is not None and metadata.cu_seq_lens_q is not None:
-            # The indexer and the causal-tail kernel must use the same grid,
-            # even when a component caller supplies only prepared metadata.
-            cu = metadata.cu_seq_lens_q
-        elif use_blocks and cu is not None:
-            cu = cu.to(hidden_states.device)
+        lengths = kwargs.get("packed_seq_lens")
+        if use_blocks and metadata is None:
+            # Direct layer calls also share one grid between selection and attention.
+            metadata = prepare_qsa_metadata(
+                1, hidden_states.size(1), ratio, sp_rank, sp_size, hidden_states.device, cu, lengths
+            )
         selection = self.indexer(
             hidden_states,
             position_embeddings,
             attention_mask,
             cache,
             cu_seq_lens_q=cu,
-            packed_seq_lens=kwargs.get("packed_seq_lens"),
+            packed_seq_lens=lengths,
             qsa_metadata=metadata,
             return_block_ids=use_blocks,
         )
@@ -1317,7 +1312,7 @@ class Qwen4ExpTextAttention(nn.Module):
         # compute disjoint query-head contributions to the same KV gradient.
         block_kwargs = {}
         if use_blocks:
-            block_kwargs = dict(block_size=ratio, cu_seqlens=cu, sp_size=sp_size)
+            block_kwargs = dict(block_size=ratio, cu_seqlens=metadata.cu_seq_lens_q, sp_size=sp_size)
             if sp_enabled:
                 # Every shard has the same padded budget. Avoid gathering
                 # shapes or building an autograd node for integer metadata.

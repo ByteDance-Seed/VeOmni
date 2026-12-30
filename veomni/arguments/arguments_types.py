@@ -1915,7 +1915,7 @@ class OpsImplementationConfig:
             "help": "Qwen4-Exp QSA sparse attention. 'eager' expands the compact global token "
             "selection to a dense mask and runs quadratic PyTorch attention (numerical reference). "
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
-            "'triton' uses block-sparse attention with FP32 saved output (requires triton, bf16, AMD ROCm). "
+            "'triton' uses block-sparse attention (requires triton, bf16, AMD ROCm). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
             "Fused backends cover training forward/backward only, no KV cache, and raise on an "
@@ -1925,8 +1925,8 @@ class OpsImplementationConfig:
     qsa_indexer_implementation: Literal["eager", "stable"] = field(
         default="eager",
         metadata={
-            "help": "Qwen4-Exp QSA block top-k. 'eager' runs PyTorch topk. 'stable' sorts the score "
-            "chunk before truncating, preferring earlier blocks on ties during forward and recomputation. "
+            "help": "Qwen4-Exp QSA block top-k. 'eager' runs PyTorch topk. 'stable' sorts each score "
+            "chunk before truncating to prefer smaller block IDs on ties during recomputation. "
             "Both mask invisible blocks with finite -1.0. Visible scores are ReLU outputs (>= 0), so -1.0 stays below "
             "them without an -inf sentinel that faults Ascend TopKV2. On NPU the validity gather "
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."

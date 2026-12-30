@@ -33,27 +33,21 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 
 ## Qwen4-Exp QSA on ROCm
 
-Select `triton` on AMD ROCm or `tilelang` on NVIDIA CUDA for BF16 training.
-The attention and indexer settings are independent. No separate kernel
-package is needed for the Triton backend.
+Select `triton` for BF16 training on AMD ROCm. It uses the Triton package
+already included in the ROCm environment. On NVIDIA CUDA, use `tilelang`.
 
 ```yaml
 model:
   ops_implementation:
     qsa_attention_implementation: triton
-    qsa_indexer_implementation: stable  # recommended when recomputing the indexer
+    qsa_indexer_implementation: stable  # optional, for activation checkpointing
 ```
 
-The default `eager` indexer uses `torch.topk`, which can pick different
-blocks at a tied cutoff on recomputation. `stable` sorts each score chunk
-before truncation, picking smaller block IDs first for equal scores. This
-can change tied selections relative to `eager` and costs a full chunk sort.
-It does not change MoE routing or guarantee identical scores across dtypes.
-
-The Triton row uses sparse forward and reverse tile lists and saves the
-normalized FP32 output for backward. The model returns BF16 activations.
-An explicit attention mask or KV cache is unsupported. Nonzero attention
-dropout uses dense eager attention with a warning.
+Both settings default to `eager`. When recomputing the indexer, `stable`
+prefers smaller block IDs on equal scores. This can select different tied
+blocks than `torch.topk` and costs a full sort per score chunk. It does not
+change MoE routing. Neither GPU kernel supports an explicit attention mask
+or KV cache; nonzero dropout uses dense eager attention with a warning.
 
 ## DeepSeek-V4 Lightning Indexer Training
 

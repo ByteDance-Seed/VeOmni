@@ -307,6 +307,8 @@ def _run_qsa_equivalence(
     parallel_mode: str = "ulysses",
     qsa_implementation: str = "eager",
 ) -> None:
+    from torch.utils.checkpoint import checkpoint
+
     from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 
     qwen4_exp = importlib.import_module(_PATCHED_MODULE)
@@ -340,6 +342,10 @@ def _run_qsa_equivalence(
         _install_qwen4_exp_ops_config(config, qsa_attention_implementation=qsa_implementation)
         torch.manual_seed(31)
         attention = qwen4_exp.Qwen4ExpTextAttention(config, layer_idx=1).to(device=device, dtype=dtype)
+        if qsa_implementation == "triton":
+            # Force cutoff ties during both forward and checkpoint replay.
+            with torch.no_grad():
+                attention.indexer.index_qk_proj.weight.zero_()
         _broadcast_module(attention)
 
         local_seq_len = 4
@@ -412,32 +418,15 @@ def _run_qsa_equivalence(
                 (selected_indices >= packed_boundary)[valid_indices & ~before_boundary.expand_as(selected_indices)]
             )
 
-            def attend(x, **layout):
-                return attention(
-                    x,
-                    position_embeddings=local_position_embeddings,
-                    attention_mask=None,
-                    **layout,
-                )[0]
-
+            kwargs = dict(position_embeddings=local_position_embeddings, attention_mask=None)
             if qsa_implementation == "triton":
-                # Only rank 0 sees the packed boundary locally. All ranks must
-                # recover the global block grid from the prepared metadata.
-                metadata = qwen4_exp.prepare_qsa_metadata(
-                    1,
-                    local_seq_len,
-                    config.indexer_compress_ratio,
-                    rank,
-                    world_size,
-                    device,
-                    cu_seq_lens_q,
-                    (packed_boundary, seq_len - packed_boundary),
+                # Only rank zero sees the boundary locally.
+                kwargs["qsa_metadata"] = qwen4_exp.prepare_qsa_metadata(
+                    1, local_seq_len, config.indexer_compress_ratio, rank, world_size, device, cu_seq_lens_q
                 )
-                actual_output = torch.utils.checkpoint.checkpoint(
-                    attend, local_hidden, qsa_metadata=metadata, use_reentrant=False
-                )
+                actual_output, _ = checkpoint(attention, local_hidden, use_reentrant=False, **kwargs)
             else:
-                actual_output = attend(local_hidden, cu_seq_lens_q=cu_seq_lens_q)
+                actual_output, _ = attention(local_hidden, cu_seq_lens_q=cu_seq_lens_q, **kwargs)
             (actual_output.sum() / (seq_len * actual_output.shape[-1])).backward()
         _sum_parameter_gradients(attention)
 

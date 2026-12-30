@@ -108,6 +108,9 @@ makes 16K-token training feasible. It raises on an attention mask and falls
 back to `eager` with a one-time warning for nonzero dropout. Its dK/dV backward
 uses KV-owned reduction over sorted reverse CSR tiles instead of floating-point
 atomic scatter, at the cost of sorting and a partial-gradient workspace.
+`triton` (ROCm) also accepts complete packed block IDs with `block_size`
+and `cu_seqlens`. Only this form reconstructs causal tails; token IDs are
+used as supplied. Backward uses the normalized FP32 output before its BF16 cast.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
