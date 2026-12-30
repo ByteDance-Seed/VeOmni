@@ -179,15 +179,19 @@ def offload_gradients(model: "torch.nn.Module") -> None:
     """Offload materialized parameter gradients to CPU (no-op under CPUOffloadPolicy).
 
     PyTorch requires ``param.grad`` to reside on the same device as ``param``,
-    so gradients are stashed on the parameter and detached from ``param.grad``
+    so gradients are stashed on the model by parameter FQN (surviving
+    ``Module.to()`` parameter replacement) and detached from ``param.grad``
     until :func:`load_gradients` restores them.
     """
     if _is_fsdp_cpu_offload_enabled(model):
         return
-    for param in model.parameters():
+    stashed: dict[str, torch.Tensor] = getattr(model, "_veomni_offloaded_grads", None) or {}
+    for name, param in model.named_parameters():
         if param.grad is not None and param.grad.device.type != "cpu":
-            param._veomni_offloaded_grad = param.grad.to("cpu", non_blocking=True)
+            stashed[name] = param.grad.to("cpu", non_blocking=True)
             param.grad = None
+    if stashed:
+        model._veomni_offloaded_grads = stashed
 
 
 @torch.no_grad()
@@ -195,20 +199,24 @@ def load_gradients(model: "torch.nn.Module", device: Optional[Union[str, "torch.
     """Restore offloaded parameter gradients onto each parameter's device."""
     if _is_fsdp_cpu_offload_enabled(model):
         return
-    for param in model.parameters():
-        offloaded = getattr(param, "_veomni_offloaded_grad", None)
+    stashed: dict[str, torch.Tensor] | None = getattr(model, "_veomni_offloaded_grads", None)
+    if not stashed:
+        return
+    for name, param in model.named_parameters():
+        offloaded = stashed.pop(name, None)
         if offloaded is not None:
             target = param.device if device is None else torch.device(device)
             if target != param.device:
                 target = param.device
             param.grad = offloaded.to(target, non_blocking=True)
-            del param._veomni_offloaded_grad
+    if not stashed and hasattr(model, "_veomni_offloaded_grads"):
+        del model._veomni_offloaded_grads
 
 
 def _is_host_state_optimizer(optimizer: "torch.optim.Optimizer") -> bool:
     from ..optim.host_state import HostStateMixin
 
-    return isinstance(optimizer, HostStateMixin)
+    return isinstance(optimizer, HostStateMixin) and bool(getattr(optimizer, "state_offload", True))
 
 
 def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torch.optim.Optimizer]":
