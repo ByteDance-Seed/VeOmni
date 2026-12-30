@@ -151,6 +151,11 @@ def ForCausalLMLoss(
             )
         if return_log_probs:
             raise NotImplementedError("softcapping is not supported with return_log_probs in ForCausalLMLoss.")
+        if teacher_topk_ids is not None or teacher_topk_log_probs is not None:
+            raise NotImplementedError(
+                "softcapping is not supported with distillation (teacher_topk_ids/teacher_topk_log_probs) "
+                "in ForCausalLMLoss."
+            )
         if logits_bias is not None or logits_bias_weight is not None:
             raise NotImplementedError("softcapping is not supported with logits_bias in ForCausalLMLoss.")
     if logits_bias_weight is not None and logits_bias is None:

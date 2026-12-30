@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any
@@ -114,8 +115,8 @@ def forward(
     """
     if weight.numel() == 0:
         raise RuntimeError("chunk_loss requires a nonempty ``weight`` (fused-linear path)")
-    if softcapping is not None and not (softcapping > 0):
-        raise ValueError(f"softcapping must be positive, got {softcapping}")
+    if softcapping is not None and not (math.isfinite(softcapping) and softcapping > 0):
+        raise ValueError(f"softcapping must be positive and finite, got {softcapping}")
     if softcapping is not None and logits_bias is not None:
         raise NotImplementedError("softcapping is not supported with logits_bias in chunk_loss.")
     if logits_bias_weight is not None and logits_bias is None:

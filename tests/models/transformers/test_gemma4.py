@@ -249,6 +249,14 @@ def test_gemma4_softcap_chunk_loss_return_log_probs_and_distill_contract():
             teacher_topk_ids=teacher_ids,
             teacher_topk_log_probs=teacher_log_probs,
         )
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with distillation"):
+        chunk(
+            input_ids=input_ids,
+            labels=labels,
+            use_cache=False,
+            teacher_topk_ids=teacher_ids,
+            teacher_topk_log_probs=teacher_log_probs,
+        )
 
 
 def _assert_softcap_parity(hf, ours):

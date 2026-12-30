@@ -864,12 +864,13 @@ def test_chunk_loss_softcap_matches_eager_reference(dtype, chunk_size):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_chunk_loss_softcap_validation_and_bias_rejection():
+@pytest.mark.parametrize("bad_cap", [0.0, -1.0, float("inf"), float("nan")], ids=["zero", "negative", "inf", "nan"])
+def test_chunk_loss_softcap_validation_and_bias_rejection(bad_cap):
     hidden, weight = torch.randn(3, 4), torch.randn(7, 4)
     labels = torch.tensor([0, 1, 2])
     op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
-    with pytest.raises(ValueError, match="softcapping must be positive"):
-        op(hidden, labels, weight, softcapping=0.0)
+    with pytest.raises(ValueError, match="softcapping must be positive and finite"):
+        op(hidden, labels, weight, softcapping=bad_cap)
     with pytest.raises(NotImplementedError, match="softcapping is not supported with logits_bias"):
         op(hidden, labels, weight, torch.randn(3, 7), None, softcapping=30.0)
 
@@ -914,6 +915,25 @@ def test_for_causal_lm_loss_forwards_softcapping_only_to_chunk_loss():
             op=chunk_op,
             softcapping=30.0,
             logits_bias=torch.randn(2, 4, 6),
+        )
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with distillation"):
+        ForCausalLMLoss(
+            hidden_states=hidden,
+            labels=labels,
+            weights=weight,
+            op=chunk_op,
+            softcapping=30.0,
+            teacher_topk_ids=torch.zeros(2, 4, 2, dtype=torch.long),
+            teacher_topk_log_probs=torch.zeros(2, 4, 2),
+        )
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with distillation"):
+        ForCausalLMLoss(
+            hidden_states=hidden,
+            labels=labels,
+            weights=weight,
+            op=chunk_op,
+            softcapping=30.0,
+            teacher_topk_log_probs=torch.zeros(2, 4, 2),
         )
     with pytest.raises(NotImplementedError, match="softcapping requires hidden_states and weights"):
         ForCausalLMLoss(logits=torch.randn(2, 4, 6), labels=labels, op=chunk_op, softcapping=30.0)
