@@ -158,15 +158,12 @@ def chunk_logprobs_function(
         Sign conventions match HF / verl — no negation needed at the
         call site.
     """
-    label_aligned = (sampling_mask,) if sampling_mask is not None else ()
-    hidden_states, labels_shifted, aligned_out, needs_trailing_pad = _prepare_causal_chunk_inputs(
+    hidden_states, labels_shifted, _aligned_out, needs_trailing_pad = _prepare_causal_chunk_inputs(
         hidden_states,
         labels,
         shift_labels,
         sp_enabled=get_parallel_state().sp_enabled,
-        label_aligned_tensors=label_aligned,
     )
-    shifted_mask = aligned_out[0] if aligned_out else None
 
     token_logprobs_fn = (
         op if op is not None else resolve_token_logprobs_op(impl, device_type=hidden_states.device.type)
@@ -179,7 +176,8 @@ def chunk_logprobs_function(
         chunk_size=chunk_size,
         ignore_index=ignore_index,
         token_logprobs_fn=token_logprobs_fn,
-        sampling_mask=shifted_mask,
+        sampling_mask=sampling_mask,
+        sampling_mask_causal_shift=needs_trailing_pad,
     )
 
     log_probs, entropy = _pad_causal_chunk_outputs(
