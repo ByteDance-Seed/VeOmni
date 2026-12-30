@@ -130,6 +130,15 @@ def _is_fsdp_cpu_offload_enabled(model: "torch.nn.Module") -> bool:
     return bool(getattr(model, "_fsdp_cpu_offload_enabled", False))
 
 
+def _resolve_target_device(device: Optional[Union[str, "torch.device", int]]) -> Union[str, "torch.device"]:
+    dev_type = get_device_type()
+    if device is None:
+        return torch.device(dev_type, get_device_id()) if dev_type != "cpu" else torch.device("cpu")
+    if isinstance(device, int):
+        return torch.device(dev_type, device) if dev_type != "cpu" else torch.device("cpu")
+    return device
+
+
 @torch.no_grad()
 def offload_model_to_cpu(model: "torch.nn.Module", empty_device_cache: bool = True) -> None:
     """Move a model wrapped by FSDP2 ``fully_shard`` to CPU.
@@ -168,9 +177,7 @@ def load_model_to_gpu(model: "torch.nn.Module", device: Optional[Union[str, "tor
     """
     if _is_fsdp_cpu_offload_enabled(model):
         return
-    if device is None:
-        device = get_device_id() if get_device_type() != "cpu" else "cpu"
-    model.to(device)
+    model.to(_resolve_target_device(device))
     from .fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
 
     reattach_low_precision_all_gather(model)
@@ -199,6 +206,7 @@ def offload_gradients(model: "torch.nn.Module") -> None:
 @torch.no_grad()
 def load_gradients(model: "torch.nn.Module", device: Optional[Union[str, "torch.device", int]] = None) -> None:
     """Restore offloaded parameter gradients onto each parameter's device."""
+    del device
     if _is_fsdp_cpu_offload_enabled(model):
         return
     stashed: dict[str, torch.Tensor] | None = getattr(model, "_veomni_offloaded_grads", None)
@@ -207,10 +215,7 @@ def load_gradients(model: "torch.nn.Module", device: Optional[Union[str, "torch.
     for name, param in model.named_parameters():
         offloaded = stashed.pop(name, None)
         if offloaded is not None:
-            target = param.device if device is None else torch.device(device)
-            if target != param.device:
-                target = param.device
-            param.grad = offloaded.to(target, non_blocking=True)
+            param.grad = offloaded.to(param.device, non_blocking=True)
     if not stashed and hasattr(model, "_veomni_offloaded_grads"):
         del model._veomni_offloaded_grads
 
@@ -229,9 +234,9 @@ def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torc
         for sub in optimizer.optimizers_dict.values():
             inner.extend(_iter_inner_optimizers(sub))
         return inner
-    if hasattr(optimizer, "optimizers") and isinstance(optimizer.optimizers, (list, tuple)):
+    if isinstance(getattr(optimizer, "optimizers", None), dict):
         inner = []
-        for sub in optimizer.optimizers:
+        for sub in optimizer.optimizers.values():
             inner.extend(_iter_inner_optimizers(sub))
         return inner
     return (optimizer,)
@@ -273,8 +278,7 @@ def load_optimizer(
     """
     if cpu_offload:
         return
-    if device is None:
-        device = get_device_id() if get_device_type() != "cpu" else "cpu"
+    target = _resolve_target_device(device)
     for opt in _iter_inner_optimizers(optimizer):
         if _is_host_state_optimizer(opt) or not opt.state:
             continue
@@ -286,4 +290,4 @@ def load_optimizer(
                     if isinstance(value, torch.Tensor):
                         if key == "step" and value.ndim == 0 and value.device.type == "cpu" and keep_cpu_step:
                             continue
-                        state[key] = value.to(device, non_blocking=True)
+                        state[key] = value.to(target, non_blocking=True)
