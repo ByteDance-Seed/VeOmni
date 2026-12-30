@@ -246,13 +246,12 @@ def build_native_dataloader(
         if balance_dp_ranks and not dyn_bsz:
             from .balanced_sampler import ComputeBalancedDistributedSampler
 
-            step_samples = max(1, num_micro_batch * micro_batch_size)
             sampler = ComputeBalancedDistributedSampler(
                 dataset,
-                batch_size=step_samples,
+                batch_size=max(1, dataloader_batch_size),
                 num_replicas=parallel_state.dp_size,
                 rank=parallel_state.dp_rank,
-                window_steps=step_samples,
+                window_steps=max(1, num_micro_batch * micro_batch_size),
                 shuffle=shuffle,
                 seed=seed,
                 drop_last=drop_last,
