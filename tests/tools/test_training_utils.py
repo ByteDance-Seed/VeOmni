@@ -97,13 +97,11 @@ def test_build_hf_reference_model_uses_models_with_hf_backend(monkeypatch):
     assert captured["kwargs"]["ops_implementation"].attn_implementation == "eager"
 
 
-def test_build_hf_reference_model_restores_backend_after_failure(monkeypatch):
+def test_build_hf_reference_model_propagates_failure(monkeypatch):
     import veomni.models as models
-    from veomni.arguments.arguments_types import _resolve_modeling_backend
 
     def fail_build_foundation_model(**kwargs):
         assert kwargs["modeling_backend"] == "hf"
-        assert _resolve_modeling_backend() == "hf"
         raise RuntimeError("build failed")
 
     monkeypatch.setattr(models, "build_foundation_model", fail_build_foundation_model)
@@ -114,8 +112,6 @@ def test_build_hf_reference_model_restores_backend_after_failure(monkeypatch):
             torch_dtype="float32",
             init_device="cpu",
         )
-
-    assert _resolve_modeling_backend() == "veomni"
 
 
 def test_build_hf_reference_model_supports_an_unregistered_family(tmp_path):

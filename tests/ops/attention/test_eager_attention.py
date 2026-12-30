@@ -552,13 +552,8 @@ def test_veomni_eager_skip_ulysses_skips_exchange(monkeypatch):
 
 def test_eager_normalization_and_mask_utils_ulysses_routing():
     """``eager`` normalizes to ``veomni_eager`` only under ``modeling_backend='veomni'``."""
-    from veomni.arguments.arguments_types import use_modeling_backend
-
-    with use_modeling_backend("veomni"):
-        assert OpsImplementationConfig(attn_implementation="eager").attn_implementation == "veomni_eager"
-
-    with use_modeling_backend("hf"):
-        assert OpsImplementationConfig(attn_implementation="eager").attn_implementation == "eager"
+    assert OpsImplementationConfig.normalize_attention_backend("eager", modeling_backend="veomni") == "veomni_eager"
+    assert OpsImplementationConfig.normalize_attention_backend("eager", modeling_backend="hf") == "eager"
 
     assert _resolve_skip_ulysses("eager", {}) is True
     assert _resolve_skip_ulysses("veomni_eager", {}) is False

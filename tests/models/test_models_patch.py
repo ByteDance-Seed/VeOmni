@@ -429,14 +429,11 @@ class TrainerTest(BaseTrainer):
     def forward_backward_step(
         self, state_dict: dict[str, torch.Tensor], mode: ModelMode, features: list[dict[str, torch.Tensor]]
     ) -> dict[str, float]:
-        from veomni.arguments.arguments_types import use_modeling_backend
-
         self._release_model()
         _set_modeling_backend(mode)
 
         model_type = self.model.model_config.model_type
-        with use_modeling_backend(mode.modeling_backend):
-            ops_config = _ops_config_for_mode(mode, model_type)
+        ops_config = _ops_config_for_mode(mode, model_type).resolve_for_backend(mode.modeling_backend)
         self.args.model.modeling_backend = mode.modeling_backend
         self.args.model.ops_implementation = ops_config
         self.model._build_model()

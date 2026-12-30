@@ -361,18 +361,16 @@ def build_hf_reference_model(config_path: str, *, torch_dtype: str, init_device:
     ``MODELING_REGISTRY``. Pass ``modeling_backend="hf"`` explicitly for this build
     while keeping VeOmni's strict no-fallback default elsewhere.
     """
-    from veomni.arguments.arguments_types import use_modeling_backend
     from veomni.models import build_foundation_model
 
-    with use_modeling_backend("hf"):
-        return build_foundation_model(
-            config_path=config_path,
-            weights_path=None,
-            torch_dtype=torch_dtype,
-            init_device=init_device,
-            ops_implementation=make_eager_ops_config(),
-            modeling_backend="hf",
-        )
+    return build_foundation_model(
+        config_path=config_path,
+        weights_path=None,
+        torch_dtype=torch_dtype,
+        init_device=init_device,
+        ops_implementation=make_eager_ops_config(),
+        modeling_backend="hf",
+    )
 
 
 def materialize_weights(config_path: str, output_path: str, save_original_format: bool = True) -> None:

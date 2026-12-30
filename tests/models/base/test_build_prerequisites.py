@@ -60,17 +60,14 @@ def _forbid_config_load(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 def _stub_loader(monkeypatch: pytest.MonkeyPatch) -> Mock:
     load_model = Mock(return_value=torch.nn.Identity())
-    monkeypatch.setattr(auto, "get_loader", lambda config: SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(auto, "get_loader", lambda config, **_kw: SimpleNamespace(load_model=load_model))
     return load_model
 
 
 def _host(monkeypatch: pytest.MonkeyPatch, *, on_npu: bool, modeling_backend: str = "veomni") -> None:
-    from veomni.arguments.arguments_types import _MODELING_BACKEND_OVERRIDE
-
-    token = _MODELING_BACKEND_OVERRIDE.set(modeling_backend)
+    del modeling_backend
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", on_npu)
     monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
-    monkeypatch.undo = (lambda orig, t: lambda: (orig(), _MODELING_BACKEND_OVERRIDE.reset(t)))(monkeypatch.undo, token)
 
 
 # --- MagiAttention context parallelism ---------------------------------------------
@@ -123,7 +120,7 @@ def test_hub_flash_config_rejects_huggingface_modeling_backend(monkeypatch: pyte
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
     with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
-        OpsImplementationConfig(attn_implementation=implementation)
+        OpsImplementationConfig.validate_hub_attention_backend(implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _HUB_FLASH_IMPLEMENTATIONS)
@@ -161,7 +158,12 @@ def test_hub_flash_override_is_refused_before_config_load(
     installed = eager_ops_config()
 
     with pytest.raises(ValueError, match=error):
-        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
+        auto.build_foundation_model(
+            "unused",
+            ops_implementation=installed,
+            attn_implementation=implementation,
+            modeling_backend=modeling_backend,
+        )
 
     build_config.assert_not_called()
     preload.assert_not_called()
@@ -258,7 +260,7 @@ def test_aiter_config_rejects_huggingface_modeling_backend(monkeypatch: pytest.M
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
     with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
-        OpsImplementationConfig(attn_implementation=implementation)
+        OpsImplementationConfig.validate_attention_backend(implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _AITER_IMPLEMENTATIONS)
@@ -278,7 +280,12 @@ def test_aiter_override_is_refused_before_config_load(
     installed = eager_ops_config()
 
     with pytest.raises(ValueError, match=error):
-        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
+        auto.build_foundation_model(
+            "unused",
+            ops_implementation=installed,
+            attn_implementation=implementation,
+            modeling_backend=modeling_backend,
+        )
 
     build_config.assert_not_called()
 

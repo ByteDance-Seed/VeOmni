@@ -15,8 +15,6 @@
 import math
 import os
 import sys
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from operator import index
 from pathlib import Path
@@ -1764,31 +1762,6 @@ _REJECTED_IMPLEMENTATION_VALUES: Dict[str, Dict[str, str]] = {
 }
 
 
-_MODELING_BACKEND_OVERRIDE: ContextVar[Optional[str]] = ContextVar("_MODELING_BACKEND_OVERRIDE", default=None)
-
-
-def _resolve_modeling_backend(modeling_backend: Optional[str] = None) -> str:
-    if modeling_backend is not None:
-        return modeling_backend
-    override = _MODELING_BACKEND_OVERRIDE.get()
-    if override is not None:
-        return override
-    return "veomni"
-
-
-@contextmanager
-def use_modeling_backend(modeling_backend: Optional[str]):
-    """Temporarily bind the effective modeling backend for nested ops/config construction."""
-    if modeling_backend is None:
-        yield
-        return
-    token = _MODELING_BACKEND_OVERRIDE.set(modeling_backend)
-    try:
-        yield
-    finally:
-        _MODELING_BACKEND_OVERRIDE.reset(token)
-
-
 @dataclass
 class OpsImplementationConfig:
     """model.ops_implementation.* — kernel backend selection per op.
@@ -2107,7 +2080,7 @@ class OpsImplementationConfig:
 
     @staticmethod
     def validate_hub_attention_backend(
-        implementation: Optional[str], *, modeling_backend: Optional[str] = None
+        implementation: Optional[str], *, modeling_backend: Literal["veomni", "hf"] = "veomni"
     ) -> None:
         """Reject unsupported Hub attention requests before HF kernel preloading."""
         if implementation not in (
@@ -2125,12 +2098,13 @@ class OpsImplementationConfig:
                 f"{implementation} is not supported on Ascend NPU; "
                 "select a supported non-Hub attention backend instead."
             )
-        effective_backend = _resolve_modeling_backend(modeling_backend)
-        if effective_backend != "veomni":
+        if modeling_backend != "veomni":
             raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
 
     @staticmethod
-    def validate_attention_backend(implementation: Optional[str], *, modeling_backend: Optional[str] = None) -> None:
+    def validate_attention_backend(
+        implementation: Optional[str], *, modeling_backend: Literal["veomni", "hf"] = "veomni"
+    ) -> None:
         """Reject AITER where its VeOmni ROCm adapter cannot be installed."""
         if implementation not in _AITER_ATTENTION_IMPLEMENTATIONS:
             return
@@ -2139,8 +2113,7 @@ class OpsImplementationConfig:
 
         if IS_NPU_AVAILABLE:
             raise ValueError(f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend.")
-        effective_backend = _resolve_modeling_backend(modeling_backend)
-        if effective_backend != "veomni":
+        if modeling_backend != "veomni":
             raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
         if implementation == "veomni_flash_attention_aiter_with_sp":
             raise ValueError(
@@ -2150,7 +2123,7 @@ class OpsImplementationConfig:
 
     @staticmethod
     def normalize_hub_attention_backend(
-        implementation: Optional[str], *, modeling_backend: Optional[str] = None
+        implementation: Optional[str], *, modeling_backend: Literal["veomni", "hf"] = "veomni"
     ) -> Optional[str]:
         """Validate Hub and AITER requests and resolve their registered VeOmni names."""
         OpsImplementationConfig.validate_attention_backend(implementation, modeling_backend=modeling_backend)
@@ -2161,7 +2134,10 @@ class OpsImplementationConfig:
 
     @staticmethod
     def normalize_attention_backend(
-        implementation: Optional[str], *, veomni_names: bool = True, modeling_backend: Optional[str] = None
+        implementation: Optional[str],
+        *,
+        veomni_names: bool = True,
+        modeling_backend: Literal["veomni", "hf"] = "veomni",
     ) -> Optional[str]:
         """Normalize names without validating an intermediate config selection."""
         aliases = _DEPRECATED_IMPLEMENTATION_ALIASES["attn_implementation"]
@@ -2174,8 +2150,7 @@ class OpsImplementationConfig:
             "flash_attention_2_hub": "veomni_flash_attention_2_hub",
             "flash_attention_3_hub": "veomni_flash_attention_3_hub",
         }.get(implementation, implementation)
-        effective_backend = _resolve_modeling_backend(modeling_backend)
-        if veomni_names and effective_backend == "veomni":
+        if veomni_names and modeling_backend == "veomni":
             return {
                 "eager": "veomni_eager",
                 "flash_attention_2": "veomni_flash_attention_2",
@@ -2186,21 +2161,10 @@ class OpsImplementationConfig:
                 "sage_attention": "veomni_sage_attention",
                 "sdpa": "veomni_sdpa",
             }.get(implementation, implementation)
-        if veomni_names and effective_backend == "hf":
-            return {
-                "veomni_eager": "eager",
-                "veomni_flash_attention_2": "flash_attention_2",
-                "veomni_flash_attention_3": "flash_attention_3",
-                "veomni_flash_attention_4": "flash_attention_4",
-                "veomni_flex_attention": "flex_attention",
-                "veomni_magi_attention": "magi_attention",
-                "veomni_sage_attention": "sage_attention",
-                "veomni_sdpa": "sdpa",
-            }.get(implementation, implementation)
         return implementation
 
-    def reconcile_modeling_backend(self, modeling_backend: Optional[str]) -> "OpsImplementationConfig":
-        """Re-validate and normalize ``attn_implementation`` for ``modeling_backend``."""
+    def resolve_for_backend(self, modeling_backend: Literal["veomni", "hf"] = "veomni") -> "OpsImplementationConfig":
+        """Validate and normalize ``attn_implementation`` for an explicit ``modeling_backend``."""
         raw_attn = getattr(self, "_raw_attn_implementation", self.attn_implementation)
         self.validate_attention_backend(raw_attn, modeling_backend=modeling_backend)
         self.validate_hub_attention_backend(raw_attn, modeling_backend=modeling_backend)
@@ -2442,9 +2406,9 @@ class BaseModelArguments:
         default_factory=dict,
         metadata={"help": "Config for lora."},
     )
-    modeling_backend: Optional[str] = field(
-        default=None,
-        metadata={"help": "Optional modeling backend override (e.g. 'hf' or 'veomni')."},
+    modeling_backend: Literal["veomni", "hf"] = field(
+        default="veomni",
+        metadata={"help": "Modeling backend to use ('veomni' or 'hf')."},
     )
     ops_implementation: OpsImplementationConfig = field(default_factory=OpsImplementationConfig)
 
@@ -2466,8 +2430,10 @@ class BaseModelArguments:
         self.safetensor_idx_path = _resolve_hdfs_path(self.safetensor_idx_path)
         if self.tokenizer_path is None:
             self.tokenizer_path = self.config_path
-        if self.modeling_backend is not None:
-            self.ops_implementation.reconcile_modeling_backend(self.modeling_backend)
+        if self.modeling_backend not in ("veomni", "hf"):
+            raise ValueError(f"Unsupported modeling_backend {self.modeling_backend!r}; expected 'veomni' or 'hf'.")
+        if self.modeling_backend != "veomni":
+            self.ops_implementation.resolve_for_backend(self.modeling_backend)
 
     def _safetensor_idx_path(self) -> Optional[str]:
         """Honour an explicit index path, else the one under ``model_path``."""

@@ -229,7 +229,7 @@ def build_foundation_model(
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
     ops_implementation: OpsImplementationConfig | None = None,
-    modeling_backend: str | None = None,
+    modeling_backend: Literal["veomni", "hf"] = "veomni",
 ) -> PreTrainedModel:
     """Build a foundation model from the models registry.
 
@@ -249,23 +249,17 @@ def build_foundation_model(
 
     from copy import copy
 
-    from ..arguments.arguments_types import _resolve_modeling_backend, use_modeling_backend
-    from ..ops.install import apply_veomni_attention_patch
     from .configuration_base import as_veomni_config
 
-    effective_backend = _resolve_modeling_backend(modeling_backend)
-    if effective_backend == "veomni":
-        apply_veomni_attention_patch()
-
-    if ops_implementation is not None and modeling_backend is not None:
-        ops_implementation = copy(ops_implementation).reconcile_modeling_backend(effective_backend)
+    if ops_implementation is not None and modeling_backend != "veomni":
+        ops_implementation = copy(ops_implementation).resolve_for_backend(modeling_backend)
 
     if isinstance(config_path, PretrainedConfig):
         config_path = as_veomni_config(config_path, validate=False)
 
     if attn_implementation is not None:
         attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(
-            attn_implementation, modeling_backend=effective_backend
+            attn_implementation, modeling_backend=modeling_backend
         )
         _validate_attention_parallelism(attn_implementation)
 
@@ -281,22 +275,16 @@ def build_foundation_model(
     if config_kwargs is None:
         config_kwargs = {}
 
-    with use_modeling_backend(effective_backend):
-        if isinstance(config_path, PretrainedConfig):
-            config = config_path
-            if hasattr(config, "_apply_ops_overrides"):
-                config._apply_ops_overrides(
-                    ops_implementation=ops_implementation, attn_implementation=attn_implementation
-                )
-        else:
-            load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
-            if attn_implementation is not None:
-                load_kwargs["attn_implementation"] = attn_implementation
-            config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
+    if isinstance(config_path, PretrainedConfig):
+        config = config_path
+        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+    else:
+        load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
+        if attn_implementation is not None:
+            load_kwargs["attn_implementation"] = attn_implementation
+        config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
-        effective_attn = (
-            attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
-        )
+    effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
     check_context_parallel_supported(config)
     check_model_build_prerequisites(config)

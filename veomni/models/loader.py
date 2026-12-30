@@ -140,17 +140,14 @@ class CustomizedModelingLoader(BaseModelLoader):
         return model
 
 
-def get_loader(model_config, modeling_backend: str | None = None):
+def get_loader(model_config, modeling_backend: str = "veomni"):
     """Return a HuggingFace, plugin, or customized loader for ``model_config``."""
-    from ..arguments.arguments_types import _resolve_modeling_backend
-
-    resolved_backend = _resolve_modeling_backend(modeling_backend)
-    if resolved_backend == "hf":
-        model_cls = get_model_class(model_config, modeling_backend=resolved_backend)
+    if modeling_backend == "hf":
+        model_cls = get_model_class(model_config, modeling_backend=modeling_backend)
         return HuggingfaceLoader(model_cls=model_cls)
     load_plugins()
     custom_loader = resolve_modeling_loader(model_config)
     if custom_loader is not None:
         return custom_loader
-    model_cls = get_model_class(model_config, modeling_backend=resolved_backend)
+    model_cls = get_model_class(model_config, modeling_backend=modeling_backend)
     return CustomizedModelingLoader(model_cls=model_cls)
