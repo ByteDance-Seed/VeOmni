@@ -389,9 +389,9 @@ def get_export_name_mapper(
         if callable(fn):
             params = inspect.signature(fn).parameters
             if "skip_frozen_engram" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                mapper = fn(unwrapped, skip_frozen_engram=skip_frozen_engram)
+                mapper = fn(model, skip_frozen_engram=skip_frozen_engram)
             else:
-                mapper = fn(unwrapped)
+                mapper = fn(model)
 
     if mapper is None:
         mapper = ExportNameMapper()

@@ -37,7 +37,6 @@ from ....utils import logging
 from ...checkpoint.convert import (
     ConvertedCheckpointTensor,
     ExportNameMapper,
-    default_map_expert,
     maybe_convert_checkpoint_tensor,
     unwrap_checkpoint_model,
 )
@@ -534,7 +533,7 @@ class DeepseekV41ReleaseSourceConverter:
                     if proj == "down_proj":
                         return [(f"{src_prefix}{expert_id}.w2.weight", "down")]
                     break
-            return default_map_expert(name, expert_id)
+            return []
 
         def _keep_fp32(hf_name: str) -> bool:
             return hf_name.endswith(_RELEASE_FP32_SUFFIXES)

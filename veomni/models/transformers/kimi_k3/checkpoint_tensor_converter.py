@@ -168,6 +168,7 @@ class KimiK3CheckpointTensorConverter:
     def get_export_name_mapper(self, model: torch.nn.Module) -> ExportNameMapper:
         """Map fused ``*.experts.{gate_up_proj,down_proj}`` back to Kimi-K3 ``w1``/``w3``/``w2`` keys."""
         del model
+        fp32_suffixes = (".A_log", ".dt_bias", ".e_score_correction_bias")
 
         def _map_expert(name: str, expert_id: int) -> List[Tuple[str, str]]:
             if name.endswith(".experts.gate_up_proj"):
@@ -181,7 +182,10 @@ class KimiK3CheckpointTensorConverter:
                 return [(f"{base}.{expert_id}.w2.weight", "down")]
             return default_map_expert(name, expert_id)
 
-        return ExportNameMapper(map_expert=_map_expert)
+        return ExportNameMapper(
+            map_expert=_map_expert,
+            keep_fp32=lambda hf_name: hf_name.endswith(fp32_suffixes),
+        )
 
 
 def _get_text_config(config):

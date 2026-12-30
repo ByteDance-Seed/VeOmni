@@ -3009,6 +3009,10 @@ def test_export_name_mapper_parity():
 
     kimi_mapper = get_export_name_mapper(_KimiStub())
     assert "model.ple.ple_embedding.ngram_embedding.shard_0.weight" in kimi_mapper.skip_names
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.A_log") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.dt_bias") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.block_sparse_moe.gate.e_score_correction_bias") is True
+    assert kimi_mapper.keep_fp32("model.layers.0.self_attn.q_proj.weight") is False
     assert kimi_mapper.map_expert("model.layers.0.block_sparse_moe.experts.gate_up_proj", 1) == [
         ("model.layers.0.block_sparse_moe.experts.1.w1.weight", "gate"),
         ("model.layers.0.block_sparse_moe.experts.1.w3.weight", "up"),
@@ -3017,21 +3021,36 @@ def test_export_name_mapper_parity():
         ("model.layers.0.block_sparse_moe.experts.1.w2.weight", "down"),
     ]
 
-    # 2) DeepSeek-V4: release reverse mapping via origin_names inversion + non-.weight FP32 preservation
-    dsv4_conv = DeepseekV4CheckpointTensorConverter(num_experts=2)
-    dsv4_stub = SimpleNamespace(
-        config=SimpleNamespace(model_type="deepseek_v4"),
-        _veomni_fqn_to_index_mapping={
-            "layers.0.attn.wq_a.weight": 1,
-            "layers.0.attn.wq_a.weight.scale": 1,
-            "layers.0.attn.compressor.norm.weight": 1,
-            "layers.0.attn.kv_norm.weight": 1,
-            "layers.0.ffn.experts.0.w1.weight": 1,
-            "layers.0.ffn.experts.0.w3.weight": 1,
-            "layers.0.ffn.experts.0.w2.weight": 1,
-        },
-    )
-    dsv4_mapper = dsv4_conv.get_export_name_mapper(dsv4_stub)
+    # 2) DeepSeek-V4: release reverse mapping, wrapper lookup, fused-key expansion, and disabled MTP skip
+    dsv4_conv = DeepseekV4CheckpointTensorConverter(num_experts=2, enable_mtp=False)
+
+    class _DSV4Inner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="deepseek_v4")
+
+        @staticmethod
+        def _create_checkpoint_tensor_converter(_model=None):
+            return dsv4_conv
+
+    class _DDPWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.module = inner
+
+    dsv4_mapping = {
+        "layers.0.attn.wq_a.weight": 1,
+        "layers.0.attn.wq_a.weight.scale": 1,
+        "layers.0.attn.compressor.norm.weight": 1,
+        "layers.0.attn.kv_norm.weight": 1,
+        "model.layers.0.mlp.experts.gate_up_proj": 1,
+        "model.layers.0.mlp.experts.down_proj": 1,
+    }
+    outer_wrapped = _DDPWrapper(_DSV4Inner())
+    outer_wrapped._veomni_fqn_to_index_mapping = dict(dsv4_mapping)
+    dsv4_mapper = get_export_name_mapper(outer_wrapped)
+    # Must not mutate caller's fqn_to_index_mapping when expanding fused expert keys.
+    assert "model.layers.0.mlp.experts.gate_up_proj" in outer_wrapped._veomni_fqn_to_index_mapping
     assert dsv4_mapper.map_dense("model.layers.0.self_attn.q_a_proj.weight") == "layers.0.attn.wq_a.weight"
     assert dsv4_mapper.map_dense("model.layers.0.self_attn.compressor.kv_norm.weight") == (
         "layers.0.attn.compressor.norm.weight"
@@ -3048,6 +3067,15 @@ def test_export_name_mapper_parity():
     assert dsv4_mapper.map_expert("model.layers.0.mlp.experts.down_proj", 0) == [
         ("layers.0.ffn.experts.0.w2.weight", "down"),
     ]
+    # Unmapped / disabled MTP expert stacks return [] instead of falling back to raw keys.
+    assert dsv4_mapper.map_expert("model.mtp.0.mlp.experts.gate_up_proj", 0) == []
+    assert dsv4_mapper.map_expert("model.mtp.0.mlp.experts.down_proj", 0) == []
+
+    # Direct converter call on a wrapped model also discovers _veomni_fqn_to_index_mapping on .module.
+    inner_with_map = _DSV4Inner()
+    inner_with_map._veomni_fqn_to_index_mapping = dict(dsv4_mapping)
+    inner_mapper = dsv4_conv.get_export_name_mapper(_DDPWrapper(inner_with_map))
+    assert inner_mapper.map_dense("model.layers.0.self_attn.q_a_proj.weight") == "layers.0.attn.wq_a.weight"
 
     # 3) DeepSeek-V4.1: skip only frozen ngram params (keep trainable ngram params), preserve FP32 suffixes
     v41_cfg = SimpleNamespace(
@@ -3078,6 +3106,7 @@ def test_export_name_mapper_parity():
     assert frozen_mapper.map_dense("model.layers.0.self_attn.wq_a.weight") == "layers.0.attn.wq_a.weight"
     assert frozen_mapper.keep_fp32("layers.0.attn.attn_sink") is True
     assert frozen_mapper.keep_fp32("layers.0.attn.wq_a.weight") is False
+    assert frozen_mapper.map_expert("model.mtp.0.mlp.experts.gate_up_proj", 0) == []
 
     trainable_mapper = get_export_name_mapper(_DSV41Stub(engram_trainable=True), skip_frozen_engram=True)
     assert "model.ngram.table" not in trainable_mapper.skip_names
