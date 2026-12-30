@@ -836,10 +836,9 @@ _MODEL_CASES = (
     ],
 )
 def test_diffusers_constructor_attention_override_precedes_hf_init(
-    monkeypatch, model_case, initial_attention, constructor_kwargs, expected_attention
+    model_case, initial_attention, constructor_kwargs, expected_attention
 ):
     """Constructor choices must reach HF checks and the same bound attention handle."""
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     config = model_case.config_factory(model_case.architectures[0])
     config._set_ops_implementation(eager_ops_config())
     # Simulate a saved flash selection without requiring its package on this CPU worker.
@@ -871,11 +870,10 @@ def test_get_model_class_unknown_type_raises():
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_get_model_class_hf_backend(monkeypatch):
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
+def test_get_model_class_hf_backend():
     from transformers import AutoModelForCausalLM
 
-    assert get_model_class(_tiny_qwen3_config()) is AutoModelForCausalLM
+    assert get_model_class(_tiny_qwen3_config(), modeling_backend="hf") is AutoModelForCausalLM
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
@@ -1083,7 +1081,6 @@ def test_hunyuanvideo15_registry(tmp_path, monkeypatch):
         HunyuanVideo15Model,
     )
 
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     HunyuanVideo15Config().save_pretrained(tmp_path)
     config = build_config(str(tmp_path))
     assert isinstance(config, HunyuanVideo15Config)
@@ -1121,15 +1118,19 @@ def test_build_foundation_model_preserves_subconfig_independent_attention():
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_hf_backend_build_uses_native_config_without_mutating_adapter(monkeypatch):
+def test_hf_backend_build_uses_native_config_without_mutating_adapter():
     from transformers import Qwen3Config
 
+    from tests.tools.training_utils import make_eager_ops_config
     from veomni.models.configuration_base import VeOmniPretrainedConfig
 
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
     config = _tiny_qwen3_config()
     model = build_foundation_model(
-        config, torch_dtype="float32", init_device="cpu", ops_implementation=eager_ops_config()
+        config,
+        torch_dtype="float32",
+        init_device="cpu",
+        ops_implementation=make_eager_ops_config(modeling_backend="hf"),
+        modeling_backend="hf",
     )
     assert type(model.config) is Qwen3Config
     assert not hasattr(model.config, "ops_config")

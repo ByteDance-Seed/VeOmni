@@ -259,7 +259,6 @@ def test_low_precision_all_gather_two_gpu_checkpoint_resume(tmp_path, monkeypatc
     if not emulated and any(get_gpu_compute_capability(rank) < minimum for rank in range(_LAUNCH.nproc)):
         pytest.skip(f"Requires native {dtype} on SM{minimum}+.")
     pytest.importorskip("torchao")
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     torchrun(_worker, _LAUNCH.nproc, str(tmp_path), emulated, dtype)
 
 

@@ -333,3 +333,23 @@ def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
     train.moe_ep_load_balance.validate(model, load_path=None)
     with pytest.raises(ValueError, match="ROCm"):
         enabled.validate(model, load_path=None)
+
+
+def test_parse_args_accepts_explicit_argv_and_validates_modeling_backend(tmp_path):
+    from veomni.arguments import VeOmniArguments, parse_args
+    from veomni.models.registry import validate_modeling_backend
+
+    cfg = tmp_path / "args.yaml"
+    cfg.write_text("model:\n  model_path: weights\ndata:\n  train_path: dummy\n")
+
+    parsed = parse_args(
+        VeOmniArguments,
+        argv=[str(cfg), "--model.modeling_backend=hf", "--model.ops_implementation.attn_implementation=eager"],
+    )
+    assert parsed.model.modeling_backend == "hf"
+    assert parsed.model.ops_implementation.attn_implementation == "eager"
+
+    with pytest.raises(ValueError, match="Unsupported modeling_backend"):
+        ModelArguments(model_path="weights", modeling_backend="invalid")
+    with pytest.raises(ValueError, match="Unsupported modeling_backend"):
+        validate_modeling_backend("invalid")

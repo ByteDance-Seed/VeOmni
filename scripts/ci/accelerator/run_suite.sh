@@ -11,6 +11,9 @@ manifest=${1/cuda/gpu}
 if [[ $1 == cuda && $2 == unit ]] && changed veomni/distributed/sequence_parallel veomni/models/transformers/qwen3_5; then
     args+=(--include-conditional=22-unit)
 fi
+if [[ $1 == cuda && $2 == unit ]] && changed veomni/rl veomni/trainer/rl_trainer.py tests/rl scripts/ci/accelerator/suites/gpu.json; then
+    args+=(--include-conditional=rl-trainer-unit)
+fi
 if changed \
     veomni/distributed/{moe,fsdp2/grad_scaling.py,hccl_options.py,hccl_premul_sum.py,clip_grad_norm.py} \
     veomni/ops/kernels/moe_experts veomni/models/transformers/qwen3_5_moe veomni/utils/moe_monitor.py \
