@@ -31,8 +31,12 @@ from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def _build_tiny_gemma3_vlm():
+def _build_tiny_gemma3_vlm(
+    *, attn_implementation: str = "eager", sliding_window: int | None = None, mm_tokens_per_image: int = 4
+):
     text_config = tiny_gemma3_text_config()
+    if sliding_window is not None:
+        text_config.sliding_window = sliding_window
     vision_config = SiglipVisionConfig(
         hidden_size=32,
         intermediate_size=64,
@@ -44,11 +48,13 @@ def _build_tiny_gemma3_vlm():
     config = Gemma3Config(
         text_config=text_config,
         vision_config=vision_config,
-        mm_tokens_per_image=4,
+        mm_tokens_per_image=mm_tokens_per_image,
         image_token_index=120,
         tie_word_embeddings=False,
     )
-    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
+    ops = eager_ops_config()
+    ops.attn_implementation = attn_implementation
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
     return gemma3_modeling.Gemma3ForConditionalGeneration(config)
 
 
@@ -142,6 +148,98 @@ def test_gemma3_vlm_sdpa_mask_preserves_packed_boundaries():
         assert mask[0, 0, 1, 2]  # Image tokens remain bidirectional within their packed sample.
         assert not mask[0, 0, 3, 2]
         assert mask[0, 0, 4, 3]
+
+
+@pytest.mark.parametrize("impl", ("eager", "sdpa", "veomni_sdpa"))
+def test_gemma3_vlm_packed_sliding_window_matches_unpacked_for_wide_vision_block(impl):
+    """Packed VLM sliding masks match unpacked AND(sliding_window, OR(causal, blockwise)) per document."""
+    torch.manual_seed(0)
+    model = _build_tiny_gemma3_vlm(attn_implementation=impl, sliding_window=3, mm_tokens_per_image=6).eval()
+    text_config = model.config.get_text_config()
+
+    # Sample 0 (len 7): text + 6-token image block (> sliding_window=3).
+    # Sample 1 (len 5): adjacent 3-token image block + text across the packed boundary.
+    tt_0 = torch.tensor([[0, 1, 1, 1, 1, 1, 1]])
+    tt_1 = torch.tensor([[1, 1, 1, 0, 0]])
+    tt_packed = torch.cat([tt_0, tt_1], dim=1)
+    embeds_0 = torch.randn(1, 7, text_config.hidden_size)
+    embeds_1 = torch.randn(1, 5, text_config.hidden_size)
+    embeds_packed = torch.cat([embeds_0, embeds_1], dim=1)
+    pos_0 = torch.arange(7).unsqueeze(0)
+    pos_1 = torch.arange(5).unsqueeze(0)
+    pos_packed = torch.cat([pos_0, pos_1], dim=1)
+    cu_seqlens = torch.tensor([0, 7, 12], dtype=torch.int32)
+
+    packed_masks = gemma3_modeling.create_gemma3_masks(
+        config=text_config,
+        inputs_embeds=embeds_packed,
+        attention_mask=torch.ones(1, 12, dtype=torch.long),
+        cache=None,
+        position_ids=pos_packed,
+        token_type_ids=tt_packed,
+        cu_seq_lens_q=cu_seqlens,
+        attention_impl=impl,
+    )
+    unpacked_0 = gemma3_modeling.create_gemma3_masks(
+        config=text_config,
+        inputs_embeds=embeds_0,
+        attention_mask=torch.ones(1, 7, dtype=torch.long),
+        cache=None,
+        position_ids=pos_0,
+        token_type_ids=tt_0,
+        cu_seq_lens_q=None,
+        attention_impl=impl,
+    )
+    unpacked_1 = gemma3_modeling.create_gemma3_masks(
+        config=text_config,
+        inputs_embeds=embeds_1,
+        attention_mask=torch.ones(1, 5, dtype=torch.long),
+        cache=None,
+        position_ids=pos_1,
+        token_type_ids=tt_1,
+        cu_seq_lens_q=None,
+        attention_impl=impl,
+    )
+
+    def _visible(mask: torch.Tensor) -> torch.Tensor:
+        return mask[0, 0] if mask.dtype == torch.bool else mask[0, 0] == 0
+
+    sliding_vis = _visible(packed_masks["sliding_attention"])
+    assert not bool(sliding_vis[6, 1])  # distance 5 >= sliding_window=3 inside image block must be masked
+    assert bool(sliding_vis[6, 4])  # distance 2 < sliding_window=3 stays visible
+    assert bool(sliding_vis[1, 6])  # forward bidirectional attention within the image block stays visible
+    assert not bool(sliding_vis[:7, 7:].any())
+    assert not bool(sliding_vis[7:, :7].any())
+    for key in ("full_attention", "sliding_attention"):
+        packed_vis = _visible(packed_masks[key])
+        torch.testing.assert_close(packed_vis[:7, :7], _visible(unpacked_0[key]))
+        torch.testing.assert_close(packed_vis[7:, 7:], _visible(unpacked_1[key]))
+
+    with torch.no_grad():
+        packed_logits = model(
+            inputs_embeds=embeds_packed,
+            attention_mask=torch.ones(1, 12, dtype=torch.long),
+            position_ids=pos_packed,
+            token_type_ids=tt_packed,
+            cu_seq_lens_q=cu_seqlens,
+            use_cache=False,
+        ).logits
+        logits_0 = model(
+            inputs_embeds=embeds_0,
+            attention_mask=torch.ones(1, 7, dtype=torch.long),
+            position_ids=pos_0,
+            token_type_ids=tt_0,
+            use_cache=False,
+        ).logits
+        logits_1 = model(
+            inputs_embeds=embeds_1,
+            attention_mask=torch.ones(1, 5, dtype=torch.long),
+            position_ids=pos_1,
+            token_type_ids=tt_1,
+            use_cache=False,
+        ).logits
+    torch.testing.assert_close(packed_logits[:, :7], logits_0, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(packed_logits[:, 7:], logits_1, atol=1e-5, rtol=1e-5)
 
 
 def test_gemma3_vlm_attention_mask_is_all_ones_hint_skips_only_the_full_mask():

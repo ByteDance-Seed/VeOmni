@@ -129,9 +129,21 @@ def create_gemma3_masks(
         "attn_implementation": attention_impl,
         "attention_mask_is_all_ones": attention_mask_is_all_ones,
     }
+    full_mask = create_causal_mask(**packed_mask_kwargs)
+    if block_sequence_ids is None or getattr(config, "sliding_window", None) is None:
+        sliding_mask = create_sliding_window_causal_mask(**packed_mask_kwargs)
+    else:
+        # Match ``create_masks_for_vision_model``: AND(sliding_window, OR(causal, blockwise))
+        # rather than OR(AND(causal, sliding_window), blockwise).
+        sliding_mask_kwargs = {k: v for k, v in packed_mask_kwargs.items() if k != "block_sequence_ids"}
+        sliding_mask = create_causal_mask(
+            **sliding_mask_kwargs,
+            or_mask_function=blockwise_overlay(block_sequence_ids),
+            and_mask_function=sliding_window_overlay(config.sliding_window),
+        )
     return {
-        "full_attention": create_causal_mask(**packed_mask_kwargs),
-        "sliding_attention": create_sliding_window_causal_mask(**packed_mask_kwargs),
+        "full_attention": full_mask,
+        "sliding_attention": sliding_mask,
     }
 
 
