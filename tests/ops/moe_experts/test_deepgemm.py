@@ -635,9 +635,9 @@ def test_fp8_weight_transpose_preserves_every_byte():
 def test_grouped_linear_activation_offload_preserves_output_and_gradients(fp8_weight):
     from contextlib import nullcontext
 
+    from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight
     from veomni.distributed.offloading import custom_save_on_cpu
     from veomni.ops.kernels.moe_experts.shared.deepgemm import GroupedLayout, GroupedLinear, quantize_weights
-    from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 
     torch.manual_seed(42)
     x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
@@ -650,7 +650,7 @@ def test_grouped_linear_activation_offload_preserves_output_and_gradients(fp8_we
         wi = weight.clone()
         if fp8_weight:
             qdata, scale, _, _ = quantize_weights(wi, store_transpose=False)
-            wi = FP8ExpertWeight(qdata, scale)
+            wi = GatheredWeight(qdata, fmt="fp8", payload=(qdata, scale))
         wi = torch.nn.Parameter(wi)
         with custom_save_on_cpu(pin_memory=True) if offload else nullcontext():
             y = GroupedLinear.apply(xi, wi, layout)
@@ -922,3 +922,51 @@ def test_grouped_linear_free_input_releases_storage_when_quantized():
     assert x_sparse.untyped_storage().size() > 0
     dx_sparse, dw_sparse = torch.autograd.grad(y_sparse, (x_sparse, w_sparse), torch.randn_like(y_sparse))
     assert torch.isfinite(dx_sparse).all() and torch.isfinite(dw_sparse).all()
+
+
+def test_deepgemm_block_size_32_on_sm100():
+    """Verify DeepGEMM block_size=32 forward/backward on Blackwell SM100 (and clear error on SM90)."""
+    from veomni.ops import OpsSelection, VeomniOp
+
+    if torch.cuda.get_device_capability() != (10, 0):
+        linear = torch.nn.Linear(128, 128, bias=False, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="block_size=32 requires NVIDIA Blackwell SM100"):
+            VeomniOp("linear", "standard", OpsSelection(name="deepgemm", kwargs={"block_size": 32}))(linear, x)
+        return
+
+    torch.manual_seed(108)
+    # 1. Dense linear (shapes divisible by 32, not 128, to prove 32x32 tiling).
+    linear = torch.nn.Linear(160, 96, bias=False, device="cuda", dtype=torch.float32)
+    linear.weight.data.mul_(0.05)
+    x_lin = torch.randn(17, 160, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y_lin = VeomniOp("linear", "standard", OpsSelection(name="deepgemm", kwargs={"block_size": 32}))(linear, x_lin)
+    y_ref = torch.nn.functional.linear(x_lin, linear.weight.bfloat16())
+    torch.testing.assert_close(y_lin, y_ref, rtol=5e-2, atol=5e-2)
+    dx_lin, dw_lin = torch.autograd.grad(y_lin.float().square().mean(), (x_lin, linear.weight))
+    assert torch.isfinite(dx_lin).all() and torch.isfinite(dw_lin).all()
+
+    # 2. Gated MLP with block_size=32.
+    mlp = torch.nn.Module()
+    mlp.gate_proj = torch.nn.Linear(160, 96, bias=False, device="cuda", dtype=torch.float32)
+    mlp.up_proj = torch.nn.Linear(160, 96, bias=False, device="cuda", dtype=torch.float32)
+    mlp.down_proj = torch.nn.Linear(96, 160, bias=False, device="cuda", dtype=torch.float32)
+    for proj in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+        proj.weight.data.mul_(0.05)
+    x_mlp = torch.randn(17, 160, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y_mlp = VeomniOp("gated_mlp", "standard", OpsSelection(name="deepgemm", kwargs={"block_size": 32}))(mlp, x_mlp)
+    y_mlp.float().square().mean().backward()
+    assert torch.isfinite(x_mlp.grad).all() and torch.isfinite(mlp.down_proj.weight.grad).all()
+
+    # 3. Routed MoE experts with block_size=32.
+    e, h, inter = 4, 160, 96
+    fc1 = (torch.randn(e, 2 * inter, h, device="cuda", dtype=torch.float32) * 0.05).requires_grad_(True)
+    fc2 = (torch.randn(e, h, inter, device="cuda", dtype=torch.float32) * 0.05).requires_grad_(True)
+    empty = torch.empty(0, device="cuda", dtype=torch.float32)
+    x_moe = torch.randn(37, h, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    routing = torch.softmax(torch.randn(37, 2, device="cuda"), dim=-1).requires_grad_(True)
+    indices = torch.randint(0, e, (37, 2), device="cuda")
+    moe_op = VeomniOp("moe_experts", "standard", OpsSelection(name="deepgemm", kwargs={"block_size": 32}))
+    y_moe = moe_op(x_moe, routing, indices, empty, empty, fc2, fc1, num_experts=e)
+    grads = torch.autograd.grad(y_moe.float().square().mean(), (x_moe, routing, fc1, fc2))
+    assert all(torch.isfinite(g).all() for g in grads)

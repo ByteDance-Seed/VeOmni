@@ -564,7 +564,7 @@ class DeepseekV41ReleaseSourceConverter:
                 if has_quant and origin.endswith(_RELEASE_FP8_DENSE_SUFFIXES):
                     scale_name = hf_layout.released_scale_name(origin)
                     weight, scale = fp8_weight_quant(
-                        param.to(torch.bfloat16),
+                        param,
                         block_size=fp8_block_size,
                         scale_fmt=scale_fmt,
                         scale_dtype=torch.float8_e8m0fnu,
@@ -595,14 +595,14 @@ class DeepseekV41ReleaseSourceConverter:
                     continue
                 if has_quant and expert_dtype == "fp4":
                     scale_name = hf_layout.released_scale_name(expert_origin)
-                    weight, scale = fp4_act_quant(param.to(torch.bfloat16), block_size=32)
+                    weight, scale = fp4_act_quant(param, block_size=32)
                     weight = weight.view(torch.int8)
                     yield expert_origin, weight
                     yield scale_name, scale
                 elif has_quant:
                     scale_name = hf_layout.released_scale_name(expert_origin)
                     weight, scale = fp8_weight_quant(
-                        param.to(torch.bfloat16),
+                        param,
                         block_size=fp8_block_size,
                         scale_fmt=scale_fmt,
                         scale_dtype=torch.float8_e8m0fnu,

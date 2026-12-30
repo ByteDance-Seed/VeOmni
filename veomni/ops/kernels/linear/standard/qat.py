@@ -29,7 +29,7 @@ from __future__ import annotations
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ....qat import fp8_fake_quant_act, fp8_fake_quant_weight
+from ....qat import DEFAULT_SCALE_FMT, fp8_fake_quant_act, fp8_fake_quant_weight
 from .._module import resolve_projection
 
 
@@ -37,7 +37,14 @@ from .._module import resolve_projection
 SUPPORTED_DTYPES = ("fp8",)
 
 
-def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int | None = None) -> Tensor:
+def wrapper(
+    linear: nn.Module,
+    x: Tensor,
+    *,
+    dtype: str = "fp8",
+    block_size: int | None = None,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
+) -> Tensor:
     """Run ``linear`` with blockwise fake-quantized activation and weight.
 
     ``dtype`` must be ``"fp8"``. ``block_size`` (default 128) sets both operands'
@@ -52,7 +59,9 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     assert shortcut is None
     bias = getattr(linear, "bias", None)
     if x.numel() == 0:
-        return F.linear(x, weight, bias)
+        from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+
+        return F.linear(x, unwrap_gathered_weight(weight).to(x.dtype), bias)
     if dtype == "fp4":
         # FP4 rounds the weight only: the checkpoint's scales are per weight group,
         # and the activation layout of the FP4 expert kernels is not one a dense
@@ -64,6 +73,23 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     if dtype != "fp8":
         raise ValueError(f"linear qat does not support dtype={dtype!r}; it supports {SUPPORTED_DTYPES}")
     width = 128 if block_size is None else block_size
-    x_q = fp8_fake_quant_act(x, block_size=width)
-    w_q = fp8_fake_quant_weight(weight, block_size=width)
+    x_q = fp8_fake_quant_act(x, block_size=width, scale_fmt=scale_fmt)
+    w_q = fp8_fake_quant_weight(weight, block_size=width, scale_fmt=scale_fmt)
     return F.linear(x_q, w_q, bias)
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op, *, allow_linear_subclass: bool = False):
+    """Declare FSDP2 FP32 pass-through all-gather for ``linear/standard/qat``."""
+    if op.kwargs.get("dtype", "fp8") != "fp8":
+        return None
+    if not attr.startswith("veomni_"):
+        owner_attr = f"{path}.{attr}" if path else attr
+        raise ValueError(
+            f"QAT all-gather expects linear VeomniOp attribute '{owner_attr}' to be named 'veomni_<child_attr>'."
+        )
+
+    from .....distributed.fsdp2.low_precision_all_gather import make_fp32_all_gather_spec
+
+    return make_fp32_all_gather_spec(
+        owner, path, (attr.removeprefix("veomni_"),), allow_linear_subclass=allow_linear_subclass
+    )

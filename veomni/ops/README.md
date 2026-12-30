@@ -160,8 +160,9 @@ uv sync --extra gpu --extra magi --dev
 
 The opt-in `deepgemm` MoE backend uses native FP8 grouped GEMMs
 for forward, input gradients and weight gradients on Hopper and Blackwell SM100.
-Its hidden states and weight interface remain BF16; optional FSDP2
-`low_precision_all_gather: [fp8]` supplies block-quantized expert payloads directly. Routing
+Its hidden states and weight interface remain BF16; under native FSDP2 with
+BF16 mixed precision, automatic FP8 parameter all-gather supplies
+block-quantized expert payloads directly from FP32 master shards. Routing
 weights retain their supplied dtype. Hopper uses a bounded FP32 wgrad workspace; SM100 writes BF16
 gradients directly from the FP32 accumulator in the GEMM epilogue. Recomputing
 Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/low_precision_training.md)
