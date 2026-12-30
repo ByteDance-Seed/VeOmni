@@ -93,7 +93,6 @@ def batch(glyph=False):
 def test_constructor_attention_uses_config_before_hf_init(
     monkeypatch, initial_attention, constructor_kwargs, expected_attention
 ):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     config = tiny_config()
     config._set_ops_implementation({"rms_norm_implementation": "eager"})
     config._attn_implementation = initial_attention
@@ -114,7 +113,6 @@ def test_constructor_attention_uses_config_before_hf_init(
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("attention", [None, "veomni_sdpa"])
 def test_dense_attention_ops_config_roundtrip(monkeypatch, tmp_path, attention):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     config = tiny_config()
     if attention is not None:
         config._set_ops_implementation({"attn_implementation": attention})

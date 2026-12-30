@@ -90,7 +90,7 @@ def _my_custom_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, varia
 
 def register_plugin() -> None:
     """Called once by veomni.plugins.load_plugins() in deterministic entry-point order."""
-    # 1. Custom model: declarative resolver (honors MODELING_BACKEND=hf precedence).
+    # 1. Custom model: declarative resolver (honors modeling_backend="hf" precedence).
     register_modeling_resolver(
         name="my_custom_lm",
         can_handle=lambda cfg: getattr(cfg, "model_type", None) == "my_custom_lm",
@@ -122,7 +122,7 @@ VEOMNI_DISABLE_PLUGINS=1 python -c "from veomni.plugins import load_plugins; pri
 # []
 
 # 3. Force upstream HuggingFace modeling even when a modeling plugin is installed
-MODELING_BACKEND=hf python train.py ...
+python train.py config.yaml --model.modeling_backend=hf ...
 ```
 
 ## Notes

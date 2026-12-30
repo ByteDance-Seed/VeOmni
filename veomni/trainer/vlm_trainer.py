@@ -146,6 +146,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
             encoder_data_balance_sorting_algo=args.encoder_data_balance_sorting_algo,
             ops_implementation=args.ops_implementation,
             config_kwargs=args.model_config,
+            modeling_backend=args.modeling_backend,
         )
         self.model_config = self.model.config
         self._validate_torch_compile()
