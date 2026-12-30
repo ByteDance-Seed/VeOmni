@@ -30,7 +30,7 @@ jobs:
     if: github.repository_owner == 'ByteDance-Seed'
     needs: lint
     runs-on: [self-hosted, l20-8]
-    timeout-minutes: 45
+    timeout-minutes: 75
     container:
       image: verl-ci-cn-beijing.cr.volces.com/veomni/open_veomni-gpu:v0.1.11_cu130
       volumes:

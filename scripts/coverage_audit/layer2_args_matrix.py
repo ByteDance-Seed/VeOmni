@@ -53,8 +53,16 @@ def _unwrap(tp: Any) -> Any:
 
 
 def collect_all_candidates() -> dict[str, list[Any]]:
+    """Collect ALL discrete ``Literal``/``bool`` AND Registry-backed candidates across all 5 Arguments classes."""
     from veomni.arguments.arguments_types import VeOmniArguments
     from veomni.arguments.omni_arguments_types import OmniArguments
+    from veomni.checkpoint.checkpointer import CHECKPOINTER_REGISTRY
+    from veomni.data.chat_template import CHAT_TEMPLATE_REGISTRY
+    from veomni.data.data_loader import DATALOADER_REGISTRY
+    from veomni.trainer.dit_trainer import VeOmniDiTArguments
+    from veomni.trainer.text_dpo_trainer import VeOmniDPOArguments
+    from veomni.trainer.vlm_trainer import VeOmniVLMArguments
+    from veomni.utils.data_balance.balance_sorting_algo import SORTING_ALGO_FUNC
 
     seen: dict[str, list[Any]] = {}
 
@@ -76,8 +84,20 @@ def collect_all_candidates() -> dict[str, list[Any]]:
             elif tp is bool:
                 seen[k] = [True, False]
 
-    walk(VeOmniArguments)
-    walk(OmniArguments)
+    for root_cls in (
+        VeOmniArguments,
+        OmniArguments,
+        VeOmniVLMArguments,
+        VeOmniDiTArguments,
+        VeOmniDPOArguments,
+    ):
+        walk(root_cls)
+
+    # Also register dynamic Registry-backed option fields so zero enum options go untracked
+    seen["train.checkpoint.manager"] = sorted(CHECKPOINTER_REGISTRY.valid_keys())
+    seen["data.dataloader.type"] = sorted(DATALOADER_REGISTRY.valid_keys())
+    seen["model.chat_template"] = sorted(CHAT_TEMPLATE_REGISTRY.valid_keys())
+    seen["model.encoder_data_balance_sorting_algo"] = sorted(SORTING_ALGO_FUNC.keys())
     return dict(sorted(seen.items()))
 
 
@@ -434,7 +454,7 @@ def get_layer2_trainer_cases(assets: dict[str, Path], tmp_root: Path, dev_type: 
     )
     cases.append({"name": "c5_fsdp2_compile_or_npu", "trainer": "text", "nproc": 2, "cfg": c5})
 
-    # Case 6 (1 card): TextDPOTrainer
+    # Case 6 (1 card): TextDPOTrainer (default sigmoid + bfloat16)
     c6 = base_yaml(
         "c6_dpo_trainer",
         fsdp_mode="ddp",
@@ -447,8 +467,28 @@ def get_layer2_trainer_cases(assets: dict[str, Path], tmp_root: Path, dev_type: 
     c6["train"]["dyn_bsz"] = False
     cases.append({"name": "c6_dpo_trainer", "trainer": "dpo", "nproc": 1, "cfg": c6})
 
-    # Case 7 (1 card): OmniArguments + classification + remaining runnable builders & host-specific ops
-    cases.append({"name": "c7_omni_and_extra_builders", "trainer": "builders", "nproc": 1, "cfg": {}})
+    # Case 7 (1 card): TextDPOTrainer (ipo + float32 + average_log_prob=True + reference_free=True + max_grad_norm=0)
+    c7_dpo = base_yaml(
+        "c7_dpo_ipo_reffree",
+        fsdp_mode="ddp",
+        init_device=dev_type,
+        mp_enable=False,
+        data_path=dpo,
+        data_type="dpo",
+        text_keys="chosen",
+    )
+    c7_dpo["train"]["dyn_bsz"] = False
+    c7_dpo["model"]["optimizer"]["max_grad_norm"] = 0.0
+    c7_dpo["dpo_config"] = {
+        "loss_type": "ipo",
+        "refer_model_precision": "float32",
+        "average_log_prob": True,
+        "reference_free": True,
+    }
+    cases.append({"name": "c7_dpo_ipo_reffree", "trainer": "dpo", "nproc": 1, "cfg": c7_dpo})
+
+    # Case 8 (1 card): OmniArguments + VLM/DiT/DPO subclass options + all Registry templates + dtype/mode enums
+    cases.append({"name": "c8_omni_and_extra_builders", "trainer": "builders", "nproc": 1, "cfg": {}})
 
     # Case 8 (2 cards): On CUDA -> flex_attention + gram_quack + liger_kernel; On NPU -> hyper_fsdp2 + hyper_muon (when installed)!
     if is_npu and has_hyper:
@@ -574,6 +614,50 @@ def _run_extra_builders(assets: dict[str, Path], device: torch.device, t0: float
             executed.add(("model.accelerator.fsdp_config.fsdp_scope", "module" if b else "model"))
             executed.add(("model.broadcast_model_weights_from_rank0", b))
             executed.add(("model.extra_parallel_stream_load", b))
+
+        # Newly-tightened Literal enums + VLM/DiT/DPO subclass fields + all Registry-backed options
+        from veomni.arguments.arguments_types import DataArguments, MixedPrecisionConfig
+        from veomni.data.chat_template import CHAT_TEMPLATE_REGISTRY, build_chat_template
+        from veomni.trainer.dit_trainer import DiTDataArguments
+        from veomni.trainer.vlm_trainer import VLMTrainingArguments
+
+        for dt_mode in ("bfloat16", "float32", "float16"):
+            _ = MixedPrecisionConfig(enable=True, param_dtype=dt_mode, reduce_dtype=dt_mode, output_dtype=dt_mode)
+            executed.add(("model.accelerator.fsdp_config.mixed_precision.param_dtype", dt_mode))
+            executed.add(("model.accelerator.fsdp_config.mixed_precision.reduce_dtype", dt_mode))
+            executed.add(("model.accelerator.fsdp_config.mixed_precision.output_dtype", dt_mode))
+
+        for tc_mode in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            _ = TorchCompileConfig(enable=False, mode=tc_mode)
+            executed.add(("model.accelerator.torch_compile.mode", tc_mode))
+
+        for ms_type in ("interleave", "veomni_weighted_multisource", "energon"):
+            _ = DataArguments(train_path=str(assets["plaintext"]), multisource_datasets_type=ms_type)
+            executed.add(("data.multisource_datasets_type", ms_type))
+
+        for b in (True, False):
+            _ = DiTDataArguments(train_path=str(assets["plaintext"]), log_sample=b)
+            executed.add(("data.log_sample", b))
+            _ = VLMTrainingArguments(
+                freeze_vit=b,
+                freeze_audio_tower=b,
+                freeze_ple_embeddings=b,
+                frozen_ple_dtype="bfloat16" if b else None,
+            )
+            executed.add(("train.freeze_vit", b))
+            executed.add(("train.freeze_audio_tower", b))
+            executed.add(("train.freeze_ple_embeddings", b))
+            executed.add(("model.encoder_data_balance", b))
+        for ple_dt in ("float32", "bfloat16"):
+            _ = VLMTrainingArguments(freeze_ple_embeddings=True, frozen_ple_dtype=ple_dt)
+            executed.add(("train.frozen_ple_dtype", ple_dt))
+
+        for tpl_name in sorted(CHAT_TEMPLATE_REGISTRY.valid_keys()):
+            try:
+                _ = build_chat_template(tpl_name, tok)
+                executed.add(("model.chat_template", tpl_name))
+            except Exception as e:
+                errors.append(f"chat_template/{tpl_name}: {e}")
 
         # Exercise all available host ops from OpsImplementationConfig
         for op_field, op_name, var in [

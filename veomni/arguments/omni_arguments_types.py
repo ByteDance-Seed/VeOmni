@@ -581,11 +581,11 @@ class OmniDataArguments:
         default="seedomni",
         metadata={"help": "Type of the training data; `seedomni_cached` reads an offline-cache dataset."},
     )
-    datasets_type: str = field(
+    datasets_type: Literal["mapping", "iterable"] = field(
         default="mapping",
         metadata={"help": "Type of the datasets."},
     )
-    multisource_datasets_type: str = field(
+    multisource_datasets_type: Literal["interleave", "veomni_weighted_multisource", "energon"] = field(
         default="interleave",
         metadata={"help": "Type of the datasets for multisource training."},
     )

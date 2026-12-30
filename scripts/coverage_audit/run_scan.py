@@ -100,7 +100,10 @@ def main() -> None:
 
     test_cov_path: Path | None = None
     if args.run_unit_tests:
-        test_cov_path = run_unit_test_sweep(ut_dir, max_cards=len(cards))
+        raw_test_cov = run_unit_test_sweep(ut_dir, max_cards=len(cards))
+        test_cov_path = out_dir / "test_cov.json"
+        if raw_test_cov.resolve() != test_cov_path.resolve() and raw_test_cov.is_file():
+            test_cov_path.write_bytes(raw_test_cov.read_bytes())
 
     l1 = _load_status_glob(raw_dir, "l1_job*.status.json")
     l2 = _load_status_glob(raw_dir, "l2_case*.status.json")
