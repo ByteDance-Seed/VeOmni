@@ -18,14 +18,38 @@ Importing this package registers the models listed below on the
 ``models`` registries. Add the next model here when it is ready.
 """
 
-import importlib
+from . import (
+    deepseek_v3,
+    deepseek_v4,
+    deepseek_v41,
+    flux,
+    gemma3,
+    gemma4,
+    glm5_next,
+    glm_moe_dsa,
+    gpt_oss,
+    kimi_k3,
+    llama,
+    minimax_m3_vl,
+    movqgan,
+    qwen2,
+    qwen2_5_omni,
+    qwen2_5vl,
+    qwen2_vl,
+    qwen3,
+    qwen3_5,
+    qwen3_5_moe,
+    qwen3_moe,
+    qwen3_omni_moe,
+    qwen3_vl,
+    qwen3_vl_moe,
+    qwen4_exp,
+    seed_oss,
+    wan,
+)
 
-from ...utils import logging
 
-
-logger = logging.get_logger(__name__)
-
-_MODEL_PACKAGES = (
+__all__ = [
     "deepseek_v3",
     "deepseek_v4",
     "deepseek_v41",
@@ -53,19 +77,4 @@ _MODEL_PACKAGES = (
     "qwen4_exp",
     "seed_oss",
     "wan",
-)
-
-_CORE_REQUIRED_ROOTS = frozenset({"veomni", "torch", "transformers", "safetensors", "accelerate", "numpy"})
-
-__all__: list[str] = []
-
-for _model_pkg in _MODEL_PACKAGES:
-    try:
-        globals()[_model_pkg] = importlib.import_module(f".{_model_pkg}", __name__)
-    except ModuleNotFoundError as exc:
-        root = (exc.name or "").split(".", 1)[0]
-        if not root or root in _CORE_REQUIRED_ROOTS:
-            raise
-        logger.debug(f"Skipping optional model package veomni.models.transformers.{_model_pkg}: {exc}")
-    else:
-        __all__.append(_model_pkg)
+]

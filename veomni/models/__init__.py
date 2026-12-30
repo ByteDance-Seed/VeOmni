@@ -77,11 +77,6 @@ __all__ = [
 ]
 
 if is_diffusers_available():
-    try:
-        from . import diffusers
-    except ModuleNotFoundError as exc:
-        root = (exc.name or "").split(".", 1)[0]
-        if not root or root in {"veomni", "torch", "transformers", "safetensors", "accelerate", "numpy"}:
-            raise
-    else:
-        __all__.append("diffusers")
+    from . import diffusers
+
+    __all__.append("diffusers")

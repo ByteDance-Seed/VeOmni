@@ -44,8 +44,6 @@ word-token embedding + LM head module lives at ``modules/text_encoder/``, and
 cross-family packing helpers live under ``modules/base/``.
 """
 
-import importlib
-
 from transformers import PretrainedConfig
 
 from ....utils.registry import Registry  # VeOmni shared name→factory registry; not seed_omni-local.
@@ -125,35 +123,23 @@ def read_model_type(model_path: str) -> str:
 # ``convert_model`` imports ``convert_registry``, whose ``convert_checkpoint`` reads
 # ``read_hf_model_type`` back from this module.
 from . import (  # noqa: F401  E402
+    bagel,
     base,
+    cosmos3,
+    deepseek_v41,
+    diffusion_gemma,
     fake_model,
+    janus,
+    llada,
+    llada2_uni,
+    llada_moe,
+    llada_v,
+    qwen3,
+    qwen3_moe,
+    qwen3omni,
+    qwen3vl,
     text_encoder,
 )
-
-
-_CORE_REQUIRED_ROOTS = frozenset({"veomni", "torch", "transformers", "safetensors", "accelerate", "numpy"})
-
-for _optional_family in (
-    "bagel",
-    "cosmos3",
-    "deepseek_v41",
-    "diffusion_gemma",
-    "janus",
-    "llada",
-    "llada2_uni",
-    "llada_moe",
-    "llada_v",
-    "qwen3",
-    "qwen3_moe",
-    "qwen3omni",
-    "qwen3vl",
-):
-    try:
-        importlib.import_module(f"{__name__}.{_optional_family}")
-    except ModuleNotFoundError as exc:
-        root = (exc.name or "").split(".", 1)[0]
-        if not root or root in _CORE_REQUIRED_ROOTS:
-            raise
 
 
 __all__ = [
