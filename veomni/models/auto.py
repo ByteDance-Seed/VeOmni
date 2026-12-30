@@ -157,7 +157,9 @@ def build_processor(processor_path: str, **kwargs) -> ProcessorMixin:
     return get_model_processor(processor_path, padding_side="right", trust_remote_code=True, **kwargs)
 
 
-def build_config(config_path: str, modeling_backend: str | None = None, **config_kwargs) -> PretrainedConfig:
+def build_config(
+    config_path: str, modeling_backend: Literal["veomni", "hf"] = "veomni", **config_kwargs
+) -> PretrainedConfig:
     """Build a model config from ``config_path``."""
     trust_remote_code = config_kwargs.pop("trust_remote_code", True)
     return get_model_config(
@@ -247,19 +249,17 @@ def build_foundation_model(
             "`ops_implementation` populated). There is no silent all-eager fallback."
         )
 
-    from copy import copy
-
     from .configuration_base import as_veomni_config
+    from .registry import validate_modeling_backend
 
-    if ops_implementation is not None and modeling_backend != "veomni":
-        ops_implementation = copy(ops_implementation).resolve_for_backend(modeling_backend)
+    modeling_backend = validate_modeling_backend(modeling_backend)
 
     if isinstance(config_path, PretrainedConfig):
         config_path = as_veomni_config(config_path, validate=False)
 
     if attn_implementation is not None:
-        attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(
-            attn_implementation, modeling_backend=modeling_backend
+        attn_implementation = OpsImplementationConfig.resolve_attention_backend(
+            attn_implementation, modeling_backend=modeling_backend, veomni_names=False
         )
         _validate_attention_parallelism(attn_implementation)
 
@@ -277,7 +277,11 @@ def build_foundation_model(
 
     if isinstance(config_path, PretrainedConfig):
         config = config_path
-        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+        config._apply_ops_overrides(
+            ops_implementation=ops_implementation,
+            attn_implementation=attn_implementation,
+            modeling_backend=modeling_backend,
+        )
     else:
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:

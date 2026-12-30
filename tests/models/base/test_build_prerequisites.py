@@ -120,7 +120,7 @@ def test_hub_flash_config_rejects_huggingface_modeling_backend(monkeypatch: pyte
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
     with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
-        OpsImplementationConfig.validate_hub_attention_backend(implementation, modeling_backend="hf")
+        OpsImplementationConfig(attn_implementation=implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _HUB_FLASH_IMPLEMENTATIONS)
@@ -260,7 +260,7 @@ def test_aiter_config_rejects_huggingface_modeling_backend(monkeypatch: pytest.M
     _host(monkeypatch, on_npu=False, modeling_backend="hf")
 
     with pytest.raises(ValueError, match="requires modeling_backend='veomni'"):
-        OpsImplementationConfig.validate_attention_backend(implementation, modeling_backend="hf")
+        OpsImplementationConfig(attn_implementation=implementation, modeling_backend="hf")
 
 
 @pytest.mark.parametrize("implementation", _AITER_IMPLEMENTATIONS)

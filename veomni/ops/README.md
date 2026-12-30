@@ -293,7 +293,7 @@ variant's device default.
 
 The `veomni_eager` row implements pure-PyTorch eager attention with Ulysses SP
 support under `veomni/ops/kernels/attention/standard/eager.py`. Under
-`MODELING_BACKEND=veomni`, `OpsImplementationConfig` normalizes `eager` to
+`modeling_backend="veomni"`, `OpsImplementationConfig` normalizes `eager` to
 `veomni_eager`, while direct `eager` lookup runs the same pure-PyTorch kernel
 locally with `skip_ulysses=True`.
 
@@ -348,9 +348,9 @@ when callers enable skip hints. Transformers still checks padding before any
 permitted elision. Eager shape masks always request an explicit mask.
 
 `install.py` contains idempotent process-wide integration only. Currently it
-registers VeOmni attention names and mask builders on Transformers registries
+registers `veomni_*` attention names and mask builders on Transformers registries
 and patches the Transformers hub-kernel loader for local FlashAttention
-implementations. It is skipped when `MODELING_BACKEND=hf`.
+implementations without overriding native HuggingFace attention names.
 
 `batch_invariant/` is deliberately separate from `kernels/`: it temporarily
 patches ATen implementations through `set_batch_invariant_mode(...)` and is not

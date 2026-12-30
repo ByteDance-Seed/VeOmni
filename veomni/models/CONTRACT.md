@@ -6,7 +6,7 @@ Hard invariants for model discovery, HF-derived modeling, config ownership, init
 
 - Add new model subpackages to the explicit import list in `veomni/models/transformers/__init__.py` or `veomni/models/diffusers/__init__.py`.
 - Subpackage `__init__.py` files register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` entries at import time, **without** eagerly importing heavy `modeling_*.py` modules at package top level (`import veomni.models` must stay fast and lazy).
-- `config.json`'s `model_type` must match the registry key. `MODELING_BACKEND=hf` selects upstream HuggingFace classes; default `veomni` fails explicitly on unregistered types.
+- `config.json`'s `model_type` must match the registry key. `modeling_backend="hf"` selects upstream HuggingFace classes; default `"veomni"` fails explicitly on unregistered types.
 
 ## Standalone HF Modeling (`veomni/models/transformers/<m>/modeling_<m>.py`)
 

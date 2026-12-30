@@ -20,7 +20,7 @@ import copy
 from collections.abc import Mapping
 from functools import cache
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from transformers import PretrainedConfig
 
@@ -100,9 +100,10 @@ class VeOmniPretrainedConfig(PretrainedConfig):
     @property
     def ops_config(self) -> OpsImplementationConfig:
         """Return the normally constructed ops instance, refreshing it after dict updates."""
+        backend = vars(self).get("_modeling_backend", "veomni")
         cached = vars(self).get("_ops_config_cache")
         if cached is None or cached[0] != self.ops_implementation:
-            selections, resolved = _resolve_ops(self.ops_implementation)
+            selections, resolved = _resolve_ops(self.ops_implementation, modeling_backend=backend)
             self.ops_implementation.update(selections)
             self._ops_config_cache = (copy.deepcopy(self.ops_implementation), resolved)
         return self._ops_config_cache[1]
@@ -115,7 +116,8 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         if selected is not None:
             return selected
         default = OpsImplementationConfig.__dataclass_fields__["attn_implementation"].default
-        return OpsImplementationConfig.normalize_attention_backend(default)
+        backend = vars(self).get("_modeling_backend", "veomni")
+        return OpsImplementationConfig.normalize_attention_backend(default, modeling_backend=backend)
 
     @_attn_implementation.setter
     def _attn_implementation(self, value: str | Mapping[str, Any] | None) -> None:
@@ -162,12 +164,14 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         self,
         ops_implementation: dict[str, Any] | OpsImplementationConfig | Any | None,
         *,
+        modeling_backend: Literal["veomni", "hf"] | None = None,
         _is_post_init: bool = False,
         _validate_tree: bool = False,
         _validate: bool = True,
     ) -> None:
         from ..arguments import OpsImplementationConfig
 
+        backend = modeling_backend if modeling_backend is not None else vars(self).get("_modeling_backend", "veomni")
         replace = isinstance(ops_implementation, (OpsImplementationConfig, SimpleNamespace))
         if isinstance(ops_implementation, OpsImplementationConfig):
             override = ops_implementation.to_dict()
@@ -184,7 +188,7 @@ class VeOmniPretrainedConfig(PretrainedConfig):
             proposed = dict(merged)
             if proposed.get("attn_implementation") is not None:
                 proposed["attn_implementation"] = OpsImplementationConfig.normalize_attention_backend(
-                    proposed["attn_implementation"]
+                    proposed["attn_implementation"], modeling_backend=backend
                 )
             pending.append((config, proposed))
             for key in config.sub_configs:
@@ -199,9 +203,13 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         # Validate the whole proposed tree before modifying any instance.
         collect(self, override)
         resolved = (
-            [_resolve_ops(proposed) for _, proposed in pending] if _validate else [(p, None) for _, p in pending]
+            [_resolve_ops(proposed, modeling_backend=backend) for _, proposed in pending]
+            if _validate
+            else [(p, None) for _, p in pending]
         )
         for (config, _), (proposed, ops_config) in zip(pending, resolved):
+            if modeling_backend is not None:
+                config._modeling_backend = backend
             config.ops_implementation = proposed
             config.__dict__.pop("_ops_config_cache", None)
             if ops_config is not None:
@@ -212,21 +220,28 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         *,
         ops_implementation: dict[str, Any] | OpsImplementationConfig | Any | None = None,
         attn_implementation: str | dict[str, Any] | None = None,
+        modeling_backend: Literal["veomni", "hf"] | None = None,
         _validate: bool = True,
     ) -> None:
         """Apply load-time overrides atomically; explicit attention ranks highest."""
         candidate = copy.deepcopy(self)
         if ops_implementation is not None:
-            candidate._set_ops_implementation(ops_implementation, _validate=False)
+            candidate._set_ops_implementation(ops_implementation, modeling_backend=modeling_backend, _validate=False)
         if attn_implementation is not None:
             candidate._attn_implementation = attn_implementation
         if _validate:
-            candidate._set_ops_implementation({}, _validate_tree=True)
+            candidate._set_ops_implementation({}, modeling_backend=modeling_backend, _validate_tree=True)
+        elif modeling_backend is not None:
+            candidate._set_ops_implementation(
+                {}, modeling_backend=modeling_backend, _validate_tree=True, _validate=False
+            )
         # Preserve HF's explicit attention spelling after validation.
         if attn_implementation is not None:
             candidate._attn_implementation = attn_implementation
 
         def apply(config, source):
+            if "_modeling_backend" in vars(source):
+                config._modeling_backend = source._modeling_backend
             config.ops_implementation = copy.deepcopy(source.ops_implementation)
             config.__dict__.pop("_ops_config_cache", None)
             if "_ops_config_cache" in vars(source):
@@ -245,17 +260,24 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         validate = kwargs.pop("_validate_ops", True)
         ops = kwargs.pop("ops_implementation", None)
         attention = kwargs.pop("attn_implementation", None)
+        modeling_backend = kwargs.pop("modeling_backend", "veomni")
         result = super().from_dict(dict(config_dict), **kwargs)
         config = result[0] if isinstance(result, tuple) else result
         as_veomni_config(config, validate=False)
-        config._set_ops_implementation(None, _is_post_init=True, _validate=False)
-        config._apply_ops_overrides(ops_implementation=ops, attn_implementation=attention, _validate=validate)
+        config._set_ops_implementation(None, modeling_backend=modeling_backend, _is_post_init=True, _validate=False)
+        config._apply_ops_overrides(
+            ops_implementation=ops,
+            attn_implementation=attention,
+            modeling_backend=modeling_backend,
+            _validate=validate,
+        )
         return result
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize selections and schema fields without the resolved runtime cache."""
         output = super().to_dict()
         output.pop("_ops_config_cache", None)
+        output.pop("_modeling_backend", None)
         return output
 
     def save_pretrained(self, save_directory, push_to_hub=False, **kwargs):
@@ -280,7 +302,7 @@ def _ops_dict(value):
     return dict(value or {})
 
 
-def _resolve_ops(selections):
+def _resolve_ops(selections, *, modeling_backend: Literal["veomni", "hf"] = "veomni"):
     """Validate final selections through the standard ops dataclass constructor."""
     from ..arguments import OpsImplementationConfig
     from .legacy_qat_selections import migrate_retired_selections
@@ -289,11 +311,14 @@ def _resolve_ops(selections):
     # See veomni/models/legacy_qat_selections.py -- deleting that module and this
     # line drops the compatibility.
     selections = migrate_retired_selections(selections)
-    resolved = OpsImplementationConfig(**{key: value for key, value in selections.items() if value is not None})
+    resolved = OpsImplementationConfig(
+        **{key: value for key, value in selections.items() if value is not None},
+        modeling_backend=modeling_backend,
+    )
     # Explicit HF attention spellings retain their original dispatch semantics.
     if selections.get("attn_implementation") is not None:
         resolved.attn_implementation = OpsImplementationConfig.normalize_attention_backend(
-            selections["attn_implementation"], veomni_names=False
+            selections["attn_implementation"], veomni_names=False, modeling_backend=modeling_backend
         )
     serialized = resolved.to_dict()
     return {key: serialized.get(key) if value is not None else None for key, value in selections.items()}, resolved

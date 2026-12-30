@@ -162,12 +162,13 @@ def _kernel_ops(model_type: str) -> dict[str, str]:
 
 
 def _ops_config_for_mode(mode: ModelMode, model_type: str) -> OpsImplementationConfig:
-    """Build the mode's ops config. Call after ``MODELING_BACKEND`` is set for the mode."""
+    """Build the mode's ops config for ``mode.modeling_backend``."""
     kernel_ops = _kernel_ops(model_type) if mode.use_kernels else dict.fromkeys(_KERNEL_FIELDS, "eager")
     return OpsImplementationConfig(
         attn_implementation=mode.attn_implementation,
         moe_implementation=mode.moe_implementation,
         load_balancing_loss_implementation=_LOAD_BALANCING_LOSS_IMPL,
+        modeling_backend=mode.modeling_backend,
         **kernel_ops,
     )
 
@@ -433,7 +434,7 @@ class TrainerTest(BaseTrainer):
         _set_modeling_backend(mode)
 
         model_type = self.model.model_config.model_type
-        ops_config = _ops_config_for_mode(mode, model_type).resolve_for_backend(mode.modeling_backend)
+        ops_config = _ops_config_for_mode(mode, model_type)
         self.args.model.modeling_backend = mode.modeling_backend
         self.args.model.ops_implementation = ops_config
         self.model._build_model()

@@ -17,6 +17,8 @@
 This is a separate ``Registry`` instance from any other modeling registry.
 """
 
+from typing import Literal
+
 from transformers import (
     AutoConfig,
     AutoModel,
@@ -55,6 +57,13 @@ MODEL_PROCESSOR_REGISTRY = Registry("ModelProcessor")
 logger = logging.get_logger(__name__)
 
 
+def validate_modeling_backend(modeling_backend: str) -> Literal["veomni", "hf"]:
+    """Validate an explicit modeling backend selection."""
+    if modeling_backend not in ("veomni", "hf"):
+        raise ValueError(f"Unsupported modeling_backend {modeling_backend!r}; expected 'veomni' or 'hf'.")
+    return modeling_backend
+
+
 def _omni_registries():
     """Import SeedOmni registries lazily.
 
@@ -81,10 +90,11 @@ def raise_unsupported_veomni_modeling(model_name: str) -> None:
     )
 
 
-def get_model_config(config_path: str, modeling_backend: str = "veomni", **kwargs):
+def get_model_config(config_path: str, modeling_backend: Literal["veomni", "hf"] = "veomni", **kwargs):
     """Load a config, replacing it with a registered class when one exists."""
     from .configuration_base import get_veomni_config_class
 
+    modeling_backend = validate_modeling_backend(modeling_backend)
     if modeling_backend != "hf":
         load_plugins()
         custom_cfg = resolve_modeling_config(config_path, **kwargs)
@@ -95,7 +105,6 @@ def get_model_config(config_path: str, modeling_backend: str = "veomni", **kwarg
                     "(wrap the config class with get_veomni_config_class or provide ops_config)."
                 )
             return custom_cfg
-
     config_dict, _ = PretrainedConfig.get_config_dict(config_path, **kwargs)
     model_type = config_dict.get("model_type", config_dict.get("_class_name"))
     config_class = None
@@ -125,11 +134,14 @@ def get_model_config(config_path: str, modeling_backend: str = "veomni", **kwarg
     kwargs.pop("trust_remote_code", None)
     # Pass overrides through the selected class's own loader. Composed configs
     # must apply root choices before they load and validate module sidecars.
-    return get_veomni_config_class(config_class).from_pretrained(config_path, **kwargs)
+    return get_veomni_config_class(config_class).from_pretrained(
+        config_path, modeling_backend=modeling_backend, **kwargs
+    )
 
 
-def get_model_processor(processor_path: str, modeling_backend: str = "veomni", **kwargs):
+def get_model_processor(processor_path: str, modeling_backend: Literal["veomni", "hf"] = "veomni", **kwargs):
     """Load a processor, replacing it with a registered class when one exists."""
+    modeling_backend = validate_modeling_backend(modeling_backend)
     if modeling_backend == "hf":
         logger.info_rank0("[PROCESSOR] Force loading model processor from Huggingface.")
         return AutoProcessor.from_pretrained(processor_path, **kwargs)
@@ -179,8 +191,9 @@ def get_model_processor(processor_path: str, modeling_backend: str = "veomni", *
         return MODEL_PROCESSOR_REGISTRY[processor_class_name]().from_pretrained(processor_path, **kwargs)
 
 
-def get_model_class(model_config: PretrainedConfig, modeling_backend: str = "veomni"):
+def get_model_class(model_config: PretrainedConfig, modeling_backend: Literal["veomni", "hf"] = "veomni"):
     """Return the registered modeling class, or the HuggingFace Auto class."""
+    modeling_backend = validate_modeling_backend(modeling_backend)
 
     def get_model_arch_from_config(model_config):
         """Return the first architecture name declared by a model config."""

@@ -15,6 +15,7 @@
 """Construct a model class, then optionally load weights."""
 
 from abc import ABC, abstractmethod
+from typing import Literal
 
 import torch
 from transformers import PreTrainedModel
@@ -27,7 +28,7 @@ except ImportError:
 
 from veomni.models.checkpoint.weights import init_empty_weights, load_model_weights, tie_word_embeddings_if_requested
 from veomni.models.configuration_base import as_hf_config
-from veomni.models.registry import get_model_class
+from veomni.models.registry import get_model_class, validate_modeling_backend
 from veomni.plugins import load_plugins, resolve_modeling_loader
 from veomni.utils import logging
 
@@ -140,8 +141,9 @@ class CustomizedModelingLoader(BaseModelLoader):
         return model
 
 
-def get_loader(model_config, modeling_backend: str = "veomni"):
+def get_loader(model_config, modeling_backend: Literal["veomni", "hf"] = "veomni"):
     """Return a HuggingFace, plugin, or customized loader for ``model_config``."""
+    modeling_backend = validate_modeling_backend(modeling_backend)
     if modeling_backend == "hf":
         model_cls = get_model_class(model_config, modeling_backend=modeling_backend)
         return HuggingfaceLoader(model_cls=model_cls)
