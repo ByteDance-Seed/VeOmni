@@ -181,6 +181,50 @@ def test_gemma4_vlm_softcap_none_accepts_chunk_loss():
     assert torch.isfinite(out.loss)
 
 
+def test_gemma4_vlm_softcap_accepts_chunk_loss():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    cfg = HFConfig.from_dict(payload)
+    cfg._attn_implementation = "eager"
+    hf = Reference(cfg).train()
+    config = VGemma4Config.from_dict(payload)
+    config._set_ops_implementation(make_eager_ops_config(cross_entropy_loss_implementation="chunk_loss"))
+    ours = get_model_class(config)(config).train()
+    ours.load_state_dict(hf.state_dict(), strict=True)
+    hf.to(get_device_type())
+    ours.to(get_device_type())
+    inputs = _on_device(_sample("image"))
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    ref = hf(**inputs, labels=labels, use_cache=False)
+    out = ours(**inputs, labels=labels, use_cache=False)
+    assert out.logits is None
+    torch.testing.assert_close(out.loss, ref.loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    ref.loss.backward()
+    out.loss.backward()
+    hf_params = dict(hf.named_parameters())
+    for name, param in ours.named_parameters():
+        p = hf_params.get(name.replace("model.language_model.", "model.", 1), hf_params.get(name))
+        if p is None:
+            continue
+        if p.grad is None:
+            assert param.grad is None
+        else:
+            assert param.grad is not None
+            torch.testing.assert_close(param.grad, p.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+def test_gemma4_vlm_softcap_rejects_liger_kernel():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    config = VGemma4Config.from_dict(payload)
+    with pytest.raises(ValueError, match="liger_kernel"):
+        config._set_ops_implementation(make_eager_ops_config(cross_entropy_loss_implementation="liger_kernel"))
+        get_model_class(config)(config)
+
+
 @_CPU
 def test_gemma4_multimodal_embedder_passes_config_to_rmsnorm(monkeypatch):
     import veomni.models.transformers.gemma4.modeling_gemma4 as m
@@ -610,13 +654,14 @@ def test_gemma4_visual_spans_preserve_batch_boundaries():
 
 
 @pytest.mark.parametrize("softcap", [30.0, None])
-def test_gemma4_vlm_return_log_probs(softcap):
+@pytest.mark.parametrize("ce_impl", ["eager", "chunk_loss"])
+def test_gemma4_vlm_return_log_probs(softcap, ce_impl):
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
 
     payload = tiny_gemma4_config().to_dict()
     payload["text_config"] = {**payload["text_config"], "final_logit_softcapping": softcap}
     config = VGemma4Config.from_dict(payload)
-    config._set_ops_implementation(make_eager_ops_config())
+    config._set_ops_implementation(make_eager_ops_config(cross_entropy_loss_implementation=ce_impl))
     model = get_model_class(config)(config).eval().to(get_device_type())
     data = _on_device(_sample("text"))
     labels = data["input_ids"].clone()
@@ -626,7 +671,7 @@ def test_gemma4_vlm_return_log_probs(softcap):
     assert torch.isfinite(out.fused_linear_aux.log_probs).all()
     plain = model(**data, labels=labels, use_cache=False)
     assert plain.fused_linear_aux is None
-    if softcap is None:
+    if softcap is None or ce_impl == "chunk_loss":
         assert plain.logits is None
     else:
         assert plain.logits is not None

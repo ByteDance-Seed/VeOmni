@@ -20,8 +20,9 @@
 
 ``cross_entropy_loss`` ``standard`` is token-level CE. Empty ``weight`` means
 the first tensor is already logits; that path is eager-only.
-``liger_kernel`` and ``chunk_loss`` require a projection weight. Label
-shift and SP reduction stay in the caller.
+``liger_kernel`` and ``chunk_loss`` require a projection weight. ``chunk_loss``
+accepts an optional ``softcapping`` applied per chunk in the LM-head output
+dtype before the fp32 CE cast. Label shift and SP reduction stay in the caller.
 
 ``cross_entropy_loss`` ``weighted`` is per-token weighted CE (no label shift,
 optional logit softcapping), with ``eager`` (logits or fused linear+CE) and

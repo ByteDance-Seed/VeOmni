@@ -796,7 +796,7 @@ def test_npu_all_ignore_compacts_before_projection(monkeypatch, count):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("mode", ["bias", "factored_bias", "observer"])
+@pytest.mark.parametrize("mode", ["bias", "factored_bias", "observer", "softcap"])
 def test_special_arguments_bypass_native_ce(monkeypatch, mode):
     """Keep full/factored bias and token observation on the eager CE path."""
     hidden, weight = torch.randn(3, 4), torch.randn(7, 4)
@@ -812,6 +812,8 @@ def test_special_arguments_bypass_native_ce(monkeypatch, mode):
     if mode == "observer":
         observed = []
         kwargs["observe"] = lambda logits, labels: observed.append(logits.shape)
+    elif mode == "softcap":
+        kwargs["softcapping"] = 30.0
     else:
         kwargs["logits_bias"] = torch.randn(3, 2 if mode == "factored_bias" else 7)
         if mode == "factored_bias":
@@ -820,6 +822,306 @@ def test_special_arguments_bypass_native_ce(monkeypatch, mode):
     assert torch.isfinite(loss)
     if mode == "observer":
         assert observed == [torch.Size([3, 7])]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("chunk_size", [2, 3, 7])
+def test_chunk_loss_softcap_matches_eager_reference(dtype, chunk_size):
+    """Chunked softcap matches Gemma4 eager order: softcap in logits dtype, then fp32 CE."""
+    torch.manual_seed(11)
+    hidden = torch.randn(2, 7, 8, dtype=dtype)
+    weight = torch.randn(19, 8, dtype=dtype)
+    labels = torch.randint(0, 19, (2, 7))
+    labels[:, 0] = -100
+    labels[0, 3] = -100
+    cap = 30.0
+    denom = (labels != -100).sum()
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(True)
+    logits = F.linear(h_ref.reshape(-1, 8), w_ref)
+    logits = torch.tanh(logits / cap) * cap
+    loss_ref = F.cross_entropy(logits.float(), labels.reshape(-1), ignore_index=-100, reduction="sum") / denom
+    loss_ref.backward()
+
+    h = hidden.detach().clone().requires_grad_(True)
+    w = weight.detach().clone().requires_grad_(True)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        h, labels, w, softcapping=cap, chunk_size=chunk_size
+    )
+    loss.backward()
+
+    if dtype == torch.float32:
+        loss_atol, loss_rtol = EAGER_ATOL, EAGER_RTOL
+        grad_atol, grad_rtol = EAGER_GRAD_ATOL, EAGER_GRAD_RTOL
+    else:
+        loss_atol, loss_rtol = CE_FUSED_ATOL, CE_FUSED_RTOL
+        grad_atol, grad_rtol = CE_FUSED_GRAD_ATOL, CE_FUSED_GRAD_RTOL
+    torch.testing.assert_close(loss.float(), loss_ref.float(), atol=loss_atol, rtol=loss_rtol)
+    torch.testing.assert_close(h.grad.float(), h_ref.grad.float(), atol=grad_atol, rtol=grad_rtol)
+    torch.testing.assert_close(w.grad.float(), w_ref.grad.float(), atol=grad_atol, rtol=grad_rtol)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_softcap_validation_and_bias_rejection():
+    hidden, weight = torch.randn(3, 4), torch.randn(7, 4)
+    labels = torch.tensor([0, 1, 2])
+    op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
+    with pytest.raises(ValueError, match="softcapping must be positive"):
+        op(hidden, labels, weight, softcapping=0.0)
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with logits_bias"):
+        op(hidden, labels, weight, torch.randn(3, 7), None, softcapping=30.0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_for_causal_lm_loss_forwards_softcapping_only_to_chunk_loss():
+    from veomni.models.loss_utils.cross_entropy_loss import ForCausalLMLoss
+
+    seen: dict[str, object] = {}
+
+    def chunk_op(hidden, labels, weight, *, ignore_index, num_items_in_batch=None, chunk_size=1024, softcapping=None):
+        seen["softcapping"] = softcapping
+        return hidden.sum() * 0
+
+    chunk_op.impl = "chunk_loss"
+    hidden = torch.randn(2, 4, 8)
+    labels = torch.zeros(2, 4, dtype=torch.long)
+    weight = torch.randn(6, 8)
+    ForCausalLMLoss(hidden_states=hidden, labels=labels, weights=weight, op=chunk_op, softcapping=30.0)
+    assert seen["softcapping"] == 30.0
+
+    def eager_op(hidden, labels, weight, *, ignore_index, num_items_in_batch=None):
+        return hidden.sum() * 0
+
+    eager_op.impl = "eager"
+    with pytest.raises(NotImplementedError, match="softcapping is only supported"):
+        ForCausalLMLoss(hidden_states=hidden, labels=labels, weights=weight, op=eager_op, softcapping=30.0)
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with return_log_probs"):
+        ForCausalLMLoss(
+            hidden_states=hidden,
+            labels=labels,
+            weights=weight,
+            op=chunk_op,
+            softcapping=30.0,
+            return_log_probs=True,
+        )
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with logits_bias"):
+        ForCausalLMLoss(
+            hidden_states=hidden,
+            labels=labels,
+            weights=weight,
+            op=chunk_op,
+            softcapping=30.0,
+            logits_bias=torch.randn(2, 4, 6),
+        )
+    with pytest.raises(NotImplementedError, match="softcapping requires hidden_states and weights"):
+        ForCausalLMLoss(logits=torch.randn(2, 4, 6), labels=labels, op=chunk_op, softcapping=30.0)
+    with pytest.raises(NotImplementedError, match="without materialized logits"):
+        ForCausalLMLoss(
+            logits=torch.randn(2, 4, 6),
+            hidden_states=hidden,
+            labels=labels,
+            weights=weight,
+            op=chunk_op,
+            softcapping=30.0,
+        )
+
+
+def _softcap_eager_reference(hidden, weight, labels, *, softcapping=30.0, ignore_index=-100):
+    logits = F.linear(hidden, weight)
+    logits = torch.tanh(logits / softcapping) * softcapping
+    denom = (labels != ignore_index).sum().clamp(min=1)
+    return (
+        F.cross_entropy(
+            logits.float().reshape(-1, logits.size(-1)),
+            labels.reshape(-1),
+            ignore_index=ignore_index,
+            reduction="sum",
+        )
+        / denom
+    )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_softcap_projects_only_chunk_sized_logits(monkeypatch):
+    """Softcapped chunk_loss must never project the full [tokens, vocab] logits."""
+    torch.manual_seed(13)
+    hidden = torch.randn(1, 10, 8, requires_grad=True)
+    weight = torch.randn(19, 8, requires_grad=True)
+    labels = torch.randint(0, 19, (1, 10))
+    labels[0, -1] = -100
+    shapes = []
+    real_linear = F.linear
+
+    def recording_linear(*args, **kwargs):
+        out = real_linear(*args, **kwargs)
+        shapes.append(tuple(out.shape))
+        return out
+
+    monkeypatch.setattr(chunk_loss_impl.F, "linear", recording_linear)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        hidden, labels, weight, softcapping=30.0, chunk_size=4
+    )
+    loss.backward()
+    assert shapes
+    assert (10, 19) not in shapes
+    assert max(shape[0] for shape in shapes) == 4
+    assert {shape[1] for shape in shapes} == {19}
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("hidden_requires_grad", "weight_requires_grad"),
+    ((True, True), (True, False), (False, True), (False, False)),
+    ids=("all-gradients", "frozen-weight", "frozen-hidden", "inference"),
+)
+def test_chunk_loss_softcap_respects_partial_grad_requirements(hidden_requires_grad, weight_requires_grad):
+    torch.manual_seed(17)
+    hidden = torch.randn(2, 5, 8, requires_grad=hidden_requires_grad)
+    weight = torch.randn(19, 8, requires_grad=weight_requires_grad)
+    labels = torch.randint(0, 19, (2, 5))
+    labels[:, 0] = -100
+
+    h_ref = hidden.detach().clone().requires_grad_(hidden_requires_grad)
+    w_ref = weight.detach().clone().requires_grad_(weight_requires_grad)
+    loss_ref = _softcap_eager_reference(h_ref, w_ref, labels)
+    if hidden_requires_grad or weight_requires_grad:
+        loss_ref.backward()
+
+    h = hidden.detach().clone().requires_grad_(hidden_requires_grad)
+    w = weight.detach().clone().requires_grad_(weight_requires_grad)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        h, labels, w, softcapping=30.0, chunk_size=2
+    )
+    assert loss.requires_grad is (hidden_requires_grad or weight_requires_grad)
+    if loss.requires_grad:
+        loss.backward()
+    torch.testing.assert_close(loss, loss_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    for actual, expected, required in ((h, h_ref, hidden_requires_grad), (w, w_ref, weight_requires_grad)):
+        if required:
+            torch.testing.assert_close(actual.grad, expected.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+        else:
+            assert actual.grad is None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_softcap_under_no_grad():
+    torch.manual_seed(19)
+    hidden = torch.randn(2, 5, 8, requires_grad=True)
+    weight = torch.randn(19, 8, requires_grad=True)
+    labels = torch.randint(0, 19, (2, 5))
+    labels[:, 0] = -100
+    with torch.no_grad():
+        loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+            hidden, labels, weight, softcapping=30.0, chunk_size=2
+        )
+    assert not loss.requires_grad
+    loss_ref = _softcap_eager_reference(hidden.detach(), weight.detach(), labels)
+    torch.testing.assert_close(loss, loss_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    assert hidden.grad is None and weight.grad is None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_softcap_tied_lm_head_weight():
+    """Gradients from the tied embedding and LM-head paths accumulate on one weight."""
+    torch.manual_seed(23)
+    vocab, hidden_size = 19, 8
+    weight = torch.randn(vocab, hidden_size, requires_grad=True)
+    input_ids = torch.randint(0, vocab, (2, 5))
+    labels = torch.randint(0, vocab, (2, 5))
+    labels[:, 0] = -100
+
+    h_ref = F.embedding(input_ids, weight)
+    loss_ref = _softcap_eager_reference(h_ref, weight, labels)
+    loss_ref.backward()
+    ref_grad = weight.grad.clone()
+    weight.grad = None
+
+    h = F.embedding(input_ids, weight)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        h, labels, weight, softcapping=30.0, chunk_size=3
+    )
+    loss.backward()
+    torch.testing.assert_close(loss, loss_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(weight.grad, ref_grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("ignore_index", [-100, -1])
+def test_chunk_loss_softcap_all_ignored_returns_connected_zero(ignore_index):
+    hidden = torch.randn(2, 4, 8, requires_grad=True)
+    weight = torch.randn(7, 8, requires_grad=True)
+    labels = torch.full((2, 4), ignore_index)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        hidden, labels, weight, softcapping=30.0, chunk_size=3, ignore_index=ignore_index
+    )
+    assert loss.requires_grad
+    grads = torch.autograd.grad(loss, (hidden, weight))
+    assert loss == 0
+    assert all(torch.count_nonzero(grad) == 0 for grad in grads)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_softcap_inside_non_reentrant_checkpoint():
+    from torch.utils.checkpoint import checkpoint
+
+    torch.manual_seed(29)
+    hidden = torch.randn(2, 6, 8, requires_grad=True)
+    weight = torch.randn(19, 8, requires_grad=True)
+    labels = torch.randint(0, 19, (2, 6))
+    labels[:, 0] = -100
+    op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
+
+    def fn(h, w):
+        return op(h, labels, w, softcapping=30.0, chunk_size=2)
+
+    loss = checkpoint(fn, hidden, weight, use_reentrant=False)
+    loss.backward()
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(True)
+    loss_ref = _softcap_eager_reference(h_ref, w_ref, labels)
+    loss_ref.backward()
+    torch.testing.assert_close(loss, loss_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(hidden.grad, h_ref.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+    torch.testing.assert_close(weight.grad, w_ref.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_npu_chunk_loss_softcap_parity(dtype):
+    torch.manual_seed(129)
+    hidden = torch.randn(2, 9, 8, device="npu", dtype=dtype)
+    weight = torch.randn(19, 8, device="npu", dtype=dtype)
+    labels = torch.randint(0, 19, (2, 9), device="npu")
+    labels[:, :2] = -100
+    cap = 30.0
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(True)
+    logits = F.linear(h_ref, w_ref)
+    logits = torch.tanh(logits / cap) * cap
+    loss_ref = (
+        F.cross_entropy(logits.float().reshape(-1, 19), labels.reshape(-1), reduction="sum") / (labels != -100).sum()
+    )
+    loss_ref.backward()
+
+    h = hidden.detach().clone().requires_grad_(True)
+    w = weight.detach().clone().requires_grad_(True)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        h, labels, w, softcapping=cap, chunk_size=4
+    )
+    loss.backward()
+    if dtype == torch.float32:
+        loss_atol, loss_rtol = 2e-5, 2e-5
+        grad_atol, grad_rtol = 2e-6, 2e-6
+    else:
+        loss_atol, loss_rtol = CE_FUSED_ATOL, CE_FUSED_RTOL
+        grad_atol, grad_rtol = CE_FUSED_GRAD_ATOL, CE_FUSED_GRAD_RTOL
+    torch.testing.assert_close(loss.float(), loss_ref.float(), atol=loss_atol, rtol=loss_rtol)
+    torch.testing.assert_close(h.grad.float(), h_ref.grad.float(), atol=grad_atol, rtol=grad_rtol)
+    torch.testing.assert_close(w.grad.float(), w_ref.grad.float(), atol=grad_atol, rtol=grad_rtol)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

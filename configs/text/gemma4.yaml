@@ -7,12 +7,13 @@ model:
   model_config:
     text_only: true
   ops_implementation:
-    # NPU resolves cross_entropy_loss to `chunk_loss` by default, and
-    # `chunk_loss` only accepts the fused-linear path (hidden_states + LM-head
-    # weight). Gemma 4 applies final_logit_softcapping=30 to the LM-head output,
-    # which is nonlinear in the logits, so the loss must consume materialized
-    # logits: eager is the only backend that has that path. The modeling raises
-    # at construction if this is left at a fused-linear-only backend.
+    # NPU resolves cross_entropy_loss to `chunk_loss` by default. Gemma 4 applies
+    # final_logit_softcapping=30 to the LM-head output; `chunk_loss` now applies
+    # the same cap per chunk in the LM-head output dtype before the fp32 CE cast,
+    # so it avoids materializing full [B, S, V] logits. This recipe still pins
+    # `eager` as the default until the rollout/parity decision; switch to
+    # `chunk_loss` for memory-constrained runs. `liger_kernel` has no softcap
+    # support and is rejected at construction.
     cross_entropy_loss_implementation: eager
     # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
     # now casts the affine weight to fp32, so it supports the mixed-precision
