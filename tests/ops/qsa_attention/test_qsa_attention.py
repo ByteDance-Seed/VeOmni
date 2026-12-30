@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp QSA rows: eager reference parity, TileLang and torch_npu kernels, and dispatch guards."""
+"""Qwen4-Exp QSA rows: eager reference parity, accelerator kernels, and dispatch guards."""
 
 import copy
 import importlib
@@ -45,6 +45,12 @@ def _tilelang_qsa():
     return resolve_op("qsa_attention", "standard", "tilelang").wrapper
 
 
+def _triton_qsa():
+    if torch.version.hip is None or not IS_CUDA_AVAILABLE:
+        pytest.skip("Triton QSA requires AMD ROCm")
+    return resolve_op("qsa_attention", "standard", "triton").wrapper
+
+
 def _eager_qsa():
     return resolve_op("qsa_attention", "standard", "eager").wrapper
 
@@ -57,6 +63,23 @@ def test_vendor_package_does_not_import_tilelang_eagerly():
     importlib.import_module(_VENDOR_PACKAGE)
 
     assert ("tilelang" in sys.modules) is before
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_triton_qsa_validates_before_importing_kernels():
+    from veomni.ops.kernels.qsa_attention.standard import triton
+
+    module = f"{_VENDOR_PACKAGE}.triton_qsa"
+    before = module in sys.modules
+    x = torch.zeros(1, 1, 4, 16, dtype=torch.bfloat16, device="cpu")
+    ids = torch.zeros(1, 4, 1, dtype=torch.int32, device="cpu")
+    with pytest.raises(ValueError, match="no attention_mask"):
+        triton.wrapper(x, x, x, ids, scaling=0.25, attention_mask=x)
+    with pytest.raises(TypeError, match="bfloat16"):
+        triton.wrapper(x.float(), x, x, ids, scaling=0.25)
+    with pytest.raises(ValueError, match="AMD ROCm"):
+        triton.wrapper(x, x, x, ids, scaling=0.25)
+    assert (module in sys.modules) is before
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -132,7 +155,48 @@ def _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk, seed=0):
     ],
 )
 def test_tilelang_qsa_forward_backward_matches_reference(batch, seq_len, heads, kv_heads, dim, topk):
-    qsa = _tilelang_qsa()
+    _check_qsa_forward_backward(_tilelang_qsa(), batch, seq_len, heads, kv_heads, dim, topk)
+
+
+def test_triton_qsa_forward_backward_matches_reference():
+    _check_qsa_forward_backward(_triton_qsa(), 2, 67, 6, 1, 64, 35)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_triton_qsa_prepared_boundaries_isolate_partial_first_segment():
+    """A two-token segment occupies a block even though it has no complete blocks."""
+    _triton_qsa()
+    from torch.utils.checkpoint import checkpoint
+    from transformers import AutoConfig
+
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+    from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
+
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
+    config.head_dim, config.indexer_head_dim = 64, 32
+    config.indexer_compress_ratio = 4
+    ops = make_eager_ops_config(qsa_attention_implementation="triton", qsa_indexer_implementation="stable")
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
+    torch.manual_seed(31)
+    layer = Qwen4ExpTextAttention(config, 1).to(DEVICE, dtype=torch.bfloat16)
+    x = torch.randn(1, 8, config.hidden_size, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    angles = tuple(torch.full((1, 8, 32), v, device=DEVICE, dtype=x.dtype) for v in (1.0, 0.0))
+    cu = torch.tensor([0, 2, 8], device=DEVICE, dtype=torch.int32)
+    metadata = prepare_qsa_metadata(1, 8, 4, 0, 1, x.device, cu, (2, 6))
+
+    def attend(t, **kwargs):
+        return layer(t, position_embeddings=angles, attention_mask=None, **kwargs)[0]
+
+    actual = checkpoint(attend, x, qsa_metadata=metadata, use_reentrant=False)
+    expected = attend(x, cu_seq_lens_q=cu, packed_seq_lens=(2, 6))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    (dx,) = torch.autograd.grad(actual[:, 2:].float().sum(), x)
+    assert not dx[:, :2].any() and dx[:, 2:].isfinite().all() and dx[:, 2:].any()
+    torch.testing.assert_close(attend(x), attend(x, cu_seq_lens_q=cu[::2]), atol=0, rtol=0)
+
+
+def _check_qsa_forward_backward(qsa, batch, seq_len, heads, kv_heads, dim, topk):
     q, k, v, indices = _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk)
     scale = dim**-0.5
 
@@ -149,6 +213,44 @@ def test_tilelang_qsa_forward_backward_matches_reference(batch, seq_len, heads, 
         assert actual_grad is not None and torch.isfinite(actual_grad).all()
         assert actual_grad.shape == expected_grad.shape
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
+
+
+@pytest.mark.parametrize("heads,ratio", [(3, 4), (6, 4), (4, 2)])
+def test_triton_qsa_packed_blocks_match_explicit_tokens(heads, ratio):
+    """Two segments off the block grid. Select alternate blocks plus every causal tail."""
+    from torch.utils.checkpoint import checkpoint
+
+    qsa = _triton_qsa()
+    lengths = (17, 52)
+    seq = sum(lengths)
+    q, k, v, _ = _make_qsa_tensors(1, seq, heads, 1, 256, 8)
+    blocks = torch.full((1, seq, 512), -1, dtype=torch.int32)
+    tokens = torch.full((1, seq, max(lengths)), -1, dtype=torch.int32)
+    start = base = 0
+    for length in lengths:
+        for offset in range(length):
+            whole = (offset + 1) // ratio
+            chosen = list(range(0, whole, 2))
+            visible = [start + b * ratio + j for b in chosen for j in range(ratio)]
+            visible.extend(range(start + whole * ratio, start + offset + 1))
+            blocks[0, start + offset, : len(chosen)] = torch.tensor([base + b for b in chosen], dtype=torch.int32)
+            tokens[0, start + offset, : len(visible)] = torch.tensor(visible, dtype=torch.int32)
+        start += length
+        base += (length + ratio - 1) // ratio
+    cu = torch.tensor([0, lengths[0], seq], dtype=torch.int32, device=DEVICE)
+    blocks, tokens = blocks.to(DEVICE), tokens.to(DEVICE)
+
+    def attend(q, k, v):
+        return qsa(q, k, v, blocks, scaling=1 / 16, block_size=ratio, cu_seqlens=cu)[0]
+
+    out = checkpoint(attend, q, k, v, use_reentrant=False)
+    ref = _qsa_reference(q, k, v, tokens, 1 / 16)
+    torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0.02)
+    grad = torch.randn_like(out)
+    actual = torch.autograd.grad(out, (q, k, v), grad)
+    expected = torch.autograd.grad(ref, (q, k, v), grad.float())
+    for got, want in zip(actual, expected, strict=True):
+        assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
 
 
 def test_tilelang_qsa_default_scale_uses_unpadded_head_dim():
@@ -206,8 +308,8 @@ def test_qsa_reverse_tiles_preserve_exact_selections(topk):
     torch.testing.assert_close(indices, original)
 
 
-def test_tilelang_qsa_unequal_lengths_and_unused_kv_gradients():
-    qsa = _tilelang_qsa()
+def test_qsa_unequal_lengths_and_unused_kv_gradients():
+    qsa = _triton_qsa() if torch.version.hip else _tilelang_qsa()
 
     torch.manual_seed(23)
     q = torch.randn(2, 24, 33, 64, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
@@ -263,8 +365,8 @@ def test_tilelang_qsa_causal_packed_indices_match_reference():
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
 
 
-def test_tilelang_qsa_empty_selection_row_is_zero():
-    qsa = _tilelang_qsa()
+def test_qsa_empty_selection_row_is_zero():
+    qsa = _triton_qsa() if torch.version.hip else _tilelang_qsa()
 
     batch, seq_len, heads, kv_heads, dim, topk = 1, 16, 8, 2, 64, 32
     q, k, v, indices = _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk)

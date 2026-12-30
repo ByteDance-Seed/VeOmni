@@ -38,6 +38,9 @@ class PreparedQSAMetadata:
     block_starts: torch.Tensor
     local_segment_ids: torch.Tensor
     local_segment_starts: torch.Tensor
+    # Full boundaries are needed to reconstruct partial blocks across SP ranks.
+    # Keep them on this forward's metadata, never in the host layout cache.
+    cu_seq_lens_q: torch.Tensor | None = None
 
 
 @functools.lru_cache(maxsize=2)
@@ -123,4 +126,5 @@ def prepare_qsa_metadata(
         block_starts,
         local_segment_ids,
         local_segment_starts,
+        cu_seq_lens_q=cu_seq_lens_q.to(device) if cu_seq_lens_q is not None else None,
     )

@@ -973,7 +973,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
 
 
 class Qwen4ExpTextQSAIndexer(nn.Module):
-    """Select QSA token indices from compressed key blocks."""
+    """Select QSA tokens, or return their complete packed blocks before expansion."""
 
     def __init__(self, config, layer_idx: int):
         nn.Module.__init__(self)
@@ -1004,6 +1004,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         qsa_metadata: PreparedQSAMetadata | None = None,
+        return_block_ids: bool = False,
     ) -> torch.Tensor:
         # --- Patch.1: Select compact global QSA token indices for local queries under Ulysses/CP. ---
         # Using sequence-local RoPE inputs and gathering only the compressed keys
@@ -1108,7 +1109,8 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
 
         if block_starts.numel():
             top_count = min(self.block_topk, block_starts.numel())
-            block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=hidden_states.device)
+            if not return_block_ids:
+                block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=hidden_states.device)
             elements_per_query = max(1, batch_size * block_starts.numel() * self.index_n_heads)
             query_chunk_size = max(1, min(local_seq_len, 16 * 1024 * 1024 // elements_per_query))
             selected_chunks = []
@@ -1125,6 +1127,9 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                     <= query_positions[None, query_start:query_end, None]
                 )
                 top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
+                if return_block_ids:
+                    selected_chunks.append(top_blocks.int().masked_fill(~top_valid, -1))
+                    continue
                 selected_starts = block_starts[top_blocks].to(torch.int32)
                 selected_chunk = selected_starts[..., None] + block_offsets
                 selected_chunks.append(selected_chunk.masked_fill(~top_valid[..., None], -1).flatten(-2))
@@ -1137,6 +1142,20 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 dtype=torch.long,
                 device=hidden_states.device,
             )
+
+        if return_block_ids:
+            # The indexer counts only complete blocks. The packed kernel also
+            # reserves a block for each preceding segment's incomplete tail.
+            ids = selected_local.int()
+            if cu_seq_lens_q is None:
+                cu_seq_lens_q = qsa_metadata.cu_seq_lens_q
+            if cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2:
+                partial = (cu_seq_lens_q.diff() % self.compress_ratio != 0).int()
+                before = partial.cumsum(0, dtype=torch.int32) - partial
+                ids = torch.where(ids >= 0, ids + before[local_segment_ids].unsqueeze(-1), -1)
+            if ids.size(-1) < self.block_topk:
+                ids = F.pad(ids, (0, self.block_topk - ids.size(-1)), value=-1)
+            return ids.contiguous()
 
         visible_count = query_positions[None] - local_segment_starts + 1
         tail_count = torch.remainder(visible_count, self.compress_ratio)
@@ -1225,14 +1244,38 @@ class Qwen4ExpTextAttention(nn.Module):
 
         # --- Patch.4: Forward the host-side packed lengths so the indexer never
         # syncs on cu_seq_lens_q inside the training hot path. ---
+        # Keep the token contract for CP, multi-batch and non-shardable head
+        # layouts. Only the packed path exchanges whole blocks and query heads.
+        kv_heads = self.config.num_key_value_heads
+        ratio = self.indexer.compress_ratio
+        dropout = self.attention_dropout if self.training else 0.0
+        use_blocks = (
+            self.veomni_qsa_attn.impl == "triton"
+            and hidden_states.size(0) == 1
+            and not getattr(parallel_state, "cp_enabled", False)
+            and not dropout
+            and ratio in (2, 4)
+            and self.indexer.token_budget % ratio == 0
+            and self.config.num_attention_heads % sp_size == 0
+            and (kv_heads % sp_size == 0 or sp_size % kv_heads == 0)
+        )
+        metadata = kwargs.pop("qsa_metadata", None)
+        cu = kwargs.get("cu_seq_lens_q")
+        if use_blocks and metadata is not None and metadata.cu_seq_lens_q is not None:
+            # The indexer and the causal-tail kernel must use the same grid,
+            # even when a component caller supplies only prepared metadata.
+            cu = metadata.cu_seq_lens_q
+        elif use_blocks and cu is not None:
+            cu = cu.to(hidden_states.device)
         selection = self.indexer(
             hidden_states,
             position_embeddings,
             attention_mask,
             cache,
-            cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+            cu_seq_lens_q=cu,
             packed_seq_lens=kwargs.get("packed_seq_lens"),
-            qsa_metadata=kwargs.pop("qsa_metadata", None),
+            qsa_metadata=metadata,
+            return_block_ids=use_blocks,
         )
         # --- Patch.4 ---
         input_shape = hidden_states.shape[:-1]
@@ -1270,17 +1313,33 @@ class Qwen4ExpTextAttention(nn.Module):
             key_states = key_states.transpose(1, 2)
             value_states = value_states.transpose(1, 2)
         # --- Patch.3 ---
-        # The compact selection already encodes causality and packed-sample
-        # boundaries, so the QSA op takes it instead of a dense mask.
+        # KV is already global. With more ranks than KV heads, several ranks
+        # compute disjoint query-head contributions to the same KV gradient.
+        block_kwargs = {}
+        if use_blocks:
+            block_kwargs = dict(block_size=ratio, cu_seqlens=cu, sp_size=sp_size)
+            if sp_enabled:
+                # Every shard has the same padded budget. Avoid gathering
+                # shapes or building an autograd node for integer metadata.
+                blocks = selection.new_empty(key_states.size(2), selection.size(2))
+                dist.all_gather_into_tensor(blocks, selection[0], group=sp_group)
+                selection = blocks.unsqueeze(0)
+                query_states = gather_seq_scatter_heads(query_states, seq_dim=2, head_dim=1, group=sp_group)
+                first = sp_rank * kv_heads // sp_size
+                shard = slice(first, first + max(1, kv_heads // sp_size))
+                key_states, value_states = key_states[:, shard], value_states[:, shard]
         attn_output, attn_weights = self.veomni_qsa_attn(
             query_states,
             key_states,
             value_states,
             selection,
             scaling=self.scaling,
-            dropout=0.0 if not self.training else self.attention_dropout,
+            dropout=dropout,
             attention_mask=attention_mask,
+            **block_kwargs,
         )
+        if use_blocks and sp_enabled:
+            attn_output = gather_heads_scatter_seq(attn_output, head_dim=2, seq_dim=1, group=sp_group)
         # --- Patch.3 ---
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output * torch.sigmoid(gate))

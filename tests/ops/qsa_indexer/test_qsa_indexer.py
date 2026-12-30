@@ -12,17 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp ``qsa_indexer`` eager row."""
+"""Qwen4-Exp ``qsa_indexer`` native and stable selection."""
 
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import resolve_op
-from veomni.utils.device import IS_NPU_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 def _select():
     return resolve_op("qsa_indexer", "standard", "eager").wrapper
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_stable_indexer_keeps_cutoff_members_on_recompute():
+    """Force a large ReLU plateau, masked high scores, and a one-ULP score difference."""
+    if not IS_CUDA_AVAILABLE:
+        pytest.skip("Requires CUDA or ROCm")
+    device = get_device_type()
+    scores = torch.zeros(1, 512, 1024, device=device)
+    scores[..., 0] = 10
+    scores[..., 700] = 1
+    scores[..., 900] = 1 + torch.finfo(torch.float32).eps
+    visible = torch.ones_like(scores, dtype=torch.bool)
+    visible[..., 0] = False
+    visible[:, 0, 2:] = False
+    select = resolve_op("qsa_indexer", "standard", "stable").wrapper
+    expected = torch.tensor([900, 700, *range(1, 511)], device=device)
+    for _ in range(2):
+        picked, valid = select(scores, visible, 512)
+        assert torch.equal(picked[0, 1:], expected.expand(511, -1))
+        assert valid[0, 1:].all() and valid[0, 0].sum() == 1 and picked[0, 0, 0] == 1
 
 
 @pytest.mark.parametrize(

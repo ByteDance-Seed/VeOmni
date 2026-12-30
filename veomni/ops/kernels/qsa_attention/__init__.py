@@ -18,7 +18,8 @@
 All rows consume the compact ``[B, S, K]`` global token selection the QSA
 indexer produces. ``eager`` expands it to a dense mask and runs quadratic GQA
 as a portable numerical reference. ``tilelang`` gathers the selected K/V rows
-and never materializes the score tensor on NVIDIA GPUs, while ``torch_npu``
+on NVIDIA GPUs. ``triton`` builds forward and reverse tile lists on ROCm and
+can consume the same selection before block-to-token expansion. ``torch_npu``
 prunes per-query-chunk KV intervals with an int8 scatter mask and runs
 ``torch_npu.npu_fusion_attention`` on Ascend NPUs.
 
@@ -27,11 +28,12 @@ Ulysses/CP exchange stay in the model, because only the model knows the
 sequence layout. These rows see one local attention call.
 """
 
-from ...platform import NVIDIA_GPU, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NVIDIA_GPU, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .standard import eager as qsa_eager
 from .standard import tilelang as qsa_tilelang
 from .standard import torch_npu as qsa_torch_npu
+from .standard import triton as qsa_triton
 
 
 register_op(
@@ -50,6 +52,16 @@ register_op(
     wrapper=qsa_tilelang.wrapper,
     requirement=GpuKernelRequirement(platforms=(NVIDIA_GPU,)),
     requires=("tilelang",),
+)
+
+register_op(
+    "qsa_attention",
+    "standard",
+    "triton",
+    description="Triton block-sparse QSA training with FP32 saved output on AMD ROCm",
+    wrapper=qsa_triton.wrapper,
+    requirement=GpuKernelRequirement(platforms=(ROCM_GPU,)),
+    requires=("triton",),
 )
 
 register_op(
