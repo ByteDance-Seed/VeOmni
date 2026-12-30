@@ -215,14 +215,33 @@ def test_gemma4_vlm_softcap_accepts_chunk_loss():
             torch.testing.assert_close(param.grad, p.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
-def test_gemma4_vlm_softcap_rejects_liger_kernel():
+@_CPU
+def test_gemma4_vlm_softcap_ce_guard_rejects_liger():
+    from veomni.models.transformers.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
+
+    with pytest.raises(ValueError, match="liger_kernel"):
+        Gemma4ForConditionalGeneration._check_softcap_cross_entropy(30.0, "liger_kernel")
+    Gemma4ForConditionalGeneration._check_softcap_cross_entropy(30.0, "eager")
+    Gemma4ForConditionalGeneration._check_softcap_cross_entropy(30.0, "chunk_loss")
+    Gemma4ForConditionalGeneration._check_softcap_cross_entropy(None, "liger_kernel")
+
+
+@_CPU
+def test_gemma4_vlm_lora_wrapped_lm_head_rejected_for_fused_linear_loss():
+    from veomni.lora import LoraLinear
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
 
     payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "final_logit_softcapping": 30.0}
     config = VGemma4Config.from_dict(payload)
-    with pytest.raises(ValueError, match="liger_kernel"):
-        config._set_ops_implementation(make_eager_ops_config(cross_entropy_loss_implementation="liger_kernel"))
-        get_model_class(config)(config)
+    config._set_ops_implementation(make_eager_ops_config(cross_entropy_loss_implementation="chunk_loss"))
+    model = get_model_class(config)(config)
+    model.lm_head = LoraLinear(model.lm_head, "default", r=2, lora_alpha=4)
+    inputs = _sample("image")
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    with pytest.raises(NotImplementedError, match="LoRA-wrapped lm_head"):
+        model(**inputs, labels=labels, use_cache=False)
 
 
 @_CPU

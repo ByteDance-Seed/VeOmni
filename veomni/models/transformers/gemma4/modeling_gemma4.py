@@ -109,6 +109,29 @@ def _gemma4_text_layers(model):
     return layers
 
 
+def _fused_linear_lm_head_weight(lm_head: nn.Module) -> torch.Tensor:
+    """Return ``lm_head.weight`` for fused-linear CE, rejecting adapter wrappers.
+
+    LoRA replaces ``lm_head`` with a wrapper whose forward adds the adapter
+    delta. Reading ``base_layer.weight`` (or a wrapper weight) would silently
+    drop that delta, so reject the unsupported combination explicitly. Plain
+    ``nn.Linear`` (including FSDP2-managed layers exposing ``weight``) is
+    unchanged.
+    """
+    if hasattr(lm_head, "base_layer") and (hasattr(lm_head, "lora_A") or hasattr(lm_head, "lora_B")):
+        raise NotImplementedError(
+            "Gemma4 fused-linear cross entropy reads lm_head.weight directly and does not support "
+            "a LoRA-wrapped lm_head. Exclude lm_head from lora_modules or use an eager logits path."
+        )
+    weight = getattr(lm_head, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        raise NotImplementedError(
+            "Gemma4 fused-linear cross entropy requires lm_head to expose a weight tensor; "
+            f"got {type(lm_head).__name__}."
+        )
+    return weight
+
+
 def _is_ignored_shared_kv_key(name: str, layers) -> bool:
     """Whether ``name`` is a redundant k/v tensor for a KV-sharing reuse layer."""
     parts = name.split(".")
@@ -1142,7 +1165,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
                         labels=labels,
                         vocab_size=self.vocab_size,
                         hidden_states=hidden_states,
-                        weights=self.lm_head.weight,
+                        weights=_fused_linear_lm_head_weight(self.lm_head),
                         softcapping=self.config.final_logit_softcapping,
                         **kwargs,
                     )
@@ -1164,7 +1187,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
                     labels=labels,
                     vocab_size=self.vocab_size,
                     hidden_states=hidden_states,
-                    weights=self.lm_head.weight,
+                    weights=_fused_linear_lm_head_weight(self.lm_head),
                     **kwargs,
                 )
         else:
@@ -2025,6 +2048,16 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
     _no_split_modules = Gemma4Model._no_split_modules
     accepts_loss_kwargs = False
 
+    @staticmethod
+    def _check_softcap_cross_entropy(softcapping: float | None, impl: str | None) -> None:
+        """Reject CE backends that cannot apply the multimodal logit softcap."""
+        if softcapping is None or impl != "liger_kernel":
+            return
+        raise ValueError(
+            f"Gemma 4 multimodal training with softcapped logits (final_logit_softcapping={softcapping}) "
+            "does not support liger_kernel. Use eager or chunk_loss."
+        )
+
     def __init__(self, config):
         super().__init__(config)
         self.model = Gemma4Model(config)
@@ -2032,10 +2065,9 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         self.veomni_ce = VeomniOp(
             "cross_entropy_loss", "standard", config.ops_config.cross_entropy_loss_implementation
         )
-        if config.text_config.final_logit_softcapping is not None and self.veomni_ce.impl == "liger_kernel":
-            raise ValueError(
-                "Gemma 4 multimodal training requires eager or chunk_loss cross entropy for softcapped logits."
-            )
+        self._check_softcap_cross_entropy(
+            config.text_config.final_logit_softcapping, getattr(self.veomni_ce, "impl", None)
+        )
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
         self.post_init()
 
@@ -2126,7 +2158,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                         labels=labels,
                         vocab_size=self.config.text_config.vocab_size,
                         hidden_states=hidden,
-                        weights=self.lm_head.weight,
+                        weights=_fused_linear_lm_head_weight(self.lm_head),
                         softcapping=cap,
                         **kwargs,
                     )
@@ -2146,7 +2178,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     labels=labels,
                     vocab_size=self.config.text_config.vocab_size,
                     hidden_states=hidden,
-                    weights=self.lm_head.weight,
+                    weights=_fused_linear_lm_head_weight(self.lm_head),
                     **kwargs,
                 )
         else:

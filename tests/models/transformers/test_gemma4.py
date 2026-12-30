@@ -259,6 +259,41 @@ def test_gemma4_softcap_chunk_loss_return_log_probs_and_distill_contract():
         )
 
 
+@_CPU
+@pytest.mark.parametrize("softcap", [30.0, None], ids=["softcap", "no-softcap"])
+def test_gemma4_lora_wrapped_lm_head_rejected_for_fused_linear_loss(softcap):
+    from veomni.lora import LoraLinear
+
+    torch.manual_seed(6)
+    config = _tiny_config(final_logit_softcapping=softcap)
+    chunk_ops = eager_ops_config()
+    chunk_ops.cross_entropy_loss_implementation = "chunk_loss"
+    model = _build_ours(config, chunk_ops)
+    model.lm_head = LoraLinear(model.lm_head, "default", r=2, lora_alpha=4)
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    with pytest.raises(NotImplementedError, match="LoRA-wrapped lm_head"):
+        model(input_ids=input_ids, labels=labels, use_cache=False)
+
+
+@_CPU
+def test_gemma4_lora_wrapped_lm_head_works_with_softcap_eager_logits_path():
+    from veomni.lora import LoraLinear
+
+    torch.manual_seed(7)
+    config = _tiny_config(final_logit_softcapping=30.0)
+    model = _build_ours(config, eager_ops_config())
+    model.lm_head = LoraLinear(model.lm_head, "default", r=2, lora_alpha=4)
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    out = model(input_ids=input_ids, labels=labels, use_cache=False)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.lm_head.lora_B["default"].weight.grad is not None
+
+
 def _assert_softcap_parity(hf, ours):
     device = next(hf.parameters()).device
     input_ids = torch.randint(3, hf.config.vocab_size, (2, 8), device=device)
@@ -499,25 +534,13 @@ def test_gemma4_shared_kv_checkpoint_ignores_redundant_shared_weights(tmp_path):
         )
 
 
-@pytest.mark.parametrize(
-    ("overrides", "ce_impl", "error", "match"),
-    [
-        ({"hidden_size_per_layer_input": 8}, None, NotImplementedError, "Per-Layer Embeddings"),
-        ({"final_logit_softcapping": 30.0}, "liger_kernel", ValueError, "liger_kernel"),
-    ],
-    ids=["ple", "softcap-liger"],
-)
 @_CPU
-def test_gemma4_rejects_unsupported_config(overrides, ce_impl, error, match):
+def test_gemma4_rejects_unsupported_config():
     """PLE is unimplemented; unsupported configs must raise."""
     config = _tiny_config()
-    for name, value in overrides.items():
-        setattr(config, name, value)
-    ops = eager_ops_config()
-    if ce_impl is not None:
-        ops.cross_entropy_loss_implementation = ce_impl
-    with pytest.raises(error, match=match):
-        _build_ours(config, ops)
+    config.hidden_size_per_layer_input = 8
+    with pytest.raises(NotImplementedError, match="Per-Layer Embeddings"):
+        _build_ours(config, eager_ops_config())
 
 
 @_CPU
