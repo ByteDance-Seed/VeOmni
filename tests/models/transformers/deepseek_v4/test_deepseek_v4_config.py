@@ -80,7 +80,6 @@ def _qat_config(*, expert_dtype=None, quantization_config=None, moe_qat=True):
     if quantization_config is not None:
         kwargs["quantization_config"] = quantization_config
     config = DeepseekV4Config(**kwargs)
-    config._ops_config_cache = (dict(config.ops_implementation), ops)
     return config
 
 
@@ -102,11 +101,55 @@ def test_qat_recipe_rejects_conflicting_expert_dtype():
         config.validate_build_prerequisites()
 
 
-def test_qat_recipe_rejects_export_block_geometry_drift():
-    config = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+def test_qat_recipe_inherits_and_rejects_conflicting_export_block_geometry():
+    # Omitted block_size automatically inherits checkpoint weight_block_size.
+    inherited = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+    inherited.validate_build_prerequisites()
+    assert inherited.ops_config.linear_implementation.kwargs["block_size"] == 32
 
+    # Explicit conflicting user block_size still fails validation.
+    conflicting = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+    conflicting._set_ops_implementation(
+        {
+            "linear_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+            "gated_mlp_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+            "moe_implementation": {"name": "qat", "kwargs": {"block_size": 128}},
+        }
+    )
     with pytest.raises(ValueError, match="weight tiles"):
-        config.validate_build_prerequisites()
+        conflicting.validate_build_prerequisites()
+
+
+def test_ckpt_quant_defaults_site_overrides_and_non_v4_metadata():
+    # SiteOverride without kwargs (e.g. eager layer override) must not raise TypeError.
+    cfg = _qat_config(quantization_config={"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"})
+    cfg._set_ops_implementation(
+        {
+            "linear_implementation": {
+                "name": "qat",
+                "kwargs": {"block_size": 128},
+                "overrides": [
+                    {"site": r"layers\.0\..*", "name": "eager"},
+                    {"site": r"layers\.1\..*", "kwargs": {"scale_fmt": None}},
+                ],
+            }
+        }
+    )
+    sel = cfg.ops_config.linear_implementation
+    assert sel.overrides[0].kwargs is None
+    assert sel.resolve("layers.0.q_a_proj") == ("eager", {})
+    # Same-backend override must not overwrite explicit base block_size=128 with checkpoint 32.
+    assert sel.resolve("layers.1.q_a_proj") == ("qat", {"block_size": 128, "scale_fmt": None})
+
+    # Standard FP32-scale FP8 checkpoint (no scale_fmt key) inherits scale_fmt=None.
+    glm_like = _qat_config(quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]})
+    assert glm_like.ops_config.linear_implementation.kwargs == {"block_size": 128, "scale_fmt": None}
+
+    # Non-square / bool weight_block_size and non-FP8 scale_fmt are ignored rather than mis-injected.
+    non_square = _qat_config(quantization_config={"weight_block_size": [1, 32], "scale_fmt": "e4m3"})
+    assert non_square.ops_config.linear_implementation == "qat"
+    bool_wbs = _qat_config(quantization_config={"weight_block_size": [True, True]})
+    assert bool_wbs.ops_config.linear_implementation == "qat"
 
 
 def test_qat_recipe_rejects_explicit_empty_metadata():
@@ -121,7 +164,7 @@ def test_qat_recipe_rejects_site_override_with_different_default_geometry():
     config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
     config.ops_config.linear_implementation = OpsSelection(
         name="eager",
-        overrides=[SiteOverride(site=r"layers\.0\.q_a_proj", name="qat")],
+        overrides=[SiteOverride(site=r"layers\.0\.q_a_proj", name="qat", kwargs={"block_size": 128})],
     )
     config.ops_config.gated_mlp_implementation = "eager"
 

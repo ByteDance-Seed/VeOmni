@@ -395,6 +395,7 @@ def _run_fused_vs_eager(
     impl: str,
     *,
     swiglu_limit: float | None = None,
+    activation: str = "silu",
     merged: bool = False,
     shape: tuple[int, int, int, int, int] = (16, 4, 32, 16, 2),
     selected: Tensor | None = None,
@@ -425,7 +426,7 @@ def _run_fused_vs_eager(
 
     eager = resolve_op("moe_experts", "standard", "eager").wrapper
     other = resolve_op("moe_experts", "standard", impl).wrapper
-    kwargs = {"num_experts": num_experts, "swiglu_limit": swiglu_limit}
+    kwargs = {"num_experts": num_experts, "swiglu_limit": swiglu_limit, "activation": activation}
     if require_active_clamp:
         assert swiglu_limit is not None
         routed_hidden = hidden[:, None, :].expand(-1, top_k, -1)
@@ -1223,10 +1224,90 @@ def test_fused_vs_eager_helper_has_useful_signal_on_cuda(swiglu_limit: float | N
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU fused MoE needs torch_npu")
 @pytest.mark.parametrize("merged", (False, True), ids=("split", "merged"))
 @pytest.mark.parametrize("swiglu_limit", (None, 1.0))
-def test_npu_matches_eager(swiglu_limit: float | None, merged: bool):
+@pytest.mark.parametrize("activation", ("silu", "gelu_pytorch_tanh"), ids=("silu", "gelu-tanh"))
+def test_npu_matches_eager(swiglu_limit: float | None, merged: bool, activation: str):
+    """Fused NPU matches eager for SiLU and tanh-GELU, including the clamp fallback.
+
+    ``gelu_pytorch_tanh`` without a clamp runs ``npu_gelu(tanh) * up``; with
+    ``swiglu_limit`` set the shared row keeps its documented eager fallback.
+    """
     _run_fused_vs_eager(
-        "fused_npu", swiglu_limit=swiglu_limit, merged=merged, require_active_clamp=swiglu_limit is not None
+        "fused_npu",
+        swiglu_limit=swiglu_limit,
+        activation=activation,
+        merged=merged,
+        require_active_clamp=swiglu_limit is not None,
     )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU fused MoE needs torch_npu")
+def test_npu_gelu_tanh_production_width_and_unscaled_routing():
+    """Exercise the 2*I=1408 GELU-split width and non-normalized fp32 routing weights.
+
+    Gemma4 multiplies renormalized top-k weights by ``per_expert_scale``, so the
+    expert-combine weights do not sum to one, and its router emits fp32 weights.
+    """
+    torch.manual_seed(7)
+    device = torch.device("npu")
+    tokens, experts, hidden, intermediate, top_k = 32, 4, 64, 704, 2
+    routing = ((torch.rand(tokens, top_k) + 0.5) * 1.7).to(device=device, dtype=torch.float32)
+    selected = torch.randint(0, experts, (tokens, top_k)).to(device)
+    _run_fused_vs_eager(
+        "fused_npu",
+        activation="gelu_pytorch_tanh",
+        shape=(tokens, experts, hidden, intermediate, top_k),
+        selected=selected,
+        routing=routing,
+        data_scale=0.15,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU fused MoE needs torch_npu")
+def test_npu_tanh_gelu_enters_fused_path(monkeypatch):
+    """Pin that tanh-GELU actually hits the fused kernels, not a silent eager fallback."""
+    import torch_npu
+
+    from veomni.ops.kernels.moe_experts.standard import npu
+
+    torch.manual_seed(11)
+    device = torch.device("npu")
+    tokens, experts, hidden_dim, intermediate, top_k = 4, 2, 8, 16, 2
+    dtype = torch.bfloat16
+    hidden = torch.randn(tokens, hidden_dim, device=device, dtype=dtype)
+    routing = torch.softmax(torch.randn(tokens, top_k, device=device), dim=-1).float()
+    selected = torch.randint(0, experts, (tokens, top_k), device=device)
+    fc1 = torch.randn(experts, 2 * intermediate, hidden_dim, device=device, dtype=dtype)
+    fc2 = torch.randn(experts, hidden_dim, intermediate, device=device, dtype=dtype)
+    empty = fc1.new_empty(0)
+
+    calls = {"group_gemm": 0, "npu_gelu": 0}
+    orig_group_gemm = npu.npu_group_gemm
+    orig_npu_gelu = torch_npu.npu_gelu
+
+    def traced_group_gemm(*args, **kwargs):
+        calls["group_gemm"] += 1
+        return orig_group_gemm(*args, **kwargs)
+
+    def traced_npu_gelu(*args, **kwargs):
+        calls["npu_gelu"] += 1
+        return orig_npu_gelu(*args, **kwargs)
+
+    monkeypatch.setattr(npu, "npu_group_gemm", traced_group_gemm)
+    monkeypatch.setattr(torch_npu, "npu_gelu", traced_npu_gelu)
+
+    out = npu.wrapper(
+        hidden,
+        routing,
+        selected,
+        empty,
+        empty,
+        fc2,
+        fc1,
+        num_experts=experts,
+        activation="gelu_pytorch_tanh",
+    )
+    assert out.shape == hidden.shape and torch.isfinite(out).all()
+    assert calls == {"group_gemm": 2, "npu_gelu": 1}
 
 
 @pytest.mark.skipif(not IS_MLU_AVAILABLE, reason="MLU fused MoE needs torch_mlu")
@@ -1827,12 +1908,11 @@ def test_the_eager_row_runs_the_configured_activation(activation):
 def test_a_fused_row_delegates_a_non_silu_activation_to_eager(impl):
     """Rows whose kernel fuses SiLU agree with ``eager`` for every other activation.
 
-    ``fused_quack``, ``fused_npu`` and ``fused_mlu`` compute ``act(gate) * up``
-    inside their grouped GEMM, so another activation has no seam to reach. They hand
-    that call to the ``eager`` row, which is the reference implementation and the same
-    math models used before the activation became a call argument -- hence
-    ``rtol=0, atol=0`` here rather than a loose tolerance. They lose nothing by it:
-    those rows do bf16 math and ignore ``expert_dtype``.
+    ``fused_quack``, ``fused_npu`` and ``fused_mlu`` historically computed only SiLU
+    ``act(gate) * up``. They hand unsupported calls to the ``eager`` row, which is
+    the reference implementation -- hence ``rtol=0, atol=0`` here. ``fused_npu`` now
+    also fuses ``gelu_pytorch_tanh`` on NPU; this CPU-only case pins its device
+    fallback while ``gelu`` (exact erf) stays delegated everywhere.
 
     ``deepgemm`` is deliberately absent. Its GEMM is FP8, so handing the call
     away would skip the quantization and train the experts in bf16 under a config

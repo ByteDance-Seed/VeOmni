@@ -366,7 +366,6 @@ class OmniModelRuntime:
                 extra_parallel_stream_load=args.extra_parallel_stream_load,
                 max_load_broadcast_size=acc.fsdp_config.max_load_broadcast_size,
                 muon_expert_zero_comm=muon_expert_zero_comm,
-                low_precision_all_gather=[] if for_inference else acc.fsdp_config.low_precision_all_gather,
                 expert_fsdp_shard_dim=acc.fsdp_config.expert_fsdp_shard_dim,
                 compile_config=compile_config,
                 **kwargs,

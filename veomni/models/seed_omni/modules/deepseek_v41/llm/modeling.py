@@ -2883,6 +2883,8 @@ class TrainingMixin(TrainingModuleMixin):
         del kwargs
         ps = get_parallel_state()
         embeds = ensure_packed_batch_dim(inputs_embeds.to(self.device, non_blocking=True))
+        if image_embeds is not None and image_mask is None:
+            embeds = embeds + image_embeds.sum().to(dtype=embeds.dtype) * 0.0
         pos = position_ids.to(self.device, non_blocking=True)
         if pos.dim() == 1:
             pos = pos.unsqueeze(0)

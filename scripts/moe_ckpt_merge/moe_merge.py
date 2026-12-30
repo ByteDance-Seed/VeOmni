@@ -141,9 +141,7 @@ def _merge_experts_for_group(state_dict: dict, group: MoEGroup):
             prefix = legacy_prefix
         else:
             tried = (
-                f"'{prefix}' or its pre-5.23 spelling '{legacy_prefix}'"
-                if legacy_prefix != prefix
-                else f"'{prefix}'"
+                f"'{prefix}' or its pre-5.23 spelling '{legacy_prefix}'" if legacy_prefix != prefix else f"'{prefix}'"
             )
             raise ValueError(f"no expert weights found under {tried}; nothing to merge for {group!r}")
 

@@ -595,17 +595,13 @@ def test_the_deepgemm_row_refuses_a_linear_subclass_projection():
         resolve_projection("deepgemm", _Subclass(8, 4, bias=False), torch.randn(2, 8))
 
 
-@pytest.mark.parametrize("block_size", [32, 64])
+@pytest.mark.parametrize("block_size", [64, 256])
 def test_the_deepgemm_rows_refuse_a_block_size_they_cannot_honor(block_size: int):
-    """``qat`` honors ``block_size``; ``deepgemm``'s recipe is fixed at 128.
-
-    Accepting and ignoring the keyword would make one field mean two different
-    recipes depending on which row the config selected.
-    """
+    """``deepgemm`` supports block_size in (32, 128) only."""
     from veomni.ops.kernels.linear import standard as linear_standard
 
     linear = torch.nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="only block_size=128"):
+    with pytest.raises(ValueError, match=r"block_size in \(32, 128\)"):
         linear_standard.deepgemm.wrapper(linear, torch.randn(2, 256, dtype=torch.bfloat16), block_size=block_size)
 
 

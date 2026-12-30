@@ -701,8 +701,8 @@ def test_qat_row_keeps_the_clamp_in_the_model_dtype(monkeypatch):
     """
     import veomni.ops.kernels.gated_mlp.standard.qat as qat_impl
 
-    monkeypatch.setattr(qat_impl, "fp8_fake_quant_act", lambda t, block_size=128: t)
-    monkeypatch.setattr(qat_impl, "fp8_fake_quant_weight", lambda t, block_size=128: t)
+    monkeypatch.setattr(qat_impl, "fp8_fake_quant_act", lambda t, block_size=128, scale_fmt=None: t)
+    monkeypatch.setattr(qat_impl, "fp8_fake_quant_weight", lambda t, block_size=128, scale_fmt=None: t)
 
     limit = 10.0
     torch.manual_seed(0)
@@ -1398,7 +1398,7 @@ def test_the_deepgemm_row_refuses_a_block_size_it_cannot_honor():
     mlp.up_proj = torch.nn.Linear(256, 384, bias=False, dtype=torch.bfloat16)
     mlp.down_proj = torch.nn.Linear(384, 256, bias=False, dtype=torch.bfloat16)
     x = torch.randn(2, 256, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="only block_size=128"):
+    with pytest.raises(ValueError, match=r"block_size in \(32, 128\)"):
         deepgemm.wrapper(mlp, x, block_size=64)
 
 

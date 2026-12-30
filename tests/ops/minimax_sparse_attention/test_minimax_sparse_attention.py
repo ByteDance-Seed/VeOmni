@@ -33,6 +33,7 @@ from veomni.ops.kernels.minimax_sparse_attention._common import (
     _packed_to_padded_indices,
     _unpack,
 )
+from veomni.ops.kernels.minimax_sparse_attention.npu import _prepare_bnsd_inputs
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -290,6 +291,27 @@ def test_bfloat16_block_expansion_matches_boolean_expansion(seq_len, block_size)
     assert actual.dtype == torch.bool
     assert actual.shape == (2, _NUM_GROUPS, seq_len, seq_len)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(("groups", "mask_shape"), [(1, (2, 1)), (2, (4, 1)), (4, (2, 4))])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_npu_bnsd_inputs_keep_one_mask_per_kv_group(groups, mask_shape):
+    torch.manual_seed(42)
+    q, k, v = (torch.randn(2, 5, heads, 8).transpose(1, 2) for heads in (4, groups, groups))
+    keep = torch.rand(2, groups, 5, 5) > 0.5
+    keep[..., 0] = True
+
+    query, key, value, blocked = _prepare_bnsd_inputs(q, k, v, keep)
+    assert blocked.shape == (*mask_shape, 5, 5)
+    actual = F.scaled_dot_product_attention(query, key, value, attn_mask=~blocked)
+    repeats = q.size(1) // groups
+    expected = F.scaled_dot_product_attention(
+        q,
+        k.repeat_interleave(repeats, dim=1),
+        v.repeat_interleave(repeats, dim=1),
+        attn_mask=keep.repeat_interleave(repeats, dim=1),
+    )
+    torch.testing.assert_close(actual.reshape_as(q), expected)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")

@@ -23,6 +23,7 @@ from transformers.initialization import no_init_weights
 from veomni.models.checkpoint.weights import init_empty_weights, load_model_weights, tie_word_embeddings_if_requested
 from veomni.models.configuration_base import as_hf_config
 from veomni.models.registry import get_model_class
+from veomni.plugins import load_plugins, resolve_modeling_loader
 from veomni.utils import logging
 from veomni.utils.env import get_env
 
@@ -136,8 +137,13 @@ class CustomizedModelingLoader(BaseModelLoader):
 
 
 def get_loader(model_config):
-    """Return the HuggingFace or customized loader for ``model_config``."""
-    model_cls = get_model_class(model_config)
+    """Return a HuggingFace, plugin, or customized loader for ``model_config``."""
     if get_env("MODELING_BACKEND") == "hf":
+        model_cls = get_model_class(model_config)
         return HuggingfaceLoader(model_cls=model_cls)
+    load_plugins()
+    custom_loader = resolve_modeling_loader(model_config)
+    if custom_loader is not None:
+        return custom_loader
+    model_cls = get_model_class(model_config)
     return CustomizedModelingLoader(model_cls=model_cls)

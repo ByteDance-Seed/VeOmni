@@ -35,6 +35,7 @@ try:
 except ImportError:
     AutoModelForVision2Seq = AutoModelForImageTextToText
 
+from veomni.plugins import load_plugins, resolve_modeling_config
 from veomni.utils import logging
 from veomni.utils.env import get_env
 from veomni.utils.registry import Registry
@@ -76,6 +77,17 @@ def raise_unsupported_veomni_modeling(model_name: str) -> None:
 def get_model_config(config_path: str, **kwargs):
     """Load a config, replacing it with a registered class when one exists."""
     from .configuration_base import get_veomni_config_class
+
+    if get_env("MODELING_BACKEND") != "hf":
+        load_plugins()
+        custom_cfg = resolve_modeling_config(config_path, **kwargs)
+        if custom_cfg is not None:
+            if not hasattr(custom_cfg, "ops_config"):
+                raise TypeError(
+                    f"Plugin config {type(custom_cfg).__name__} must expose 'ops_config' "
+                    "(wrap the config class with get_veomni_config_class or provide ops_config)."
+                )
+            return custom_cfg
 
     config_dict, _ = PretrainedConfig.get_config_dict(config_path, **kwargs)
     model_type = config_dict.get("model_type", config_dict.get("_class_name"))

@@ -55,7 +55,12 @@ from veomni.distributed.sequence_parallel import (
 from veomni.ops import VeomniOp
 
 from ....mixins.base_mixin import BaseMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DeepseekV41VisionEncoderConfig
@@ -68,6 +73,7 @@ from .processing import (
     IMAGE_START,
     DeepseekV41VisionImageProcessor,
     DeepseekV41VisionPreprocessor,
+    image_token_types,
 )
 
 
@@ -455,16 +461,43 @@ class TrainingMixin(TrainingModuleMixin):
                 scatter_deepseek_v41_visual_embeds(slots, image_embeds)
         return {"conversation_list": conversation}
 
+    @packed_pre_forward("forward")
+    def packed_forward_pre(
+        self,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_hw: torch.Tensor | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if not getattr(self.config, "enable_vision", True):
+            return {"pixel_values": None}
+        if pixel_values is None or pixel_values.numel() == 0:
+            return self.dummy_inputs()
+        if image_grid_hw is None:
+            raise ValueError("`image_grid_hw` must be provided alongside `pixel_values`.")
+        grids = [[int(h), int(w)] for h, w in image_grid_hw.detach().reshape(-1, 2).cpu().tolist()]
+        ratio = self.config.downsample_ratio
+        token_types = [image_token_types(-(-h // ratio), -(-w // ratio)) for h, w in grids]
+        patches = pixel_values.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        vit_metadata = build_deepseek_v41_vit_metadata(
+            grids, self.config.rope_dim, self.config.rope_theta, self.device
+        )
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
+            patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+        return {
+            "pixel_values": patches,
+            "grids": grids,
+            "token_types": token_types,
+            "vit_metadata": vit_metadata,
+        }
+
     def dummy_inputs(self) -> dict[str, Any]:
         ratio, patch = self.config.downsample_ratio, self.config.patch_size
         grids = [[ratio, ratio]]
-        from .processing import image_token_types
-
         pixel_values = torch.zeros(ratio * ratio, 3, patch, patch, device=self.device, dtype=self.dtype)
         vit_metadata = build_deepseek_v41_vit_metadata(
             grids, self.config.rope_dim, self.config.rope_theta, self.device
         )
-        if get_parallel_state().sp_size > 1:
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0)
         return {
             "pixel_values": pixel_values,

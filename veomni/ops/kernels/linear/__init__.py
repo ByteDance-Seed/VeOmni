@@ -40,6 +40,8 @@ The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
 FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 """
 
+from functools import partial
+
 from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
@@ -80,6 +82,7 @@ register_op(
     description="Blockwise FP8 fake-quantized dense linear projection",
     wrapper=standard_qat.wrapper,
     requirement=_QAT_GPU,
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -90,6 +93,7 @@ register_op(
     wrapper=standard_qat.wrapper,
     requirement=_NPU,
     requires=("tilelang",),
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -110,6 +114,9 @@ register_op(
     wrapper=grouped_eager.module_wrapper,
 )
 
+_GROUPED_FP32_ALL_GATHER = partial(standard_qat.all_gather_spec, allow_linear_subclass=True)
+
+
 register_op(
     "linear",
     "grouped",
@@ -117,6 +124,7 @@ register_op(
     description="Blockwise FP8 fake-quantized grouped linear projection",
     wrapper=grouped_qat.module_wrapper,
     requirement=_QAT_GPU,
+    all_gather=_GROUPED_FP32_ALL_GATHER,
 )
 
 register_op(
@@ -127,6 +135,7 @@ register_op(
     wrapper=grouped_qat.module_wrapper,
     requirement=_NPU,
     requires=("tilelang",),
+    all_gather=_GROUPED_FP32_ALL_GATHER,
 )
 
 register_op(
@@ -137,6 +146,7 @@ register_op(
     wrapper=standard_deepgemm.wrapper,
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -147,6 +157,7 @@ register_op(
     wrapper=grouped_deepgemm.wrapper,
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
+    all_gather=_GROUPED_FP32_ALL_GATHER,
 )
 
 register_op(
