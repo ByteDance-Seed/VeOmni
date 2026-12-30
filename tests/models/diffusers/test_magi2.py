@@ -17,15 +17,113 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import save_file
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.tiny_configs import tiny_magi2_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from veomni.arguments import OpsImplementationConfig
+from veomni.models import build_foundation_model, load_model_weights
 from veomni.models.diffusers.magi2.attention import FourierRope, apply_rope, attention_with_sinks
+from veomni.models.diffusers.magi2.configuration_magi2 import Magi2Config
 from veomni.models.diffusers.magi2.moe import Magi2Experts
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def _build(config, dtype="float32", device="cpu"):
+    return build_foundation_model(
+        config,
+        torch_dtype=dtype,
+        init_device=device,
+        ops_implementation=OpsImplementationConfig(attn_implementation="eager", rms_norm_implementation="eager"),
+    )
+
+
+def _sample():
+    # Interleaved modalities. Row 5 is a video reference, row 6 is text padding.
+    return dict(
+        x=torch.randn(7, 8, requires_grad=True),
+        text=torch.randn(3, 12, requires_grad=True),
+        coords=torch.tensor([[i, i / 2, 0, 1, 3, 1, 4, 3, 1, 2] for i in range(7)]),
+        modality=torch.tensor([2, 0, 1, 0, 2, 0, 2]),
+        time_features=torch.randn(7, 8),
+        valid=6,
+        training_target=torch.randn(7, 8),
+        loss_mask=torch.tensor([1, 1, 1, 1, 1, 0, 1]),
+    )
+
+
+def test_magi2_joint_training(tmp_path):
+    torch.manual_seed(73)
+    tiny_magi2_config().save_pretrained(tmp_path)
+    model = _build(str(tmp_path))
+    model.activation_checkpointing_enable({"use_reentrant": False})
+    experts = model.block.layers[1].mlp.moe_mlp
+    model.freeze_routed_experts()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0)
+    sample = _sample()
+    out = model(**sample)
+    pred = out.predictions[0]
+    target = sample["training_target"]
+    torch.testing.assert_close(out.loss["mse_video"], F.mse_loss(pred[[1, 3], :4], target[[1, 3], :4]))
+    torch.testing.assert_close(out.loss["mse_audio"], F.mse_loss(pred[2], target[2]))
+    assert not pred[[0, 4, 6]].count_nonzero() and not pred[[1, 3, 5], 4:].count_nonzero()
+    sum(out.loss.values()).backward()
+    assert experts.W_gate_up.grad is None and experts.W_down.grad is None
+    assert sample["text"].grad[-1].count_nonzero() == 0
+    projection = model.block.layers[0].attention.linear_qkv.weight
+    for tensor in (projection, experts.router.weight, sample["text"], sample["x"]):
+        assert torch.isfinite(tensor.grad).all() and tensor.grad.abs().sum() > 0
+    before = projection.detach().clone()
+    optimizer.step()
+    assert not torch.equal(before, projection)
+
+
+def test_magi2_safetensors_and_microbatch(tmp_path):
+    torch.manual_seed(47)
+    model = _build(tiny_magi2_config(), "bfloat16")
+    model.block.layers[1].mlp.moe_mlp.router.expert_bias.normal_()
+    save_file(model.state_dict(), tmp_path / "model.safetensors")
+    loaded = _build(tiny_magi2_config(), "bfloat16", "meta")
+    assert all(tensor.is_meta for tensor in loaded.state_dict().values())
+    load_model_weights(loaded, str(tmp_path), init_device="cpu")
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict(), atol=0, rtol=0)
+
+    first, second = _sample(), _sample()
+    # Omit the audio row from the shorter sample.
+    second["valid"] -= 1
+    for key in ("x", "coords", "modality", "time_features", "training_target", "loss_mask"):
+        second[key] = second[key][[0, 1, 3, 4, 5, 6]]
+    batch = {key: [first[key], second[key]] for key in first}
+    out = loaded(**batch, modality_sizes=[(3, 1, 3), (3, 0, 3)])
+    a, b = model(**first), model(**second)
+    assert b.loss["mse_audio"] == 0
+    torch.testing.assert_close(out.predictions, a.predictions + b.predictions)
+    for key, loss in out.loss.items():
+        torch.testing.assert_close(loss, (a.loss[key] + b.loss[key]) / 2)
+
+
+def test_magi2_rejects_unsupported_expert_quantization():
+    ops = OpsImplementationConfig(
+        attn_implementation="eager", moe_implementation={"name": "qat", "kwargs": {"dtype": "fp8"}}
+    )
+    with pytest.raises(ValueError, match="MAGI-2.*moe_implementation"):
+        build_foundation_model(tiny_magi2_config(), init_device="meta", ops_implementation=ops)
+
+
+def test_magi2_base_meta():
+    # sand-ai/MAGI-2@b2622a9, 41 safetensors headers. No checkpoint data needed.
+    with torch.device("meta"):
+        model = _build(Magi2Config(), "bfloat16", "meta")
+    state = model.state_dict()
+    assert len(state) == 856
+    assert sum(p.numel() for p in model.parameters()) == 482_259_313_024
+    assert sum(v.nbytes for v in state.values()) == 965_086_119_424
+    assert state["block.layers.0.attention.linear_qkv.weight"].shape == (30720, 6144)
+    assert state["block.layers.37.mlp.moe_mlp.W_gate_up"].shape == (4096, 4096, 512)
+    assert state["block.layers.37.mlp.moe_mlp.W_down"].shape == (4096, 512, 2048)
 
 
 def test_gqa_sinks_match_explicit_zero_value_token():

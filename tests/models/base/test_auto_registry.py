@@ -69,6 +69,9 @@ from tests.models.tiny_configs import (
     tiny_ltx2_3_config as _tiny_ltx2_3_config,
 )
 from tests.models.tiny_configs import (
+    tiny_magi2_config as _tiny_magi2_config,
+)
+from tests.models.tiny_configs import (
     tiny_minimax_h3_config as _tiny_minimax_h3_config,
 )
 from tests.models.tiny_configs import (
@@ -745,6 +748,13 @@ _MODEL_CASES = (
         stamps_hf_attn=False,
     ),
     _ModelCase(
+        model_type="magi2",
+        config_factory=_tiny_magi2_config,
+        architectures=("Magi2Transformer",),
+        has_registered_config=True,
+        eager_ops=(("block.layers.0.attention.pre_norm.veomni_rms_norm", "rms_norm"),),
+    ),
+    _ModelCase(
         model_type="MiniMaxH3DiTModel",
         config_factory=_tiny_minimax_h3_config,
         architectures=("MiniMaxH3DiTModel",),
@@ -889,7 +899,7 @@ def test_build_foundation_model_requires_ops_config():
 @pytest.mark.launch_plan(
     provider=lambda context: (
         _CPU_LAUNCH
-        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel", "magi2"}
         else _ACCELERATOR_LAUNCH
     )
 )
@@ -993,7 +1003,7 @@ def test_model_registry_entries(model_case: _ModelCase):
 @pytest.mark.launch_plan(
     provider=lambda context: (
         _CPU_LAUNCH
-        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel"}
+        if context.params["model_case"].model_type in {"HunyuanVideo15Model", "QwenImage21Transformer2DModel", "magi2"}
         else _ACCELERATOR_LAUNCH
     )
 )
