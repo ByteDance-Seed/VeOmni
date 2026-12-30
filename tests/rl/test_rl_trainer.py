@@ -262,12 +262,15 @@ def test_parallelized_optimizer_step_always_syncs_grads_even_with_zero_clip(tmp_
     (-out["log_probs"].mean()).backward()
 
     # Even with max_grad_norm=0.0, parallelized models must still invoke
-    # veomni_clip_grad_norm so DDP+SP dp_sp gradient sync is never skipped.
+    # veomni_clip_grad_norm inside the named parallel-state scope so DDP+SP
+    # dp_sp gradient sync is never skipped.
     with (
         mock.patch.object(trainer, "_should_parallelize", return_value=True),
+        mock.patch.object(rl_trainer_mod, "use_parallel_state", return_value=mock.MagicMock()) as ps_mock,
         mock.patch.object(rl_trainer_mod, "veomni_clip_grad_norm", return_value=torch.tensor(0.5)) as clip_mock,
     ):
         step_out = trainer.optimizer_step(max_grad_norm=0.0)
+    ps_mock.assert_called_once_with(trainer.parallel_state_name)
     clip_mock.assert_called_once_with(model, 0.0)
     assert step_out["grad_norm"] == pytest.approx(0.5)
 
