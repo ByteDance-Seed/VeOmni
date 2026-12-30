@@ -24,9 +24,11 @@ from tests.models.tiny_configs import tiny_magi2_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from veomni.arguments import OpsImplementationConfig
 from veomni.models import build_foundation_model, load_model_weights
-from veomni.models.diffusers.magi2.attention import FourierRope, apply_rope, attention_with_sinks
+from veomni.models.diffusers.magi2.attention import FourierRope, apply_rope
 from veomni.models.diffusers.magi2.configuration_magi2 import Magi2Config
+from veomni.models.diffusers.magi2.modeling_magi2 import Magi2Transformer
 from veomni.models.diffusers.magi2.moe import Magi2Experts
+from veomni.ops import VeomniOp
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -64,6 +66,7 @@ def test_magi2_joint_training(tmp_path):
     model.freeze_routed_experts()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0)
     sample = _sample()
+    sample["coords"][-1] = torch.nan
     out = model(**sample)
     pred = out.predictions[0]
     target = sample["training_target"]
@@ -103,6 +106,15 @@ def test_magi2_safetensors_and_microbatch(tmp_path):
     torch.testing.assert_close(out.predictions, a.predictions + b.predictions)
     for key, loss in out.loss.items():
         torch.testing.assert_close(loss, (a.loss[key] + b.loss[key]) / 2)
+    sum(out.loss.values()).backward()
+    assert torch.isfinite(loaded.block.layers[0].attention.sinks.grad).all()
+
+
+def test_magi2_attention_selection():
+    model = Magi2Transformer(tiny_magi2_config(), attn_implementation="eager")
+    assert all(layer.attention.veomni_attn.impl == "eager" for layer in model.block.layers)
+    with pytest.raises(ValueError, match="MAGI-2 requires eager"):
+        Magi2Transformer(tiny_magi2_config(), attn_implementation="sdpa")
 
 
 def test_magi2_rejects_unsupported_expert_quantization():
@@ -118,6 +130,7 @@ def test_magi2_base_meta():
     with torch.device("meta"):
         model = _build(Magi2Config(), "bfloat16", "meta")
     state = model.state_dict()
+    assert all(tensor.is_meta for tensor in state.values())
     assert len(state) == 856
     assert sum(p.numel() for p in model.parameters()) == 482_259_313_024
     assert sum(v.nbytes for v in state.values()) == 965_086_119_424
@@ -133,14 +146,16 @@ def test_gqa_sinks_match_explicit_zero_value_token():
     ]
     q, k, v, sinks = inputs
     valid = 5
-    actual = attention_with_sinks(q, k, v, sinks, valid)
+    attention = VeomniOp("attention", "bidirectional_sink", "eager")
+    with pytest.raises(ValueError, match="one sink"):
+        attention(q, k, v, sinks[None])
+    actual = attention(q[:valid], k, v, sinks)
 
     # Independent oracle: append one key logit and one zero value to every head, then use a single softmax.
-    keys, values = (t[:valid].repeat_interleave(2, dim=1).transpose(0, 1) for t in (k, v))
+    keys, values = (t.repeat_interleave(2, dim=1).transpose(0, 1) for t in (k, v))
     logits = (q[:valid].transpose(0, 1) @ keys.transpose(1, 2)) / 8**0.5
     weights = torch.cat((logits, sinks[:, None, None].expand(-1, valid, 1)), dim=-1).softmax(-1)
     expected = (weights @ F.pad(values, (0, 0, 0, 1))).transpose(0, 1)
-    expected = F.pad(expected, (0, 0, 0, 0, 0, 1))
     torch.testing.assert_close(actual, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
     grad = torch.randn(actual.shape, generator=rng)
@@ -186,8 +201,13 @@ def _all_experts(module, config, inputs):
 def test_magi2_routed_experts(frozen):
     torch.manual_seed(532)
     config = tiny_magi2_config().moe_config
-    width = config.split_merge_intermediate_size
-    module = Magi2Experts(width, config).requires_grad_(not frozen)
+    # Exercise both padded grouped GEMMs in the frozen case.
+    if frozen:
+        config.expert_intermediate_size = 6
+    width = 6 * config.num_heads if frozen else config.split_merge_intermediate_size
+    module = Magi2Experts(width, config)
+    module.W_gate_up.requires_grad_(not frozen)
+    module.W_down.requires_grad_(not frozen)
     # Force one selected and one unused expert per head, regardless of their uncorrected scores.
     bias = module.router.expert_bias.view(config.num_heads, -1)
     bias[:, 0] = 2.0

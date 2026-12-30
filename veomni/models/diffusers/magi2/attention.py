@@ -12,15 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager joint attention for MAGI-2. The checkpoint uses partial rotary embeddings and a sink per query head."""
-
-from contextlib import nullcontext
+"""Joint attention for MAGI-2. The checkpoint uses partial rotary embeddings and a sink per query head."""
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .configuration_magi2 import Magi2Config
+from .configuration_magi2 import Magi2Config, sink_attention
 from .layers import ForwardContext, GroupedLinear, RMSNorm
 
 
@@ -59,30 +57,11 @@ def apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     return torch.cat((left * cos - right * sin, right * cos + left * sin, x[..., width:]), dim=-1)
 
 
-def attention_with_sinks(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int
-) -> torch.Tensor:
-    """Bidirectional GQA on the valid prefix of [tokens, heads, dim]. This eager path uses quadratic memory."""
-    rows, heads, dim = q.shape
-    groups = k.size(1)
-    # Flatten the queries sharing one KV head into a single matrix without expanding K/V.
-    queries = q[:valid].transpose(0, 1).reshape(groups, (heads // groups) * valid, dim)
-    with torch.autocast(q.device.type, enabled=False) if not q.is_meta else nullcontext():
-        scores = torch.bmm(queries.float(), k[:valid].float().permute(1, 2, 0)) * dim**-0.5
-        values = torch.bmm(scores.softmax(-1), v[:valid].float().transpose(0, 1))
-        # Inference rounds ordinary attention before the zero-value sink rescales it. Keep logsumexp
-        # differentiable: the probability mass assigned to real tokens depends on both Q and K.
-        log_mass = scores.logsumexp(-1).view(heads, valid)
-        keep = torch.sigmoid(log_mass - sinks.float()[:, None])
-        values = values.view(heads, valid, dim).to(q.dtype)
-        result = (values.float() * keep.unsqueeze(-1)).to(q.dtype)
-    return F.pad(result.transpose(0, 1), (0, 0, 0, 0, 0, rows - valid))
-
-
 class Magi2Attention(nn.Module):
     def __init__(self, config: Magi2Config, num_modality: int):
         super().__init__()
         hidden = config.hidden_size
+        self.veomni_attn = sink_attention(config.ops_config.attn_implementation)
         self.head_dim = config.head_dim
         self.heads = (config.num_heads_q, config.num_heads_kv, config.num_heads_kv)
         self.pre_norm = RMSNorm(config, hidden, num_modality)
@@ -98,9 +77,12 @@ class Magi2Attention(nn.Module):
         qkv = self.linear_qkv(x, ctx.sizes).unflatten(-1, (-1, self.head_dim))
         q, k, v = qkv.split(self.heads, dim=1)
         # Projections and norms operate on modality groups, whereas coordinates and padding use sequence order.
-        q = apply_rope(self.q_norm(q, ctx.sizes)[ctx.inv_perm], rope).to(v.dtype)
-        k = apply_rope(self.k_norm(k, ctx.sizes)[ctx.inv_perm], rope).to(v.dtype)
-        attended = attention_with_sinks(q, k, v[ctx.inv_perm], self.sinks, ctx.valid)
+        rows = ctx.inv_perm[: ctx.valid]
+        q = apply_rope(self.q_norm(q, ctx.sizes)[rows], rope[: ctx.valid]).to(v.dtype)
+        k = apply_rope(self.k_norm(k, ctx.sizes)[rows], rope[: ctx.valid]).to(v.dtype)
+        attended = self.veomni_attn(q, k, v[rows], self.sinks)
+        if ctx.valid < x.size(0):
+            attended = F.pad(attended, (0, 0, 0, 0, 0, x.size(0) - ctx.valid))
         gate = self.linear_g(x.float(), ctx.sizes).float().sigmoid()
         gated = attended[ctx.perm].float() * gate.unsqueeze(-1)
         return self.linear_proj(gated.flatten(1).to(v.dtype), ctx.sizes)

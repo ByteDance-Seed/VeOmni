@@ -19,15 +19,27 @@ class ForwardContext:
     @classmethod
     def from_modality(cls, modality: torch.Tensor, valid: int, sizes: tuple[int, int, int] | None = None):
         """Group video, audio and text once. Preserve row order within each group."""
+        if modality.ndim != 1 or modality.dtype not in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError("Expected a vector of integer modality IDs.")
+        if sizes is not None and (
+            len(sizes) != 3 or any(type(n) is not int or n < 0 for n in sizes) or sum(sizes) != modality.numel()
+        ):
+            raise ValueError("Expected video, audio and text counts including padding.")
         if modality.device.type == "cpu":
+            if ((modality < 0) | (modality > 2)).any():
+                raise ValueError("Expected video (0), audio (1) or text (2) modality IDs.")
             counts = tuple(torch.bincount(modality.long(), minlength=3).tolist())
             if sizes is not None and tuple(sizes) != counts:
                 raise ValueError("modality_sizes does not match the input modality IDs.")
             sizes = counts
         elif sizes is None:
             raise ValueError("Pass modality_sizes from the collator to avoid synchronizing device token counts.")
-        if len(sizes) != 3 or any(not isinstance(n, int) or n < 0 for n in sizes) or sum(sizes) != modality.numel():
-            raise ValueError("Expected video, audio and text counts including padding.")
         perm = modality.argsort(stable=True)
         return cls(perm, perm.argsort(), sizes, valid)
 
@@ -48,7 +60,8 @@ class GroupedLinear(nn.Module):
         x = x.to(self.weight.dtype)
         if self.num_modality == 1:
             return F.linear(x, self.weight)
-        return torch.cat([F.linear(part, w) for part, w in zip(x.split(sizes), self.weight.chunk(self.num_modality))])
+        weights = self.weight.chunk(self.num_modality)
+        return torch.cat([F.linear(part, w) for part, w in zip(x.split(sizes), weights, strict=True)])
 
 
 def unweighted_norm(config):
@@ -69,5 +82,5 @@ class RMSNorm(nn.Module):
         if self.num_modality == 1:
             result = normed * weights[0]
         else:
-            result = torch.cat([part * w for part, w in zip(normed.split(sizes), weights)])
+            result = torch.cat([part * w for part, w in zip(normed.split(sizes), weights, strict=True)])
         return result.to(self.out_dtype or x.dtype)

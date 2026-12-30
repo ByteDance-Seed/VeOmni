@@ -3,7 +3,16 @@
 from dataclasses import asdict, dataclass, field
 
 from veomni.models.configuration_base import VeOmniPretrainedConfig
-from veomni.ops import OpsSelection
+from veomni.ops import OpsSelection, VeomniOp
+
+
+def sink_attention(implementation: str) -> VeomniOp:
+    """Resolve the requested backend before allocating the expert banks."""
+    if implementation in ("eager", "veomni_eager"):
+        return VeomniOp("attention", "bidirectional_sink", "eager")
+    if implementation in ("flash_attention_2", "veomni_flash_attention_2"):
+        return VeomniOp("attention", "bidirectional_sink", "torch_npu")
+    raise ValueError("MAGI-2 requires eager attention or flash_attention_2 on Ascend with native sink gradients.")
 
 
 @dataclass
@@ -84,6 +93,7 @@ class Magi2Config(VeOmniPretrainedConfig):
         state = get_parallel_state()
         if state.sp_enabled or state.ep_enabled:
             raise NotImplementedError("MAGI-2 requires a complete sequence and local experts on each rank.")
+        sink_attention(self.ops_config.attn_implementation)
         for op in ("linear", "gated_mlp", "moe", "mhc", "rotary_pos_emb"):
             name = f"{op}_implementation"
             choices = OpsSelection.from_config_value(getattr(self.ops_config, name)).all_impls()

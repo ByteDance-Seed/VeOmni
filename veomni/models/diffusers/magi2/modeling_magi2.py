@@ -15,7 +15,7 @@ from transformers.modeling_outputs import ModelOutput
 from veomni.models.modeling_base import VeOmniPreTrainedModel
 
 from .attention import FourierRope, Magi2Attention
-from .configuration_magi2 import Magi2Config
+from .configuration_magi2 import Magi2Config, sink_attention
 from .layers import ForwardContext, GroupedLinear, RMSNorm, unweighted_norm
 from .moe import Magi2Experts, Magi2MLP, Magi2MoELayer, Magi2Router
 
@@ -62,7 +62,7 @@ class Magi2PostAdapter(nn.Module):
         video, audio, text = hidden.flatten(1).split(ctx.sizes)
         outputs = []
         for rows, proj in ((video, self.final_linear_video), (audio, self.final_linear_audio)):
-            normed = self.norm(rows.float(), eps=1e-6)
+            normed = self.norm(rows.float(), eps=1e-6) if rows.size(0) else rows.float()
             prediction = proj(normed.to(proj.weight.dtype)).float()
             outputs.append(F.pad(prediction, (0, self.out_dim - proj.out_features)))
         outputs.append(hidden.new_zeros((text.size(0), self.out_dim), dtype=torch.float32))
@@ -131,6 +131,7 @@ class Magi2Transformer(VeOmniPreTrainedModel):
     def __init__(self, config: Magi2Config, attn_implementation=None, **kwargs):
         if attn_implementation is not None:
             config._attn_implementation = attn_implementation
+        config.validate_build_prerequisites()
         super().__init__(config)
         self.pre_adapter = Magi2PreAdapter(config)
         self.block = nn.Module()
@@ -143,10 +144,7 @@ class Magi2Transformer(VeOmniPreTrainedModel):
         return self.block.layers[0].attention.linear_qkv.weight.dtype
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        if attn_implementation not in ("eager", "veomni_eager"):
-            raise ValueError(
-                "MAGI-2 currently requires attn_implementation='eager' for differentiable attention sinks."
-            )
+        sink_attention(attn_implementation)
         return attn_implementation
 
     def freeze_routed_experts(self):
@@ -171,14 +169,23 @@ class Magi2Transformer(VeOmniPreTrainedModel):
 
     def _predict(self, x, text, coords, modality, time_features, valid, modality_sizes):
         length = x.size(0)
-        if x.shape != (length, self.post_adapter.out_dim) or modality.shape != (length,) or coords.size(0) != length:
+        if (
+            x.shape != (length, self.post_adapter.out_dim)
+            or modality.shape != (length,)
+            or coords.ndim != 2
+            or coords.size(0) != length
+        ):
             raise ValueError("Expected one latent, coordinate and modality row per sequence token.")
-        if not isinstance(valid, int) or not 0 < valid <= length:
+        if type(valid) is not int or not 0 < valid <= length:
             raise ValueError("valid must specify a non-empty prefix of the input sequence.")
         ctx = ForwardContext.from_modality(modality, valid, modality_sizes)
         if text.shape != (ctx.sizes[2], self.config.text_in_channels):
             raise ValueError("text must contain one feature vector per text token, including padding.")
-        if time_features.shape[0] != length or time_features.size(1) > self.pre_adapter.video_embedder.out_features:
+        if (
+            time_features.ndim != 2
+            or time_features.size(0) != length
+            or time_features.size(1) > self.pre_adapter.video_embedder.out_features
+        ):
             raise ValueError("Expected time features per token fitting in the residual stream width.")
 
         rope = self.pre_adapter.rope(coords)
@@ -222,7 +229,8 @@ class Magi2Transformer(VeOmniPreTrainedModel):
         Pass latent rows [L, max(video_channels, audio_channels)], compact text features,
         coordinates [L, 10], modality IDs (video=0, audio=1, text=2), and per-row time features.
         On accelerators supply host modality counts including padding. Optional MSE targets
-        use the same layout as x. Set loss_mask [L] to zero on reference rows.
+        use the same layout as x. Set loss_mask [L] to zero on reference rows. A microbatch
+        averages samples equally, with zero contribution from a sample's absent modalities.
         """
         if isinstance(x, list):
             columns = (x, text, coords, modality, time_features, valid, modality_sizes, training_target, loss_mask)

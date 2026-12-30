@@ -24,12 +24,13 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.attention.utils import UlyssesHelperRecorder
 from tests.ops.tol import ATTN_ATOL, ATTN_GRAD_ATOL, ATTN_GRAD_RTOL, ATTN_RTOL
 from tests.ops.utils import is_nvidia_cuda_available
-from veomni.ops import OP_REGISTRY, resolve_op
+from veomni.ops import OP_REGISTRY, VeomniOp, resolve_op
 from veomni.ops.kernels.attention.standard import flash as flash_backend
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 class _FakeAttentionModule(nn.Module):
@@ -696,3 +697,28 @@ def test_hub_flash_loader_reports_missing_kernels_dependency(monkeypatch):
             install_backend._load_veomni_local_flash_kernel("veomni_flash_attention_2_hub")
     finally:
         install_backend._load_hub_flash_kernel.cache_clear()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Fused sink attention requires Ascend")
+@pytest.mark.parametrize(("q_len", "kv_len"), [(15, 15), (129, 257)])
+def test_npu_bidirectional_sink_attention(q_len, kv_len):
+    """Check the four gradients, including the contribution of the normalizer to dQ and dK."""
+    device = get_device_type()
+    generator = torch.Generator().manual_seed(187)
+    inputs = [
+        torch.randn(length, heads + 1, 128, generator=generator).to(device, torch.bfloat16)[:, :heads].requires_grad_()
+        for length, heads in ((q_len, 64), (kv_len, 8), (kv_len, 8))
+    ]
+    inputs.append(torch.linspace(-2.5, 5, 64, device=device, requires_grad=True))
+    attention = VeomniOp("attention", "bidirectional_sink", "torch_npu")
+    with pytest.raises(ValueError, match="BF16"):
+        attention(*(tensor.float() for tensor in inputs))
+    actual = attention(*inputs)
+    expected = VeomniOp("attention", "bidirectional_sink", "eager")(*inputs)
+    torch.testing.assert_close(actual, expected, atol=ATTN_ATOL, rtol=ATTN_RTOL)
+    grad = torch.randn(actual.shape, generator=generator).to(actual)
+    actual_grads = torch.autograd.grad(actual, inputs, grad)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    for got, ref in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(got, ref, atol=ATTN_GRAD_ATOL, rtol=ATTN_GRAD_RTOL)

@@ -94,6 +94,8 @@ class Magi2Experts(nn.Module):
     def __init__(self, width: int, config: Magi2MoEConfig):
         super().__init__()
         self.num_heads = config.num_heads
+        if width % self.num_heads:
+            raise ValueError("The routed width must be divisible by the number of MoE heads.")
         dim = width // config.num_heads
         count = config.num_heads * config.num_experts
         intermediate = config.expert_intermediate_size
