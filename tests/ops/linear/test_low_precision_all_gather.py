@@ -244,6 +244,25 @@ def test_tensorwise_empty_input_rejects_mismatched_operands(mesh):
         )
 
 
+@pytest.mark.parametrize("requires_grad", [True, False])
+def test_sync_offload_reserves_budget_for_activations(requires_grad):
+    from veomni.distributed.offloading import OffloadPolicy, custom_save_on_cpu
+
+    x = torch.randn(32, 32, requires_grad=requires_grad)
+    weight = nn.Parameter(torch.randn_like(x), requires_grad=requires_grad)
+    offload = custom_save_on_cpu(gpu_limit_in_gb=x.nbytes / 1024**3)
+    packed = offload.pack_hook(weight)
+    assert packed[0] is OffloadPolicy.IGNORE
+    assert offload.unpack_hook(packed) is weight
+    assert offload.cur_gpu_ram_in_mb == 0
+
+    kept = offload.pack_hook(x)
+    assert kept[0] is OffloadPolicy.KEEP_ON_GPU
+    assert offload.pack_hook(torch.randn_like(x, requires_grad=requires_grad))[0] is OffloadPolicy.OFFLOAD
+    assert offload.unpack_hook(kept) is x
+    assert offload.cur_gpu_ram_in_mb == 0
+
+
 def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
     from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 

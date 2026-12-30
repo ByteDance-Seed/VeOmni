@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar, Protocol
 
-from ...utils.device import IS_MLU_AVAILABLE, IS_NPU_AVAILABLE, IS_XPU_AVAILABLE
+from ...utils.device import IS_MLU_AVAILABLE, IS_NPU_AVAILABLE, IS_XPU_AVAILABLE, get_torch_device
 from .gpu import NVIDIA_GPU, ROCM_GPU, GpuPlatform
 
 
@@ -86,6 +86,26 @@ class NpuKernelRequirement:
         if self.matches():
             return
         raise RuntimeError("NpuKernelRequirement is not satisfied (torch_npu device is unavailable)")
+
+
+@dataclass(frozen=True)
+class Ascend950Requirement(NpuKernelRequirement):
+    """Require the Ascend 950 quantization kernels when binding a projection."""
+
+    def matches(self) -> bool:
+        """Check the SoC without asking for the current device before rank setup."""
+        if not super().matches():
+            return False
+        npu = get_torch_device()
+        if not npu.device_count():
+            return False
+        name = npu.get_device_name(0)
+        return "Ascend950" in name or "Ascend910_95" in name
+
+    def check(self) -> None:
+        """Reject an explicit selection on unsupported Ascend devices."""
+        if not self.matches():
+            raise RuntimeError("torch_npu low-precision projections require Ascend 950.")
 
 
 @dataclass(frozen=True)

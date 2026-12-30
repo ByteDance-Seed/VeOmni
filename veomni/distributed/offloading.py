@@ -37,6 +37,10 @@ class custom_save_on_cpu(saved_tensors_hooks):
         self.cur_gpu_ram_in_mb = 0.0
 
         def pack_to_cpu(tensor: torch.Tensor) -> Tuple[OffloadPolicy, torch.device, torch.Tensor]:
+            # Custom projections may save a parameter directly, without a transpose.
+            # Leave its storage lifetime to the module or FSDP.
+            if isinstance(tensor, torch.nn.Parameter):
+                return (OffloadPolicy.IGNORE, tensor.device, tensor)
             # FSDP frees and repopulates these payload/scale buffers on reshard
             # and unshard. Keep their identity instead of offloading a second copy.
             if isinstance(tensor, (FP8ExpertWeight, MXFP8GatheredWeight)) or is_tensorwise_fp8_weight(tensor):
