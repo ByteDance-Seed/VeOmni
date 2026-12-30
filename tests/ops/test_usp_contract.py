@@ -92,82 +92,10 @@ def test_usp_rejects_attention_modifiers_before_collectives(monkeypatch, modifie
         flash.flash_attention_forward(module, q, q, q, None, **modifier)
 
 
-def test_dpo_concatenated_forward_restores_zigzag_order(monkeypatch):
-    import veomni.data.data_collator as dc
-    import veomni.distributed.sequence_parallel.data as sp_data
-    from veomni.trainer import text_dpo_trainer
-    from veomni.utils.constants import IGNORE_INDEX
-
-    cp_size = 2
-    features = [
-        {
-            "input_ids": torch.tensor([1, 2, 3]),
-            "labels": torch.tensor([IGNORE_INDEX, 2, 3]),
-            "attention_mask": torch.ones(3, dtype=torch.long),
-            "position_ids": torch.arange(3),
-        },
-        {
-            "input_ids": torch.tensor([4, 5, 6, 7]),
-            "labels": torch.tensor([IGNORE_INDEX, 5, 6, 7]),
-            "attention_mask": torch.ones(4, dtype=torch.long),
-            "position_ids": torch.arange(4),
-        },
-    ]
-    # Build per-rank USP batches.
-    batches = []
-    for cp_rank in range(cp_size):
-        state = SimpleNamespace(
-            cp_enabled=True,
-            cp_layout="zigzag",
-            cp_size=cp_size,
-            cp_rank=cp_rank,
-            ulysses_size=1,
-            ulysses_rank=0,
-            sp_size=cp_size,
-            sp_rank=cp_rank,
-            sp_enabled=True,
-            sp_group="fake_sp_group",
-        )
-        monkeypatch.setattr(dc, "get_parallel_state", lambda s=state: s)
-        batches.append(dc.MainCollator()(features))
-
-    # Deterministic per-token log-prob derived purely from token id so we check exact alignment.
-    per_rank_logps = [-0.1 * b["input_ids"].float() for b in batches]
-    per_rank_labels = [b["labels"] for b in batches]
-    state0 = SimpleNamespace(
-        cp_enabled=True,
-        cp_layout="zigzag",
-        cp_size=cp_size,
-        cp_rank=0,
-        ulysses_size=1,
-        ulysses_rank=0,
-        sp_size=cp_size,
-        sp_rank=0,
-        sp_enabled=True,
-        sp_group="fake_sp_group",
-    )
-    monkeypatch.setattr(text_dpo_trainer, "get_parallel_state", lambda: state0)
-    monkeypatch.setattr(sp_data, "get_parallel_state", lambda: state0)
-    monkeypatch.setattr(dc, "get_parallel_state", lambda: state0)
-
-    def fake_gather(tensor, gather_dim=0, group=None):
-        if tensor.dim() == 1:
-            return torch.cat([lp.squeeze(0) for lp in per_rank_logps], dim=0)
-        return torch.cat(per_rank_labels, dim=-1)
-
-    monkeypatch.setattr(text_dpo_trainer, "gather_outputs", fake_gather)
-    trainer = TextDPOTrainer.__new__(TextDPOTrainer)
-    trainer.post_forward = dc.PostCollator()
-    trainer.base = SimpleNamespace(args=SimpleNamespace(dpo_config=SimpleNamespace(average_log_prob=False)))
-
-    def fake_model(**kwargs):
-        return SimpleNamespace(fused_linear_aux=SimpleNamespace(log_probs=per_rank_logps[0]))
-
-    chosen_logps, rejected_logps = trainer.concatenated_forward(fake_model, batches[0])
-    # Doc 0 supervised shifted labels: pos 0 predicts 2 (input_id=1 -> -0.1), pos 1 predicts 3 (input_id=2 -> -0.2) -> -0.3
-    # Doc 1 supervised shifted labels: pos 0 predicts 5 (input_id=4 -> -0.4), pos 1 predicts 6 (-0.5), pos 2 predicts 7 (-0.6) -> -1.5
-    torch.testing.assert_close(chosen_logps, torch.tensor([-0.3]))
-    torch.testing.assert_close(rejected_logps, torch.tensor([-1.5]))
+def test_dpo_rejects_zigzag_before_setup():
+    args = SimpleNamespace(model=SimpleNamespace(accelerator=SimpleNamespace(cp_size=2, cp_layout="zigzag")))
+    with pytest.raises(NotImplementedError, match="DPO"):
+        TextDPOTrainer(args)
 
 
 @pytest.mark.parametrize("extra_outputs", [(), (None, None)])
@@ -270,9 +198,10 @@ def test_usp_rejects_upstream_modeling_backend(monkeypatch):
         auto.check_context_parallel_supported(SimpleNamespace(model_type="qwen3"), "flash_attention_2")
 
 
+@pytest.mark.parametrize("env_value", ["1", "true"])
 @pytest.mark.parametrize("packed", [False, True])
-def test_usp_rejects_deterministic_environment_before_collectives(monkeypatch, packed):
-    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+def test_usp_rejects_deterministic_environment_before_collectives(monkeypatch, env_value, packed):
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", env_value)
     monkeypatch.setattr(flash, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag"))
 
     def forbidden(*args, **kwargs):
@@ -284,6 +213,46 @@ def test_usp_rejects_deterministic_environment_before_collectives(monkeypatch, p
     kwargs = {"cu_seq_lens_q": torch.tensor([0, 8, 16], dtype=torch.int32)} if packed else {}
     with pytest.raises(NotImplementedError, match="deterministic"):
         flash.flash_attention_forward(module, q, q, q, None, **kwargs)
+
+
+def test_usp_rejects_missing_impl_and_incomplete_varlen_metadata_before_collectives(monkeypatch):
+    from veomni.distributed.sequence_parallel import ring_attention as ring
+
+    monkeypatch.setattr(ring, "FA_BACKENDS", frozenset({"fa2"}))
+    monkeypatch.setattr(flash, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, cp_layout="zigzag"))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid USP call entered an Ulysses collective")
+
+    monkeypatch.setattr(flash, "prepare_ulysses_qkv", forbidden)
+    q = torch.zeros(1, 2, 8, 4, dtype=torch.bfloat16)
+
+    none_impl_module = SimpleNamespace(config=SimpleNamespace(_attn_implementation=None), is_causal=True)
+    with pytest.raises(NotImplementedError, match="None"):
+        flash.flash_attention_forward(none_impl_module, q, q, q, None)
+
+    valid_module = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation="veomni_flash_attention_2"), is_causal=True
+    )
+    with pytest.raises(ValueError, match="Packed USP requires"):
+        flash.flash_attention_forward(
+            valid_module, q, q, q, None, usp_cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32)
+        )
+
+
+def test_zigzag_ring_rejects_odd_local_seqlen_before_collectives(monkeypatch):
+    from veomni.distributed.sequence_parallel import ring_attention as ring
+
+    monkeypatch.setattr(ring, "FA_BACKENDS", frozenset({"fa2"}))
+    monkeypatch.setattr(ring, "FA_BACKEND", "fa2")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("odd-length zigzag ring call entered collectives")
+
+    monkeypatch.setattr(ring._RingFlashAttn, "apply", staticmethod(forbidden))
+    q = torch.zeros(1, 7, 2, 4, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="even local sequence length"):
+        ring.zigzag_ring_flash_attn_func(q, q, q, group=object(), backend="fa2")
 
 
 def test_usp_rejects_sequence_classification(monkeypatch):

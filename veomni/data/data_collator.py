@@ -486,9 +486,16 @@ class SequenceParallelCollator(DataCollator):
         position_ids = batch.get("position_ids")
         if position_ids is None:
             return None
-        pack_dim = self.collate_infos["position_ids"].pack_dim
+        position_info = self.collate_infos["position_ids"]
+        pack_dim = position_info.pack_dim
         pre_pad_len = position_ids.size(pack_dim)
-        padded = self.sp_padding("position_ids", position_ids, dim=pack_dim, pad_value=0)
+        padded = self.sp_padding(
+            "position_ids",
+            position_ids,
+            dim=pack_dim,
+            pad_value=0,
+            pad_scale=position_info.sp_pad_scale or 1,
+        )
         tail_padding_length = known_tail_padding_length + padded.size(pack_dim) - pre_pad_len
 
         pos = padded
@@ -579,46 +586,49 @@ class SequenceParallelCollator(DataCollator):
         # indices. Must be computed BEFORE any feature (incl. position_ids) is
         # sliced, matching constraint 13 (FA kwargs on full position_ids).
         self._cp_cu_seqlens = None
-        if self.cp_size > 1:
-            self._cp_cu_seqlens = self._compute_cp_cu_seqlens(batch, linear_attn_tail_padding_length)
+        try:
+            if self.cp_size > 1:
+                self._cp_cu_seqlens = self._compute_cp_cu_seqlens(batch, linear_attn_tail_padding_length)
 
-        for key in batch.keys():
-            collate_info: DataCollateInfo = self.collate_infos.get(key, None)
-            if collate_info is None:
-                continue
-            pack_dim = collate_info.pack_dim
-            sp_slice = collate_info.sp_slice
-            sp_pad_value = collate_info.sp_pad_value
-            sp_pad_scale = collate_info.sp_pad_scale
-            if sp_pad_value is not None:
-                # sp padding
-                pre_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
-                batch[key] = self.sp_padding(
-                    key,
-                    batch[key],
-                    dim=pack_dim,
-                    pad_value=sp_pad_value,
-                    pad_scale=sp_pad_scale,
-                )
-                post_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
-                if key in vit_sp_pad:
-                    vit_sp_pad[key] = post_pad_len - pre_pad_len
-                if key == "position_ids":
-                    linear_attn_tail_padding_length += post_pad_len - pre_pad_len
+            for key in batch.keys():
+                collate_info: DataCollateInfo = self.collate_infos.get(key, None)
+                if collate_info is None:
+                    continue
+                pack_dim = collate_info.pack_dim
+                sp_slice = collate_info.sp_slice
+                sp_pad_value = collate_info.sp_pad_value
+                sp_pad_scale = collate_info.sp_pad_scale
+                if sp_pad_value is not None:
+                    # sp padding
+                    pre_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
+                    batch[key] = self.sp_padding(
+                        key,
+                        batch[key],
+                        dim=pack_dim,
+                        pad_value=sp_pad_value,
+                        pad_scale=sp_pad_scale,
+                    )
+                    post_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
+                    if key in vit_sp_pad:
+                        vit_sp_pad[key] = post_pad_len - pre_pad_len
+                    if key == "position_ids":
+                        linear_attn_tail_padding_length += post_pad_len - pre_pad_len
 
-            if sp_slice and key != "position_ids":  # position_ids should be sp sliced after precompute fa kwargs
-                # sp slice
-                batch[key] = self.sp_slice(key, batch[key], dim=pack_dim)
+                if sp_slice and key != "position_ids":  # position_ids should be sp sliced after precompute fa kwargs
+                    # sp slice
+                    batch[key] = self.sp_slice(key, batch[key], dim=pack_dim)
 
-        add_flash_attention_kwargs_from_position_ids(batch, linear_attn_tail_padding_length)
-        if self.cp_size > 1 and self._cp_cu_seqlens is not None:
-            from ..distributed.sequence_parallel.data import prepare_usp_metadata
+            add_flash_attention_kwargs_from_position_ids(batch, linear_attn_tail_padding_length)
+            if self.cp_size > 1 and self._cp_cu_seqlens is not None:
+                from ..distributed.sequence_parallel.data import prepare_usp_metadata
 
-            batch.update(prepare_usp_metadata(self._cp_cu_seqlens, self.cp_size))
+                batch.update(prepare_usp_metadata(self._cp_cu_seqlens, self.cp_size))
 
-        batch["position_ids"] = self.sp_slice(
-            "position_ids", batch["position_ids"], dim=self.collate_infos["position_ids"].pack_dim
-        )
+            batch["position_ids"] = self.sp_slice(
+                "position_ids", batch["position_ids"], dim=self.collate_infos["position_ids"].pack_dim
+            )
+        finally:
+            self._cp_cu_seqlens = None
 
         # Hand the SP-padded batch + per-modality sp-pad patch counts to the
         # model-provided hook, which derives ``multimodal_metadata`` (cu_seqlens,

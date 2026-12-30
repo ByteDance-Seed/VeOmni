@@ -550,6 +550,10 @@ def zigzag_ring_flash_attn_func(
     """
     backend = resolve_ring_backend(backend)
     assert causal, "zigzag ring attention is only defined for causal attention"
+    if q.shape[1] % 2 != 0:
+        raise ValueError(
+            f"zigzag ring attention requires an even local sequence length (two zig-zag blocks), got {q.shape[1]}."
+        )
     group = get_context_parallel_group() if group is None else group
     return _RingFlashAttn.apply(group, q, k, v, softmax_scale, causal, True, backend)
 

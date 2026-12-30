@@ -32,6 +32,13 @@ from ..ulysses import (
 )
 
 
+def _flash_deterministic_env() -> Optional[bool]:
+    raw = os.environ.get("FLASH_ATTENTION_DETERMINISTIC")
+    if raw is None:
+        return None
+    return raw.strip().lower() not in ("", "0", "false", "no")
+
+
 def _flash_deterministic(kwargs: dict) -> Optional[bool]:
     """The ``deterministic`` value to hand FlashAttention for this call.
 
@@ -54,10 +61,7 @@ def _flash_deterministic(kwargs: dict) -> Optional[bool]:
     explicit = kwargs.pop("deterministic", None)
     if explicit is not None:
         return bool(explicit)
-    raw = os.environ.get("FLASH_ATTENTION_DETERMINISTIC")
-    if raw is None:
-        return None
-    return raw.strip().lower() not in ("", "0", "false", "no")
+    return _flash_deterministic_env()
 
 
 logger = logging.get_logger(__name__)
@@ -225,7 +229,7 @@ def flash_attention_forward(
         if (
             kwargs.get("deterministic", False)
             or torch.are_deterministic_algorithms_enabled()
-            or os.environ.get("FLASH_ATTENTION_DETERMINISTIC") == "1"
+            or bool(_flash_deterministic_env())
         ):
             raise NotImplementedError("USP deterministic backward is not supported yet.")
         if not is_causal or attention_mask is not None:
@@ -240,12 +244,13 @@ def flash_attention_forward(
 
         selected_ring_impl = kwargs.get("implementation") or module.config._attn_implementation
         expected_backend = {"flash_attention_2": "fa2", "flash_attention_4": "fa4"}.get(
-            selected_ring_impl.removeprefix("veomni_")
+            (selected_ring_impl or "").removeprefix("veomni_")
         )
         if expected_backend is None:
             raise NotImplementedError(f"USP does not support {selected_ring_impl!r}.")
         ring_backend = resolve_ring_backend(expected_backend)
-        if kwargs.get("cu_seq_lens_q") is not None and kwargs["cu_seq_lens_q"].numel() > 2:
+        cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+        if (cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2) or kwargs.get("usp_cu_seqlens") is not None:
             if query.shape[0] != 1 or any(
                 kwargs.get(name) is None for name in ("usp_cu_seqlens", "usp_max_seqlen", "usp_half0", "usp_half1")
             ):

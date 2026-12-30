@@ -135,7 +135,7 @@ class _FakeState:
 
     @property
     def sp_rank(self):
-        return self.ulysses_rank * self.cp_size + self.cp_rank
+        return self.cp_rank * self.ulysses_size + self.ulysses_rank
 
     @property
     def sp_enabled(self):

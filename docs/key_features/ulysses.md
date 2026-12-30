@@ -471,9 +471,14 @@ bash train.sh tasks/train_text.py configs/text/qwen3_usp.yaml \
 - **Loss/data layout**: the `SequenceParallelCollator` lays sequences out
   cp-outer (zig-zag) / ulysses-inner (contiguous). SFT cross-entropy reduces
   over the SP group by token count, so it is invariant to this reordering.
-  `PostCollator`, `BaseRLTrainer`, and `TextDPOTrainer` restore document order
-  after `gather_outputs(..., group=sp_group)` via `undo_zigzag_for_batch`
+  `PostCollator` and `BaseRLTrainer` restore document order after
+  `gather_outputs(..., group=sp_group)` via `undo_zigzag_for_batch`
   (`zigzag_undo_varlen` for packed batches, `zigzag_undo` for dense batches).
+  Because `PackingCollator._align_features_for_cp` extends `position_ids`
+  monotonically per document, `outputs.logits` returned by `PackingPostCollator`
+  retains per-document CP-alignment pad tokens (cross-entropy loss is unaffected
+  because their labels are `IGNORE_INDEX`). `TextDPOTrainer` remains unsupported
+  under zigzag CP until multi-segment feature alignment is implemented.
 
 ### Implementation Map
 
@@ -495,7 +500,7 @@ layout preserves DeepSeek V4's model-specific CP and does not allow combining
 CP with Ulysses. CP cannot be combined with `model.accelerator.enable_async: true`;
 async Ulysses and Ring are not integrated yet. USP requires `MODELING_BACKEND=veomni`. This release enables
 USP for Qwen3 causal text training with
-VeOmni FlashAttention 2 or 4. Sequence
+VeOmni FlashAttention 2 or 4. DPO, sequence
 classification, multimodal packing, sliding-window attention,
 softcap, attention sinks, nonzero attention dropout, and deterministic backward
 (`train.enable_full_determinism` / `FLASH_ATTENTION_DETERMINISTIC=1`) are unsupported and
