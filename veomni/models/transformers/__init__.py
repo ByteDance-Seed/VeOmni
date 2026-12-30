@@ -55,13 +55,16 @@ _MODEL_PACKAGES = (
     "wan",
 )
 
+_CORE_REQUIRED_ROOTS = frozenset({"veomni", "torch", "transformers", "safetensors", "accelerate", "numpy"})
+
 __all__: list[str] = []
 
 for _model_pkg in _MODEL_PACKAGES:
     try:
         globals()[_model_pkg] = importlib.import_module(f".{_model_pkg}", __name__)
-    except ImportError as exc:
-        if not exc.name or exc.name == "veomni" or exc.name.startswith("veomni."):
+    except ModuleNotFoundError as exc:
+        root = (exc.name or "").split(".", 1)[0]
+        if not root or root in _CORE_REQUIRED_ROOTS:
             raise
         logger.debug(f"Skipping optional model package veomni.models.transformers.{_model_pkg}: {exc}")
     else:

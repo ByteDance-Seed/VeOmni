@@ -131,6 +131,8 @@ from . import (  # noqa: F401  E402
 )
 
 
+_CORE_REQUIRED_ROOTS = frozenset({"veomni", "torch", "transformers", "safetensors", "accelerate", "numpy"})
+
 for _optional_family in (
     "bagel",
     "cosmos3",
@@ -148,8 +150,9 @@ for _optional_family in (
 ):
     try:
         importlib.import_module(f"{__name__}.{_optional_family}")
-    except ImportError as exc:
-        if not exc.name or exc.name == "veomni" or exc.name.startswith("veomni."):
+    except ModuleNotFoundError as exc:
+        root = (exc.name or "").split(".", 1)[0]
+        if not root or root in _CORE_REQUIRED_ROOTS:
             raise
 
 
