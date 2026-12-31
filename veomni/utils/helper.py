@@ -96,7 +96,9 @@ def _compute_seqlens(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
         tail_padding_length = micro_batch.get("tail_padding_length")
         seqlens = valid_seqlens_from_cu_seqlens(
             micro_batch["cu_seq_lens_q"],
-            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else None,
+            # Absent ``tail_padding_length`` means the collator appended no padding;
+            # ``None`` would invoke the legacy heuristic that strips trailing 1s.
+            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else 0,
         ).tolist()
         return seqlens
 
