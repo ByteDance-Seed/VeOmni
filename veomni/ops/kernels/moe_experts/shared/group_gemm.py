@@ -601,7 +601,7 @@ def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group
     """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes.
 
     Needs ``accumulate`` and ``group_indices``, which the tensor-descriptor kernel does not implement, so once block
-    pointers are known to be removed this uses the pointer-arithmetic kernel on every device.
+    pointers are known to be removed this always uses the pointer-arithmetic kernel.
     """
     groups, m, n = c.shape
     launch_groups = groups if group_indices is None else group_indices.numel()
@@ -741,7 +741,7 @@ _BLOCK_PTR_REMOVED = False
 def _descriptor_compatible(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, M: int, N: int) -> bool:
     """Descriptor loads need 16-byte aligned bases and row strides (TMA on CUDA); the pointer kernel has no such limit.
 
-    A rank-4 bf16 LoRA projection has an 8-byte row stride, so this is checked on every call.
+    A bf16 hidden or FFN size that is not a multiple of 8 breaks this, so it is checked on every call.
     """
     row_bytes = (M * a.element_size(), N * b.element_size(), N * c.element_size())
     return all(t.data_ptr() % 16 == 0 for t in (a, b, c)) and all(r % 16 == 0 for r in row_bytes)
