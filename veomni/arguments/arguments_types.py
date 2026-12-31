@@ -1867,7 +1867,8 @@ class OpsImplementationConfig:
     causal_conv1d_implementation: str = field(
         default="fla",
         metadata={
-            "help": "Varlen depthwise causal conv1d implementation (Qwen3.5/Qwen4-Exp GatedDeltaNet pre-mixer). "
+            "help": "GLM-5.3-Flash uses 'triton' for stateless NPU convolution when selected and otherwise keeps "
+            "its native path. For the Qwen3.5/Qwen4-Exp GatedDeltaNet varlen pre-mixer, "
             "'fla' (default) uses fla.modules.convolution.causal_conv1d (requires flash-linear-attention, GPU, MLU, or NPU). "
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "

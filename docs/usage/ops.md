@@ -22,7 +22,7 @@ scale per channel. Empty tensors and other dtypes use the eager grouped implemen
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
 | Qwen4-Exp HC injection | `qhc_inject_implementation` | `eager`, `triton` (Ascend) | `eager` |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, [`triton`](gdn_gated_rmsnorm_triton.md) (Ascend) | `fla` (GPU) |
-| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (Ascend) | `fla` (GPU) |
+| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (Ascend) | GLM-5.3-Flash keeps its native path unless `triton` is selected. GDN defaults to `fla`. |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DSA (DeepSeek-V4 / GLM-5.3) & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |

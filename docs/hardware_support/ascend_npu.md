@@ -87,6 +87,8 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 - **HyperParallel (optional)**: set `model.accelerator.fsdp_config.fsdp_mode: hyper_fsdp2` and/or `model.optimizer.type: hyper_muon`.
 - **GLM-5.3-Flash (`glm5_next`)**: prototype eager KDA/DSA + mHC via VeomniOp (`eager`/`cann`, where `cann` requires `cann_ops_transformer`); DSA fused NPU rows are wired (`dsa_indexer_implementation: cann` runs `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse FlashMLA, both opt-in outside Ulysses SP; out-of-contract calls such as padded or cached sequences raise and require `eager`); Ulysses SP requires both DSA rows to stay `eager` (the fused rows refuse the query-window / non-eager geometry); EP via routed experts; Ulysses SP (KDA head-shard + DSA hybrid); CP refused (`cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; KDA fused NPU rows are not wired yet. Configs: `configs/text/glm5_next.yaml`, `configs/multimodal/glm5_next/glm5_next.yaml`.
 
+For GLM-5.3-Flash, set `model.ops_implementation.causal_conv1d_implementation: triton` for the stateless QKV depthwise convolution inside KDA. This uses the bundled Triton-Ascend kernel, including for Ulysses head shards. Cached prefill and decode keep the native path.
+
 ### Gemma 4 (26B-A4B)
 
 #### Text-only training

@@ -924,6 +924,13 @@ class Glm5NextTextLinearAttention(nn.Module):
         self.v_proj = nn.Linear(self.hidden_size, self.qkv_dim, bias=False)
 
         self.conv_dim = self.qkv_dim * 3
+        conv_impl = config.ops_config.causal_conv1d_implementation
+        # The shared field defaults to "fla" for GDN. GLM keeps its native convolution unless opted in.
+        if conv_impl not in ("eager", "fla", "triton"):
+            raise ValueError(f"Unsupported GLM-5.3-Flash causal convolution implementation: {conv_impl!r}")
+        if conv_impl == "triton" and self.activation not in ("silu", "swish"):
+            raise ValueError("GLM-5.3-Flash Triton causal convolution requires SiLU or Swish.")
+        self.veomni_causal_conv1d = VeomniOp("causal_conv1d", "standard", conv_impl) if conv_impl == "triton" else None
         # Short-conv weights stay FP32 under BF16/FP16 model dtype (matches HF).
         self.conv1d = nn.Conv1d(
             in_channels=self.conv_dim,
@@ -957,6 +964,13 @@ class Glm5NextTextLinearAttention(nn.Module):
         if gate.safe_gate_lower_bound is not None:
             return gate.safe_gate_lower_bound * torch.sigmoid(decay_rate * g)
         return -decay_rate * F.softplus(g)
+
+    def _causal_conv(self, x, weight, bias, *, cached=False, **kwargs):
+        if cached or self.veomni_causal_conv1d is None:
+            return causal_conv1d_fn(x, weight=weight, bias=bias, activation=self.activation, **kwargs)
+        # The registry uses [B, S, C]. Preserve FP32 weights and the caller's [B, C, S] layout.
+        out = self.veomni_causal_conv1d(x.transpose(1, 2).contiguous(), weight, bias, None, activation=self.activation)
+        return out.transpose(1, 2)
 
     def _forward_ulysses(
         self,
@@ -1019,11 +1033,10 @@ class Glm5NextTextLinearAttention(nn.Module):
         )
         conv_weight = self.conv1d.weight.squeeze(1).index_select(0, channel_index)
         conv_bias = None if self.conv1d.bias is None else self.conv1d.bias.index_select(0, channel_index)
-        mixed_qkv = causal_conv1d_fn(
+        mixed_qkv = self._causal_conv(
             mixed_qkv,
             weight=conv_weight,
             bias=conv_bias,
-            activation=self.activation,
             **kwargs,
         )[:, :, -full_seq:]
 
@@ -1118,11 +1131,11 @@ class Glm5NextTextLinearAttention(nn.Module):
             if cache is not None:
                 mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
 
-            mixed_qkv = causal_conv1d_fn(
+            mixed_qkv = self._causal_conv(
                 mixed_qkv,
                 weight=self.conv1d.weight.squeeze(1),
                 bias=self.conv1d.bias,
-                activation=self.activation,
+                cached=cache is not None,
                 **kwargs,
             )
 

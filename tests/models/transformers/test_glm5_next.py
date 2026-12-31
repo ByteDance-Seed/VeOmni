@@ -33,9 +33,14 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+    Glm5NextTextLinearAttention,
     Glm5NextTextMLP,
     Glm5NextTextModel,
 )
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _glm5_cls(architecture: str):
@@ -550,6 +555,34 @@ def test_glm5_next_ulysses_requires_divisible_heads(monkeypatch):
         assert "divisible by ulysses_size" in str(exc)
     else:
         raise AssertionError("expected Ulysses head-divisibility rejection")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")
+def test_glm5_next_triton_conv_fp32_weights():
+    """Exercise the model layout with BF16 activations and FP32 depthwise weights."""
+    torch.manual_seed(1234)
+    config = _tiny_config()
+    config.linear_conv_kernel_dim = 4
+    ops = eager_ops_config()
+    ops.causal_conv1d_implementation = "triton"
+    config._set_ops_implementation(ops)
+    layer = Glm5NextTextLinearAttention(config, 0)
+    assert layer.veomni_causal_conv1d.impl == "triton"
+    x = (
+        torch.randn(1, 67, layer.conv_dim, dtype=torch.bfloat16, device=get_device_type())
+        .transpose(1, 2)
+        .requires_grad_()
+    )
+    weight = layer.conv1d.weight.detach().squeeze(1).to(x.device).requires_grad_()
+    dy = torch.randn_like(x)
+    ref = torch.nn.functional.conv1d(x.float(), weight[:, None], padding=3, groups=layer.conv_dim)
+    ref = torch.nn.functional.silu(ref[..., : x.shape[-1]]).to(x.dtype)
+    y = layer._causal_conv(x, weight, None)
+    for actual, expected in zip(
+        (y, *torch.autograd.grad(y, (x, weight), dy)), (ref, *torch.autograd.grad(ref, (x, weight), dy)), strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 
 
 def test_glm5_next_kda_ulysses_rejects_cache(monkeypatch):
