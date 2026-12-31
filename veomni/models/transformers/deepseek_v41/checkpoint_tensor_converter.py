@@ -194,6 +194,19 @@ class _DeepseekV41CompositeInnerConverter:
             return name[len(self.ngram_prefix) :]
         return None
 
+    def checkpoint_row_counts(self) -> dict[str, tuple[int, int]]:
+        if self.ngram_converter is None:
+            return {}
+        return {
+            f"{self.ngram_prefix}{name}": rows for name, rows in self.ngram_converter.checkpoint_row_counts().items()
+        }
+
+    def crop_hf_export_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        sub = self._strip_ngram(name)
+        if sub is None or self.ngram_converter is None:
+            return tensor
+        return self.ngram_converter.crop_hf_export_tensor(sub, tensor)
+
     def can_handle(self, name: str) -> bool:
         sub = self._strip_ngram(name)
         if sub is not None:
@@ -463,6 +476,15 @@ class DeepseekV41ReleaseSourceConverter:
         fn = getattr(self.inner, "is_dim0_zero_pad", None)
         return bool(fn(target)) if callable(fn) else False
 
+    def checkpoint_row_counts(self) -> dict[str, tuple[int, int]]:
+        getter = getattr(self.inner, "checkpoint_row_counts", None)
+        return getter() if callable(getter) else {}
+
+    def crop_hf_export_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Export receives model FQNs before conversion to release keys."""
+        crop = getattr(self.inner, "crop_hf_export_tensor", None)
+        return crop(name, tensor) if callable(crop) else tensor
+
     def fused_expert_target(self, name: str) -> tuple[str, int] | None:
         if self.inner is None or self._is_normalized_input(name):
             return None
@@ -592,6 +614,9 @@ class DeepseekV41ReleaseSourceConverter:
         pending_ngram_scales: dict[str, tuple[str, torch.Tensor]] = {}
 
         for name, param in _export_weights(model, skip_names=skip_names or None):
+            if name.startswith(self._ngram_prefix):
+                param = self.crop_hf_export_tensor(name, param)
+
             # 1. Vision tower keys (BF16, unquantized)
             if name.startswith(self._vision_prefix):
                 origin = name[len(self._vision_prefix) :]

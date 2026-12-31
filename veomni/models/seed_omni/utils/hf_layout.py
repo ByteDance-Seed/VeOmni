@@ -716,6 +716,15 @@ class HFSourceKeyConverter:
         target = self.module_key(name)
         return target is not None and checkpoint_converter_is_dim0_zero_pad(self.inner, target)
 
+    def checkpoint_row_counts(self) -> dict[str, tuple[int, int]]:
+        getter = getattr(self.inner, "checkpoint_row_counts", None)
+        return getter() if callable(getter) else {}
+
+    def crop_hf_export_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Export already uses module keys, so no source routing is needed."""
+        crop = getattr(self.inner, "crop_hf_export_tensor", None)
+        return crop(name, tensor) if callable(crop) else tensor
+
     def fused_expert_target(self, name: str) -> tuple[str, int] | None:
         target = self.module_key(name)
         return None if target is None else checkpoint_converter_fused_expert_target(self.inner, target)
