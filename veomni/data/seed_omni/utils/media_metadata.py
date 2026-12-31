@@ -202,6 +202,7 @@ class AudioMetadata:
 
     sampling_rate: int | None = None
     num_samples: int = 0
+    num_channels: int | None = None
 
     @property
     def duration_seconds(self) -> float | None:
@@ -238,7 +239,11 @@ class AudioMetadata:
                     f"{sampling_rate} Hz x {num_samples} samples is {after:.6f}s. Resampling must preserve the "
                     f"clip's duration; this would retime it on the shared clock."
                 )
-        return AudioMetadata(sampling_rate=int(sampling_rate), num_samples=int(num_samples))
+        return AudioMetadata(
+            sampling_rate=int(sampling_rate),
+            num_samples=int(num_samples),
+            num_channels=self.num_channels,
+        )
 
 
 __all__ = ["AUDIO_METADATA_KEY", "VIDEO_METADATA_KEY", "AudioMetadata", "VideoMetadata"]

@@ -1,0 +1,22 @@
+# MiniMax-H3-Image T2I generation FSM (text -> 6-step PDD denoise -> image decode).
+initial: prompt_encode
+
+states:
+  prompt_encode:
+    body:
+      - { from: minimax_h3_text_encoder.encode_prompt, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: denoise_step }
+
+  denoise_step:
+    body:
+      - { from: minimax_h3_dit.denoise_step, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: denoise_complete }, next_state: image_decode }
+      - { condition: { type: default }, next_state: denoise_step }
+
+  image_decode:
+    body:
+      - { from: minimax_h3_image_vae.decode_generated, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: done }

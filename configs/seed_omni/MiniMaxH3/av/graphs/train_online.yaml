@@ -1,0 +1,5 @@
+# MiniMax-H3 FL2VA online training graph (all 3 frozen encoders + trainable DiT).
+- { from: minimax_h3_text_encoder.encode, to: minimax_h3_dit }
+- { from: minimax_h3_video_vae.encode,    to: minimax_h3_dit }
+- { from: minimax_h3_audio_vae.encode,    to: minimax_h3_dit }
+- { from: minimax_h3_dit,        to: end }

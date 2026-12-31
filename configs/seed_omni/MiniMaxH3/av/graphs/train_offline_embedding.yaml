@@ -1,0 +1,4 @@
+# MiniMax-H3 FL2VA stage 1 (offline_embedding): cache text embeddings + clean video/keyframe/audio latents.
+- { from: minimax_h3_text_encoder.offline_encode, to: minimax_h3_video_vae.offline_encode }
+- { from: minimax_h3_video_vae.offline_encode,    to: minimax_h3_audio_vae.offline_encode }
+- { from: minimax_h3_audio_vae.offline_encode,    to: end }

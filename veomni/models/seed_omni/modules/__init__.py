@@ -134,6 +134,7 @@ from . import (  # noqa: F401  E402
     llada2_uni,
     llada_moe,
     llada_v,
+    minimax_h3,
     qwen3,
     qwen3_moe,
     qwen3omni,

@@ -1,0 +1,3 @@
+# MiniMax-H3-Image stage 1 (offline_embedding): cache text embeddings + clean image/reference latents.
+- { from: minimax_h3_text_encoder.offline_encode, to: minimax_h3_image_vae.offline_encode }
+- { from: minimax_h3_image_vae.offline_encode,    to: end }
