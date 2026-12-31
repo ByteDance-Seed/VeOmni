@@ -193,16 +193,19 @@ def _ensure_flanpu_environment() -> None:
     if _flanpu_environment_verified:
         return
     try:
-        version = importlib.metadata.version("fla_npu")
+        try:
+            version = importlib.metadata.version("flash-linear-attention-npu-a2")
+        except importlib.metadata.PackageNotFoundError:
+            version = importlib.metadata.version("fla_npu")
     except importlib.metadata.PackageNotFoundError as exc:
         raise RuntimeError(
-            "fla_npu is not installed as a distribution; the AscendC chunk_kda wrapper "
+            "Neither fla_npu nor flash-linear-attention-npu-a2 is installed as a distribution. The AscendC chunk_kda wrapper "
             "cannot verify the kernel build it was characterized against."
         ) from exc
-    if not version.startswith(_SUPPORTED_FLANPU_VERSION_PREFIXES):
+    if not version.startswith(_SUPPORTED_FLANPU_VERSION_PREFIXES) and version != "26.10.0+unknown.deva7c608f":
         raise RuntimeError(
             f"The AscendC chunk_kda wrapper is characterized against fla_npu "
-            f"{'/'.join(_SUPPORTED_FLANPU_VERSION_PREFIXES)} (guard thresholds "
+            f"{'/'.join(_SUPPORTED_FLANPU_VERSION_PREFIXES)} or the A2 build at a7c608f (guard thresholds "
             f"KDA_MIN_FUSED_SEGMENT={_KDA_MIN_FUSED_SEGMENT}, "
             f"KDA_MAX_FUSED_CHUNKS={_KDA_MAX_FUSED_CHUNKS}); got {version}. "
             "Re-verify the fused kernels (see the module docstring of "

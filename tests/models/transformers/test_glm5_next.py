@@ -33,9 +33,14 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+    Glm5NextTextLinearAttention,
     Glm5NextTextMLP,
     Glm5NextTextModel,
 )
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _glm5_cls(architecture: str):
@@ -363,6 +368,52 @@ def test_glm5_next_text_registry_binds_checkpoint_hooks():
     glm5_pkg.register_glm5_next_text_modeling("Glm5NextTextModel")
     assert callable(Glm5NextTextModel._create_checkpoint_tensor_converter)
     assert callable(Glm5NextTextModel._convert_fqn_to_index_mapping)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")
+@pytest.mark.parametrize("impl", ["triton", "ascendc"])
+def test_glm5_next_kda_gate_gradients(impl):
+    """Compare internal and external gates, including gradients on a partial final chunk."""
+    pytest.importorskip("triton_ascend_kernels")
+    if impl == "ascendc":
+        pytest.importorskip("fla_npu")
+    torch.manual_seed(1234)
+    config = _tiny_config()
+    config.linear_head_dim = 128
+    config.linear_lower_bound = -5.0
+    ops = eager_ops_config()
+    config._set_ops_implementation(ops)
+    ref = Glm5NextTextLinearAttention(config, 0)
+    ops.chunk_kda_implementation = impl
+    config._set_ops_implementation(ops)
+    layer = Glm5NextTextLinearAttention(config, 0)
+    assert layer.veomni_chunk_kda.impl == impl
+    gate = layer.forget_gate.to(get_device_type())
+    with torch.no_grad():
+        gate.A_log.zero_()
+        gate.dt_bias.uniform_(-5, -2)
+    shape = (1, 67, config.linear_num_heads, config.linear_head_dim)
+    inputs = [torch.randn(shape, device=get_device_type(), dtype=torch.bfloat16) for _ in range(3)]
+    inputs += [
+        torch.randn(shape, device=get_device_type(), dtype=torch.bfloat16),
+        torch.rand(shape[:-1], device=get_device_type(), dtype=torch.bfloat16),
+    ]
+    inputs = [x.requires_grad_() for x in inputs]
+    dy = torch.randn_like(inputs[0])
+
+    def run(module):
+        q, k, v, raw, beta = inputs
+        g = raw
+        if not module.use_ascendc_kda:
+            g = -5.0 * torch.sigmoid(gate.A_log.exp()[:, None] * (raw.float() + gate.dt_bias.view(shape[2:])))
+        y, _ = module._chunk_kda(
+            q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True
+        )
+        return (y, *torch.autograd.grad(y, [*inputs, gate.A_log, gate.dt_bias], dy))
+
+    for actual, expected in zip(run(layer), run(ref), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.01)
 
 
 def test_chunk_kda_full_chunk_keeps_finite_grads():

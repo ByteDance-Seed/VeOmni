@@ -21,7 +21,7 @@
 # `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse
 # FlashMLA, both opt-in outside Ulysses SP; under Ulysses SP both DSA rows must
 # stay eager because the fused rows refuse the query-window / non-eager
-# geometry); KDA fused rows are not wired yet. Switch-style
+# geometry). Select triton or ascendc for stateless NPU KDA. Switch-style
 # load_balancing_loss is refused (sigmoid + bias router). linear_num_heads and
 # num_attention_heads must be divisible by ulysses_size.
 #
@@ -50,6 +50,7 @@ model:
   #   linear_conv_kernel_dim: 4
   #   linear_lower_bound: -5.0
   ops_implementation:
+    # chunk_kda_implementation: ascendc  # Requires KDA-enabled FLA-NPU on Atlas A2
     attn_implementation: eager
     moe_implementation: eager
     cross_entropy_loss_implementation: chunk_loss

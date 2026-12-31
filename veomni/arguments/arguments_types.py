@@ -1631,10 +1631,11 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "moe_router_implementation": frozenset({"tilelang"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
-    "chunk_kda_implementation": frozenset({"ascendc"}),
+    "chunk_kda_implementation": frozenset({"ascendc", "triton"}),
 }
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
+    "chunk_kda_implementation": frozenset({"triton"}),
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
@@ -1877,7 +1878,9 @@ class OpsImplementationConfig:
     chunk_kda_implementation: Optional[str] = field(
         default=None,
         metadata={
-            "help": "Kimi-K3 KDA chunked linear attention. "
+            "help": "Chunked KDA. GLM-5.3-Flash uses its native implementation by default or with 'eager'. "
+            "On Ascend, GLM also supports 'ascendc' for stateless KDA with 128-wide heads and a -5 gate bound. "
+            "'triton' selects triton-ascend-kernels on NPU for GLM-5.3-Flash or Kimi K3. For Kimi K3, "
             "'eager' is the ops-side pure-PyTorch reference (chunk_kda_naive, slow). "
             "'fla' is fla.ops.kda.chunk_kda (requires flash-linear-attention with KDA "
             "beta-sigmoid gating support, GPU). "

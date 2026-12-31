@@ -936,6 +936,15 @@ class Glm5NextTextLinearAttention(nn.Module):
         )
 
         self.forget_gate = Glm5NextTextForgetGate(config)
+        kda_impl = config.ops_config.chunk_kda_implementation
+        if kda_impl not in (None, "eager", "triton", "ascendc"):
+            raise ValueError(f"Unsupported GLM-5.3-Flash chunk KDA implementation: {kda_impl!r}")
+        self.use_ascendc_kda = kda_impl == "ascendc"
+        if self.use_ascendc_kda and (self.head_dim != 128 or config.linear_lower_bound != -5.0):
+            raise ValueError("GLM AscendC KDA requires linear_head_dim=128 and linear_lower_bound=-5.")
+        self.veomni_chunk_kda = (
+            VeomniOp("chunk_kda", "kimi_k3", kda_impl) if kda_impl in ("triton", "ascendc") else None
+        )
         self.b_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
 
         self.g_a_proj = nn.Linear(self.hidden_size, self.head_dim, bias=False)
@@ -944,6 +953,49 @@ class Glm5NextTextLinearAttention(nn.Module):
         self.o_proj = nn.Linear(self.qkv_dim, self.hidden_size, bias=False)
 
         self.layer_type = config.layer_types[layer_idx]
+
+    def _chunk_kda(
+        self, query, key, value, g, beta, initial_state, output_final_state, head_slice=slice(None), **kwargs
+    ):
+        # AscendC backward needs the raw projection and gate parameters. Beta is already activated.
+        if self.veomni_chunk_kda is not None and initial_state is None and not output_final_state:
+            if self.use_ascendc_kda:
+                gate = self.forget_gate
+                return self.veomni_chunk_kda(
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    A_log=gate.A_log.float()[head_slice],
+                    dt_bias=gate.dt_bias.float().view(self.num_heads, self.head_dim)[head_slice].flatten(),
+                    use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True,
+                    use_beta_sigmoid_in_kernel=False,
+                    safe_gate=True,
+                    lower_bound=gate.safe_gate_lower_bound,
+                    disable_recompute=True,
+                )
+            return self.veomni_chunk_kda(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=False,
+                use_beta_sigmoid_in_kernel=False,
+            )
+        return chunk_kimi_delta_attention(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            **kwargs,
+        )
 
     def _forget_gate_from_pre(self, forget_pre: torch.Tensor, head_slice: slice) -> torch.Tensor:
         """Apply A_log / dt_bias / softplus on a head-sharded forget projection."""
@@ -1033,7 +1085,11 @@ class Glm5NextTextLinearAttention(nn.Module):
         query = query.view(hidden_shape)
         key = key.view(hidden_shape)
         value = value.view(hidden_shape)
-        g = self._forget_gate_from_pre(forget_pre.reshape(batch_size, full_seq, -1), head_slice)
+        g = (
+            forget_pre
+            if self.use_ascendc_kda
+            else self._forget_gate_from_pre(forget_pre.reshape(batch_size, full_seq, -1), head_slice)
+        )
 
         _kda_gate_kwargs = {
             "use_qk_l2norm_in_kernel": True,
@@ -1042,10 +1098,11 @@ class Glm5NextTextLinearAttention(nn.Module):
             "safe_gate": False,
             "lower_bound": None,
         }
-        core_attn_out, _ = chunk_kimi_delta_attention(
+        core_attn_out, _ = self._chunk_kda(
             query,
             key,
             value,
+            head_slice=head_slice,
             g=g,
             beta=beta,
             initial_state=None,
@@ -1140,7 +1197,11 @@ class Glm5NextTextLinearAttention(nn.Module):
         value = value.view(hidden_shape)
 
         # Forget gate and input gate
-        g = self.forget_gate(hidden_states)
+        if self.use_ascendc_kda and cache is None:
+            gate = self.forget_gate
+            g = gate.f_b_proj(gate.f_a_proj(hidden_states)).view(hidden_shape)
+        else:
+            g = self.forget_gate(hidden_states)
         beta = torch.sigmoid(self.b_proj(hidden_states))
 
         # KDA. Gate/beta are applied in modeling (ForgetGate + sigmoid); pass the
@@ -1166,7 +1227,7 @@ class Glm5NextTextLinearAttention(nn.Module):
                 **_kda_gate_kwargs,
             )
         else:
-            core_attn_out, last_recurrent_state = chunk_kimi_delta_attention(
+            core_attn_out, last_recurrent_state = self._chunk_kda(
                 query,
                 key,
                 value,
