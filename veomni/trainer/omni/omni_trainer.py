@@ -509,6 +509,9 @@ class OmniTrainer:
         self._run_callbacks("epoch_begin")
 
     def on_epoch_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.suspend()
         self._run_callbacks("epoch_end")
 
     def on_step_begin(self, micro_batches=None, **kwargs):

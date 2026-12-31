@@ -612,6 +612,9 @@ class BaseTrainer(Stateful, ABC):
             callback.on_epoch_begin(self.state)
 
     def on_epoch_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.suspend()
         for callback in self._callbacks:
             callback.on_epoch_end(self.state)
 

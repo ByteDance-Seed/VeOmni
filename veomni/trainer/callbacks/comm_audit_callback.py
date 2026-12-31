@@ -59,7 +59,7 @@ class CommAuditCallback(Callback):
         if start <= state.global_step < end:
             if self.auditor is None:
                 self.auditor = CommAuditor()
-                self.auditor.install()
+            self.auditor.install()
             self.steps += 1
         elif state.global_step >= end:
             self._finish(state)
@@ -111,6 +111,11 @@ class CommAuditCallback(Callback):
             output = Path(raw_output)
             output.mkdir(parents=True, exist_ok=True)
             (output / "comm_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    def suspend(self) -> None:
+        """Temporarily remove hooks across non-step callbacks while keeping accumulated counts."""
+        if self.auditor is not None:
+            self.auditor.uninstall()
 
     def finalize(self, state: TrainerState) -> None:
         """Finalize an active audit window before train-end checkpoint/export callbacks run."""
