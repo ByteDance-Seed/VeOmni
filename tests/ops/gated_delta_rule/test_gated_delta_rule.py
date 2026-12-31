@@ -1322,6 +1322,7 @@ def test_recurrent_gated_delta_rule_eager_matches_chunk_eager():
         rec_op(q[:, :1], k[:, :1], v[:, :1], g[:, :1], beta[:, :1], None, torch.tensor([0, 1]))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_causal_conv1d_update_fla_matches_eager(device: str, dtype: torch.dtype):
@@ -1345,6 +1346,7 @@ def test_causal_conv1d_update_fla_matches_eager(device: str, dtype: torch.dtype)
     torch.testing.assert_close(state_fla, state_eager, atol=atol, rtol=rtol)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_recurrent_gated_delta_rule_fla_matches_eager(device: str, dtype: torch.dtype):
