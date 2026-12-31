@@ -48,12 +48,17 @@ class DynBszBuffer:
         self._buffer = []
         self._buffer_sample_lens = []
         self._buffer_physical_lens = []
-        self.del_idxs = []
+        self.del_idxs = set()
         self.cur_idx = 0
         self.all_token_cnt = 0
         self.all_physical_token_cnt = 0
         self._get_length_fn = get_length_fn
         self._get_physical_length_fn = get_physical_length_fn
+
+    def __setstate__(self, state: Dict[str, Any]):
+        self.__dict__.update(state)
+        if not isinstance(self.del_idxs, set):
+            self.del_idxs = set(self.del_idxs)
 
     def append(self, item: Dict[str, Any]):
         """
@@ -109,7 +114,7 @@ class DynBszBuffer:
                 cum_seq_len += seq_len
                 cum_physical_len += physical_seq_len
                 samples.append(self._buffer[self.cur_idx])
-                self.del_idxs.append(self.cur_idx)
+                self.del_idxs.add(self.cur_idx)
             self.cur_idx += 1
         assert len(samples) > 0
         return samples
@@ -132,7 +137,7 @@ class DynBszBuffer:
         self._buffer_physical_lens = [
             self._buffer_physical_lens[idx] for idx in range(buffer_len) if idx not in self.del_idxs
         ]
-        self.del_idxs = []
+        self.del_idxs = set()
 
     def merge(self, buffer_to_merge: "DynBszBuffer"):
         """ "
