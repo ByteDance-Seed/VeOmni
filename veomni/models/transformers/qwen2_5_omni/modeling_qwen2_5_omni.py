@@ -1628,7 +1628,9 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
                     cu_window_seqlens = torch.cat([cu_window_seqlens, new_cumsum.unsqueeze(0)], dim=0)
 
             hidden_states = slice_input_tensor(hidden_states, dim=0, group=get_parallel_state().sp_group)
-            rotary_pos_emb = tuple(slice_input_tensor(table, dim=0) for table in rotary_pos_emb)
+            rotary_pos_emb = tuple(
+                slice_input_tensor(table, dim=0, group=get_parallel_state().sp_group) for table in rotary_pos_emb
+            )
         # --- Patch.1 ---
 
         for layer_num, blk in enumerate(self.blocks):
@@ -1656,20 +1658,20 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
 
         # --- Patch.3 ---
         if get_parallel_state().sp_enabled:
-            sp_padding_size = merged_hidden_states.size(0) - unpadded_dim_size
+            merged_sp_padding = sp_padding_size // self.spatial_merge_unit
             merged_hidden_states = gather_outputs(
                 merged_hidden_states, gather_dim=0, group=get_parallel_state().sp_group
             )
-            if sp_padding_size > 0:
-                merged_hidden_states = unpad_tensor(merged_hidden_states, dim=0, padding_size=sp_padding_size)
+            if merged_sp_padding > 0:
+                merged_hidden_states = unpad_tensor(merged_hidden_states, dim=0, padding_size=merged_sp_padding)
         # --- Patch.3 ---
 
         merged_hidden_states = merged_hidden_states[reverse_indices, :]
 
         # --- Patch.3 ---
         if get_parallel_state().sp_enabled:
-            if sp_padding_size > 0:
-                merged_hidden_states = pad_tensor(merged_hidden_states, dim=0, padding_size=sp_padding_size)
+            if merged_sp_padding > 0:
+                merged_hidden_states = pad_tensor(merged_hidden_states, dim=0, padding_size=merged_sp_padding)
             merged_hidden_states = slice_input_tensor(merged_hidden_states, dim=0, group=get_parallel_state().sp_group)
         # --- Patch.3 ---
 
@@ -1690,25 +1692,13 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
         # with no real images), so the collator can't precompute it — but the
         # dummy grid is plain ints here, so the host-side derivation runs
         # sync-free. The dummy grid is SP-divisible, so there is no sp-pad tail.
-        def _dummy_vit_metadata(t, h, w):
-            return _qwen2_5_vit_metadata(
-                [[t, h, w]],
-                0,
-                self.window_size,
-                self.spatial_merge_size,
-                self.patch_size,
-            )
-
+        merge = self.spatial_merge_size
+        patch_dim = self.config.in_channels * self.config.temporal_patch_size * self.patch_size**2
+        grid = [[1, merge * get_parallel_state().sp_size, merge]]
         dtype = self.patch_embed.proj.weight.dtype
-        if get_parallel_state().sp_enabled:
-            sp_size = get_parallel_state().sp_size
-            pixel_values = torch.zeros((16, 3 * 2 * 14 * 14), dtype=dtype, device=self.device)
-            grid_thw = torch.tensor([[1, 4 * sp_size, 4]], dtype=torch.int32, device=self.device)
-            vit_metadata = _dummy_vit_metadata(1, 4 * sp_size, 4)
-        else:
-            pixel_values = torch.zeros((16, 3 * 2 * 14 * 14), dtype=dtype, device=self.device)
-            grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.int32, device=self.device)
-            vit_metadata = _dummy_vit_metadata(1, 4, 4)
+        pixel_values = torch.zeros((self.spatial_merge_unit, patch_dim), dtype=dtype, device=self.device)
+        grid_thw = torch.tensor(grid, dtype=torch.int32, device=self.device)
+        vit_metadata = _qwen2_5_vit_metadata(grid, 0, self.window_size, merge, self.patch_size)
         return self(hidden_states=pixel_values, grid_thw=grid_thw, vit_metadata=vit_metadata)
 
 
@@ -2503,7 +2493,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         # --- Patch.7 ---
 
         # --- Patch.2 ---
-        if self.training and get_parallel_state().sp_enabled:
+        if get_parallel_state().sp_enabled:
             inputs_embeds = gather_outputs(inputs_embeds, gather_dim=1, group=get_parallel_state().sp_group)
         # --- Patch.2 ---
 
@@ -2524,7 +2514,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             )
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
             # --- Patch.2 ---
-            if self.training and get_parallel_state().sp_enabled:
+            if get_parallel_state().sp_enabled:
                 audio_features = gather_outputs(audio_features, gather_dim=0, group=get_parallel_state().sp_group)
             # --- Patch.2 ---
             audio_features = audio_features[: audio_mask.sum()]
@@ -2543,7 +2533,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             ).pooler_output
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             # --- Patch.2 ---
-            if self.training and get_parallel_state().sp_enabled:
+            if get_parallel_state().sp_enabled:
                 image_embeds = gather_outputs(image_embeds, gather_dim=0, group=get_parallel_state().sp_group)
             # --- Patch.2 ---
             # `masked_scatter` consumes exactly `image_mask.sum()` leading rows of
@@ -2565,7 +2555,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             ).pooler_output
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             # --- Patch.2 ---
-            if self.training and get_parallel_state().sp_enabled:
+            if get_parallel_state().sp_enabled:
                 video_embeds = gather_outputs(video_embeds, gather_dim=0, group=get_parallel_state().sp_group)
             # --- Patch.2 ---
             # As with the image branch: masked_scatter uses exactly
@@ -2580,7 +2570,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             # --- Patch.3 ---
 
         # --- Patch.2 ---
-        if self.training and get_parallel_state().sp_enabled:
+        if get_parallel_state().sp_enabled:
             inputs_embeds = slice_input_tensor(inputs_embeds, dim=1, group=get_parallel_state().sp_group)
         # --- Patch.2 ---
 
