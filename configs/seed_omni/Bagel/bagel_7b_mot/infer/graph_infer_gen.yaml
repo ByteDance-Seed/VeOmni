@@ -8,6 +8,20 @@ states:
       - { from: bagel_siglip_navit,  to: bagel_qwen2_mot }
       - { from: bagel_qwen2_mot,    to: end }
     transitions:
+      - { condition: { type: module_signal, key: think }, next_state: text_ar }
+      - { condition: { type: default }, next_state: query_denoise }
+
+  text_ar:
+    body:
+      - { from: bagel_qwen2_mot,    to: bagel_text_encoder }
+      - { from: bagel_text_encoder, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: commit_text }
+
+  commit_text:
+    body:
+      - { from: bagel_qwen2_mot.commit_generated_text, to: end }
+    transitions:
       - { condition: { type: default }, next_state: query_denoise }
 
   query_denoise:

@@ -100,9 +100,14 @@ class BagelChatTemplate(TextEncoderChatTemplate):
         generation CoT: the prompt is prepended and the assistant text is wrapped in
         ``<think>``. ImageNet (gen image, no assistant text) and understanding rows
         are left to the wrap below.
+
+        An ``infer_gen`` request with ``generation_kwargs["think"]`` has no assistant
+        text yet, so the same prompt is inserted here and ``apply_generation_prompt``
+        opens the assistant span.
         """
-        del inference, generation_kwargs
         self._apply_gen_cot(sample)
+        if inference and _infer_gen_think(generation_kwargs):
+            self._insert_infer_gen_think(sample)
 
         for item in sample:
             if item.type == "text" and not is_bagel_vision_marker(item):
@@ -118,9 +123,14 @@ class BagelChatTemplate(TextEncoderChatTemplate):
         *,
         generation_kwargs: dict[str, Any] | None = None,
     ) -> list[ConversationItem]:
-        """Append the assistant ``<|im_start|>`` start token for understanding inference."""
+        """Append the assistant ``<|im_start|>`` start token when text will be sampled.
+
+        Understanding inference always samples text. ``infer_gen`` samples text
+        only when ``generation_kwargs["think"]`` is set; otherwise the prompt goes
+        straight to image denoising.
+        """
         infer_type = None if generation_kwargs is None else generation_kwargs.get("infer_type")
-        if infer_type != "infer_und":
+        if infer_type != "infer_und" and not _infer_gen_think(generation_kwargs):
             return sample
         out = list(sample)
         out.append(
@@ -235,6 +245,27 @@ class BagelChatTemplate(TextEncoderChatTemplate):
                 ConversationItem(type="text", value=GEN_THINK_SYSTEM_PROMPT, role="user"),
             )
 
+    def _insert_infer_gen_think(self, sample: list[ConversationItem]) -> None:
+        """Put ``GEN_THINK`` before the user caption on a think-enabled generation request."""
+        if any(
+            item.type == "text" and isinstance(item.value, str) and item.value == GEN_THINK_SYSTEM_PROMPT
+            for item in sample
+        ):
+            return
+        caption_at = next(
+            (
+                index
+                for index, item in enumerate(sample)
+                if item.type == "text" and item.role == "user" and isinstance(item.value, str)
+            ),
+            None,
+        )
+        prompt = ConversationItem(type="text", value=GEN_THINK_SYSTEM_PROMPT, role="user")
+        if caption_at is None:
+            sample.append(prompt)
+        else:
+            sample.insert(caption_at, prompt)
+
     def _insert_prompt_context_image_markers(self, sample: list[ConversationItem]) -> list[ConversationItem]:
         """Bracket each non-dummy image item with ``<|vision_start|>`` and ``<|vision_end|>`` marker items."""
         out: list[ConversationItem] = []
@@ -283,6 +314,16 @@ class BagelChatTemplate(TextEncoderChatTemplate):
                 index += 1
 
         return out
+
+
+def _infer_gen_think(generation_kwargs: dict[str, Any] | None) -> bool:
+    """True when an ``infer_gen`` request asked to sample a planning span first."""
+    if not generation_kwargs or generation_kwargs.get("infer_type") != "infer_gen":
+        return False
+    value = generation_kwargs.get("think", False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return value is True
 
 
 __all__ = [

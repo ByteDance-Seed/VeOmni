@@ -411,3 +411,44 @@ def test_bagel_chat_template_wraps_only_gen_cot() -> None:
         ]
     )
     assert _plain_text(understood) == ["<|im_start|>describe<|im_end|>", "<|im_start|>a cat<|im_end|>"]
+
+
+def test_bagel_infer_gen_think_opens_a_planning_span() -> None:
+    """``infer_gen`` with ``think`` inserts GEN_THINK and an assistant start token. Other requests do not."""
+    template = bagel_template()
+    caption = [ConversationItem(type="text", value="a red bike", role="user")]
+    think_kwargs = {"infer_type": "infer_gen", "think": True}
+
+    opened = template.apply_generation_prompt(
+        template.apply_chat_template(caption, inference=True, generation_kwargs=think_kwargs),
+        generation_kwargs=think_kwargs,
+    )
+    assert _plain_text(opened) == [
+        f"<|im_start|>{GEN_THINK_SYSTEM_PROMPT}<|im_end|>",
+        "<|im_start|>a red bike<|im_end|>",
+        "<|im_start|>",
+    ]
+    assert opened[-1].meta.get(BAGEL_PHASE_KEY) == BAGEL_START_TOKEN
+    assert opened[-1].meta.get("loss_mask") == 0
+
+    direct = template.apply_generation_prompt(
+        template.apply_chat_template(
+            [ConversationItem(type="text", value="a red bike", role="user")],
+            inference=True,
+            generation_kwargs={"infer_type": "infer_gen"},
+        ),
+        generation_kwargs={"infer_type": "infer_gen"},
+    )
+    assert _plain_text(direct) == ["<|im_start|>a red bike<|im_end|>"]
+    assert BAGEL_PHASE_KEY not in direct[-1].meta
+
+    understood = template.apply_generation_prompt(
+        template.apply_chat_template(
+            [ConversationItem(type="text", value="describe", role="user")],
+            inference=True,
+            generation_kwargs={"infer_type": "infer_und", "think": True},
+        ),
+        generation_kwargs={"infer_type": "infer_und", "think": True},
+    )
+    assert _plain_text(understood) == ["<|im_start|>describe<|im_end|>", "<|im_start|>"]
+    assert "planning process" not in understood[0].value

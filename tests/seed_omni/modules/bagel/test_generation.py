@@ -176,6 +176,34 @@ def test_bagel_e2e_generation_across_und_gen_and_edit_scenarios(tmp_path: Path) 
         },
     )
     assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in gen_generated)
+    assert "text_ar" in gen_model.generation_graph.state_names
+
+    # think=true samples one assistant token, commits it, then runs the same denoise loop.
+    think_model, think_processor = _build_tiny_bagel_omni_model_and_processor("infer/graph_infer_gen.yaml")
+    text_encoder = think_model.modules_dict["bagel_text_encoder"]
+    eos_id = text_encoder._chat_template.eos_token_id
+    text_encoder._sample_token = lambda *args, **kwargs: eos_id
+    think_request = think_processor(text="draw", think=True)
+    assert think_request["conversation_list"][-1].meta.get(BAGEL_PHASE_KEY) == BAGEL_START_TOKEN
+    assert "planning process" in text_encoder._tokenizer.decode(
+        think_request["conversation_list"][0].meta["input_ids"].tolist()
+    )
+    think_model.reset()
+    think_generated = think_model.generate(
+        think_request,
+        generation_kwargs={
+            "num_timesteps": 2,
+            "image_height": 4,
+            "image_width": 4,
+            "latent_downsample": 2,
+            "cfg_text_scale": 2.0,
+            "cfg_img_scale": 1.0,
+            "do_sample": False,
+        },
+    )
+    assert any(item["type"] == "text" for item in think_generated)
+    assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in think_generated)
+    assert think_model.generation_graph.is_done()
 
     # 3. infer_edit: routes user image to both VAE and SigLIP context -> 3-branch CFG denoise -> decoded PIL image
     edit_model, edit_processor = _build_tiny_bagel_omni_model_and_processor("infer/graph_infer_edit.yaml")
