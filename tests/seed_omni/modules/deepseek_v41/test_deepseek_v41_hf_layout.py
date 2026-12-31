@@ -785,7 +785,10 @@ def test_deepgemm_streams_and_dequantizes_quantized_release(tmp_path, monkeypatc
     monkeypatch.setattr(
         quant_mod,
         "VeomniOp",
-        lambda _domain, _variant, impl, **_kw: Mock(impl=impl),
+        lambda _domain, _variant, impl, **_kw: Mock(
+            impl=impl.name if hasattr(impl, "name") else impl,
+            kwargs=impl.kwargs if hasattr(impl, "kwargs") else {},
+        ),
     )
 
     layout = build_deepseek_v41_hf_layout(path)
@@ -797,6 +800,7 @@ def test_deepgemm_streams_and_dequantizes_quantized_release(tmp_path, monkeypatc
         with init_empty_weights():
             model = DeepseekV41Llm._from_config(config, dtype=torch.bfloat16)
         assert model.model.layers[0].mlp.experts.veomni_moe.impl == "deepgemm"
+        assert model.model.layers[0].mlp.experts.veomni_moe.kwargs == {"block_size": 32}
         assert not model.model.layers[0].mlp.experts.experts_are_quantized
         for name, param in list(model.named_parameters()):
             if _EXPERT_PARAM.search(name):

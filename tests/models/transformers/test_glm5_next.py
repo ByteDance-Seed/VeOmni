@@ -91,7 +91,6 @@ def test_glm5_next_text_mlp_bf16_matches_hf():
 
 def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     """BF16 init must retain HF's FP32-strict modules (conv1d, router, mHC, forget-gate)."""
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     model = build_foundation_model(
         config_path=_tiny_mm_config(),
         weights_path=None,
@@ -241,7 +240,6 @@ def test_glm5_next_model_ep_plan_shards_routed_experts():
 
 
 def test_glm5_next_registry_builds_text_and_conditional(monkeypatch):
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     text = build_foundation_model(
         config_path=_tiny_config(),
         weights_path=None,

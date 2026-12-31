@@ -537,6 +537,9 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
             captured["attention_cu_seq_lens_q"] = kwargs.get("cu_seq_lens_q")
             return hidden_states, None
 
+    def inject(residual, hidden, weights):
+        return residual + (hidden.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+
     method = production_method("qwen4_exp_text_decoder_layer_forward_patched")
     cu_seq_lens_q = torch.tensor([0, 4], dtype=torch.int32)
     hidden_states = torch.zeros(1, 4, 8)
@@ -544,6 +547,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
         SimpleNamespace(
             ple=Ple(),
             layer_type="full_attention",
+            veomni_qhc_inject=inject,
             attn_hyper_connection=HyperConnection(),
             self_attn=Attention(),
             mlp_hyper_connection=HyperConnection(),
@@ -597,3 +601,76 @@ def test_packed_cache_rejection_precedes_mutation(target):
         call()
     assert not cache.touched
     assert not hasattr(cache, "position_ids")
+
+
+def _ple_embedding():
+    from transformers import Qwen4ExpConfig
+
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
+
+    config = Qwen4ExpConfig.from_pretrained(ROOT / "tests/toy_config/qwen4_exp_toy").text_config
+    config.seed = 42
+    return Qwen4ExpTextNGramEmbedding(config, config.ple_embed_dim, layer_idx=0)
+
+
+def test_ple_per_shard_lookup_with_empty_shard_and_duplicate_rows():
+    layer = _ple_embedding()
+    shards = torch.tensor([3, 2, 1, 3, 1, 1, 2, 2, 3])
+    rows = torch.tensor([5, 7, 2, 6, 2, 2, 7, 3, 4])
+    actual = layer._lookup_local_rows(shards, rows, torch.bfloat16)
+    weights = [x.weight for x in layer.ngram_embedding.values()]
+    expected = torch.stack([weights[i][j] for i, j in zip(shards.tolist(), rows.tolist(), strict=True)]).to(actual)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    dy = torch.randn_like(actual)
+    for a, b in zip(
+        torch.autograd.grad(actual, weights[1:], dy), torch.autograd.grad(expected, weights[1:], dy), strict=True
+    ):
+        torch.testing.assert_close(a, b)
+    empty = layer._lookup_local_rows(shards[:0], rows[:0])
+    assert empty.shape == (0, weights[0].shape[1])
+
+
+def _ple_empty_owner_worker(rank, endpoint):
+    """Both ranks request rows owned by rank zero, including a remote gradient."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    from veomni.distributed.parallel_state import _init_parallel_state
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        state = _init_parallel_state(
+            dp_size=2, device_type="cpu", extra_parallel_names=("ple",), extra_parallel_sizes=(2,)
+        )
+        mesh = state.extra_parallel_fsdp_device_mesh["ple"]
+        layer = _ple_embedding()
+        for table in layer.ngram_embedding.values():
+            table.weight = torch.nn.Parameter(distribute_tensor(table.weight.detach(), mesh, [Shard(1), Shard(0)]))
+
+        # Rows 0 and 1 both live on rank 0. Rank 1 must still send back its gradient.
+        shards, rows = torch.tensor([0]), torch.tensor([rank])
+        result = layer._distributed_lookup(shards, rows)
+        assert result.requires_grad
+        result.sum().backward()
+        weight = layer.ngram_embedding["shard_0"].weight
+        if rank == 0:
+            expected = torch.zeros_like(weight.to_local())
+            expected[:2] = 0.5  # The 2D PLE path averages gradients over the two ranks.
+            torch.testing.assert_close(weight.grad.to_local(), expected)
+        else:
+            assert all(param.grad is None for param in layer.parameters())
+
+        layer.requires_grad_(False)
+        assert not layer._distributed_lookup(shards, rows).requires_grad
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_ple_zero_incoming_requests_backward():
+    from tests.tools.launch_utils import spawn_with_rendezvous
+
+    spawn_with_rendezvous(_ple_empty_owner_worker, nprocs=2)

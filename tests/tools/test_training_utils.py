@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -71,20 +70,13 @@ def test_training_command_uses_agent_bound_rendezvous():
     assert not any(arg.startswith(("--master_port", "--master-port")) for arg in command)
 
 
-@pytest.mark.parametrize("previous_backend", [None, "veomni"])
-def test_build_hf_reference_model_uses_models_and_restores_backend(monkeypatch, previous_backend):
+def test_build_hf_reference_model_uses_models_with_hf_backend(monkeypatch):
     import veomni.models as models
-
-    if previous_backend is None:
-        monkeypatch.delenv("MODELING_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("MODELING_BACKEND", previous_backend)
 
     expected = object()
     captured = {}
 
     def fake_build_foundation_model(**kwargs):
-        captured["backend"] = os.environ.get("MODELING_BACKEND")
         captured["kwargs"] = kwargs
         return expected
 
@@ -97,22 +89,19 @@ def test_build_hf_reference_model_uses_models_and_restores_backend(monkeypatch, 
     )
 
     assert actual is expected
-    assert captured["backend"] == "hf"
+    assert captured["kwargs"]["modeling_backend"] == "hf"
     assert captured["kwargs"]["config_path"] == "toy-config"
     assert captured["kwargs"]["weights_path"] is None
     assert captured["kwargs"]["torch_dtype"] == "float32"
     assert captured["kwargs"]["init_device"] == "cpu"
     assert captured["kwargs"]["ops_implementation"].attn_implementation == "eager"
-    assert os.environ.get("MODELING_BACKEND") == previous_backend
 
 
-def test_build_hf_reference_model_restores_backend_after_failure(monkeypatch):
+def test_build_hf_reference_model_propagates_failure(monkeypatch):
     import veomni.models as models
 
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
-
-    def fail_build_foundation_model(**_kwargs):
-        assert os.environ["MODELING_BACKEND"] == "hf"
+    def fail_build_foundation_model(**kwargs):
+        assert kwargs["modeling_backend"] == "hf"
         raise RuntimeError("build failed")
 
     monkeypatch.setattr(models, "build_foundation_model", fail_build_foundation_model)
@@ -124,10 +113,8 @@ def test_build_hf_reference_model_restores_backend_after_failure(monkeypatch):
             init_device="cpu",
         )
 
-    assert os.environ["MODELING_BACKEND"] == "veomni"
 
-
-def test_build_hf_reference_model_supports_an_unregistered_family(monkeypatch, tmp_path):
+def test_build_hf_reference_model_supports_an_unregistered_family(tmp_path):
     config = Qwen3Config(
         vocab_size=32,
         hidden_size=16,
@@ -141,7 +128,6 @@ def test_build_hf_reference_model_supports_an_unregistered_family(monkeypatch, t
         attn_implementation="eager",
     )
     config.save_pretrained(tmp_path)
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
 
     model = training_utils.build_hf_reference_model(
         str(tmp_path),
@@ -151,7 +137,6 @@ def test_build_hf_reference_model_supports_an_unregistered_family(monkeypatch, t
 
     assert model.config.model_type == "qwen3"
     assert model.__class__.__module__.startswith("transformers.models.qwen3")
-    assert os.environ["MODELING_BACKEND"] == "veomni"
 
 
 @pytest.mark.parametrize(
