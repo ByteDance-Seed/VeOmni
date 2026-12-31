@@ -61,8 +61,8 @@ when the selected implementation runs.
 | `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
 | `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+ and Ascend NPU; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA SM89+ and Ascend NPU). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
 | `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
-| `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
-| `qsa_indexer` | `standard` | `eager` |
+| `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `triton` (AMD ROCm), `torch_npu` (Ascend NPU) |
+| `qsa_indexer` | `standard` | `eager` (native top-k), `stable` (ties by block ID) |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
 
@@ -108,6 +108,9 @@ makes 16K-token training feasible. It raises on an attention mask and falls
 back to `eager` with a one-time warning for nonzero dropout. Its dK/dV backward
 uses KV-owned reduction over sorted reverse CSR tiles instead of floating-point
 atomic scatter, at the cost of sorting and a partial-gradient workspace.
+`triton` (ROCm) also accepts complete packed block IDs with `block_size`
+and `cu_seqlens`. Only this form reconstructs causal tails; token IDs are
+used as supplied. Backward uses the normalized FP32 output before its BF16 cast.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward

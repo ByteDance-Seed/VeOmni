@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp QSA TileLang sparse-attention kernel sources.
+"""Qwen4-Exp QSA TileLang and Triton sparse-attention kernel sources.
 
-Imports stay inside the ``tilelang`` row because TileLang is an optional,
-GPU-only dependency. Importing VeOmni on CPU or NPU must not load it.
+Import each GPU kernel only inside its corresponding attention row.
 """

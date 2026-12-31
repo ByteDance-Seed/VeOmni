@@ -1908,23 +1908,25 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
-    qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
+    qsa_attention_implementation: Literal["eager", "tilelang", "triton", "torch_npu"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp QSA sparse attention. 'eager' expands the compact global token "
             "selection to a dense mask and runs quadratic PyTorch attention (numerical reference). "
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
+            "'triton' uses block-sparse attention (requires triton, bf16, AMD ROCm). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
-            "Both fused backends cover training forward/backward only, no KV cache, and raise on an "
+            "Fused backends cover training forward/backward only, no KV cache, and raise on an "
             "attention mask. Nonzero attention dropout falls back to eager with a warning."
         },
     )
-    qsa_indexer_implementation: Literal["eager"] = field(
+    qsa_indexer_implementation: Literal["eager", "stable"] = field(
         default="eager",
         metadata={
-            "help": "Qwen4-Exp QSA block top-k. 'eager' masks invisible blocks with finite -1.0 "
-            "and runs PyTorch topk. Visible scores are ReLU outputs (>= 0), so -1.0 stays below "
+            "help": "Qwen4-Exp QSA block top-k. 'eager' runs PyTorch topk. 'stable' sorts each score "
+            "chunk before truncating to prefer smaller block IDs on ties during recomputation. "
+            "Both mask invisible blocks with finite -1.0. Visible scores are ReLU outputs (>= 0), so -1.0 stays below "
             "them without an -inf sentinel that faults Ascend TopKV2. On NPU the validity gather "
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },

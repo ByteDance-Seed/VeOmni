@@ -20,6 +20,12 @@ import torch
 from torch import Tensor
 
 
+def _validity(visible: Tensor, indices: Tensor) -> Tensor:
+    if visible.device.type == "npu":
+        return visible.to(torch.int8).gather(-1, indices).bool()
+    return visible.gather(-1, indices)
+
+
 def wrapper(scores: Tensor, visible: Tensor, top_count: int) -> tuple[Tensor, Tensor]:
     """Select the top-k visible compressed blocks.
 
@@ -33,8 +39,16 @@ def wrapper(scores: Tensor, visible: Tensor, top_count: int) -> tuple[Tensor, Te
     """
     masked_scores = scores.masked_fill(~visible, -1.0)
     top_blocks = masked_scores.topk(top_count, dim=-1).indices
-    if visible.device.type == "npu":
-        top_valid = visible.to(torch.int8).gather(-1, top_blocks).bool()
-    else:
-        top_valid = visible.gather(-1, top_blocks)
-    return top_blocks, top_valid
+    return top_blocks, _validity(visible, top_blocks)
+
+
+def stable(scores: Tensor, visible: Tensor, top_count: int) -> tuple[Tensor, Tensor]:
+    """Prefer earlier blocks on equal scores, including ties at the top-k cutoff.
+
+    The indexer supplies columns in block order. Sort before truncating:
+    reordering the result of topk cannot recover a different tied member
+    chosen during checkpoint recomputation. Do not perturb unequal scores.
+    """
+    masked_scores = scores.masked_fill(~visible, -1.0)
+    top_blocks = masked_scores.argsort(dim=-1, descending=True, stable=True)[..., :top_count]
+    return top_blocks, _validity(visible, top_blocks)

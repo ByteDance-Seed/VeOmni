@@ -31,3 +31,11 @@ register_op(
     description="PyTorch QSA block top-k with a finite visibility mask",
     wrapper=qsa_indexer_eager.wrapper,
 )
+
+register_op(
+    "qsa_indexer",
+    "standard",
+    "stable",
+    description="PyTorch QSA block selection with stable ties in block order",
+    wrapper=qsa_indexer_eager.stable,
+)

@@ -15,6 +15,7 @@
 
 import functools
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -38,6 +39,9 @@ class PreparedQSAMetadata:
     block_starts: torch.Tensor
     local_segment_ids: torch.Tensor
     local_segment_starts: torch.Tensor
+    # Single packed batch: the kernel counts partial tails, the indexer does not.
+    cu_seq_lens_q: torch.Tensor | None = None
+    preceding_tails: torch.Tensor | None = None
 
 
 @functools.lru_cache(maxsize=2)
@@ -84,9 +88,11 @@ def prepare_qsa_metadata(
         if packed_seq_lens is None:
             boundaries = cu_seq_lens_q.tolist()
         else:
-            boundaries = [0]
-            for length in packed_seq_lens:
-                boundaries.append(boundaries[-1] + length)
+            boundaries = list(accumulate(packed_seq_lens, initial=0))
+            if cu_seq_lens_q.shape != (len(boundaries),) or (
+                cu_seq_lens_q.device.type == "cpu" and cu_seq_lens_q.tolist() != boundaries
+            ):
+                raise ValueError("QSA packed lengths and cumulative boundaries disagree")
         if not boundaries or boundaries[0] != 0 or boundaries[-1] != batch_size * global_seq_len:
             raise ValueError(
                 "Qwen4-Exp compact QSA requires cu_seq_lens_q to cover the complete padded batch; "
@@ -103,7 +109,20 @@ def prepare_qsa_metadata(
         segments = tuple(segments)
 
     host = cached_host_metadata(segments, compress_ratio, local_seq_len, rank, world_size)
-    flat = torch.tensor(host.flat_metadata, dtype=torch.long, device=device)
+    # The kernel must use the same validated boundaries as the indexer.
+    # Include the packed grid in the existing transfer, once per forward.
+    cu = preceding_tails = None
+    if batch_size == 1 and cu_seq_lens_q is not None and len(segments) > 1:
+        tails = accumulate(((end - start) % compress_ratio != 0 for _, start, end in segments), initial=0)
+        flat = torch.tensor((*host.flat_metadata, *boundaries, *tails), dtype=torch.long, device=device)
+        flat, grid = flat.split((len(host.flat_metadata), 2 * len(boundaries)))
+        cu, preceding_tails = grid.int().view(2, -1)
+        if packed_seq_lens is not None and cu_seq_lens_q.is_cuda:
+            torch._assert_async((cu_seq_lens_q.to(device) == cu).all(), "QSA packed boundaries disagree")
+    else:
+        flat = torch.tensor(host.flat_metadata, dtype=torch.long, device=device)
+        if batch_size == 1 and cu_seq_lens_q is not None:
+            cu = cu_seq_lens_q.to(device)
     local_batch_ids, local_block_starts, block_segment_ids, block_starts = flat.split(host.section_sizes)
     local_segment_ids = torch.empty((batch_size, local_seq_len), dtype=torch.long, device=device)
     local_segment_starts = torch.empty_like(local_segment_ids)
@@ -123,4 +142,6 @@ def prepare_qsa_metadata(
         block_starts,
         local_segment_ids,
         local_segment_starts,
+        cu_seq_lens_q=cu,
+        preceding_tails=preceding_tails,
     )

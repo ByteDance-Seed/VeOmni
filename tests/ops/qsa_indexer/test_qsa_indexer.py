@@ -12,17 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp ``qsa_indexer`` eager row."""
+"""Qwen4-Exp ``qsa_indexer`` native and stable selection."""
 
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import resolve_op
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 def _select():
     return resolve_op("qsa_indexer", "standard", "eager").wrapper
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_stable_indexer_breaks_only_exact_ties():
+    """A masked maximum, a one-ULP difference and a tie across the cutoff."""
+    scores = torch.tensor([[[10.0, 0.0, 0.0, 1.0, 1.0 + torch.finfo(torch.float32).eps]]])
+    visible = torch.tensor([[[False, True, True, True, True]]])
+    select = resolve_op("qsa_indexer", "standard", "stable").wrapper
+    picked, valid = select(scores, visible, 3)
+    assert picked.tolist() == [[[4, 3, 1]]] and valid.all()
 
 
 @pytest.mark.parametrize(

@@ -61,6 +61,8 @@ def _install_qwen4_exp_ops_config(config, qsa_attention_implementation: str = "e
     ops.causal_conv1d_implementation = "fla"
     ops.chunk_gated_delta_rule_implementation = "fla"
     ops.qsa_attention_implementation = qsa_attention_implementation
+    if qsa_attention_implementation == "triton":
+        ops.qsa_indexer_implementation = "stable"
     if hasattr(config, "text_config") and hasattr(config, "vision_config"):
         text_attn = getattr(config.text_config, "_attn_implementation", None)
         vision_attn = getattr(config.vision_config, "_attn_implementation", None)
@@ -305,6 +307,8 @@ def _run_qsa_equivalence(
     parallel_mode: str = "ulysses",
     qsa_implementation: str = "eager",
 ) -> None:
+    from torch.utils.checkpoint import checkpoint
+
     from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 
     qwen4_exp = importlib.import_module(_PATCHED_MODULE)
@@ -328,16 +332,20 @@ def _run_qsa_equivalence(
             name="dp",
         )
         device = torch.device(get_device_type(), rank)
-        dtype = torch.bfloat16 if qsa_implementation == "tilelang" else torch.float32
+        dtype = torch.bfloat16 if qsa_implementation in ("tilelang", "triton") else torch.float32
         config = AutoConfig.from_pretrained(_TOY_CONFIG).text_config
         config.num_attention_heads = num_attention_heads
         config.num_key_value_heads = num_key_value_heads
-        if qsa_implementation == "tilelang":
+        if dtype == torch.bfloat16:
             config.head_dim = 64
             config.indexer_head_dim = 32
         _install_qwen4_exp_ops_config(config, qsa_attention_implementation=qsa_implementation)
         torch.manual_seed(31)
         attention = qwen4_exp.Qwen4ExpTextAttention(config, layer_idx=1).to(device=device, dtype=dtype)
+        if qsa_implementation == "triton":
+            # Force cutoff ties during both forward and checkpoint replay.
+            with torch.no_grad():
+                attention.indexer.index_qk_proj.weight.zero_()
         _broadcast_module(attention)
 
         local_seq_len = 4
@@ -409,12 +417,16 @@ def _run_qsa_equivalence(
             assert torch.all(
                 (selected_indices >= packed_boundary)[valid_indices & ~before_boundary.expand_as(selected_indices)]
             )
-            actual_output, _ = attention(
-                local_hidden,
-                position_embeddings=local_position_embeddings,
-                attention_mask=None,
-                cu_seq_lens_q=cu_seq_lens_q,
-            )
+
+            kwargs = dict(position_embeddings=local_position_embeddings, attention_mask=None)
+            if qsa_implementation == "triton":
+                # Only rank zero sees the boundary locally.
+                kwargs["qsa_metadata"] = qwen4_exp.prepare_qsa_metadata(
+                    1, local_seq_len, config.indexer_compress_ratio, rank, world_size, device, cu_seq_lens_q
+                )
+                actual_output, _ = checkpoint(attention, local_hidden, use_reentrant=False, **kwargs)
+            else:
+                actual_output, _ = attention(local_hidden, cu_seq_lens_q=cu_seq_lens_q, **kwargs)
             (actual_output.sum() / (seq_len * actual_output.shape[-1])).backward()
         _sum_parameter_gradients(attention)
 
@@ -465,6 +477,12 @@ def test_qwen4_exp_compact_qsa_cp_nondivisible_heads_matches_full_sequence():
 def test_qwen4_exp_compact_qsa_cp_tilelang_matches_full_sequence():
     pytest.importorskip("tilelang")
     torchrun(_run_qsa_equivalence, _CI_ACCELERATOR_2.nproc, 4, 1, "cp", "tilelang")
+
+
+@pytest.mark.launch_plan(provider=_CI_ACCELERATOR_4)
+@pytest.mark.skipif(torch.version.hip is None, reason="Triton QSA requires AMD ROCm")
+def test_qwen4_exp_qsa_triton_shared_kv_heads_match_full_sequence():
+    torchrun(_run_qsa_equivalence, _CI_ACCELERATOR_4.nproc, 24, 2, "ulysses", "triton")
 
 
 @pytest.mark.parametrize("bsz", [1, 4])

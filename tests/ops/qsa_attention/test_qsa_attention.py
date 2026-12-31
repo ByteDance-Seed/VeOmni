@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp QSA rows: eager reference parity, TileLang and torch_npu kernels, and dispatch guards."""
+"""Qwen4-Exp QSA rows: eager reference parity, accelerator kernels, and dispatch guards."""
 
 import copy
 import importlib
@@ -27,6 +27,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.configuration_base import as_veomni_config
 from veomni.ops import resolve_op
+from veomni.ops.kernels.qsa_attention.standard import tilelang, triton
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
@@ -45,6 +46,12 @@ def _tilelang_qsa():
     return resolve_op("qsa_attention", "standard", "tilelang").wrapper
 
 
+def _triton_qsa():
+    if torch.version.hip is None or not IS_CUDA_AVAILABLE:
+        pytest.skip("Triton QSA requires AMD ROCm")
+    return resolve_op("qsa_attention", "standard", "triton").wrapper
+
+
 def _eager_qsa():
     return resolve_op("qsa_attention", "standard", "eager").wrapper
 
@@ -57,6 +64,19 @@ def test_vendor_package_does_not_import_tilelang_eagerly():
     importlib.import_module(_VENDOR_PACKAGE)
 
     assert ("tilelang" in sys.modules) is before
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_triton_qsa_validates_before_importing_kernels():
+    module = f"{_VENDOR_PACKAGE}.triton_qsa"
+    before = module in sys.modules
+    x = torch.zeros(1, 1, 4, 16, dtype=torch.bfloat16, device="cpu")
+    ids = torch.zeros(1, 4, 1, dtype=torch.int32, device="cpu")
+    with pytest.raises(TypeError, match="bfloat16"):
+        triton.wrapper(x.float(), x, x, ids, scaling=0.25)
+    with pytest.raises(ValueError, match="AMD ROCm"):
+        triton.wrapper(x, x, x, ids, scaling=0.25)
+    assert (module in sys.modules) is before
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -132,7 +152,15 @@ def _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk, seed=0):
     ],
 )
 def test_tilelang_qsa_forward_backward_matches_reference(batch, seq_len, heads, kv_heads, dim, topk):
-    qsa = _tilelang_qsa()
+    _check_qsa_forward_backward(_tilelang_qsa(), batch, seq_len, heads, kv_heads, dim, topk)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_triton_qsa_forward_backward_matches_reference():
+    _check_qsa_forward_backward(_triton_qsa(), 2, 67, 6, 1, 64, 35)
+
+
+def _check_qsa_forward_backward(qsa, batch, seq_len, heads, kv_heads, dim, topk):
     q, k, v, indices = _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk)
     scale = dim**-0.5
 
@@ -149,6 +177,71 @@ def test_tilelang_qsa_forward_backward_matches_reference(batch, seq_len, heads, 
         assert actual_grad is not None and torch.isfinite(actual_grad).all()
         assert actual_grad.shape == expected_grad.shape
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_triton_qsa_prepared_boundaries_isolate_partial_first_segment():
+    """The first complete block belongs to segment two and has packed ID 1."""
+    _triton_qsa()
+    from torch.utils.checkpoint import checkpoint
+    from transformers import AutoConfig
+
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+    from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
+
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
+    config.head_dim, config.indexer_head_dim, config.indexer_compress_ratio = 64, 32, 4
+    ops = make_eager_ops_config(qsa_attention_implementation="triton", qsa_indexer_implementation="stable")
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
+    torch.manual_seed(31)
+    layer = Qwen4ExpTextAttention(config, 1).to(DEVICE, dtype=torch.bfloat16)
+    x = torch.randn(1, 8, config.hidden_size, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    angles = tuple(torch.full((1, 8, 32), v, device=DEVICE, dtype=x.dtype) for v in (1.0, 0.0))
+    cu = torch.tensor([0, 2, 8], device=DEVICE, dtype=torch.int32)
+    metadata = prepare_qsa_metadata(1, 8, 4, 0, 1, x.device, cu, (2, 6))
+    ids = layer.indexer(x, angles, None, None, qsa_metadata=metadata, return_block_ids=True)
+    assert ids[0, :, 0].tolist() == [-1, -1, -1, -1, -1, 1, 1, 1]
+    with pytest.raises(ValueError, match="boundaries disagree"):
+        prepare_qsa_metadata(1, 8, 4, 0, 1, x.device, torch.tensor([0, 4, 8], device="cpu"), (2, 6))
+
+    def attend(t, **kwargs):
+        return layer(t, position_embeddings=angles, attention_mask=None, **kwargs)[0]
+
+    actual = checkpoint(attend, x, qsa_metadata=metadata, use_reentrant=False)
+    expected = attend(x, cu_seq_lens_q=cu, packed_seq_lens=(2, 6))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    (dx,) = torch.autograd.grad(actual[:, 2:].float().sum(), x)
+    assert not dx[:, :2].any() and dx[:, 2:].isfinite().all() and dx[:, 2:].any()
+    torch.testing.assert_close(attend(x), attend(x, cu_seq_lens_q=cu[::2]), atol=0, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("heads,ratio,seq,budget", [(3, 4, 2305, 512), (4, 2, 69, 13)])
+def test_triton_qsa_packed_blocks_match_explicit_tokens(heads, ratio, seq, budget):
+    """Select every other whole block plus the causal tail, with an unaligned boundary."""
+    qsa = _triton_qsa()
+    q, k, v, _ = _make_qsa_tensors(1, seq, heads, 1, 256, 0)
+    cu = torch.tensor([0, 17, seq], dtype=torch.int32, device=DEVICE)
+    rows = torch.arange(seq, dtype=torch.int32, device=DEVICE)
+    start = torch.where(rows < 17, 0, 17)[:, None]
+    whole = (rows[:, None] - start + 1) // ratio
+    local = torch.arange(0, 2 * budget, 2, device=DEVICE, dtype=torch.int32)
+    base = torch.where(start == 0, 0, (17 + ratio - 1) // ratio)
+    blocks = torch.where(local < whole, local + base, -1)[None]
+    # Independent dense visibility oracle; include only this segment's keys.
+    pos = rows[None, :] - start
+    visible = (pos >= 0) & (rows[None, :] <= rows[:, None]) & ((pos // ratio % 2 == 0) | (pos // ratio == whole))
+    tokens = torch.where(visible, rows[None, :], -1)[None]
+
+    out, _ = qsa(q, k, v, blocks, scaling=1 / 16, block_size=ratio, cu_seqlens=cu)
+    ref = _qsa_reference(q, k, v, tokens, 1 / 16)
+    torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0.02)
+    grad = torch.randn_like(out)
+    actual = torch.autograd.grad(out, (q, k, v), grad)
+    expected = torch.autograd.grad(ref, (q, k, v), grad.float())
+    for got, want in zip(actual, expected, strict=True):
+        assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
 
 
 def test_tilelang_qsa_default_scale_uses_unpadded_head_dim():
@@ -206,8 +299,8 @@ def test_qsa_reverse_tiles_preserve_exact_selections(topk):
     torch.testing.assert_close(indices, original)
 
 
-def test_tilelang_qsa_unequal_lengths_and_unused_kv_gradients():
-    qsa = _tilelang_qsa()
+def test_qsa_unequal_lengths_and_unused_kv_gradients():
+    qsa = _triton_qsa() if torch.version.hip else _tilelang_qsa()
 
     torch.manual_seed(23)
     q = torch.randn(2, 24, 33, 64, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
@@ -223,6 +316,7 @@ def test_tilelang_qsa_unequal_lengths_and_unused_kv_gradients():
     borrowed_grad = grad.clone()
     actual_grads = torch.autograd.grad(actual, (q, k, v), grad)
     expected_grads = torch.autograd.grad(expected, (q, k, v), grad.float())
+    assert not actual[:, 0].any() and not actual_grads[0][:, :, 0].any()
     for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
         # Many queries accumulate onto just five tokens. Local cancellation
         # makes a per-element relative tolerance misleading for BF16 sums.
@@ -320,22 +414,20 @@ def _causal_indices(seq_len):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_tilelang_row_rejects_an_attention_mask():
-    from veomni.ops.kernels.qsa_attention.standard import tilelang as tilelang_row
-
+@pytest.mark.parametrize("row", [tilelang, triton], ids=["tilelang", "triton"])
+def test_gpu_row_rejects_an_attention_mask(row):
     q, k, v = torch.randn(1, 2, 4, 8), torch.randn(1, 1, 4, 8), torch.randn(1, 1, 4, 8)
     with pytest.raises(ValueError, match="requires no attention_mask"):
-        tilelang_row.wrapper(q, k, v, _causal_indices(4), scaling=0.25, attention_mask=torch.zeros(1, 1, 4, 4))
+        row.wrapper(q, k, v, _causal_indices(4), scaling=0.25, attention_mask=torch.zeros(1, 1, 4, 4))
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_tilelang_row_dropout_falls_back_to_eager_with_warning(monkeypatch):
-    from veomni.ops.kernels.qsa_attention.standard import tilelang as tilelang_row
-
+@pytest.mark.parametrize("row", [tilelang, triton], ids=["tilelang", "triton"])
+def test_gpu_row_dropout_falls_back_to_eager_with_warning(monkeypatch, row):
     warnings = []
-    monkeypatch.setattr(tilelang_row.logger, "warning_once", lambda message, *args, **kwargs: warnings.append(message))
+    monkeypatch.setattr(row.logger, "warning_once", lambda message, *args, **kwargs: warnings.append(message))
     torch.manual_seed(0)
-    # fp32 CPU inputs would be rejected by the TileLang kernel, so a matching
+    # fp32 CPU inputs would be rejected by the GPU kernel, so a matching
     # result also proves that the dropout branch never reached it.
     q = torch.randn(1, 4, 8, 16)
     k = torch.randn(1, 2, 8, 16)
@@ -343,7 +435,7 @@ def test_tilelang_row_dropout_falls_back_to_eager_with_warning(monkeypatch):
     indices = _causal_indices(8)
 
     torch.manual_seed(1)
-    actual, _ = tilelang_row.wrapper(q, k, v, indices, scaling=0.25, dropout=0.1)
+    actual, _ = row.wrapper(q, k, v, indices, scaling=0.25, dropout=0.1)
     torch.manual_seed(1)
     expected, _ = _eager_qsa()(q, k, v, indices, scaling=0.25, dropout=0.1)
 

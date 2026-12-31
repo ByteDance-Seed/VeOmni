@@ -13,16 +13,12 @@ Supported in this correctness stage:
   gathered for the global placeholder scatter.
 - CP-style QSA selection plus main-attention KV all-gather. The indexer uses
   local block pooling, compressed-row all-gather, and local queries. Block
-  top-k is `qsa_indexer` (`qsa_indexer_implementation`, eager). It returns
-  local `[B, S_local, K]` compact global token indices; `Qwen4ExpTextAttention`
-  keeps `query_states` local (`[B, H_q, S_local, D]`) with all query heads intact
-  and all-gathers only `key_states` and `value_states` (`[B, H_kv, S_global, D]`).
-  `qsa_attention_implementation=eager` expands compact indices to a local-query
-  `[B, 1, S_local, S_global]` mask, while `qsa_attention_implementation=tilelang`
-  runs the gather-based TileLang sparse-attention kernel
-  (`veomni/ops/kernels/qsa_attention/`, bf16, NVIDIA CUDA) directly on the local
-  query shard and all-gathered KV with full GQA head grouping preserved.
-  Explicit cu-seqlens isolate packed samples consistently for SP/CP=1 and SP/CP>1.
+  top-k is `qsa_indexer` (`qsa_indexer_implementation`, default `eager`).
+  By default it returns compact global token indices `[B, S_local, K]`;
+  attention keeps local queries `[B, H_q, S_local, D]` and all-gathers KV
+  `[B, H_kv, S_global, D]`. Under Ulysses, `triton` can exchange query heads
+  and complete block IDs for a single packed batch with compression ratio
+  2 or 4 and shardable GQA groups. CP and other layouts keep the token path.
 - PLE n-gram token halos and differentiable dilated-convolution halos across
   Ulysses or context-parallel shard boundaries, while persistent PLE table
   routing remains on the independent `ple_fsdp × ple` mesh. Packed metadata is
@@ -63,15 +59,17 @@ Known limitations:
   parallelism, and hybrid CP × Ulysses remain unsupported.
 - The default `eager` QSA backend expands compact indices to a dense mask and
   materializes the `[B, H_q, S_local, S_global]` attention-score tensor. Use
-  `qsa_attention_implementation=tilelang` (NVIDIA CUDA, bf16) for the 16K
-  performance gate; the TileLang backend covers training forward/backward only
-  and raises on KV-cache or additive-mask layouts. Nonzero attention dropout
+  `qsa_attention_implementation=tilelang` (NVIDIA CUDA) or `triton` (AMD ROCm)
+  for sparse BF16 training. Both backends cover forward/backward only
+  and raise on KV-cache or additive-mask layouts. Nonzero attention dropout
   falls back to eager QSA and therefore loses the sparse kernel's memory
   advantage.
+- For reproducible cutoff ties when recomputing the indexer, see
+  [QSA op selection](../../../../docs/usage/ops.md#qwen4-exp-qsa-on-rocm).
 - Ulysses/CP GatedDeltaNet requires non-eager, varlen-capable causal-conv and
   chunk gated-delta-rule kernels. GatedDeltaNet head counts must be divisible by
-  the active `ulysses_size`/`cp_size`; QSA attention has no head-divisibility
-  constraint because it keeps all query heads local and all-gathers only KV.
+  the active `ulysses_size`/`cp_size`; QSA attention can keep all query heads
+  local and all-gather only KV when the query heads cannot be sharded.
   With `chunk_gated_delta_rule_implementation=flash_qla`, GatedDeltaNet
   preserves grouped Q/K heads (`num_k_heads < num_v_heads`) directly into the
   FlashQLA chunk kernel instead of expanding Q/K with `repeat_interleave`.
