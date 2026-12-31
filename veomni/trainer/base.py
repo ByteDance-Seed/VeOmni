@@ -546,7 +546,6 @@ class BaseTrainer(Stateful, ABC):
             self.environ_meter_callback,
             self.tqdm_callback,
             self.channel_loss_callback,
-            self.profile_callback,
             # Save before rank-local MoE image generation and logging.
             # Weights first, then the cursor: at resume the DCP load frees its
             # materialization buffers before the dataloader prefetches, and at
@@ -559,6 +558,10 @@ class BaseTrainer(Stateful, ABC):
             self.wandb_callback,
             self.tensorboard_callback,
             self.evaluate_callback,
+            # Profile schedules use absolute global steps, so initialize them
+            # after checkpoint restore. Keep this callback last so its detached
+            # NPU sidecar wait cannot delay a later callback collective.
+            self.profile_callback,
         ]
         self.state = TrainerState()
 

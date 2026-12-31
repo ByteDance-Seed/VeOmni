@@ -75,3 +75,5 @@ bash train.sh tasks/train_text.py configs/text/<model>.yaml \
 ```
 
 After changing a perf knob (see `references/perf_knobs.md`), re-run with identical config/seed, verify loss parity, and compare step metrics + interval-union trace breakdowns.
+
+For Ascend trace finalization, detached offline analysis, and online analysis settings, see [Ascend profiling](../../../docs/hardware_support/ascend_npu.md#ascend-trace-analysis).
