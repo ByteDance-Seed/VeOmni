@@ -1,3 +1,5 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -10,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MoE wgrad grouped GEMM: kernel fallback order and numerics once Triton drops block pointers."""
-
-import time
+"""MoE wgrad grouped GEMM: kernel choice, and numerics with and without Triton block pointers."""
 
 import pytest
 import torch
@@ -22,58 +22,41 @@ from tests.ops.utils import require_nvidia_cuda
 from veomni.utils.device import IS_XPU_AVAILABLE, get_device_type
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+ACCELERATOR = pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+
+
 @pytest.fixture
 def fresh_fallback_state(monkeypatch):
-    """Start from 'block pointers not yet known to be removed' and no remembered choices."""
+    """Start from 'block pointers not yet known to be removed'."""
     pytest.importorskip("triton")
     from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
 
     monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", False)
-    monkeypatch.setattr(gemm, "_FALLBACK_CHOICE", {})
     return gemm
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_the_fastest_fallback_is_chosen_by_timing(fresh_fallback_state):
-    """The choice follows the measurement, not the kernel's identity or the order it is offered in."""
+def test_the_descriptor_kernel_needs_xpu_and_aligned_operands(fresh_fallback_state):
+    """Other devices never take the descriptor kernel, and unaligned operands are refused."""
     gemm = fresh_fallback_state
-    first, second = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
-    cost = {first: 0.004, second: 0.001}
+    a, b = torch.empty(64, 256, dtype=torch.bfloat16), torch.empty(64, 192, dtype=torch.bfloat16)
+    c = torch.empty(4, 256, 192, dtype=torch.bfloat16)
+    assert not gemm._use_descriptor_kernel(a, b, c, 256, 192, True, False)  # not an XPU tensor
 
-    def launch(kernel):
-        time.sleep(cost[kernel])
-
-    for order in ([first, second], [second, first]):
-        assert gemm._pick_fallback(order, launch, synchronize=lambda: None) is second
-    cost.update({first: 0.001, second: 0.004})
-    assert gemm._pick_fallback([first, second], launch, synchronize=lambda: None) is first
+    assert gemm._descriptor_compatible(a, b, c, 256, 192)
+    assert not gemm._descriptor_compatible(a, b, c, 256, 188)  # bf16 width not a multiple of 8
+    shifted = torch.empty(64 * 256 + 1, dtype=torch.bfloat16)[1:].view(64, 256)  # base 2 bytes off 16-byte alignment
+    assert not gemm._descriptor_compatible(shifted, b, c, 256, 192)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_a_fallback_that_does_not_compile_is_skipped(fresh_fallback_state):
-    gemm = fresh_fallback_state
-    broken, working = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
+class RemovedBlockPtrKernel:
+    """Stands in for ``group_gemm_same_mn_kernel`` on a Triton whose ``tl.make_block_ptr`` was removed."""
 
-    def launch(kernel):
-        if kernel is broken:
-            raise RuntimeError("does not compile")
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
 
-    assert gemm._pick_fallback([broken, working], launch, synchronize=lambda: None) is working
-    with pytest.raises(RuntimeError, match="does not compile"):
-        gemm._pick_fallback([broken], launch, synchronize=lambda: None)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_fallback_candidates_follow_the_layout_not_the_device(fresh_fallback_state):
-    import triton.language as tl
-
-    gemm = fresh_fallback_state
-    assert gemm._fallback_kernels(False, False) == [gemm.group_gemm_same_mn_ptr_kernel]
-    if hasattr(tl, "make_tensor_descriptor"):
-        assert gemm._fallback_kernels(True, False) == [
-            gemm.group_gemm_same_mn_ptr_kernel,
-            gemm.group_gemm_same_mn_td_kernel,
-        ]
+        return launch
 
 
 def _reference(a, b, cumsum_k, g, m, n):
@@ -108,50 +91,52 @@ def _rel_err(c, ref):
     return ((c.float() - ref).norm() / ref.norm().clamp_min(1e-9)).item()
 
 
+@ACCELERATOR
 @pytest.mark.parametrize("kernel_name", ["group_gemm_same_mn_ptr_kernel", "group_gemm_same_mn_td_kernel"])
-def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state, monkeypatch):
-    """Both fallback kernels reproduce the per-expert ``a_g.T @ b_g`` reference."""
+def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state):
+    """Both fallback kernels, launched directly, reproduce the per-expert ``a_g.T @ b_g`` reference."""
     _require_triton_gpu()
     gemm = fresh_fallback_state
+    if kernel_name.endswith("td_kernel"):
+        import triton.language as tl
+
+        if not IS_XPU_AVAILABLE or not hasattr(tl, "make_tensor_descriptor"):
+            pytest.skip("the descriptor kernel is only used on Intel XPU with tensor-descriptor Triton")
     kernel = getattr(gemm, kernel_name)
-    monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", True)
-    monkeypatch.setattr(gemm, "_pick_fallback", lambda candidates, launch, synchronize=None: kernel)
 
     device = get_device_type()
-    a, b, cumsum_k, g, m, n, max_k = _inputs(device)
+    a, b, cumsum_k, g, m, n, _ = _inputs(device)
     c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
-    gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
-    assert list(gemm._FALLBACK_CHOICE.values()) == [kernel]  # the requested kernel ran
+    if kernel_name.endswith("td_kernel"):  # the public call picks it for the MoE layout only
+        assert gemm._use_descriptor_kernel(a, b, c, m, n, True, False)
+        assert not gemm._use_descriptor_kernel(a, b, c, m, n, False, False)
+        assert not gemm._use_descriptor_kernel(a, b, c, m, n, True, True)
+    gemm._launch_same_mn(kernel, a, b, c, cumsum_k, g, m, n, True, False)
     assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
 
 
-def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback_state, monkeypatch):
-    """A 'Block pointers have been removed' compile error marks them removed and picks a working fallback."""
+@ACCELERATOR
+@pytest.mark.parametrize("unaligned_n", [None, 188])
+def test_kernel_choice_without_block_pointers_stays_correct(unaligned_n, fresh_fallback_state, monkeypatch):
+    """XPU never tries block pointers for aligned operands; other calls switch to pointers on the removal error."""
     _require_triton_gpu()
     gemm = fresh_fallback_state
-
-    class RemovedBlockPtrKernel:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
-
-            return launch
-
     monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, max_k = _inputs(device)
+    if unaligned_n is not None:  # bf16 width not a multiple of 8: descriptors cannot serve this row stride
+        n, b = unaligned_n, b[:, :unaligned_n].contiguous()
     reference = _reference(a, b, cumsum_k, g, m, n)
-    for _ in range(2):  # the second call reuses the remembered choice
+    for _ in range(2):  # the second call skips the failing block-pointer launch
         c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
         gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
         assert _rel_err(c, reference) < 1e-2
 
-    assert gemm._BLOCK_PTR_REMOVED
-    (chosen,) = gemm._FALLBACK_CHOICE.values()
-    assert chosen in gemm._fallback_kernels(True, False)
+    assert gemm._BLOCK_PTR_REMOVED is not (IS_XPU_AVAILABLE and unaligned_n is None)
 
 
+@ACCELERATOR
 @pytest.mark.parametrize("block_ptr_removed", [False, True])
 def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, fresh_fallback_state, monkeypatch):
     """The EP load-balancing launcher extends selected FP32 prefixes, with or without block pointers."""
@@ -159,16 +144,7 @@ def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, fresh_
     gemm = fresh_fallback_state
 
     if block_ptr_removed:
-
-        class RemovedBlockPtrKernel:
-            def __getitem__(self, grid):
-                def launch(*args, **kwargs):
-                    raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
-
-                return launch
-
-        fake = RemovedBlockPtrKernel()
-        monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", fake)
+        monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, _ = _inputs(device)
