@@ -21,7 +21,8 @@ and the numerical baseline for the fused paths. ``fla`` binds
 flash-linear-attention exposes the KDA gating contract (beta-sigmoid,
 in-kernel gate, safe-gate bounds). ``ascendc`` is the fused AscendC
 forward+backward path from flash-linear-attention-npu (MindSpeed-MM
-kimi_k3 wrapper) and is the production path on NPU.
+kimi_k3 wrapper). The opt-in NPU ``triton`` row calls triton-ascend-kernels
+directly without the AscendC custom operator package.
 
 The KDA-adjacent eager primitives (``ShortConvolution`` /
 ``FusedRMSNormGated``, vendored in ``.kimi_k3.eager``) are deliberately
@@ -106,6 +107,13 @@ def _fla(q, k, v, g, beta, **kwargs):
     return fn(q=q, k=k, v=v, g=g, beta=beta, **kwargs)
 
 
+def _triton(q, k, v, g, beta, **kwargs):
+    """Run chunked KDA using the native Triton-Ascend autograd implementation."""
+    from triton_ascend_kernels.attention.fla.kda.chunk import chunk_kda
+
+    return chunk_kda(q=q, k=k, v=v, g=g, beta=beta, **kwargs)
+
+
 def _ascendc(q, k, v, g, beta, **kwargs):
     from .kimi_k3.ascendc import chunk_kda_ascendc
 
@@ -128,6 +136,16 @@ register_op(
     description="flash-linear-attention chunked KDA with beta-sigmoid gating (version-asserted)",
     requirement=GpuKernelRequirement(),
     requires=("fla",),
+)
+
+register_op(
+    "chunk_kda",
+    "kimi_k3",
+    "triton",
+    wrapper=_triton,
+    description="Chunked KDA forward and backward from triton-ascend-kernels (NPU)",
+    requirement=NpuKernelRequirement(),
+    requires=("triton_ascend_kernels",),
 )
 
 register_op(
