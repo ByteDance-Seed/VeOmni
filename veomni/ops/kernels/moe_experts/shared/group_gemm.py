@@ -187,6 +187,36 @@ def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional
     return prefix
 
 
+@triton.jit
+def _same_nk_etap_tail(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    row,
+    col,
+    rows,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+):
+    """Compute up to 32 final token rows using the narrower WGMMA N axis."""
+    offs_m = row + tl.arange(0, 32)
+    offs_n = col + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    a = a_ptr + (offs_m % rows.to(tl.int64))[:, None] * K + offs_k[None, :]
+    stride_bk, stride_bn = (N, 1) if not TRANSPOSE_B else (1, K)
+    b = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+    acc = tl.zeros((BLOCK_N, 32), dtype=tl.float32)
+    for _ in range(K // BLOCK_K):
+        acc = tl.dot(tl.trans(tl.load(b)), tl.trans(tl.load(a)), acc)
+        a += BLOCK_K
+        b += BLOCK_K * stride_bk
+    # Store the transposed accumulator directly in the original token-major layout.
+    tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], tl.trans(acc), offs_m[:, None] < rows)
+
+
 @triton.heuristics(
     values={
         "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
@@ -221,6 +251,7 @@ def group_gemm_same_nk_kernel(
     HAS_ACTIVATION: tl.constexpr,
     SAVE_ACTIVATION: tl.constexpr,
     COMPACT_SCHEDULE: tl.constexpr,
+    ETAP_TAIL: tl.constexpr,
     b_extra_ptr=None,
     LOCAL_G: tl.constexpr = 0,
     HAS_EXTRA: tl.constexpr = False,
@@ -266,8 +297,19 @@ def group_gemm_same_nk_kernel(
         b_ptr += gid * K * N
     c_ptr += gtid_start * N
 
-    offs_m = m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row = m * BLOCK_M
+    col = n * BLOCK_N
+    if ETAP_TAIL:
+        tl.static_assert(COMPACT_SCHEDULE and N_ALIGNED and K_ALIGNED)
+        tl.static_assert(not TRANSPOSE_A and not ACCUMULATE_TO_C and not HAS_ACTIVATION and not HAS_EXTRA)
+        # Keep the original row/column grid and expert prefix; only the math
+        # inside a short last tile changes orientation and token width.
+        if m_size - row <= 32:
+            _same_nk_etap_tail(a_ptr, b_ptr, c_ptr, row, col, m_size, N, K, BLOCK_N, BLOCK_K, TRANSPOSE_B)
+            return
+
+    offs_m = row + tl.arange(0, BLOCK_M)
+    offs_n = col + tl.arange(0, BLOCK_N)
 
     offs_am = offs_m % m_size.to(tl.int64)
     offs_bn = offs_n % N
@@ -349,6 +391,7 @@ def group_gemm_same_nk(
     tile_total_M: Optional[int] = None,
     *,
     b_extra: Optional[torch.Tensor] = None,
+    etap_tail: bool = False,
 ):
     """Grouped gemm for same nk
 
@@ -366,6 +409,7 @@ def group_gemm_same_nk(
     tile_total_M -- host integer row total used to build tile_cumsum; required
                     with a prefix and equal to a.shape[0]
     b_extra -- dense extra weight groups for the trailing physical expert slots
+    etap_tail -- allow eligible compact CTAs to swap operands only for a short final tile
     """
     if transpose_b:
         G, N, K = b.shape
@@ -415,6 +459,10 @@ def group_gemm_same_nk(
         act = torch.empty_like(c)
 
     use_compact = tile_cumsum is not None and _GROUP_GEMM_BLOCK["BLOCK_M"] == 128
+    if etap_tail:
+        assert use_compact and c_is_none and activation is None and b_extra is None
+        assert a.dtype == b.dtype == torch.bfloat16
+        assert N % _GROUP_GEMM_BLOCK["BLOCK_N"] == 0 and K % _GROUP_GEMM_BLOCK["BLOCK_K"] == 0
 
     def grid(meta):
         """Bound the launch using shapes only, including when a prefix exists."""
@@ -445,6 +493,7 @@ def group_gemm_same_nk(
             ACTIVATION=activation,
             SAVE_ACTIVATION=save_activation,
             COMPACT_SCHEDULE=use_compact,
+            ETAP_TAIL=etap_tail,
             **_GROUP_GEMM_BLOCK,
         )
 
