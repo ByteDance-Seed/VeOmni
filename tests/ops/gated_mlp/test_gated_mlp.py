@@ -1572,6 +1572,8 @@ def test_gated_mlp_deepinfer_fail_fast_contracts():
         return proj
 
     quant_mlp = _mlp_of(_quant_linear(64, 32), _quant_linear(64, 32), _quant_linear(32, 64))
+    with pytest.raises(ValueError, match="does not support activation"):
+        gated_deepinfer.wrapper(quant_mlp, x, activation="unsupported_act")
     with pytest.raises(RuntimeError, match="inference-only"):
         gated_deepinfer.wrapper(quant_mlp, x.detach().clone().requires_grad_(True))
     quant_mlp.down_proj.bias = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16), requires_grad=True)

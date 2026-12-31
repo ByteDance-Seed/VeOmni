@@ -392,7 +392,11 @@ def wrapper(
         expert_ids = torch.arange(n_local, device=hidden_states.device, dtype=clamped_experts.dtype)
         counts = (clamped_experts.unsqueeze(0) == expert_ids.unsqueeze(1)).sum(dim=1)
     else:
-        counts = torch.bincount(clamped_experts, minlength=n_local + 1)[:n_local]
+        # Fixed-size scatter_add_ avoids CUDA bincount's device-to-host max read.
+        counts_buf = torch.zeros(n_local + 1, device=hidden_states.device, dtype=torch.int64)
+        ones = torch.ones_like(clamped_experts, dtype=torch.int64)
+        counts_buf.scatter_add_(0, clamped_experts.to(torch.int64), ones)
+        counts = counts_buf[:n_local]
 
     token_indices = torch.div(order, selected_experts.shape[1], rounding_mode="floor")
     permuted_tokens = hidden_states.index_select(0, token_indices)

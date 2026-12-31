@@ -55,6 +55,8 @@ def wrapper(
     _validate_recipe(dtype, block_size, op_label)
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
+    if not supports(activation):
+        raise ValueError(f"{op_label} does not support activation={activation!r}.")
 
     gate_proj = getattr(mlp, "gate_proj", None)
     up_proj = getattr(mlp, "up_proj", None)
@@ -103,16 +105,7 @@ def wrapper(
 
     gate, up = paired_wrapper(gate_proj, up_proj, x, dtype=dtype, block_size=block_size)
     gate, up = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
-    if supports(activation):
-        hidden_act = apply_activation(gate, activation) * up
-    else:
-        act_fn = getattr(mlp, "act_fn", None)
-        if act_fn is None:
-            raise ValueError(
-                f"{op_label} does not recognize activation={activation!r} and {type(mlp).__name__!r} "
-                "does not define `act_fn`."
-            )
-        hidden_act = act_fn(gate) * up
+    hidden_act = apply_activation(gate, activation) * up
     out = quantized_matmul(hidden_act.to(x.dtype), down_w, down_scale)
     return out if down_bias is None else out + down_bias
 
