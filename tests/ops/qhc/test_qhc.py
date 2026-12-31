@@ -1,4 +1,4 @@
-"""QHC eager and AscendC dispatch, forward and gradient checks."""
+"""QHC eager and CANN dispatch, forward and gradient checks."""
 
 import pytest
 import torch
@@ -10,7 +10,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import OpsImplementationConfig
 from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.ops.kernels.qhc import ascendc, ascendc_wrapper
+from veomni.ops.kernels.qhc import cann, cann_wrapper
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.import_utils import is_package_available
 
@@ -74,20 +74,20 @@ def test_eager_parity_and_checkpoint_keys(combine, rows):
     assert set(model.state_dict()) == keys
 
 
-def test_ascendc_rejects_adapters():
+def test_cann_rejects_adapters():
     layer = _qhc_layer()
     layer.input_mix_weight_down = torch.nn.Sequential(layer.input_mix_weight_down)
-    fused = next(entry for entry in OP_REGISTRY.list_entries("qhc", "standard") if entry.impl == "ascendc")
+    fused = next(entry for entry in OP_REGISTRY.list_entries("qhc", "standard") if entry.impl == "cann")
     with pytest.raises(ValueError, match="use eager for adapters"):
         fused.wrapper(layer, torch.randn(1, 3, 26))
 
 
 @pytest.mark.parametrize("builtin,custom", [(True, True), (True, False), (False, True), (False, False)])
 def test_package_selection(monkeypatch, builtin, custom):
-    available = {ascendc._BUILTIN: builtin, ascendc._CUSTOM: custom}
-    monkeypatch.setattr(ascendc, "is_package_available", available.get)
-    selected = ascendc._select_module()
-    assert selected == (ascendc._CUSTOM if custom and not builtin else ascendc._BUILTIN)
+    available = {cann._BUILTIN: builtin, cann._CUSTOM: custom}
+    monkeypatch.setattr(cann, "is_package_available", available.get)
+    selected = cann._select_module()
+    assert selected == (cann._CUSTOM if custom and not builtin else cann._BUILTIN)
     assert available[selected] == (builtin or custom)
 
 
@@ -97,20 +97,20 @@ def test_custom_registration_order(monkeypatch, with_builder):
 
     def load(name):
         imported.append(name)
-        if name == ascendc._CUSTOM:
+        if name == cann._CUSTOM:
             raise ModuleNotFoundError(name)
 
-    monkeypatch.setattr(ascendc, "ASCENDC_MODULE", ascendc._CUSTOM)
-    monkeypatch.setattr(ascendc, "is_package_available", lambda name: with_builder)
-    monkeypatch.setattr(ascendc, "import_module", load)
+    monkeypatch.setattr(cann, "CANN_MODULE", cann._CUSTOM)
+    monkeypatch.setattr(cann, "is_package_available", lambda name: with_builder)
+    monkeypatch.setattr(cann, "import_module", load)
     with pytest.raises(ModuleNotFoundError, match="cann_ops_transformer_custom"):
-        ascendc._load_operator.__wrapped__()
+        cann._load_operator.__wrapped__()
     expected = ["cann_ops_transformer.op_builder.builder"] if with_builder else []
-    assert imported == [*expected, ascendc._CUSTOM]
+    assert imported == [*expected, cann._CUSTOM]
 
 
 @pytest.mark.parametrize("lead,combine", [((5,), False), ((2, 1, 3), True)])
-def test_ascendc_input_layout_and_raw_gamma(monkeypatch, lead, combine):
+def test_cann_input_layout_and_raw_gamma(monkeypatch, lead, combine):
     """Record the input contract at the CANN boundary without launching the kernel."""
     x = torch.ones(*lead, 16, dtype=torch.bfloat16)[..., ::2]
     weight = torch.full((8,), 0.25, dtype=x.dtype)
@@ -126,8 +126,8 @@ def test_ascendc_input_layout_and_raw_gamma(monkeypatch, lead, combine):
         mixed = inputs[..., :4]
         return (mixed, inputs[..., :2]) if combine else mixed
 
-    monkeypatch.setattr(ascendc, "_load_operator", lambda: record)
-    result = ascendc_wrapper(x, weight, wd, wd.T, wg, groups=2, hidden_size=4, eps=1e-5)
+    monkeypatch.setattr(cann, "_load_operator", lambda: record)
+    result = cann_wrapper(x, weight, wd, wd.T, wg, groups=2, hidden_size=4, eps=1e-5)
     if combine:
         result, inject = result
         assert inject.shape == (*lead, 2)
@@ -137,30 +137,30 @@ def test_ascendc_input_layout_and_raw_gamma(monkeypatch, lead, combine):
 def test_dtype_guards():
     x = torch.ones(2, 8)
     with pytest.raises(ValueError, match="float16 or bfloat16"):
-        ascendc_wrapper(x, x[0], x, x.T, groups=2, hidden_size=4, eps=1e-6)
+        cann_wrapper(x, x[0], x, x.T, groups=2, hidden_size=4, eps=1e-6)
     y = x.bfloat16()
     with pytest.raises(ValueError, match="same device and dtype"):
-        ascendc_wrapper(y, y[0], x, y.T, groups=2, hidden_size=4, eps=1e-6)
+        cann_wrapper(y, y[0], x, y.T, groups=2, hidden_size=4, eps=1e-6)
     with pytest.raises(ValueError, match="norm weight"):
-        ascendc_wrapper(y, x[0].double(), y, y.T, groups=2, hidden_size=4, eps=1e-6)
+        cann_wrapper(y, x[0].double(), y, y.T, groups=2, hidden_size=4, eps=1e-6)
     with torch.autocast("cpu", dtype=torch.bfloat16), pytest.raises(ValueError, match="autocast target dtype"):
-        ascendc_wrapper(x, x[0], x, x.T, groups=2, hidden_size=4, eps=1e-6)
+        cann_wrapper(x, x[0], x, x.T, groups=2, hidden_size=4, eps=1e-6)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
 @pytest.mark.parametrize("case", ["mixed", "injection", "both", "final"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_ascendc_model_parity(case, dtype):
+def test_cann_model_parity(case, dtype):
     """Exercise the actual CANN gradients and both Qwen4-Exp mixer signatures."""
-    if not is_package_available(ascendc.ASCENDC_MODULE):
+    if not is_package_available(cann.CANN_MODULE):
         with pytest.raises(RuntimeError, match="text_gated_residual"):
-            VeomniOp("qhc", "standard", "ascendc")
+            VeomniOp("qhc", "standard", "cann")
         pytest.skip("QHC requires CANN TextGatedResidual and TextGatedResidualGrad")
 
     torch.manual_seed(19)
     options = dict(combine=case != "final", groups=4, hidden=2560, lowrank=320)
-    layer = _qhc_layer("ascendc", **options).to(device="npu", dtype=dtype)
+    layer = _qhc_layer("cann", **options).to(device="npu", dtype=dtype)
     ref = _qhc_layer(**options).to(device="npu", dtype=dtype)
     assert layer.veomni_qhc is not ref.veomni_qhc
     with torch.no_grad():

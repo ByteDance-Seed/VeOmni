@@ -68,9 +68,9 @@ def triton_backward(grad_output, saved):
     return backward(grad_output, saved)
 
 
-register_op("hc_inject", "standard", "eager", wrapper=eager, description="Broadcast HC residual injection")
+register_op("qhc_inject", "standard", "eager", wrapper=eager, description="Broadcast HC residual injection")
 register_op(
-    "hc_inject",
+    "qhc_inject",
     "standard",
     "triton",
     triton_forward,

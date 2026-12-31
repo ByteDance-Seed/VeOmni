@@ -1787,7 +1787,7 @@ class OpsImplementationConfig:
             "Unset: 'liger_kernel' on GPU/MLU, 'chunk_loss' on NPU."
         },
     )
-    hc_inject_implementation: Literal["eager", "triton"] = field(
+    qhc_inject_implementation: Literal["eager", "triton"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp residual injection after attention and MLP. 'eager' uses broadcast multiplication "
@@ -1872,7 +1872,7 @@ class OpsImplementationConfig:
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "
             "'triton' uses the vendored Triton-Ascend kernel (requires triton-ascend, NPU). "
-            "'ascendc' uses fla_npu convolution with 128-wide heads on NPU. "
+            "'fla_npu' uses the AscendC convolution with 128-wide heads on NPU. "
             "Only affects varlen (dyn_bsz) training; a non-eager value on hardware without a "
             "matching backend raises when the model resolves its kernel."
         },
@@ -1920,11 +1920,11 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
-    qhc_implementation: Literal["eager", "ascendc"] = field(
+    qhc_implementation: Literal["eager", "cann"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp gated residual mixing. 'eager' preserves module calls. "
-            "'ascendc' uses CANN TextGatedResidual and TextGatedResidualGrad for BF16/FP16."
+            "'cann' uses CANN TextGatedResidual and TextGatedResidualGrad for BF16/FP16."
         },
     )
     qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(
@@ -2261,8 +2261,8 @@ class OpsImplementationConfig:
                 return seen
             return [value]
 
-        if self.qhc_implementation not in ("eager", "ascendc"):
-            raise ValueError("qhc_implementation must be 'eager' or 'ascendc'.")
+        if self.qhc_implementation not in ("eager", "cann"):
+            raise ValueError("qhc_implementation must be 'eager' or 'cann'.")
 
         qsa = self.qsa_attention_implementation
         if isinstance(qsa, OpsSelection):
@@ -2277,7 +2277,7 @@ class OpsImplementationConfig:
 
         for field_name in (
             "dllm_hole_attention_implementation",
-            "hc_inject_implementation",
+            "qhc_inject_implementation",
             "wide_varlen_attention_implementation",
         ):
             value = getattr(self, field_name)

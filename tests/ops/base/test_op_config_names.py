@@ -40,7 +40,7 @@ _FIELD_TO_OP = {
     "dllm_hole_attention_implementation": "dllm_hole_attention",
     "dsa_attention_implementation": "dsa_attention",
     "dsa_indexer_implementation": "dsa_indexer",
-    "hc_inject_implementation": "hc_inject",
+    "qhc_inject_implementation": "qhc_inject",
     "load_balancing_loss_implementation": "load_balancing_loss",
     "linear_implementation": "linear",
     "kv_round_implementation": "kv_round",

@@ -547,7 +547,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
         SimpleNamespace(
             ple=Ple(),
             layer_type="full_attention",
-            veomni_hc_inject=inject,
+            veomni_qhc_inject=inject,
             attn_hyper_connection=HyperConnection(),
             self_attn=Attention(),
             mlp_hyper_connection=HyperConnection(),

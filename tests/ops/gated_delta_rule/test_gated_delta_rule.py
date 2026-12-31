@@ -72,7 +72,7 @@ def _stub_npu_input_guard(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _require_npu_conv_dependencies(implementation: str) -> None:
     """Require only the runtime used by the selected convolution."""
-    if implementation == "ascendc":
+    if implementation == "fla_npu":
         _require_fla_npu()
     elif implementation == "triton":
         require_triton_ascend()
@@ -448,8 +448,8 @@ def test_causal_conv1d_fla_matches_eager(device):
     assert torch.allclose(b_e.grad, b_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
-def test_ascendc_packed_boundaries():
-    from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.ascendc import _boundaries
+def test_fla_npu_packed_boundaries():
+    from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.fla_npu import _boundaries
 
     x = torch.empty(1, 128, 256)
     cu = torch.tensor([0, 61, 128], dtype=torch.int32)
@@ -464,7 +464,7 @@ def test_ascendc_packed_boundaries():
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 @pytest.mark.parametrize("dim", (256, 640))
 @pytest.mark.parametrize("packed", (False, True))
-@pytest.mark.parametrize("implementation", ("triton", "ascendc"))
+@pytest.mark.parametrize("implementation", ("triton", "fla_npu"))
 def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, packed, implementation):
     _require_npu_conv_dependencies(implementation)
     eager = resolve_op("causal_conv1d", "standard", "eager").wrapper
@@ -1305,11 +1305,11 @@ def test_fla_gdn_preserves_native_backend(monkeypatch, dispatch_enabled):
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Head-first packed convolution requires an NPU")
 @pytest.mark.parametrize("activation", ("silu", None))
-def test_ascendc_head_first_packed_gradient(activation):
+def test_fla_npu_head_first_packed_gradient(activation):
     from veomni.ops.kernels.gated_delta_rule import split_conv_qkv
 
     _require_fla_npu()
-    conv = resolve_op("causal_conv1d", "standard", "ascendc").wrapper
+    conv = resolve_op("causal_conv1d", "standard", "fla_npu").wrapper
     torch.manual_seed(371)
     x = torch.randn(1, 128, 640, dtype=torch.bfloat16, device="npu", requires_grad=True)
     w = torch.randn(640, 4, dtype=torch.bfloat16, device="npu", requires_grad=True)

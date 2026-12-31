@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""AscendC depthwise causal convolution for the standard Qwen GDN layout."""
+"""fla_npu depthwise causal convolution for the standard Qwen GDN layout."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def _boundaries(x, cu_seqlens, packed_seq_lens):
     if offsets is None:
         return None
     if x.shape[0] != 1:
-        raise ValueError("Packed AscendC causal_conv1d expects a single flattened sequence")
+        raise ValueError("Packed fla_npu causal_conv1d expects a single flattened sequence")
     if len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != x.shape[1]:
         raise ValueError("Packed convolution boundaries must cover the input exactly")
     if any(a >= b for a, b in zip(offsets, offsets[1:])):
@@ -77,7 +77,7 @@ def forward(
 
     del seq_idx, backend
     if activation not in (None, "silu", "swish"):
-        raise ValueError("AscendC causal_conv1d supports SiLU or no activation")
+        raise ValueError("fla_npu causal_conv1d supports SiLU or no activation")
     batch, tokens, channels = x.shape
     if channels % 128 or weight.ndim != 2 or weight.shape[0] != channels:
         raise ValueError("Expected [D, W] weights and a channel count divisible by 128")

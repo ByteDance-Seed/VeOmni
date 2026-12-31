@@ -60,8 +60,8 @@ train:
 
 ### Qwen4-Exp operators on Ascend
 
-Under `model.ops_implementation`, `qhc_implementation: ascendc` fuses gated residual
-mixing and `hc_inject_implementation: triton` fuses the residual update. Both
+Under `model.ops_implementation`, `qhc_implementation: cann` fuses gated residual
+mixing and `qhc_inject_implementation: triton` fuses the residual update. Both
 default to `eager` and can be selected independently. See [Op Selection](ops.md)
 for the CANN requirements, packed QSA mask options, and tiled cross-entropy.
 

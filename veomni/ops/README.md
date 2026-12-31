@@ -56,10 +56,10 @@ when the selected implementation runs.
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
 | `load_balancing_loss` | `standard` | `eager`, `triton` |
 | `rms_norm_gated` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `torch_npu`, [`triton`](../../docs/usage/gdn_gated_rmsnorm_triton.md) (Triton-Ascend) |
-| `causal_conv1d` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `triton` (Triton-Ascend), [`ascendc`](../../docs/usage/ops.md#qwen4-exp-gdn-convolution-on-ascend) (Ascend NPU, requires `fla_npu`) |
+| `causal_conv1d` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `triton` (Triton-Ascend), [`fla_npu`](../../docs/usage/ops.md#qwen4-exp-gdn-convolution-on-ascend) (Ascend NPU, requires `fla_npu`) |
 | `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `triton` (Triton-Ascend), `fla_npu` |
-| `qhc` | `standard` | `eager`, [`ascendc`](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing) (Ascend NPU) |
-| `hc_inject` | `standard` | `eager`, [`triton`](../../docs/usage/ops.md#qwen4-exp-residual-injection) (Triton-Ascend) |
+| `qhc` | `standard` | `eager`, [`cann`](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing) (Ascend NPU) |
+| `qhc_inject` | `standard` | `eager`, [`triton`](../../docs/usage/ops.md#qwen4-exp-residual-injection) (Triton-Ascend) |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
 | `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
@@ -379,7 +379,7 @@ the raw-kernel suite.
 
 ### Qwen4-Exp residual injection
 
-`hc_inject/standard` provides an eager reference and an opt-in Ascend Triton
+`qhc_inject/standard` provides an eager reference and an opt-in Ascend Triton
 implementation. The fused forward writes the updated residual directly.
 Backward reuses the upstream residual gradient and computes the requested
 hidden and gate gradients together without cross-program atomics.
@@ -408,7 +408,7 @@ FP32 weights. Unsupported inputs fail explicitly. See
 
 ### Qwen4-Exp gated residual mixing
 
-`qhc/standard` registers `eager` and `ascendc`. The default `eager` path
-preserves the original module calls. On Ascend, `ascendc` uses CANN
+`qhc/standard` registers `eager` and `cann`. The default `eager` path
+preserves the original module calls. On Ascend, `cann` uses CANN
 TextGatedResidual and TextGatedResidualGrad for BF16 and FP16.
 See [QHC selection](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).

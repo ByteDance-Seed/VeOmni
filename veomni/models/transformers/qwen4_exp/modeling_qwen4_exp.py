@@ -711,11 +711,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 "Qwen4-Exp GatedDeltaNet does not support cache past-recording / assisted decoding rollback."
             )
 
-        # AscendC consumes the host lengths already derived from cu_seq_lens_q.
+        # The fla_npu convolution consumes the host lengths already derived from cu_seq_lens_q.
         # Other backends retain the upstream tensor-only interface.
         conv_cu_seqlens = cu_seq_lens_q
         conv_kwargs = {}
-        if self.veomni_causal_conv1d.impl == "ascendc" and packed_seq_lens is not None:
+        if self.veomni_causal_conv1d.impl == "fla_npu" and packed_seq_lens is not None:
             conv_cu_seqlens = None
             conv_kwargs["packed_seq_lens"] = packed_seq_lens
             conv_kwargs["head_first"] = not sp_enabled and use_head_first_conv(
@@ -2018,7 +2018,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
-        self.veomni_hc_inject = VeomniOp("hc_inject", "standard", config.ops_config.hc_inject_implementation)
+        self.veomni_qhc_inject = VeomniOp("qhc_inject", "standard", config.ops_config.qhc_inject_implementation)
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
@@ -2087,12 +2087,12 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
+        hidden_states = self.veomni_qhc_inject(hyper_input, hidden_states, injection_weights)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
-        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
+        hidden_states = self.veomni_qhc_inject(hyper_input, hidden_states, injection_weights)
         return hidden_states
 
 

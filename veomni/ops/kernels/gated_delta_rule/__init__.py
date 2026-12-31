@@ -23,7 +23,7 @@ through ``output_gate_type``. Functional extra is *weight*. FLA's unused norm
 bias is accepted.
 ``causal_conv1d`` is depthwise causal conv on ``[B, S, D]``. ``None`` or empty
 bias / ``cu_seqlens`` are unused. FLA ``seq_idx`` / ``backend`` are accepted.
-Only AscendC accepts ``head_first=True`` for contiguous [B, D // 128, S, 128]
+Only ``fla_npu`` accepts ``head_first=True`` for contiguous [B, D // 128, S, 128]
 output. Eager has no varlen path.
 ``chunk_gated_delta_rule`` takes FLA ``[B, T, H, D]``. ``None`` or empty
 ``initial_state`` / ``cu_seqlens`` are unused. NPU varlen tables are accepted.
@@ -37,9 +37,9 @@ from ...platform import (
     NvidiaGpuPlatform,
 )
 from ...registry import register_op
-from .causal_conv1d.standard import ascendc as conv_ascendc
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
+from .causal_conv1d.standard import fla_npu as conv_fla_npu
 from .causal_conv1d.standard import triton as conv_triton
 from .chunk_gated_delta_rule.standard import eager as chunk_eager
 from .chunk_gated_delta_rule.standard import fla as chunk_fla
@@ -82,7 +82,7 @@ def supports_grouped_value_heads(delta_rule, ratio: int) -> bool:
 
 def use_head_first_conv(conv, delta_rule, key_dim: int, value_dim: int) -> bool:
     """Select the layout only when the producer and consumer avoid reorders."""
-    return conv.impl == "ascendc" and delta_rule.impl == "fla_npu" and key_dim == value_dim == 128
+    return conv.impl == "fla_npu" and delta_rule.impl == "fla_npu" and key_dim == value_dim == 128
 
 
 def split_conv_qkv(output, key_heads: int, value_heads: int, key_dim: int, value_dim: int):
@@ -198,9 +198,9 @@ register_op(
 register_op(
     "causal_conv1d",
     "standard",
-    "ascendc",
-    conv_ascendc.forward,
-    conv_ascendc.backward,
+    "fla_npu",
+    conv_fla_npu.forward,
+    conv_fla_npu.backward,
     description="AscendC causal convolution with fixed and packed sequences",
     requirement=NpuKernelRequirement(),
     requires=("fla_npu",),

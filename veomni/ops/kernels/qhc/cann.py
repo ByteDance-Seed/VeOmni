@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""AscendC QHC using the CANN TextGatedResidual and TextGatedResidualGrad operators."""
+"""QHC using the CANN TextGatedResidual and TextGatedResidualGrad operators."""
 
 from functools import cache
 from importlib import import_module
@@ -21,22 +21,22 @@ def _select_module():
     return _BUILTIN
 
 
-ASCENDC_MODULE = _select_module()
+CANN_MODULE = _select_module()
 
 
 @cache
 def _load_operator():
-    if ASCENDC_MODULE == _CUSTOM and is_package_available("cann_ops_transformer.op_builder.builder"):
+    if CANN_MODULE == _CUSTOM and is_package_available("cann_ops_transformer.op_builder.builder"):
         # Let built-in ops (e.g. QSA) own the torch.library namespace first.
         # The standalone CANN package can then register its fragment.
         import_module("cann_ops_transformer.op_builder.builder")
-    return import_module(ASCENDC_MODULE).text_gated_residual
+    return import_module(CANN_MODULE).text_gated_residual
 
 
-def qhc_ascendc(x, w_down, w_up, w_gate=None, gamma=None, channels=4, eps=1e-6):
+def qhc_cann(x, w_down, w_up, w_gate=None, gamma=None, channels=4, eps=1e-6):
     """Delegate first-order autograd and private training caches to the CANN extension."""
     if x.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("AscendC QHC requires float16 or bfloat16 inputs")
+        raise ValueError("CANN QHC requires float16 or bfloat16 inputs")
     # CANN expects [B, S, C*H]. Preserve arbitrary leading dimensions for
     # packed tokens while leaving the model's usual three-dimensional input intact.
     lead = x.shape[:-1]

@@ -104,7 +104,7 @@ calls prepare their own metadata through the same validated path.
 
 ## Residual injection on Ascend
 
-`model.ops_implementation.hc_inject_implementation` controls the residual
+`model.ops_implementation.qhc_inject_implementation` controls the residual
 update after each attention and MLP sublayer, independently of the input
 mixer. Choose `eager` (default) or `triton` for fused multiplication and
 addition on Ascend. See [supported shapes and dtypes](../../../../docs/usage/ops.md#qwen4-exp-residual-injection).
@@ -127,7 +127,7 @@ norm. It does not load the released 95 GiB PLE table.
 `model.ops_implementation.qhc_implementation` selects the input mixer for
 attention, the MLP and the final stream reduction. `eager` preserves the
 original module calls. Both implementations preserve the parameter names
-and checkpoint shapes. `ascendc` uses CANN's fused QHC forward and
+and checkpoint shapes. `cann` uses CANN's fused QHC forward and
 backward.
 The CANN extension handles training caches and skips them under `torch.no_grad()`.
 
