@@ -33,7 +33,9 @@ import pytest
 import torch
 from datasets import Dataset
 from PIL import Image
+from safetensors.torch import load_file
 from tokenizers.pre_tokenizers import ByteLevel
+from torch.distributed.checkpoint import FileSystemReader
 from transformers import (
     Qwen2Tokenizer,
     Qwen2VLImageProcessor,
@@ -49,6 +51,8 @@ from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
 from veomni.data import build_data_transform, build_dataloader, build_dataset
 from veomni.distributed import parallel_state
+from veomni.lora.layers import LoraLinear
+from veomni.lora.weight_loading import load_lora_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition import (
     modeling_qwen_image21_condition,
     processing_qwen_image21_condition,
@@ -66,7 +70,14 @@ from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen
     QwenImage21Transformer2DModel,
 )
 from veomni.optim import build_optimizer
-from veomni.trainer.dit_trainer import DiTDataCollator, DiTTrainer, OfflineEmbeddingSaver, VeOmniDiTArguments
+from veomni.trainer.callbacks.base import TrainerState
+from veomni.trainer.dit_trainer import (
+    DiTDataCollator,
+    DiTModelRuntime,
+    DiTTrainer,
+    OfflineEmbeddingSaver,
+    VeOmniDiTArguments,
+)
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
@@ -532,6 +543,100 @@ def test_native_trainer_updates_only_dit(snapshot, tmp_path, edit, offline):
     assert all(not parameter.requires_grad and parameter.grad is None for parameter in condition.parameters())
     optimizer.step()
     assert any(not torch.equal(parameter, original[name]) for name, parameter in model.named_parameters())
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_native_attention_lora_roundtrip(snapshot, tmp_path, monkeypatch):
+    recipe = ROOT / "configs" / "dit" / "qwen_image21_lora.yaml"
+    monkeypatch.setattr(sys, "argv", ["train_dit.py", str(recipe), "--train.checkpoint.output_dir", str(tmp_path)])
+    args = parse_args(VeOmniDiTArguments)
+    assert args.train.training_task == "online_training"
+    assert args.data.data_transform == "qwen_image21_online"
+    assert (args.model.condition_model_cfg["height"], args.model.condition_model_cfg["width"]) == (512, 512)
+    config = tiny_config()
+    config.in_channels = config.out_channels = 64
+    base = QwenImage21Transformer2DModel(config).train()
+    frozen = {name: param.detach().clone() for name, param in base.named_parameters()}
+    targets = {
+        f"transformer_blocks.{i}.attn.{name}"
+        for i in range(len(base.transformer_blocks))
+        for name in ("to_q", "to_k", "to_v", "to_out.0")
+    }
+    original = deepcopy(base)
+
+    def make_runtime(model, adapter_dir=None):
+        runtime = DiTModelRuntime.__new__(DiTModelRuntime)
+        runtime.args = deepcopy(args.model)
+        runtime.train_args = deepcopy(args.train)
+        runtime.model_name = "base"
+        runtime.model = model
+        runtime.condition_model = condition_model(snapshot)
+        if adapter_dir is not None:
+            runtime.args.lora_config["lora_adapter"] = str(adapter_dir)
+        runtime._freeze_model_module()
+        runtime.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        runtime.optimizer = build_optimizer(runtime.model, lr=1e-3)
+        runtime.build_checkpoint()
+        return runtime
+
+    def predict(model):
+        with torch.no_grad():
+            return model(**batch).predictions[0]
+
+    def update(runtime):
+        runtime.optimizer.zero_grad(set_to_none=True)
+        loss = runtime.model(**batch).loss["mse_loss"]
+        assert torch.isfinite(loss)
+        loss.backward()
+        runtime.optimizer.step()
+
+    runtime = make_runtime(base)
+    assert {name for name, layer in base.named_modules() if isinstance(layer, LoraLinear)} == targets
+    trainable = {name for name, param in base.named_parameters() if param.requires_grad}
+    assert trainable == {f"{name}.lora_{factor}.default.weight" for name in targets for factor in ("A", "B")}
+    batch = runtime.condition_model.process_condition(**runtime.condition_model.get_condition(**raw_batch(tmp_path)))
+    baseline = predict(original)
+    torch.testing.assert_close(predict(runtime.model), baseline, rtol=0, atol=0)
+    update(runtime)
+    trained = predict(runtime.model)
+    assert not torch.allclose(trained, baseline, rtol=1e-5, atol=1e-6)
+    assert all(not p.requires_grad and p.grad is None for p in runtime.condition_model.parameters())
+    for name, param in base.named_parameters():
+        if not param.requires_grad:
+            torch.testing.assert_close(param, frozen[name.replace(".base_layer.", ".")], rtol=0, atol=0)
+
+    state = TrainerState(global_step=1)
+    runtime.save_dcp(state)
+    metadata = FileSystemReader(runtime.checkpoint.weights_dir(state)).read_metadata()
+    assert set(metadata.state_dict_metadata) == {f"model.base_model.model.{name}" for name in trainable}
+    runtime.save_hf_or_lora(state)
+    adapter_dir = Path(runtime.checkpoint.lora_export_dir(state))
+    exported = load_file(adapter_dir / "adapter_model.safetensors")
+    export_names = {f"base_model.model.{name.replace('.default.', '.')}": name for name in trainable}
+    assert set(exported) == set(export_names)
+    export_reference = deepcopy(runtime.model)
+    with torch.no_grad():
+        for name, live_name in export_names.items():
+            param = export_reference.get_base_model().get_parameter(live_name)
+            torch.testing.assert_close(exported[name], param.to(torch.bfloat16), rtol=0, atol=0)
+            param.copy_(param.to(torch.bfloat16))
+    reloaded = make_runtime(deepcopy(original), adapter_dir)
+    load_lora_weights(reloaded.model, str(adapter_dir), init_device="cpu")
+    torch.testing.assert_close(reloaded.model.state_dict(), export_reference.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(predict(reloaded.model), predict(export_reference), rtol=0, atol=0)
+    assert not torch.allclose(predict(reloaded.model), baseline, rtol=1e-5, atol=1e-6)
+
+    resumed = make_runtime(original)
+    resumed.train_args.checkpoint.load_path = runtime.checkpoint.step_dir(state)
+    assert not resumed.optimizer.state
+    resumed.load()
+    assert resumed.optimizer.state
+    torch.testing.assert_close(resumed.optimizer.state_dict(), runtime.optimizer.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(resumed.model.state_dict(), runtime.model.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(predict(resumed.model), trained, rtol=1e-5, atol=1e-7)
+    update(runtime)
+    update(resumed)
+    torch.testing.assert_close(resumed.model.state_dict(), runtime.model.state_dict(), rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)

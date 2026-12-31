@@ -108,6 +108,20 @@ The example uses FSDP2, BF16 computation with FP32 gradient reduction, gradient
 checkpointing, micro batch size 1, and global batch size 8. Both the frozen
 encoders and training state consume accelerator memory in online mode.
 
+### Attention LoRA
+
+Use `configs/dit/qwen_image21_lora.yaml` in the online training command above
+with `NPROC_PER_NODE=1` and without the eight-device visibility override.
+The preset uses 512 x 512 text-to-image crops and trains adapters on the four
+attention projections per DiT block; the base DiT, Qwen3-VL and VAE are frozen.
+The single-device preset does not establish a minimum accelerator memory size.
+
+Use `train.checkpoint.load_path` to resume training from a DCP step directory
+with the original base model. The step's `lora_ckpt/` is an adapter-only
+export, not a resumable optimizer checkpoint. To start from the exported
+adapter, set `model.lora_config.lora_adapter` to that directory in the YAML.
+See [LoRA fine-tuning](../key_features/lora.md) for checkpoint details.
+
 ### Text-to-image micro batches
 
 Online and offline training automatically combine samples with matching target
@@ -268,7 +282,7 @@ Only load caches you produced or trust because the format serializes tensors wit
 
 ## Load a trained transformer
 
-With `train.checkpoint.save_hf_weights` enabled, the trainer writes the DiT in
+For full fine-tuning, with `train.checkpoint.save_hf_weights` enabled, the trainer writes the DiT in
 Hugging Face layout. The default export contains `config.json` and `model.safetensors`
 or `model.safetensors.index.json` with its shards. The loader also accepts
 PyTorch binary exports and Diffusers variants. Use `dtype="auto"` to retain the
