@@ -91,7 +91,16 @@ class OptimizerConfig:
     norms use AdamW.
     """
 
-    type: Literal["adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"] = field(
+    type: Literal[
+        "adamw",
+        "adafactor",
+        "anyprecision_adamw",
+        "muon",
+        "hyper_muon",
+        "master_fp32_adamw",
+        "full_fp32_adamw",
+        "cpu_offload_adamw",
+    ] = field(
         default="adamw",
         metadata={"help": "Optimizer type. Default to adamw."},
     )
@@ -311,11 +320,48 @@ class OptimizerConfig:
         },
     )
 
+    cpu_offload_param_patterns: List[str] = field(
+        default_factory=list,
+        metadata={"help": "Full parameter-name regexes selecting CPU master and moments for cpu_offload_adamw."},
+    )
+    cpu_offload_resident_moment_dtype: Literal["float32", "bfloat16"] = field(
+        default="float32",
+        metadata={"help": "Resident Adam moment precision for cpu_offload_adamw; master remains FP32."},
+    )
+    cpu_offload_cpu_moment_dtype: Literal["float32", "bfloat16"] = field(
+        default="float32",
+        metadata={"help": "CPU-offloaded Adam moment precision for cpu_offload_adamw; master remains FP32."},
+    )
+
     def __post_init__(self):
-        if self.type not in ("adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"):
+        if isinstance(self.lr, (list, tuple)):
+            raise TypeError("Pass CPU-offload options by keyword; the second positional argument is learning rate")
+        if isinstance(self.betas, list):
+            self.betas = tuple(self.betas)
+        if self.type not in (
+            "adamw",
+            "adafactor",
+            "anyprecision_adamw",
+            "muon",
+            "hyper_muon",
+            "master_fp32_adamw",
+            "full_fp32_adamw",
+            "cpu_offload_adamw",
+        ):
             raise ValueError(
                 f"Unknown model.optimizer.type: {self.type!r}. "
-                "Supported values: 'adamw', 'adafactor', 'anyprecision_adamw', 'muon', 'hyper_muon'."
+                "Supported values: 'adamw', 'adafactor', 'anyprecision_adamw', 'muon', 'hyper_muon', "
+                "'master_fp32_adamw', 'full_fp32_adamw', 'cpu_offload_adamw'."
+            )
+        if self.cpu_offload_resident_moment_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                "model.optimizer.cpu_offload_resident_moment_dtype must be 'float32' or 'bfloat16', "
+                f"got {self.cpu_offload_resident_moment_dtype!r}"
+            )
+        if self.cpu_offload_cpu_moment_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                "model.optimizer.cpu_offload_cpu_moment_dtype must be 'float32' or 'bfloat16', "
+                f"got {self.cpu_offload_cpu_moment_dtype!r}"
             )
         # Annotations are not enforced for YAML values (see constraints), so the
         # literal is validated explicitly; otherwise a typo would silently fall
