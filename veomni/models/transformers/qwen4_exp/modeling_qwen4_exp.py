@@ -981,6 +981,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
 # ======================================================================
 
 
+_QSA_INDEXER_CHUNK_ELEMENTS = 16 * 1024 * 1024
+
+
 class Qwen4ExpTextQSAIndexer(nn.Module):
     """Select QSA token indices from compressed key blocks."""
 
@@ -1119,14 +1122,15 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             top_count = min(self.block_topk, block_starts.numel())
             block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=hidden_states.device)
             elements_per_query = max(1, batch_size * block_starts.numel() * self.index_n_heads)
-            query_chunk_size = max(1, min(local_seq_len, 16 * 1024 * 1024 // elements_per_query))
+            query_chunk_size = max(1, min(local_seq_len, _QSA_INDEXER_CHUNK_ELEMENTS // elements_per_query))
             selected_chunks = []
+            pooled_keys_fp32 = pooled_keys[0].float()
             for query_start in range(0, local_seq_len, query_chunk_size):
                 query_end = min(query_start + query_chunk_size, local_seq_len)
                 scores = torch.einsum(
                     "blhd,nd->blnh",
                     q[:, query_start:query_end].float(),
-                    pooled_keys[0].float(),
+                    pooled_keys_fp32,
                 )
                 scores = torch.relu(scores).sum(dim=-1) / self.index_head_dim**0.5
                 visible = (block_segment_ids[None, None] == local_segment_ids[:, query_start:query_end, None]) & (
