@@ -17,12 +17,14 @@ live on this class's own ``TrainingMixin``.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel import (
     gather_outputs,
     reduce_sequence_parallel_loss,
@@ -33,7 +35,7 @@ from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
-from ....utils.conversation import _IMG_TAG_KEY, ConversationItem, iter_desired_items
+from ....utils.conversation import _IMG_TAG_KEY, _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from ..position_embedding import PositionEmbedding
 from ..sources import (
@@ -47,6 +49,7 @@ from ..sources import (
     bagel_phase,
     get_tail_phase_item,
 )
+from ..vae.processing import BAGEL_VAE_POSTERIOR
 from .configuration import BagelFlowConnectorConfig
 from .generation_state import FlowGenerationState
 from .processing import (
@@ -309,6 +312,35 @@ def _module_weight(module: nn.Module) -> torch.Tensor:
     return getattr(module, "base_layer", module).weight
 
 
+def _has_incompatible_velocity_metadata(item: ConversationItem) -> bool:
+    return (
+        item.is_dummy
+        or (BAGEL_CONTEXT_KEY in item.meta and item.meta[BAGEL_CONTEXT_KEY] != BAGEL_VAE_CONTEXT)
+        or (_IMG_TAG_KEY in item.meta and item.meta[_IMG_TAG_KEY] != "gen")
+    )
+
+
+def _reduce_velocity_loss(
+    num_valid_tokens: torch.Tensor, loss: torch.Tensor | None = None
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Reduce the count and optional token-mean loss over the same module group."""
+    if not (is_parallel_state_initialized() and dist.is_available() and dist.is_initialized()):
+        return loss, num_valid_tokens
+    ps = get_parallel_state()
+    loss_reduction_group = ps.fsdp_group if ps.fsdp_group is not None else (ps.sp_group if ps.sp_size > 1 else None)
+    if loss_reduction_group is None:
+        return loss, num_valid_tokens
+
+    if loss is not None:
+        loss = reduce_sequence_parallel_loss(loss, num_valid_tokens.clone(), group=loss_reduction_group)
+    global_n = num_valid_tokens.clone()
+    dist.all_reduce(global_n, op=dist.ReduceOp.SUM, group=loss_reduction_group)
+    # Every SP rank scores the full gathered sequence. Replicas cancel in the mean, but not in the count.
+    if ps.sp_size > 1:
+        global_n = global_n // ps.sp_size
+    return loss, global_n
+
+
 class TrainingMixin(TrainingModuleMixin):
     """Training-graph carrier hooks — depends on :class:`BagelFlowConnector` modeling APIs."""
 
@@ -369,6 +401,13 @@ class TrainingMixin(TrainingModuleMixin):
                     dtype=self.dtype,
                     timestep_shift=float(self.config.timestep_shift),
                 )
+                token_len = item.meta.get(_OMNI_TOKEN_LEN)
+                num_patches = lengths[0]
+                if token_len is not None and int(token_len) != num_patches:
+                    raise ValueError(
+                        f"BAGEL generation image has {_OMNI_TOKEN_LEN}={token_len} but produced {num_patches} latent "
+                        "patches. image_stride must match vae_downsample * latent_patch_size."
+                    )
             elif tag == "edit":
                 inputs, lengths = preprocess_context_latent_embed(
                     [item],
@@ -462,18 +501,14 @@ class TrainingMixin(TrainingModuleMixin):
             self._decode_target = torch.cat(target_parts, dim=0)
 
         inputs = {"hidden_states": torch.cat([part["hidden_states"] for part in inputs_parts], dim=0)}
-        ps = get_parallel_state()
-        if ps.sp_size == 1:
-            self._sp_decode_length = None
-            return inputs
-
-        self._sp_decode_length, inputs = slice_sp_token_inputs("decode_velocity", **inputs)
+        if is_parallel_state_initialized() and get_parallel_state().sp_size > 1:
+            self._sp_decode_length, inputs = slice_sp_token_inputs("decode_velocity", **inputs)
         return inputs
 
     @post_forward("decode_velocity")
     def decode_velocity_post(self, velocity: torch.Tensor) -> dict[str, Any]:
         """Gather predicted velocity tokens, scatter onto items, and compute MSE flow loss."""
-        if get_parallel_state().sp_size > 1:
+        if is_parallel_state_initialized() and get_parallel_state().sp_size > 1:
             velocity = gather_sp_token_output("decode_velocity", velocity, self._sp_decode_length)
 
         conversation = self._conversation_carrier
@@ -496,13 +531,42 @@ class TrainingMixin(TrainingModuleMixin):
         else:
             num_valid_tokens = torch.zeros((), device=velocity.device, dtype=torch.long)
 
-        ps = get_parallel_state()
-        loss_reduction_group = (
-            ps.fsdp_group if ps.fsdp_group is not None else (ps.sp_group if ps.sp_size > 1 else None)
+        loss, global_n = _reduce_velocity_loss(num_valid_tokens, loss)
+        return {"conversation_list": conversation, "_loss": loss, "_loss_tokens": global_n}
+
+    def _item_velocity_token_count(self, item: ConversationItem) -> int:
+        if _has_incompatible_velocity_metadata(item):
+            return 0
+        target = item.meta.get("flow_velocity_target")
+        if torch.is_tensor(target):
+            return target.shape[0]
+
+        # Before embed_latent creates targets, only generation images will contribute.
+        if item.meta.get(BAGEL_CONTEXT_KEY) != BAGEL_VAE_CONTEXT or item.meta.get(_IMG_TAG_KEY) != "gen":
+            return 0
+        cached = item.meta.get(BAGEL_VAE_POSTERIOR)
+        token_len = item.meta.get(_OMNI_TOKEN_LEN)
+        if not cached and token_len is not None:
+            return int(token_len)
+        value = item.value
+        if not torch.is_tensor(value) or value.ndim < 3:
+            return 0
+        if not cached and value.shape[-3] != self.config.z_channels:
+            return 0
+        patch = self.config.latent_patch_size
+        return (value.shape[-2] // patch) * (value.shape[-1] // patch)
+
+    def count_loss_tokens(self, method: str, micro_batches: Sequence[Mapping[str, Any]]) -> torch.Tensor | None:
+        """Count supervised velocity tokens across the accumulation window before forward."""
+        if method != "decode_velocity":
+            return None
+        local_total = sum(
+            self._item_velocity_token_count(item)
+            for batch in micro_batches
+            for item in iter_desired_items(batch.get("conversation_list") or [], types=["image"])
         )
-        if loss_reduction_group is not None:
-            loss = reduce_sequence_parallel_loss(loss, num_valid_tokens, group=loss_reduction_group)
-        return {"conversation_list": conversation, "_loss": loss, "_loss_tokens": num_valid_tokens.detach().clone()}
+        _, global_n = _reduce_velocity_loss(torch.tensor(local_total, device=self.device, dtype=torch.long))
+        return global_n
 
     def _anchor_dummy_decode_velocity_inputs(
         self,
@@ -557,7 +621,10 @@ class TrainingMixin(TrainingModuleMixin):
             # MoT hidden states.
             sample_target_items: list[ConversationItem] = []
             for item in iter_desired_items([sample], types=["image"]):
-                if not item.is_dummy and torch.is_tensor(item.meta.get("flow_velocity_target")):
+                if _has_incompatible_velocity_metadata(item):
+                    continue
+                target = item.meta.get("flow_velocity_target")
+                if torch.is_tensor(target) and target.shape[0] > 0:
                     sample_target_items.append(item)
             target_groups.append(sample_target_items)
         return target_groups
