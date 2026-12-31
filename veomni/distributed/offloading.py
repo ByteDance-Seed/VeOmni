@@ -31,9 +31,15 @@ class OffloadPolicy(enum.Enum):
 
 class custom_save_on_cpu(saved_tensors_hooks):
     def __init__(self, gpu_limit_in_gb: float = 0, pin_memory: bool = False, min_offload_size: int = 1024) -> None:
+        from .fsdp2.low_precision_weight import is_low_precision_gathered_weight
+
         self.cur_gpu_ram_in_mb = 0.0
 
         def pack_to_cpu(tensor: torch.Tensor) -> Tuple[OffloadPolicy, torch.device, torch.Tensor]:
+            # FSDP frees and repopulates these payload/scale buffers on reshard
+            # and unshard. Keep their identity instead of offloading a second copy.
+            if is_low_precision_gathered_weight(tensor):
+                return (OffloadPolicy.IGNORE, tensor.device, tensor)
             tensor_num_bytes = tensor.element_size() * tensor.nelement()
             # heuristic to skip nn.Linear.weight
             if type(tensor.grad_fn).__name__ == "TBackward0" or tensor_num_bytes <= min_offload_size:
@@ -154,6 +160,9 @@ def load_model_to_gpu(model: "torch.nn.Module", device: Optional[Union[str, "tor
     if device is None:
         device = get_device_id() if get_device_type() != "cpu" else "cpu"
     model.to(device)
+    from .fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
+
+    reattach_low_precision_all_gather(model)
 
 
 def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torch.optim.Optimizer]":

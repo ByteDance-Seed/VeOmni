@@ -20,24 +20,28 @@ halves come from reusing the DeepSeek-V4 TileLang quantizers for the
 quantize-dequantize round trip and wrapping them in a straight-through
 estimator, which keeps training bit-aligned with inference by construction
 instead of by a second, drifting reimplementation of the same numerics.
+AMD GPUs use a Triton port held to the same reference.
 
 The backward pass is the usual straight-through approximation: a
 quantize-dequantize round trip is a step function whose true derivative is zero
-almost everywhere, so the gradient is passed through unchanged. What this
-recipe does avoid is the *second* approximation that clipped quantizers need.
-Every scale is derived from its own block's amax, and ``ue8m0`` rounds that
-scale up, so ``x / scale`` stays inside the representable FP8 range and no
-element sits in a saturated region whose gradient would have to be masked.
+almost everywhere, so the gradient is passed through unchanged. Under BF16
+inputs (divisor ``448.0``), ``ue8m0`` rounds every scale up so no element
+saturates; under direct FP32 + ``ue8m0`` weight quantization (anti-cliff
+divisor ``464.0``), elements in ``(448 * 2^k, 464 * 2^k]`` clamp to ``448 * 2^k``
+(matching Even/RTNE scale rounding, where doubling the scale would still round
+the block peak back to ``448 * 2^k``) while STE passes gradients straight through.
 
-The TileLang quantizers are SM90-only and BF16-only, so every entry point here
-inherits both restrictions.
+Activation quantizing paths require BF16 operands; weight quantizing paths
+accept BF16 or FP32 operands (on NVIDIA SM90+ CUDA, AMD gfx942/gfx950, and
+Ascend NPU) so QAT can quantize directly from FP32 master weights without a
+BF16 intermediate rounding step.
 """
 
 import torch
-from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
-from ..kernels.deepseek_v4 import act_quant, fp8_weight_quant
+from ._hardware import fp8_quantizer_backend
+from .scale import FP8_SHIFTED_SCALE_DIVISOR
 
 
 # DeepSeek-V4 rounds every scale up to a power of two so that it survives
@@ -48,49 +52,177 @@ DEFAULT_SCALE_FMT = "ue8m0"
 
 __all__ = [
     "DEFAULT_SCALE_FMT",
+    "FP8_SHIFTED_SCALE_DIVISOR",
     "fp8_fake_quant_act",
     "fp8_fake_quant_act_prefix",
     "fp8_fake_quant_stacked_weight",
     "fp8_fake_quant_weight",
-    "qat_linear",
 ]
 
 
-def _check_operand(tensor: torch.Tensor, scale_fmt: str | None, what: str) -> None:
-    # The TileLang quantizers hard-code a BF16 operand dtype, so a FP32 tensor
-    # would be reinterpreted rather than converted. Refuse instead of casting:
-    # a silent downcast here would change training numerics invisibly.
-    if tensor.dtype != torch.bfloat16:
-        raise TypeError(f"FP8 fake quantization expects a bfloat16 {what}, got {tensor.dtype}")
-    # The kernels only test `scale_fmt is not None`, so any typo would silently
-    # select power-of-two scales instead of failing.
+def _act_quant_impl(x, block_size, scale_fmt, scale_dtype=torch.float32, *, dequant, backend=None):
+    if (backend or fp8_quantizer_backend(x.device)) == "triton":
+        from .triton_quant import act_quant as quantize
+    else:
+        from .quant import act_quant as quantize
+    return quantize(x, block_size, scale_fmt, scale_dtype, dequant)
+
+
+def _weight_quant_impl(
+    weight,
+    block_size,
+    scale_fmt,
+    scale_dtype=torch.float32,
+    *,
+    dequant,
+    backend=None,
+):
+    if (backend or fp8_quantizer_backend(weight.device)) == "triton":
+        from .triton_quant import fp8_weight_quant as quantize
+    else:
+        from .quant import fp8_weight_quant as quantize
+    return quantize(weight, block_size, scale_fmt, scale_dtype, dequant)
+
+
+def act_quant(
+    x: torch.Tensor,
+    block_size: int = 128,
+    scale_fmt: str | None = None,
+    scale_dtype: torch.dtype = torch.float32,
+    dequant: bool = False,
+):
+    """Quantize an activation with the backend selected for its device."""
+    x = _local_activation_operand(x)
+    _validate_block_size(block_size)
+    if x.dim() == 0 or x.shape[-1] == 0:
+        raise ValueError(f"activation must have a nonzero last dimension, got shape {tuple(x.shape)}")
+    if x.shape[-1] % block_size:
+        raise ValueError(f"activation of {x.shape[-1]} channels is not divisible by block_size {block_size}")
+    backend = _check_operand(x, scale_fmt, "activation")
+    return _act_quant_impl(x, block_size, scale_fmt, scale_dtype, dequant=dequant, backend=backend)
+
+
+def fp8_weight_quant(
+    x: torch.Tensor,
+    block_size: int = 128,
+    scale_fmt: str | None = None,
+    scale_dtype: torch.dtype = torch.float32,
+    dequant: bool = False,
+):
+    """Quantize a 2D weight with the backend selected for its device."""
+    x = _local_weight_operand(x)
+    if x.dim() != 2:
+        raise ValueError(f"FP8 weight quantization expects a 2D weight, got shape {tuple(x.shape)}")
+    _validate_block_size(block_size)
+    rows, cols = x.shape
+    if rows % block_size or cols % block_size:
+        raise ValueError(f"weight shape {(rows, cols)} is not divisible by block_size {block_size}")
+    backend = _check_operand(x, scale_fmt, "weight", allow_fp32=True)
+    return _weight_quant_impl(x, block_size, scale_fmt, scale_dtype, dequant=dequant, backend=backend)
+
+
+def _local_activation_operand(x: torch.Tensor) -> torch.Tensor:
+    if isinstance(x, DTensor):
+        last_dim = x.ndim - 1
+        if any(
+            isinstance(placement, Partial) or (isinstance(placement, Shard) and placement.dim % x.ndim == last_dim)
+            for placement in x.placements
+        ):
+            raise ValueError(
+                "FP8 activation quantization requires the last dimension to be locally complete; "
+                "Partial or last-dimension-sharded DTensors are unsupported."
+            )
+        return x.to_local()
+    return x
+
+
+def _local_weight_operand(weight: torch.Tensor) -> torch.Tensor:
+    if isinstance(weight, DTensor):
+        if any(not isinstance(placement, Replicate) for placement in weight.placements):
+            raise ValueError(
+                "FP8 weight quantization cannot consume a sharded DTensor; local quantization would bypass "
+                "the owning module's FSDP unshard hook. Pass an unsharded weight or remove that projection "
+                "from basic_modules."
+            )
+        return weight.to_local()
+    return weight
+
+
+def _check_operand(tensor: torch.Tensor, scale_fmt: str | None, what: str, *, allow_fp32: bool = False) -> str:
+    """Validate a rank-local tensor and return its quantizer backend."""
+    allowed = (torch.bfloat16, torch.float32) if allow_fp32 else (torch.bfloat16,)
+    if tensor.dtype not in allowed:
+        expected = "bfloat16 or float32" if allow_fp32 else "bfloat16"
+        raise TypeError(f"FP8 fake quantization expects a {expected} {what}, got {tensor.dtype}")
     if scale_fmt not in (None, "ue8m0"):
         raise ValueError(f"scale_fmt must be None or 'ue8m0', got {scale_fmt!r}")
-    # A DTensor carries the global shape, so the divisibility checks and the
-    # tile reshape below would be computed against dimensions the local shard
-    # does not have. Expert-parallel linears reach forward as DTensors.
-    if isinstance(tensor, DTensor):
-        raise TypeError(f"FP8 fake quantization does not support a DTensor {what}; pass the local shard")
+    return fp8_quantizer_backend(tensor.device)
+
+
+def _validate_block_size(block_size: int) -> None:
+    if block_size <= 0 or block_size & (block_size - 1):
+        raise ValueError(f"block_size must be a positive power of two, got {block_size}")
+
+
+@torch.library.custom_op("veomni::qat_fp8_act_fake_quant", mutates_args=())
+def _qat_fp8_act_fake_quant_op(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return _act_quant_impl(x, block_size, scale_fmt or None, dequant=True, backend=backend)
+
+
+@_qat_fp8_act_fake_quant_op.register_fake
+def _(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("veomni::qat_fp8_weight_fake_quant", mutates_args=())
+def _qat_fp8_weight_fake_quant_op(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    orig_shape = x.shape
+    src = x.reshape(orig_shape[0] * orig_shape[1], orig_shape[2]) if x.ndim == 3 else x
+    out = _weight_quant_impl(src, block_size, scale_fmt or None, dequant=True, backend=backend)
+    return out.view(orig_shape) if len(orig_shape) == 3 else out
+
+
+@_qat_fp8_weight_fake_quant_op.register_fake
+def _(x: torch.Tensor, block_size: int, scale_fmt: str, backend: str) -> torch.Tensor:
+    return torch.empty_like(x, dtype=torch.bfloat16)
 
 
 class _Fp8FakeQuantAct(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, block_size: int, scale_fmt: str | None) -> torch.Tensor:
-        return act_quant(x.detach(), block_size, scale_fmt, dequant=True)
+    """Straight-through FP8 activation fake quantization."""
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
-        return grad_output, None, None
+    def forward(ctx, x: torch.Tensor, block_size: int, scale_fmt: str | None, backend: str) -> torch.Tensor:
+        """Return the activation quantize-dequantize round trip."""
+        return _qat_fp8_act_fake_quant_op(x.detach(), block_size, scale_fmt or "", backend)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        """Pass the output gradient straight through to the activation."""
+        return grad_output, None, None, None
 
 
 class _Fp8FakeQuantWeight(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, weight: torch.Tensor, block_size: int, scale_fmt: str | None) -> torch.Tensor:
-        return fp8_weight_quant(weight.detach(), block_size, scale_fmt, dequant=True)
+    """Straight-through 2D or stacked-3D FP8 weight fake quantization."""
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
-        return grad_output, None, None
+    def forward(
+        ctx,
+        weight: torch.Tensor,
+        block_size: int,
+        scale_fmt: str | None,
+        backend: str,
+    ) -> torch.Tensor:
+        """Return the weight quantize-dequantize round trip as BF16."""
+        from ...distributed.fsdp2.low_precision_weight import GatheredWeight
+
+        ctx.weight_dtype = weight.dtype
+        src = weight.data_tensor if isinstance(weight, GatheredWeight) else weight.detach()
+        return _qat_fp8_weight_fake_quant_op(src, block_size, scale_fmt or "", backend)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        """Pass the output gradient straight through to the master weight."""
+        return grad_output.to(ctx.weight_dtype), None, None, None
 
 
 def fp8_fake_quant_act(
@@ -114,10 +246,14 @@ def fp8_fake_quant_act(
         A BF16 tensor holding the dequantized values, differentiable into ``x``
         through a straight-through estimator.
     """
-    _check_operand(x, scale_fmt, "activation")
+    x = _local_activation_operand(x)
+    _validate_block_size(block_size)
+    if x.dim() == 0 or x.shape[-1] == 0:
+        raise ValueError(f"activation must have a nonzero last dimension, got shape {tuple(x.shape)}")
     if x.shape[-1] % block_size:
         raise ValueError(f"activation of {x.shape[-1]} channels is not divisible by block_size {block_size}")
-    return _Fp8FakeQuantAct.apply(x, block_size, scale_fmt)
+    backend = _check_operand(x, scale_fmt, "activation")
+    return _Fp8FakeQuantAct.apply(x, block_size, scale_fmt, backend)
 
 
 def fp8_fake_quant_act_prefix(
@@ -144,15 +280,19 @@ def fp8_fake_quant_act_prefix(
         A BF16 tensor of the same shape as ``x``, quantized below
         ``quant_features`` and untouched above it.
     """
-    _check_operand(x, scale_fmt, "activation")
+    x = _local_activation_operand(x)
+    _validate_block_size(block_size)
+    if x.dim() == 0:
+        raise ValueError("activation must have at least one dimension")
     features = x.shape[-1]
     if not 0 < quant_features <= features:
         raise ValueError(f"quant_features must fall in (0, {features}], got {quant_features}")
     if quant_features % block_size:
         raise ValueError(f"quant_features {quant_features} is not divisible by block_size {block_size}")
+    backend = _check_operand(x, scale_fmt, "activation")
     if quant_features == features:
-        return fp8_fake_quant_act(x, block_size, scale_fmt)
-    quantized = fp8_fake_quant_act(x[..., :quant_features], block_size, scale_fmt)
+        return _Fp8FakeQuantAct.apply(x, block_size, scale_fmt, backend)
+    quantized = _Fp8FakeQuantAct.apply(x[..., :quant_features], block_size, scale_fmt, backend)
     return torch.cat([quantized, x[..., quant_features:]], dim=-1)
 
 
@@ -164,7 +304,8 @@ def fp8_fake_quant_weight(
     """Quantize-dequantize a 2D weight over square ``block_size x block_size`` tiles.
 
     Args:
-        weight: BF16 weight whose both dimensions are divisible by ``block_size``.
+        weight: BF16 or FP32 weight whose both dimensions are divisible by
+            ``block_size``.
         block_size: Side length of the quantization tile.
         scale_fmt: See :func:`fp8_fake_quant_act`.
 
@@ -172,13 +313,15 @@ def fp8_fake_quant_weight(
         A BF16 tensor holding the dequantized weight, differentiable into
         ``weight`` through a straight-through estimator.
     """
-    _check_operand(weight, scale_fmt, "weight")
+    weight = _local_weight_operand(weight)
     if weight.dim() != 2:
         raise ValueError(f"FP8 weight fake quantization expects a 2D weight, got shape {tuple(weight.shape)}")
+    _validate_block_size(block_size)
     rows, cols = weight.shape
     if rows % block_size or cols % block_size:
         raise ValueError(f"weight shape {(rows, cols)} is not divisible by block_size {block_size}")
-    return _Fp8FakeQuantWeight.apply(weight, block_size, scale_fmt)
+    backend = _check_operand(weight, scale_fmt, "weight", allow_fp32=True)
+    return _Fp8FakeQuantWeight.apply(weight, block_size, scale_fmt, backend)
 
 
 def fp8_fake_quant_stacked_weight(
@@ -197,7 +340,7 @@ def fp8_fake_quant_stacked_weight(
     error but a subtly wrong scale shared across an expert boundary.
 
     Args:
-        weight: BF16 weight of shape ``[E, rows, cols]``.
+        weight: BF16 or FP32 weight of shape ``[E, rows, cols]``.
         block_size: Side length of the quantization tile.
         scale_fmt: See :func:`fp8_fake_quant_act`.
 
@@ -205,56 +348,18 @@ def fp8_fake_quant_stacked_weight(
         A BF16 tensor of the input shape holding the dequantized weight,
         differentiable into ``weight`` through a straight-through estimator.
     """
-    _check_operand(weight, scale_fmt, "weight")
+    if isinstance(weight, DTensor):
+        if any(
+            isinstance(placement, Partial) or (isinstance(placement, Shard) and placement.dim % weight.ndim != 0)
+            for placement in weight.placements
+        ):
+            raise ValueError("FP8 stacked-weight quantization supports only Replicate or Shard(0) DTensor placements.")
+        weight = weight.to_local()
     if weight.dim() != 3:
         raise ValueError(f"FP8 stacked weight fake quantization expects a 3D weight, got {tuple(weight.shape)}")
+    _validate_block_size(block_size)
     experts, rows, cols = weight.shape
     if rows % block_size or cols % block_size:
         raise ValueError(f"per-expert weight shape {(rows, cols)} is not divisible by block_size {block_size}")
-    flat = _Fp8FakeQuantWeight.apply(weight.reshape(experts * rows, cols), block_size, scale_fmt)
-    return flat.view(experts, rows, cols)
-
-
-def qat_linear(
-    linear: nn.Module,
-    x: torch.Tensor,
-    *,
-    enabled: bool = True,
-    quantize_activation: bool = True,
-    act_block_size: int = 128,
-    weight_block_size: int = 128,
-    scale_fmt: str | None = DEFAULT_SCALE_FMT,
-) -> torch.Tensor:
-    """Run ``linear`` with FP8 fake-quantized operands.
-
-    This is the single substitution point for every linear that an FP8
-    inference kernel would run as a true FP8 GEMM. With ``enabled=False`` it is
-    the identity wrapper over ``linear(x)``, so a call site can be converted
-    once and stay valid whether or not QAT is switched on.
-
-    ``linear`` is invoked through its own ``forward``, so layers that are not a
-    plain ``F.linear`` -- DeepSeek-V4's grouped output projection runs a
-    ``bmm`` over reshaped weights -- keep their arithmetic.
-
-    Args:
-        linear: Any module exposing a ``weight`` parameter, typically an
-            ``nn.Linear`` or a subclass of one.
-        x: BF16 input activation.
-        enabled: When false, bypass quantization entirely.
-        quantize_activation: Whether the activation operand is quantized too.
-            False gives a weight-only (W8A16) round trip.
-        act_block_size: Activation block size, along the last dimension.
-        weight_block_size: Side length of the square weight tile.
-        scale_fmt: See :func:`fp8_fake_quant_act`.
-    """
-    if not enabled:
-        return linear(x)
-    if "weight" not in linear._parameters:
-        raise TypeError(f"{type(linear).__name__} does not own a 'weight' parameter, so it cannot be fake-quantized")
-    if quantize_activation:
-        x = fp8_fake_quant_act(x, act_block_size, scale_fmt)
-    weight = fp8_fake_quant_weight(linear.weight, weight_block_size, scale_fmt)
-    # `functional_call` swaps the parameter for the duration of the call and
-    # restores it afterwards, so the fake-quantized weight reaches the module's
-    # own forward while gradients still flow back to the real parameter.
-    return torch.func.functional_call(linear, {"weight": weight}, (x,))
+    backend = _check_operand(weight, scale_fmt, "weight", allow_fp32=True)
+    return _Fp8FakeQuantWeight.apply(weight, block_size, scale_fmt, backend)

@@ -33,11 +33,8 @@ from ..arguments import DataArguments, ModelArguments, TrainingArguments, VeOmni
 from ..data import build_data_transform, build_dataloader
 from ..data.data_collator import DataCollator
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
-from ..models import build_foundation_model
-from ..models.auto import build_config
-from ..models.loader import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
+from ..models import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY, build_config, build_foundation_model
 from ..models.model_runtime import VeOmniModelRuntime
-from ..ops import apply_ops_config
 from ..utils import helper
 from ..utils.device import (
     get_device_type,
@@ -114,10 +111,11 @@ class DiTDataCollator(DataCollator):
     def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
         batch = defaultdict(list)
 
-        # batching features
+        # Fill keys missing from a sample with None so every column stays aligned with its samples.
+        keys = dict.fromkeys(key for feature in features for key in feature)
         for feature in features:
-            for key in feature.keys():
-                batch[key].append(feature[key])
+            for key in keys:
+                batch[key].append(feature.get(key))
 
         return batch
 
@@ -144,10 +142,6 @@ class DiTDataArguments(DataArguments):
     offline_embedding_save_dir: Optional[str] = field(
         default=None,
         metadata={"help": "Path to save offline embeddings."},
-    )
-    shuffle: bool = field(
-        default=True,
-        metadata={"help": "Whether or not to shuffle the dataset."},
     )
     data_transform: Optional[str] = field(
         default="dit_online",
@@ -193,12 +187,12 @@ class DiTModelRuntime(VeOmniModelRuntime):
     def _build_model(self):
         logger.info_rank0("Build model")
         args: DiTModelArguments = self.args
-        # Apply ops config eagerly so the condition model (built below via
-        # ``model_class._from_config``, not ``build_foundation_model``) sees a
-        # populated ops singleton / LOSS_MAPPING. ``build_foundation_model``
-        # below will re-apply the same config — that call is idempotent.
-        apply_ops_config(args.ops_implementation)
-        dit_config = build_config(args.config_path, **args.model_config)
+        dit_config = build_config(
+            args.config_path,
+            ops_implementation=args.ops_implementation,
+            modeling_backend=args.modeling_backend,
+            **args.model_config,
+        )
         self.model_config = dit_config
         logger.info_rank0(f"Detected DiT model type: {dit_config.model_type}.")
         self._build_condition_model(dit_config.condition_model_type)
@@ -211,6 +205,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
                 init_device=args.accelerator.init_device,
                 ops_implementation=args.ops_implementation,
                 config_kwargs=args.model_config,
+                modeling_backend=args.modeling_backend,
             )
             self.model_config = getattr(self.model, "config", None)
         else:
@@ -223,6 +218,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
         condition_cfg = config_class.from_pretrained(
             args.condition_model_path,
             seed=self.train_args.seed,  # seed for randn noise and scheduler
+            ops_implementation=args.ops_implementation,
             **args.condition_model_cfg,
         )
         model_class = MODELING_REGISTRY[condition_model_type]()
@@ -313,6 +309,10 @@ class DiTTrainer:
     training_task: Literal["offline_training", "online_training", "offline_embedding"]
     offline_embedding_save_dir: str = None
     offline_embedding_saver: OfflineEmbeddingSaver = None
+    # Share of the step's loss carried by the micro batch currently in flight.
+    # ``train_step`` sets it per micro batch; the default keeps a direct
+    # ``forward_backward_step`` call (one micro batch) unweighted.
+    micro_batch_loss_weight: float = 1.0
 
     def __init__(self, args: VeOmniDiTArguments):
         if args.train.channel_loss.enable:
@@ -370,8 +370,8 @@ class DiTTrainer:
             else:
                 self.offline_embedding_save_dir = args.data.offline_embedding_save_dir
 
-            args.data.drop_last = False
-            args.data.shuffle = False
+            args.data.dataloader.drop_last = False
+            args.data.dataloader.shuffle = False
             args.train.checkpoint.save_epochs = 0
             args.train.checkpoint.save_hf_weights = False
             # Keep one microbatch per step to limit video broadcast memory; embedding needs no accumulation.
@@ -379,7 +379,7 @@ class DiTTrainer:
             args.train.dataloader_batch_size = args.train.micro_batch_size
             args.train.gradient_accumulation_steps = 1
             logger.info_rank0(
-                f"Task offline_embedding. Drop last: {args.data.drop_last}, shuffle: {args.data.shuffle}"
+                f"Task offline_embedding. Drop last: {args.data.dataloader.drop_last}, shuffle: {args.data.dataloader.shuffle}"
             )
             args.train.num_train_epochs = 1
 
@@ -466,9 +466,12 @@ class DiTTrainer:
                 persistent_workers=args.data.dataloader.persistent_workers,
                 in_order=args.data.dataloader.in_order,
                 seed=args.train.seed,
-                shuffle=args.data.shuffle,
+                shuffle=args.data.dataloader.shuffle,
                 collate_fn=DiTDataCollator(),
                 save_steps=args.train.checkpoint.save_steps,
+                hf_save_steps=args.train.checkpoint.hf_save_steps,
+                save_hf_weights=args.train.checkpoint.save_hf_weights,
+                save_epochs=args.train.checkpoint.save_epochs,
             )
         else:
             self.base.train_dataloader = None
@@ -509,12 +512,17 @@ class DiTTrainer:
             self.base.LOG_SAMPLE = False
         return micro_batch
 
+    @staticmethod
+    def _num_samples(micro_batch: Dict[str, Any]) -> int:
+        """Number of samples in a collated DiT micro batch (one list entry per sample)."""
+        return len(next(iter(micro_batch.values())))
+
     def postforward(
         self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Postprocess model outputs after forward pass."""
         loss_dict: Dict[str, torch.Tensor] = outputs.loss
-        loss_dict = {k: v / self.base.num_micro_batches for k, v in loss_dict.items()}
+        loss_dict = {k: v * self.micro_batch_loss_weight for k, v in loss_dict.items()}
         loss = torch.stack(list(loss_dict.values())).sum()
         return loss, loss_dict
 
@@ -557,8 +565,6 @@ class DiTTrainer:
         return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        self.base.state.global_step += 1
-
         # SP broadcast of micro_batches
         with use_parallel_state(self.base.model.parallel_state):
             if get_parallel_state().sp_enabled:
@@ -577,6 +583,8 @@ class DiTTrainer:
             else:
                 micro_batches = next(data_iterator)
 
+        self.base.state.global_step += 1
+
         self.base._reset_async_activation_offload_if_enabled(self.base.model)
         self.on_step_begin(micro_batches=micro_batches)
 
@@ -587,8 +595,13 @@ class DiTTrainer:
         grad_norm = 0.0
         num_micro_batches = len(micro_batches)
         self.base.num_micro_batches = num_micro_batches
+        # A partial final batch splits into uneven micro batches, so weight each one
+        # by its share of the step's samples instead of 1 / num_micro_batches.
+        micro_batch_num_samples = [self._num_samples(micro_batch) for micro_batch in micro_batches]
+        total_num_samples = sum(micro_batch_num_samples)
 
         for micro_step, micro_batch in enumerate(micro_batches):
+            self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
             if self.training_task != "offline_embedding":
                 self.base.model_reshard(micro_step, num_micro_batches)
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
