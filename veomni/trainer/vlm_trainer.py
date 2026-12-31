@@ -15,7 +15,7 @@
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import torch
 
@@ -84,7 +84,7 @@ class VLMTrainingArguments(TrainingArguments):
             )
         },
     )
-    frozen_ple_dtype: Optional[str] = field(
+    frozen_ple_dtype: Optional[Literal["float32", "bfloat16"]] = field(
         default=None,
         metadata={
             "help": (

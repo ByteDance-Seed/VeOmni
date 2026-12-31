@@ -123,7 +123,7 @@ class OptimizerConfig:
         default=0,
         metadata={"help": "Ratio of learning rate warmup steps."},
     )
-    lr_decay_style: str = field(
+    lr_decay_style: Literal["constant", "linear", "cosine"] = field(
         default="constant",
         metadata={"help": "Name of the learning rate scheduler."},
     )
@@ -637,7 +637,7 @@ class TorchCompileConfig:
         default="inductor",
         metadata={"help": "Backend passed to torch.compile."},
     )
-    mode: Optional[str] = field(
+    mode: Optional[Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"]] = field(
         default=None,
         metadata={
             "help": (
@@ -675,15 +675,15 @@ class MixedPrecisionConfig:
         default=True,
         metadata={"help": "Enable mixed precision training."},
     )
-    param_dtype: str = field(
+    param_dtype: Literal["bfloat16", "float32", "float16"] = field(
         default="bfloat16",
         metadata={"help": "Dtype for the unsharded parameter."},
     )
-    reduce_dtype: str = field(
+    reduce_dtype: Literal["bfloat16", "float32", "float16"] = field(
         default="float32",
         metadata={"help": "Dtype for gradient reduction (i.e. reduce-scatter or all-reduce)."},
     )
-    output_dtype: str = field(
+    output_dtype: Optional[Literal["bfloat16", "float32", "float16"]] = field(
         default=None,
         metadata={"help": "Dtype for casting floating-point forward outputs (FSDP2)."},
     )
@@ -2618,7 +2618,7 @@ class DataArguments:
         default="conversation",
         metadata={"help": "Type of the training data."},
     )
-    datasets_type: str = field(
+    datasets_type: Literal["mapping", "iterable"] = field(
         default="mapping",
         metadata={"help": "Type of the datasets."},
     )
@@ -2631,7 +2631,7 @@ class DataArguments:
             )
         },
     )
-    multisource_datasets_type: str = field(
+    multisource_datasets_type: Literal["interleave", "veomni_weighted_multisource", "energon"] = field(
         default="interleave",
         metadata={"help": "Type of the datasets for multisource training."},
     )
@@ -2674,6 +2674,8 @@ class DataArguments:
                 self.text_keys = "text"
             elif self.data_type == "dpo":
                 self.text_keys = "chosen"
+            elif self.data_type == "diffusion":
+                self.text_keys = "prompt"
             else:
                 raise ValueError(f"Unknown data type: {self.data_type}")
 
