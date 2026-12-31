@@ -166,3 +166,41 @@ def test_disabled_clip_grad_norm_skips_clip_and_preserves_grad_sync(
     assert sync_calls == expected_sync
     for param, original_grad in zip(model.parameters(), original_grads):
         torch.testing.assert_close(param.grad, original_grad)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("shared_lora", [True, False])
+def test_omni_module_clip_reduces_ep_replicated_lora_over_ep_fsdp_only(monkeypatch, shared_lora):
+    """``LoraSharedExperts`` LoRA is replicated over EP, so like ``extra_parallel_fsdp2_clip_grad_norm``
+    the SeedOmni module clipper must not sum its squared norm once per EP rank."""
+    expert, lora = torch.nn.Parameter(torch.ones(2)), torch.nn.Parameter(torch.ones(2))
+    for param in (expert, lora):
+        param.grad = torch.ones(2)
+    model = torch.nn.Module()
+    model._extra_parallel_param_groups = {"non_extra_parallel": [], "ep": [expert, lora]}
+    model._ep_replicated_lora_param_ids = {id(lora)} if shared_lora else set()
+    ep_fsdp_group, ep_group = object(), object()
+    ps = SimpleNamespace(
+        dp_mode="fsdp2",
+        sp_size=1,
+        any_extra_parallel_enabled=True,
+        extra_parallel_names=["ep"],
+        extra_parallel_enabled=lambda name: True,
+        extra_parallel_group=lambda name: ep_group,
+        extra_parallel_fsdp_device_mesh={"ep": {"ep_fsdp": SimpleNamespace(get_group=lambda: ep_fsdp_group)}},
+    )
+    reduced: list[tuple[list[int], list[object]]] = []
+
+    def record(params, norm_type, reduce_groups):
+        reduced.append(([id(p) for p in params], [group for _, group in reduce_groups]))
+        return torch.zeros(())
+
+    monkeypatch.setattr("veomni.distributed.clip_grad_norm.get_parallel_state", lambda: ps)
+    monkeypatch.setattr("veomni.distributed.clip_grad_norm._fsdp2_reduce_group", record)
+
+    veomni_omni_module_clip_grad_norm(model, max_norm=1.0)
+
+    if shared_lora:
+        assert reduced == [([id(expert)], [ep_fsdp_group, ep_group]), ([id(lora)], [ep_fsdp_group])]
+    else:
+        assert reduced == [([id(expert), id(lora)], [ep_fsdp_group, ep_group])]
