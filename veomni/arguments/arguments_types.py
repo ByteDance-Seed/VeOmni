@@ -1856,8 +1856,9 @@ class OpsImplementationConfig:
     rms_norm_gated_implementation: str = field(
         default="fla",
         metadata={
-            "help": "Gated RMSNorm implementation (Qwen3.5/Qwen4-Exp GatedDeltaNet `self.norm`). "
+            "help": "Gated RMSNorm for Qwen3.5/Qwen4-Exp GatedDeltaNet and GLM-5.3-Flash KDA o_norm. "
             "'fla' (default) uses fla.modules.FusedRMSNormGated (requires flash-linear-attention, GPU, MLU, or NPU). "
+            "For GLM, 'fla' keeps the Transformers path. GLM keeps the norm and sigmoid gate in FP32. "
             "'eager' uses the HuggingFace Qwen3_5RMSNormGated. "
             "'torch_npu' uses npu_rms_norm, fuses a SiLU gate with npu_swiglu (Qwen3.5), "
             "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type). "

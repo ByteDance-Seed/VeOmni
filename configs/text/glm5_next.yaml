@@ -21,7 +21,8 @@
 # `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse
 # FlashMLA, both opt-in outside Ulysses SP; under Ulysses SP both DSA rows must
 # stay eager because the fused rows refuse the query-window / non-eager
-# geometry); KDA fused rows are not wired yet. Switch-style
+# geometry). Set rms_norm_gated_implementation: torch_npu for KDA output
+# normalization on Ascend. Chunk KDA and convolution stay unchanged. Switch-style
 # load_balancing_loss is refused (sigmoid + bias router). linear_num_heads and
 # num_attention_heads must be divisible by ulysses_size.
 #

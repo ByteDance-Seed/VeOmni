@@ -630,14 +630,28 @@ class Glm5NextTextForgetGate(nn.Module):
 
 @use_kernel_forward_from_hub("RMSNormGated")
 class Glm5NextTextRMSNormGated(nn.Module):
-    def __init__(self, hidden_size, eps=1e-6, **kwargs):
+    def __init__(self, hidden_size, eps=1e-6, implementation: str | None = None, **kwargs):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
         self.activation = "sigmoid"
+        # The shared "fla" default historically leaves GLM on the Transformers path.
+        self.veomni_rms_norm_gated = (
+            None if implementation in (None, "fla") else VeomniOp("rms_norm_gated", "standard", implementation)
+        )
 
     def forward(self, hidden_states, gate=None):
         input_dtype = hidden_states.dtype
+
+        if self.veomni_rms_norm_gated is not None:
+            # Keep the normalized activations in FP32 through both multiplies, including on the eager row.
+            return self.veomni_rms_norm_gated(
+                hidden_states.float(),
+                gate.float(),
+                self.weight.float(),
+                eps=self.variance_epsilon,
+                activation=self.activation,
+            ).to(input_dtype)
 
         # Strict FP32 norm (do not downcast on the weights)
         hidden_states = hidden_states.to(torch.float32)
@@ -940,7 +954,11 @@ class Glm5NextTextLinearAttention(nn.Module):
 
         self.g_a_proj = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.g_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
-        self.o_norm = Glm5NextTextRMSNormGated(self.head_dim, eps=self.layer_norm_epsilon)
+        self.o_norm = Glm5NextTextRMSNormGated(
+            self.head_dim,
+            eps=self.layer_norm_epsilon,
+            implementation=config.ops_config.rms_norm_gated_implementation,
+        )
         self.o_proj = nn.Linear(self.qkv_dim, self.hidden_size, bias=False)
 
         self.layer_type = config.layer_types[layer_idx]

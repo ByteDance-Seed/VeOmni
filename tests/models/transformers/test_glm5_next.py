@@ -35,6 +35,7 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextModel,
     Glm5NextTextMLP,
     Glm5NextTextModel,
+    Glm5NextTextRMSNormGated,
 )
 
 
@@ -152,6 +153,8 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
     assert hasattr(ours.layers[0].mlp, "veomni_gated_mlp")
     assert hasattr(ours.layers[2].mlp.shared_experts, "veomni_gated_mlp")
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
+    norm = ours.layers[0].self_attn.o_norm.veomni_rms_norm_gated
+    assert (norm.op, norm.variant, norm.impl) == ("rms_norm_gated", "standard", "eager")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
     assert ours.layers[1].self_attn.veomni_dsa_attention.impl == "eager"
@@ -173,6 +176,27 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
         grad_atol=1e-4,
         grad_rtol=1e-4,
     )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_glm5_next_o_norm_preserves_fp32_math():
+    """Rounding before the sigmoid multiply changes BF16 outputs and weight gradients."""
+    reference = Glm5NextTextRMSNormGated(128, eps=1e-5, implementation="fla").bfloat16()
+    assert reference.veomni_rms_norm_gated is None
+    eager = Glm5NextTextRMSNormGated(128, eps=1e-5, implementation="eager").bfloat16()
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        reference.weight.uniform_(0.5, 1.5, generator=generator)
+    eager.load_state_dict(reference.state_dict())
+    x, gate, dy = (torch.randn(2, 5, 4, 128, generator=generator).bfloat16() for _ in range(3))
+    x.requires_grad_()
+    gate.requires_grad_()
+    expected = reference(x, gate)
+    actual = eager(x, gate)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    expected_grads = torch.autograd.grad(expected, (x, gate, reference.weight), dy)
+    actual_grads = torch.autograd.grad(actual, (x, gate, eager.weight), dy)
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
