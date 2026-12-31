@@ -62,6 +62,7 @@ from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
+    IS_XPU_AVAILABLE,
     get_device_type,
     get_torch_device,
     is_sm90_or_above,
@@ -507,7 +508,7 @@ def _run_fused_three_way(
     """
     torch.manual_seed(seed)
     if device is None:
-        device = torch.device("cuda")
+        device = torch.device(get_device_type())
     dtype = torch.bfloat16
     num_tokens, num_experts, hidden_dim, ffn_dim, top_k = shape
     hidden = data_scale * torch.randn(num_tokens, hidden_dim, device=device, dtype=dtype)
@@ -626,8 +627,8 @@ def test_npu_fc1_layout_matches_eager_contract():
 
 
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or not is_fused_moe_available(),
-    reason="triton fused MoE needs a GPU + triton",
+    not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE) or not is_fused_moe_available(),
+    reason="triton fused MoE needs a GPU or an Intel XPU + triton",
 )
 @pytest.mark.parametrize("swiglu_limit", (None, 1.0))
 def test_triton_split_and_merged_match_eager(swiglu_limit: float | None):
@@ -937,12 +938,12 @@ def test_triton_weighted_gather_empty_tokens_and_non_nvidia_fallback(monkeypatch
 
 @pytest.mark.parametrize("need_weights_grad", [True, False])
 def test_triton_weighted_gather_non_nvidia_device_fallback(need_weights_grad: bool):
-    """Run weighted-gather fallback unpatched on real ROCm/MLU hardware vs an eager oracle."""
+    """Run weighted-gather fallback unpatched on real ROCm/MLU/XPU hardware vs an eager oracle."""
     from veomni.utils.device import get_device_type, is_moe_kernel_supported, is_nvidia_cuda_device
 
     device_type = get_device_type()
     if not is_moe_kernel_supported(device_type) or is_nvidia_cuda_device(device_type):
-        pytest.skip("requires a non-NVIDIA Triton MoE backend (ROCm or MLU)")
+        pytest.skip("requires a non-NVIDIA Triton MoE backend (ROCm, MLU or Intel XPU)")
     pytest.importorskip("triton")
 
     from veomni.ops.kernels.moe_experts.shared.dispatch import (
@@ -1107,11 +1108,11 @@ def test_merged_fc1_backward_with_frozen_expert_weights(fc1_trainable: bool, fc2
 
 
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or not is_fused_moe_available(),
-    reason="triton fused MoE needs a GPU + triton",
+    not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE) or not is_fused_moe_available(),
+    reason="triton fused MoE needs a GPU or an Intel XPU + triton",
 )
 def test_triton_split_and_merged_match_eager_duplicate_expert():
-    device = torch.device("cuda")
+    device = torch.device(get_device_type())
     dtype = torch.bfloat16
     num_tokens, top_k = 256, 2
     selected = torch.zeros(num_tokens, top_k, device=device, dtype=torch.long)
@@ -1127,8 +1128,8 @@ def test_triton_split_and_merged_match_eager_duplicate_expert():
 
 
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or not is_fused_moe_available(),
-    reason="triton fused MoE needs a GPU + triton",
+    not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE) or not is_fused_moe_available(),
+    reason="triton fused MoE needs a GPU or an Intel XPU + triton",
 )
 def test_triton_split_and_merged_match_eager_larger_gpu():
     _run_fused_three_way("fused_triton", shape=(128, 16, 256, 128, 4), seed=11)
@@ -1326,8 +1327,8 @@ def test_mlu_matches_eager_merged():
 
 
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or not is_fused_moe_available(),
-    reason="triton fused MoE needs a GPU + triton",
+    not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE) or not is_fused_moe_available(),
+    reason="triton fused MoE needs a GPU or an Intel XPU + triton",
 )
 @pytest.mark.parametrize("swiglu_limit", [7.0, 10.0])
 def test_triton_split_and_merged_match_eager_swiglu_limit(swiglu_limit: float):
@@ -1335,8 +1336,8 @@ def test_triton_split_and_merged_match_eager_swiglu_limit(swiglu_limit: float):
 
 
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or not is_fused_moe_available(),
-    reason="triton fused MoE needs a GPU + triton",
+    not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE) or not is_fused_moe_available(),
+    reason="triton fused MoE needs a GPU or an Intel XPU + triton",
 )
 @pytest.mark.parametrize(
     "shape,seed",

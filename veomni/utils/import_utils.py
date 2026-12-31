@@ -146,8 +146,9 @@ def is_diffusers_available() -> bool:
 def is_fused_moe_available() -> bool:
     import torch
 
+    is_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
     return (
-        (torch.cuda.is_available() or _PACKAGE_FLAGS["torch_mlu"])
+        (torch.cuda.is_available() or _PACKAGE_FLAGS["torch_mlu"] or is_xpu)
         and not _PACKAGE_FLAGS["torch_npu"]
         and _PACKAGE_FLAGS["triton"]
     )
