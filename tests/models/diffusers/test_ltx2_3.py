@@ -19,7 +19,6 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -28,6 +27,7 @@ import torch.nn.functional as F
 
 # isort: off
 # Import the package binder before the vendored top-level ``ltx_core`` modules.
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.diffusers.ltx2_3.ltx_transformer import modeling_ltx2_3_transformer as ltx_modeling
 from ltx_core.guidance.perturbations import BatchedPerturbationConfig
 from ltx_core.model.transformer.attention import (
@@ -49,7 +49,7 @@ from veomni.ops import resolve_op
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
-def _sdpa_ops_config() -> SimpleNamespace:
+def _sdpa_ops_config() -> OpsImplementationConfig:
     """Portable LTX attention path. This family has no local eager forward."""
     ops = eager_ops_config()
     ops.attn_implementation = "sdpa"
@@ -96,7 +96,7 @@ def _bind_math_sdpa(model: torch.nn.Module) -> None:
             module.masked_attention_function = math_attn
 
 
-def _call_rms(x: torch.Tensor, weight: torch.Tensor | None, ops: SimpleNamespace | None = None):
+def _call_rms(x: torch.Tensor, weight: torch.Tensor | None, ops: OpsImplementationConfig | None = None):
     cfg = _tiny_config()
     cfg._set_ops_implementation(ops if ops is not None else eager_ops_config())
     if weight is None:
@@ -310,7 +310,7 @@ def _dense_flash_forward(calls: list):
     return forward
 
 
-def _flash_ops_config() -> SimpleNamespace:
+def _flash_ops_config() -> OpsImplementationConfig:
     ops = _sdpa_ops_config()
     ops.attn_implementation = "veomni_flash_attention_2"
     return ops

@@ -44,12 +44,13 @@ from tests.models.compare import (
     qwen_image_inputs,
 )
 from tests.models.tiny_configs import tiny_qwen2_5_omni_thinker_config as _tiny_thinker_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def _build_ours(config: Qwen2_5OmniThinkerConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen2_5OmniThinkerConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.qwen2_5_omni.modeling_qwen2_5_omni import (
         Qwen2_5OmniThinkerForConditionalGeneration,
     )

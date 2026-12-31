@@ -20,7 +20,6 @@ Direct-import the generated CausalLM. Compare a toy model against Hugging Face.
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -44,6 +43,7 @@ from tests.models.tiny_configs import tiny_gemma4_text_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from tests.tools.common_utils import ieee_fp32_matmul
 from tests.tools.training_utils import make_eager_ops_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models import build_config, build_foundation_model, get_model_class
 from veomni.models.checkpoint.convert import (
     checkpoint_converter_should_skip_without_loading,
@@ -69,7 +69,7 @@ def _exact_fp32_matmul():
         yield
 
 
-def _build_ours(config: Gemma4TextConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Gemma4TextConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.gemma4.modeling_gemma4 import (
         Gemma4ForCausalLM,
     )

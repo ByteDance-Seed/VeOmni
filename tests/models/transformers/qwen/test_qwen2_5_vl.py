@@ -26,7 +26,6 @@ rejection coverage.
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -46,12 +45,13 @@ from tests.models.compare import (
     qwen_video_inputs,
 )
 from tests.models.tiny_configs import tiny_qwen2_5_vl_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def _build_ours(config: Qwen2_5_VLConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen2_5_VLConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.qwen2_5vl.modeling_qwen2_5_vl import (
         Qwen2_5_VLForConditionalGeneration,
     )

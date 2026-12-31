@@ -16,34 +16,16 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
-def eager_ops_config() -> SimpleNamespace:
-    """Return an all-eager ops selection for model parity tests."""
-    return SimpleNamespace(
-        attn_implementation="eager",
-        cross_entropy_loss_implementation="eager",
-        rms_norm_implementation="eager",
-        rotary_pos_emb_implementation="eager",
-        rotary_pos_emb_vision_implementation="eager",
-        gated_mlp_implementation="eager",
-        load_balancing_loss_implementation="eager",
-        moe_implementation="eager",
-        chunk_kda_implementation="eager",
-        situ_and_mul_implementation="eager",
-        rms_norm_gated_implementation="eager",
-        causal_conv1d_implementation="eager",
-        chunk_gated_delta_rule_implementation="eager",
-        dsa_indexer_implementation="eager",
-        dsa_attention_implementation="eager",
-        minimax_sparse_attention_implementation="eager",
-        mhc_implementation="eager",
-    )
+def eager_ops_config(**overrides) -> OpsImplementationConfig:
+    """Return an all-eager ``OpsImplementationConfig`` for model parity tests."""
+    return make_eager_ops_config(**overrides)
 
 
 def stamp_attn_implementation(config: object | None, impl: str) -> None:

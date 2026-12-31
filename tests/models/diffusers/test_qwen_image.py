@@ -30,6 +30,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_qwen_image_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_qwen_image_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -43,7 +44,7 @@ _OFFICIAL_FORWARD = OfficialQwenImageTransformer2DModel.forward
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def _sdpa_ops_config() -> SimpleNamespace:
+def _sdpa_ops_config() -> OpsImplementationConfig:
     """Portable Qwen-Image attention path. This family has no local eager forward."""
     ops = eager_ops_config()
     ops.attn_implementation = "sdpa"
@@ -241,7 +242,7 @@ def _segmented_flash_forward(calls: list):
     return forward
 
 
-def _flash_ops_config() -> SimpleNamespace:
+def _flash_ops_config() -> OpsImplementationConfig:
     ops = _sdpa_ops_config()
     ops.attn_implementation = "veomni_flash_attention_2"
     return ops

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +34,7 @@ from tests.models.compare import (
 from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.auto import build_foundation_model
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
@@ -58,7 +58,7 @@ def _build_hf(config: GlmMoeDsaConfig, architecture: str = "GlmMoeDsaForCausalLM
 
 def _build_ours(
     config: GlmMoeDsaConfig,
-    ops: SimpleNamespace | None = None,
+    ops: OpsImplementationConfig | None = None,
     architecture: str = "GlmMoeDsaForCausalLM",
     *,
     modeling_backend: str | None = None,

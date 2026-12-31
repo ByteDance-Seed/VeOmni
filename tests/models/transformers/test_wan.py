@@ -27,6 +27,7 @@ import torch
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
 from tests.models.tiny_configs import tiny_wan_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.transformers.wan import fa3_fp8
 from veomni.models.transformers.wan import modeling_wan as wan_modeling
 from veomni.models.transformers.wan.config_wan import WanConfig
@@ -36,7 +37,7 @@ from veomni.models.transformers.wan.fa3_fp8 import should_use_fa3_fp8
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def _build_ours(config: WanConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: WanConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.wan.modeling_wan import WanModel
 
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())

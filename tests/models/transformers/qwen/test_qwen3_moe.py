@@ -19,8 +19,6 @@ Direct-import the generated classes. Compare a toy model against Hugging Face.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
@@ -40,6 +38,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_qwen3_moe_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -63,12 +62,12 @@ def _qwen3_moe_classes():
     )
 
 
-def _construct_ours(model_cls, config: Qwen3MoeConfig, ops: SimpleNamespace | None = None):
+def _construct_ours(model_cls, config: Qwen3MoeConfig, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return model_cls(config)
 
 
-def _build_ours(config: Qwen3MoeConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen3MoeConfig, ops: OpsImplementationConfig | None = None):
     causal_cls, *_ = _qwen3_moe_classes()
     return _construct_ours(causal_cls, config, ops)
 

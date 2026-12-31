@@ -19,8 +19,6 @@ Direct-import the generated classes. Compare a toy CausalLM against Hugging Face
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.models.llama.configuration_llama import LlamaConfig
@@ -35,6 +33,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_llama_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -51,7 +50,7 @@ def _llama_classes():
     return LlamaForCausalLM, LlamaForSequenceClassification, LlamaForTokenClassification, LlamaModel
 
 
-def _build_ours(config: LlamaConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: LlamaConfig, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     causal_cls, _, _, _ = _llama_classes()
     return causal_cls(config)

@@ -35,6 +35,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_deepseek_v4_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 def _dsv4_module():
@@ -47,7 +48,7 @@ def _dsv4_cls():
     return _dsv4_module().DeepseekV4ForCausalLM
 
 
-def _build_ours(config: DeepseekV4Config, ops: SimpleNamespace | None = None):
+def _build_ours(config: DeepseekV4Config, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _dsv4_cls()(config)
 

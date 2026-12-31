@@ -28,6 +28,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_glm5_next_config as _tiny_mm_config
 from tests.models.tiny_configs import tiny_glm5_next_text_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.auto import build_foundation_model
 from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
@@ -48,7 +49,7 @@ def _glm5_cls(architecture: str):
     return Glm5NextTextModel
 
 
-def _build_ours(config, ops: SimpleNamespace | None = None, architecture: str = "Glm5NextTextModel"):
+def _build_ours(config, ops: OpsImplementationConfig | None = None, architecture: str = "Glm5NextTextModel"):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _glm5_cls(architecture)(config)
 

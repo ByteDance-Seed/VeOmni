@@ -32,6 +32,7 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_wan_t2v_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_wan_t2v_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.diffusers.wan_t2v.wan_transformer.configuration_wan_transformer import (
     WanTransformer3DModelConfig,
 )
@@ -41,14 +42,14 @@ from veomni.ops.platform import RocmGpuPlatform
 _OFFICIAL_FORWARD = OfficialWanTransformer3DModel.forward
 
 
-def _sdpa_ops_config() -> SimpleNamespace:
+def _sdpa_ops_config() -> OpsImplementationConfig:
     """Portable wan_t2v attention path. This family has no local eager forward."""
     ops = eager_ops_config()
     ops.attn_implementation = "sdpa"
     return ops
 
 
-def _build_ours(config: WanTransformer3DModelConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: WanTransformer3DModelConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.diffusers.wan_t2v.wan_transformer.modeling_wan_transformer import (
         WanTransformer3DModel,
     )
