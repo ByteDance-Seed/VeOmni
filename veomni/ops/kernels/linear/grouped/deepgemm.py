@@ -78,7 +78,7 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
     # uniform one and every group's row block is its own head group's tokens.
     n_rows = x.numel() // (n_groups * in_per_group)
     flat_x = x.reshape(n_rows, n_groups, in_per_group).transpose(0, 1).reshape(n_groups * n_rows, in_per_group)
-    layout = get_uniform_layout(n_rows, n_groups, x.device)
+    layout = get_uniform_layout(n_rows, n_groups, x.device, block_size=width)
     recompute_weight = isinstance(weight, torch.nn.Parameter) and w.is_contiguous()
     w_3d = w.contiguous().view(n_groups, out_per_group, in_per_group)
     out_flat = GroupedLinear.apply(flat_x, w_3d, layout, recompute_weight, False, width)

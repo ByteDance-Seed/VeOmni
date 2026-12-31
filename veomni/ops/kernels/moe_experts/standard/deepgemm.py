@@ -24,7 +24,7 @@ def _experts(
     from ..shared.deepgemm import GroupedLayout, GroupedLinear, RecomputedSwiGLU
 
     if layout is None:
-        layout = GroupedLayout.from_counts(counts, x.device)
+        layout = GroupedLayout.from_counts(counts, x.device, block_size=block_size)
     projected = GroupedLinear.apply(x, fc1, layout, recompute_weights[0], free_input, block_size)
     del x
     return GroupedLinear.apply(
@@ -128,7 +128,7 @@ def _ep_forward(
                 counts_re_gpu, output_size=total_received
             )
             del base_idx
-            layout = GroupedLayout.from_counts(counts, x.device)
+            layout = GroupedLayout.from_counts(counts, x.device, block_size=block_size)
             holder = getattr(selected_experts, "_ep_routing_cache_holder", None)
             if holder is not None:
                 holder._recompute_routing_cache = (

@@ -117,7 +117,7 @@ def wrapper(
     down_w_src = unwrap_gathered_weight(down_w)
 
     x_2d = x.reshape(-1, hidden)
-    layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
+    layout = get_uniform_layout(x_2d.shape[0], 1, x.device, block_size=width)
     # gate and up share one GEMM: their operands are the same activation, so
     # concatenating them along the output axis halves the launch count and the
     # activation quantization.

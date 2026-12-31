@@ -924,6 +924,78 @@ def test_grouped_linear_free_input_releases_storage_when_quantized():
     assert torch.isfinite(dx_sparse).all() and torch.isfinite(dw_sparse).all()
 
 
+@pytest.mark.parametrize("in_dim,out_dim", [(128, 256), (384, 640), (768, 512)])
+def test_sm100_packed_ue8m0_scales_and_psum_match_fp32_reference(in_dim, out_dim):
+    """SM100 direct packed UE8M0 scales and PSUM dispatch match FP32-scale DeepGEMM."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("SM100 packed UE8M0 and dynamic PSUM dispatch are Blackwell-only.")
+    import deep_gemm
+
+    from veomni.ops.kernels.moe_experts.shared.deepgemm import (
+        GroupedLayout,
+        GroupedLinear,
+        quantize_rows,
+        quantize_weights,
+    )
+
+    torch.manual_seed(209)
+    counts = (0, 1, 15, 16, 17, 31, 32, 33, 64, 127, 128, 129)
+    device = torch.device("cuda")
+    layout = GroupedLayout.from_counts(torch.tensor(counts), device)
+    assert layout.psum is not None and layout.groups is None
+
+    x = torch.randn(sum(counts), in_dim, device=device, dtype=torch.bfloat16)
+    w = (torch.randn(len(counts), out_dim, in_dim, device=device, dtype=torch.bfloat16) * 0.04).bfloat16()
+
+    # Check row quantizer packed UE8M0 against FP32 scales + DeepGEMM packer.
+    rq_f32, rs_f32 = quantize_rows(x, layout, packed_ue8m0=False)
+    rq_i32, rs_i32 = quantize_rows(x, layout, packed_ue8m0=True)
+    torch.testing.assert_close(rq_i32.view(torch.uint8), rq_f32.view(torch.uint8), rtol=0, atol=0)
+    ref_rs_i32 = deep_gemm.transform_sf_into_required_layout(
+        rs_f32, layout.rows.numel(), in_dim, (1, 128), disable_ue8m0_cast=False
+    )
+    valid_bytes = in_dim // 128
+    assert rs_i32.shape == ref_rs_i32.shape and rs_i32.stride() == ref_rs_i32.stride()
+    for kp in range(rs_i32.shape[1]):
+        active = min(4, valid_bytes - kp * 4)
+        mask = (1 << (active * 8)) - 1
+        torch.testing.assert_close(rs_i32[:, kp] & mask, ref_rs_i32[:, kp] & mask, rtol=0, atol=0)
+
+    # Check weight quantizer packed UE8M0 for both orientations.
+    qw_f, sw_f, qwt_f, swt_f = quantize_weights(w, use_ue8m0=True, packed_ue8m0=False)
+    qw_i, sw_i, qwt_i, swt_i = quantize_weights(w, use_ue8m0=True, packed_ue8m0=True)
+    torch.testing.assert_close(qw_i.view(torch.uint8), qw_f.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(qwt_i.view(torch.uint8), qwt_f.view(torch.uint8), rtol=0, atol=0)
+
+    # Compare GroupedLinear (PSUM + packed int32) against explicit row-ID + FP32 scale GEMM.
+    row_ids = torch.full((layout.rows.numel(),), -1, dtype=torch.int32, device=device)
+    start = 0
+    for g, (c, p) in enumerate(zip(layout.counts, layout.padded_counts)):
+        row_ids[start : start + c] = g
+        start += p
+    ref_out_padded = torch.empty((layout.rows.numel(), out_dim), device=device, dtype=torch.bfloat16)
+    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+        (rq_f32, rs_f32),
+        (qw_f, sw_f),
+        ref_out_padded,
+        row_ids,
+        recipe=(1, 128, 128),
+        disable_ue8m0_cast=False,
+        use_psum_layout=False,
+        ensure_zero_padding=True,
+    )
+    ref_out = ref_out_padded.index_select(0, layout.unpad)
+
+    grad_out = torch.randn_like(ref_out)
+    for recompute_weight in (True, False):
+        xi = x.clone().requires_grad_(True)
+        wi = w.clone().requires_grad_(True)
+        out = GroupedLinear.apply(xi, wi, layout, recompute_weight)
+        torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+        dx, dw = torch.autograd.grad(out, (xi, wi), grad_out)
+        assert torch.isfinite(dx).all() and torch.isfinite(dw).all()
+
+
 def test_deepgemm_block_size_32_on_sm100():
     """Verify DeepGEMM block_size=32 forward/backward on Blackwell SM100 (and clear error on SM90)."""
     from veomni.ops import OpsSelection, VeomniOp

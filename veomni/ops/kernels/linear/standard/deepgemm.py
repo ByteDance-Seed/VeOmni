@@ -76,7 +76,7 @@ def wrapper(linear: nn.Module, x: Tensor, *, dtype: str = "fp8", block_size: int
 
     w = unwrap_gathered_weight(weight)
     x_2d = x.reshape(-1, in_features)
-    layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
+    layout = get_uniform_layout(x_2d.shape[0], 1, x.device, block_size=width)
     # Reuse only the parameter's storage: a cast, a dequantization or a
     # ``contiguous()`` copy would keep a second BF16 weight alive across backward,
     # which is the largest temporary this row can create.
