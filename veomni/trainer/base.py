@@ -239,11 +239,13 @@ class _StepStageTimer:
             device_api = get_torch_device()
             self._fwd_start = device_api.Event(enable_timing=True)
             self._fwd_end = device_api.Event(enable_timing=True)
+            self._optim_start: Any = None
             self._optim_end = device_api.Event(enable_timing=True)
             self._fwd_start.record()
         else:
             self._fwd_start_t = time.perf_counter()
             self._fwd_end_t = self._fwd_start_t
+            self._optim_start_t: float | None = None
             self._optim_end_t = self._fwd_start_t
 
     def mark_fwd_bwd_end(self) -> None:
@@ -251,6 +253,13 @@ class _StepStageTimer:
             self._fwd_end.record()
         else:
             self._fwd_end_t = time.perf_counter()
+
+    def mark_optim_start(self) -> None:
+        if self._use_events:
+            self._optim_start = get_torch_device().Event(enable_timing=True)
+            self._optim_start.record()
+        else:
+            self._optim_start_t = time.perf_counter()
 
     def mark_optim_end(self) -> None:
         self._has_optim = True
@@ -264,10 +273,12 @@ class _StepStageTimer:
             end_event = self._optim_end if self._has_optim else self._fwd_end
             end_event.synchronize()
             fwd_bwd_s = max(0.0, float(self._fwd_start.elapsed_time(self._fwd_end)) / 1000.0)
-            optim_s = max(0.0, float(self._fwd_end.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
+            optim_start = self._optim_start if self._optim_start is not None else self._fwd_end
+            optim_s = max(0.0, float(optim_start.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
             return fwd_bwd_s, optim_s
         fwd_bwd_s = max(0.0, self._fwd_end_t - self._fwd_start_t)
-        optim_s = max(0.0, self._optim_end_t - self._fwd_end_t) if self._has_optim else 0.0
+        optim_start_t = self._optim_start_t if self._optim_start_t is not None else self._fwd_end_t
+        optim_s = max(0.0, self._optim_end_t - optim_start_t) if self._has_optim else 0.0
         return fwd_bwd_s, optim_s
 
 
@@ -335,12 +346,24 @@ def _materialize_step_metrics(
         else:
             aux_dict[k] = float(v)
 
-    for k, v in (zero_token_error_flags or {}).items():
-        if isinstance(v, torch.Tensor):
-            t = v.detach().float().reshape(())
-            by_device.setdefault(t.device, []).append(("zero_err", k, t))
-        else:
-            zero_token_errors[k] = float(v)
+    if zero_token_error_flags:
+        err_keys = sorted(zero_token_error_flags)
+        tensor_err_keys: List[str] = []
+        tensor_err_vals: List[torch.Tensor] = []
+        for k in err_keys:
+            v = zero_token_error_flags[k]
+            if isinstance(v, torch.Tensor):
+                tensor_err_keys.append(k)
+                tensor_err_vals.append(v.detach().float().reshape(()))
+            else:
+                zero_token_errors[k] = float(v)
+        if tensor_err_vals:
+            packed_err = torch.stack(tensor_err_vals)
+            if dist.is_initialized():
+                dist.all_reduce(packed_err, op=dist.ReduceOp.MAX)
+            for idx, k in enumerate(tensor_err_keys):
+                t = packed_err[idx]
+                by_device.setdefault(t.device, []).append(("zero_err", k, t))
 
     for entries in by_device.values():
         if len(entries) == 1:
@@ -823,12 +846,16 @@ class BaseTrainer(Stateful, ABC):
         mean. A metric folded in would inherit that summation, and anything later
         taking ``sum(loss_dict.values())`` would train on it.
         """
+        zero_token_flags = getattr(self, "_zero_token_nonzero_loss", None)
+        loss_kwargs: Dict[str, Any] = {}
+        if zero_token_flags is not None:
+            loss_kwargs["zero_token_error_flags"] = zero_token_flags
         loss_dict: Dict[str, torch.Tensor] = mean_global_loss(
             outputs.loss,
             self.micro_batch_token_len,
             self.micro_batches_token_len,
             getattr(self, "global_micro_batches_token_len", None),
-            zero_token_error_flags=getattr(self, "_zero_token_nonzero_loss", None),
+            **loss_kwargs,
         )
         loss = torch.stack(list(loss_dict.values())).sum()
         aux_metrics: Dict[str, torch.Tensor] = {}
@@ -990,9 +1017,16 @@ class BaseTrainer(Stateful, ABC):
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
         stage_timer.mark_fwd_bwd_end()
+        total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
+            total_loss_acc,
+            total_loss_dict_acc,
+            total_aux_acc,
+            zero_token_error_flags=self._zero_token_nonzero_loss,
+        )
 
         # Gradient clipping and optimizer/scheduler step
         self.state.phase = "optimizer"
+        stage_timer.mark_optim_start()
         with torch.profiler.record_function("veomni/clip_grad_norm"):
             grad_norm = self.model.clip_grad_norm()
 
@@ -1002,12 +1036,6 @@ class BaseTrainer(Stateful, ABC):
             self.model.optimizer.zero_grad()
 
         stage_timer.mark_optim_end()
-        total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
-            total_loss_acc,
-            total_loss_dict_acc,
-            total_aux_acc,
-            zero_token_error_flags=self._zero_token_nonzero_loss,
-        )
         fwd_bwd_s, optim_s = stage_timer.resolve()
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s

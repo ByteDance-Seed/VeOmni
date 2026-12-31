@@ -76,7 +76,7 @@ def identity_loss(monkeypatch):
     monkeypatch.setattr(
         base_trainer_module,
         "mean_global_loss",
-        lambda losses, *token_len_args: {"foundation_loss": losses},
+        lambda losses, *token_len_args, **_kwargs: {"foundation_loss": losses},
     )
 
 
