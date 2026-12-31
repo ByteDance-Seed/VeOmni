@@ -348,6 +348,7 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
         ignore_index=IGNORE_INDEX,
     )
     out_obj = CausalLMOutputWithLogProbs(fused_linear_aux=aux_2d)
+    assert out_obj.topk_log_probs is aux_2d.topk_log_probs
     leaves = torch.utils._pytree.tree_leaves(out_obj)
     assert any(leaf is aux_2d.topk_log_probs for leaf in leaves)
 
@@ -365,6 +366,25 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
     torch.testing.assert_close(hidden.grad, hidden_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(weight.grad, weight_ref.grad, rtol=1e-5, atol=1e-5)
 
+    # 1b. Non-finite upstream gradients at IGNORE_INDEX rows must not poison hidden/weight grads.
+    hidden_nan = hidden.detach().clone().requires_grad_(True)
+    weight_nan = weight.detach().clone().requires_grad_(True)
+    _, _, aux_nan = ForCausalLMLoss(
+        labels=labels,
+        shift_labels=labels,
+        hidden_states=hidden_nan,
+        weights=weight_nan,
+        return_log_probs=True,
+        topk_ids=topk_ids,
+        chunk_size=3,
+        ignore_index=IGNORE_INDEX,
+    )
+    grad_out = torch.ones_like(aux_nan.topk_log_probs)
+    grad_out[4] = float("nan")
+    aux_nan.topk_log_probs.backward(grad_out)
+    assert torch.isfinite(hidden_nan.grad).all()
+    assert torch.isfinite(weight_nan.grad).all()
+
     # 2. labels=None with shift_labels provided + sp_enabled=True (no internal shift or trailing pad).
     monkeypatch.setattr(cl, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True))
     _, _, aux_sp = ForCausalLMLoss(
@@ -378,8 +398,14 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
     )
     assert aux_sp.topk_log_probs.shape == (T, K)
     assert torch.all(aux_sp.topk_log_probs[4] == 0.0)
+    sp_logp_ref = (hidden.detach() @ weight.detach().t()).log_softmax(dim=-1)
+    sp_valid = labels != IGNORE_INDEX
+    sp_safe_ids = torch.where(sp_valid.unsqueeze(-1), topk_ids, 0)
+    sp_topk_ref = torch.where(sp_valid.unsqueeze(-1), sp_logp_ref.gather(-1, sp_safe_ids), 0.0)
+    torch.testing.assert_close(aux_sp.topk_log_probs, sp_topk_ref, rtol=1e-5, atol=1e-5)
 
-    # 3. Validation guards: mutual exclusion with teacher_topk_ids and mismatched shapes / K <= 0.
+    # 3. Validation guards: mutual exclusion with teacher_topk_ids, non-integer dtypes, mismatched shapes / K <= 0,
+    #    and Gemma4 softcapped log-probs fail-closed guard.
     with pytest.raises(ValueError, match="cannot be combined"):
         ForCausalLMLoss(
             labels=labels,
@@ -390,6 +416,14 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
             teacher_topk_ids=topk_ids,
             teacher_topk_log_probs=torch.zeros_like(topk_ids, dtype=torch.float32),
         )
+    with pytest.raises(ValueError, match="integer tensor"):
+        cl.chunk_logprobs_function(
+            hidden.detach(), weight.detach(), labels, shift_labels=labels, topk_ids=topk_ids.float()
+        )
+    with pytest.raises(ValueError, match="integer tensor"):
+        cl.chunk_logprobs_function(
+            hidden.detach(), weight.detach(), labels, shift_labels=labels, topk_ids=topk_ids.bool()
+        )
     with pytest.raises(ValueError, match="leading shape"):
         cl.chunk_logprobs_function(
             hidden.detach(), weight.detach(), labels, shift_labels=labels, topk_ids=topk_ids[:-1]
@@ -397,6 +431,15 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
     with pytest.raises(ValueError, match="positive"):
         cl.chunk_logprobs_function(
             hidden.detach(), weight.detach(), labels, shift_labels=labels, topk_ids=topk_ids[:, :0]
+        )
+
+    from veomni.models.transformers.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+
+    with pytest.raises(NotImplementedError, match="topk_ids"):
+        Gemma4ForCausalLM._softcap_log_probs(
+            torch.randn(1, T, V),
+            labels.unsqueeze(0),
+            topk_ids=topk_ids.unsqueeze(0),
         )
 
 

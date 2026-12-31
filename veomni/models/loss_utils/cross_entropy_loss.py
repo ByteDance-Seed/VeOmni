@@ -186,27 +186,7 @@ def ForCausalLMLoss(
                     teacher_mass=teacher_mass,
                 ),
             )
-        if topk_ids is not None:
-            log_probs, entropy, topk_log_probs = chunk_logprobs_function(
-                hidden_states,
-                weights,
-                labels,
-                chunk_size=chunk_size,
-                ignore_index=ignore_index,
-                shift_labels=shift_labels,
-                temperature=temperature,
-                topk_ids=topk_ids,
-            )
-            return (
-                None,
-                None,
-                FusedLinearAuxOutput(
-                    log_probs=log_probs,
-                    entropy=entropy,
-                    topk_log_probs=topk_log_probs,
-                ),
-            )
-        log_probs, entropy = chunk_logprobs_function(
+        result = chunk_logprobs_function(
             hidden_states,
             weights,
             labels,
@@ -214,8 +194,22 @@ def ForCausalLMLoss(
             ignore_index=ignore_index,
             shift_labels=shift_labels,
             temperature=temperature,
+            topk_ids=topk_ids,
         )
-        return None, None, FusedLinearAuxOutput(log_probs=log_probs, entropy=entropy)
+        if topk_ids is not None:
+            log_probs, entropy, topk_log_probs = result
+        else:
+            log_probs, entropy = result
+            topk_log_probs = None
+        return (
+            None,
+            None,
+            FusedLinearAuxOutput(
+                log_probs=log_probs,
+                entropy=entropy,
+                topk_log_probs=topk_log_probs,
+            ),
+        )
 
     if logits_bias is not None:
         if hidden_states is None or weights is None:

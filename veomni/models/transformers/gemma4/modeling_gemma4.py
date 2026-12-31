@@ -1068,10 +1068,10 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         """Use the capped distribution for DPO, preserving causal and SP label alignment."""
         if any(
             kwargs.get(k) is not None
-            for k in ("teacher_topk_ids", "teacher_topk_log_probs", "logits_bias", "logits_bias_weight")
+            for k in ("teacher_topk_ids", "teacher_topk_log_probs", "topk_ids", "logits_bias", "logits_bias_weight")
         ):
             raise NotImplementedError(
-                "Gemma4 softcapped log-probabilities do not support distillation or logits bias."
+                "Gemma4 softcapped log-probabilities do not support distillation, topk_ids, or logits bias."
             )
         logits, targets, _, pad = _prepare_causal_chunk_inputs(
             logits, labels, shift_labels, sp_enabled=get_parallel_state().sp_enabled

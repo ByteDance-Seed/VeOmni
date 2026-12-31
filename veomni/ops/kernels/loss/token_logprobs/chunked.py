@@ -172,7 +172,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             if has_topk:
                 ids_chunk = ids_2d[chunk_start:chunk_end]
                 safe_ids = torch.where(mask.unsqueeze(-1), ids_chunk, 0)
-                chunk_topk_lp = logits.log_softmax(dim=-1).gather(dim=-1, index=safe_ids)
+                chunk_topk_lp = logits.gather(dim=-1, index=safe_ids) - torch.logsumexp(logits, dim=-1, keepdim=True)
                 topk_log_probs[chunk_start:chunk_end] = torch.where(
                     mask.unsqueeze(-1), chunk_topk_lp, torch.zeros_like(chunk_topk_lp)
                 )
@@ -262,9 +262,9 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             #     δ(v == topk_ids[k]) - softmax(logits)[v]
             if dtopk_chunk is not None:
                 ids_chunk = ids_2d[chunk_start:chunk_end]
-                bool_mask = l_chunk != ctx.ignore_index
-                safe_ids = torch.where(bool_mask.unsqueeze(-1), ids_chunk, 0)
-                masked_dtopk = dtopk_chunk * mask.unsqueeze(-1)
+                mask_2d = mask.unsqueeze(-1)
+                safe_ids = torch.where(mask_2d, ids_chunk, 0)
+                masked_dtopk = torch.where(mask_2d, dtopk_chunk, torch.zeros_like(dtopk_chunk))
                 dlogits = dlogits - probs * masked_dtopk.sum(dim=-1, keepdim=True)
                 dlogits.scatter_add_(-1, safe_ids, masked_dtopk)
 
@@ -545,6 +545,8 @@ def chunk_linear_logprobs(
     applied here).
     """
     if topk_ids is not None:
+        if topk_ids.is_floating_point() or topk_ids.is_complex() or topk_ids.dtype == torch.bool:
+            raise ValueError(f"topk_ids must be an integer tensor, got dtype={topk_ids.dtype}.")
         if topk_ids.ndim != labels.ndim + 1 or topk_ids.shape[:-1] != labels.shape:
             raise ValueError(
                 f"topk_ids leading shape {tuple(topk_ids.shape[:-1])} must match labels shape {tuple(labels.shape)}."
