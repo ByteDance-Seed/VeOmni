@@ -143,16 +143,6 @@ def get_gemma4_position_ids(
     return {"position_ids": position_ids.unsqueeze(0).expand(input_ids.shape[0], -1)}
 
 
-def _host_cu_seqlens(cu_seq_lens_q: torch.Tensor, packed_sequence_slices: tuple[tuple[int, int], ...]) -> torch.Tensor:
-    """Rebuild cumulative lengths from the collator's host slices without reading device values."""
-    if not packed_sequence_slices or cu_seq_lens_q.shape != (len(packed_sequence_slices) + 1,):
-        raise ValueError("packed_sequence_slices must match the number of segments")
-    starts, ends = zip(*packed_sequence_slices, strict=True)
-    if starts[1:] != ends[:-1]:
-        raise ValueError("packed_sequence_slices must be contiguous")
-    return torch.tensor((starts[0], *ends), device="cpu", dtype=cu_seq_lens_q.dtype, pin_memory=True)
-
-
 def create_gemma4_masks(
     config,
     inputs_embeds: torch.Tensor,
@@ -199,7 +189,12 @@ def create_gemma4_masks(
         and cu_seq_lens_q.device.type != "cpu"
         and attention_impl.removeprefix("veomni_") in ("eager", "sdpa")
     ):
-        cu_seq_lens_q = _host_cu_seqlens(cu_seq_lens_q, packed_sequence_slices)
+        if not packed_sequence_slices or cu_seq_lens_q.shape != (len(packed_sequence_slices) + 1,):
+            raise ValueError("packed_sequence_slices must match the number of segments")
+        starts, ends = zip(*packed_sequence_slices, strict=True)
+        if starts[1:] != ends[:-1]:
+            raise ValueError("packed_sequence_slices must be contiguous")
+        cu_seq_lens_q = torch.tensor((starts[0], *ends), device="cpu", dtype=cu_seq_lens_q.dtype, pin_memory=True)
 
     batch_size, seq_length = inputs_embeds.shape[0], inputs_embeds.shape[1]
     shared_layout = False
@@ -875,46 +870,37 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         else:
             attn_impl = self.config.ops_config.attn_implementation
 
+        mask_positions = position_ids
+        # Reuse CPU mask metadata for the resolved FA2 row, including prebuilt
+        # masks. Keep the actual positions for RoPE and standalone callers.
+        if (
+            IS_NPU_AVAILABLE
+            and inputs_embeds.device.type == "npu"
+            and attn_impl == "veomni_flash_attention_2"
+            and cache is None
+            and self.config.use_bidirectional_attention != "all"
+            and "sliding_attention" in self.config.layer_types
+        ):
+            kwargs["attention_metadata"] = {"has_positions": supplied_positions is not None}
+            if (
+                kwargs.get("attention_mask_is_all_ones") is True
+                and torch.is_tensor(attention_mask)
+                and attention_mask.ndim == 2
+            ):
+                attention_mask = None
+            if cu_seq_lens_q is not None or supplied_positions is None:
+                mask_positions = None
+
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             causal_mask_mapping = create_gemma4_masks(
                 config=self.config,
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
                 past_key_values=cache,
-                position_ids=position_ids,
+                position_ids=mask_positions,
                 cu_seq_lens_q=cu_seq_lens_q,
                 attention_impl=attn_impl,
                 packed_sequence_slices=kwargs.get("packed_sequence_slices"),
-            )
-
-        if (
-            IS_NPU_AVAILABLE
-            and inputs_embeds.device.type == "npu"
-            and attn_impl.removeprefix("veomni_") == "flash_attention_2"
-            and cache is None
-            and "sliding_attention" in self.config.layer_types
-        ):
-            from veomni.ops.kernels.attention.standard.flash import prepare_gemma4_npu_sliding_layout
-
-            # The collator's host slices describe the same Q/K segments, even after device transfer.
-            slices = kwargs.get("packed_sequence_slices")
-            cu_k = kwargs.get("cu_seq_lens_k")
-            if (
-                slices is not None
-                and cu_seq_lens_q is not None
-                and cu_k is not None
-                and cu_seq_lens_q.device.type != "cpu"
-                and (cu_k is cu_seq_lens_q or kwargs.get("packed_sequence_slices_k") == slices)
-            ):
-                if cu_seq_lens_q.shape != cu_k.shape:
-                    raise ValueError("Gemma4 NPU sliding attention requires matching Q and KV segment boundaries.")
-                kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = _host_cu_seqlens(cu_seq_lens_q, slices)
-            kwargs["gemma4_sliding_layout"] = prepare_gemma4_npu_sliding_layout(
-                causal_mask_mapping["sliding_attention"],
-                supplied_positions,
-                inputs_embeds.shape[0],
-                inputs_embeds.device,
-                kwargs,
             )
 
         hidden_states = inputs_embeds

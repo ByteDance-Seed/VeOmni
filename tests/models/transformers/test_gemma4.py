@@ -884,6 +884,12 @@ def test_gemma4_npu_flash_sliding_window(packed, training):
     out, _ = layer.veomni_attn(
         layer, q, k, v, None, scaling=layer.scaling, sliding_window=layer.sliding_window, **kwargs
     )
+    if not packed:
+        bidirectional, _ = layer.veomni_attn(
+            layer, q, k, v, None, scaling=layer.scaling, sliding_window=layer.sliding_window, is_causal=False
+        )
+        grad = torch.autograd.grad(bidirectional[0, 0, 0, 0], v)[0][0, 0, :, 0]
+        torch.testing.assert_close(grad, torch.full_like(grad, 1 / 16))
     # With zero scores the V gradient is uniform over exactly the visible keys.
     for pos in (4, 15):
         grad = torch.autograd.grad(out[0, pos, 0, 0], v, retain_graph=pos == 4)[0][0, 0, :, 0]
@@ -895,36 +901,48 @@ def test_gemma4_npu_flash_sliding_window(packed, training):
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.parametrize("padded", [True, False])
-def test_gemma4_npu_sliding_reuses_layout(padded):
-    """Padding and position-only packing must not read back lengths inside a checkpointed layer."""
+@pytest.mark.parametrize("layout", ["contiguous", "packed", "q_only", "prebuilt", "padded"])
+def test_gemma4_npu_sliding_reuses_layout(layout):
+    """Check the entire training forward and non-reentrant replay after CPU collation."""
+    from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
+    from veomni.ops.kernels.attention.standard.flash import prepare_gemma4_padding
     from veomni.utils.device import get_torch_device
 
     config = _tiny_config(layer_types=["sliding_attention", "full_attention"])
+    config.enable_moe_block = False
     ops = eager_ops_config()
     ops.attn_implementation = "veomni_flash_attention_2"
-    model = _build_ours(config, ops).to(get_device_type(), dtype=torch.bfloat16).train()
+    device = get_device_type()
+    model = _build_ours(config, ops).to(device, dtype=torch.bfloat16).train()
     model.activation_checkpointing_enable({"use_reentrant": False})
-    ids = torch.arange(3, 19, device=get_device_type())[None]
-    inputs = (
-        {"attention_mask": ids.gt(6).long()}
-        if padded
-        else {"position_ids": torch.cat([ids[:, :4], ids[:, :12]], 1) - 3}
-    )
+    ids = torch.arange(3, 19)[None]
+    if layout == "padded":
+        inputs = prepare_gemma4_padding(ids.gt(6).long())
+    else:
+        positions = torch.cat([ids[:, :4], ids[:, :12]], 1) if layout in ("packed", "q_only", "prebuilt") else ids
+        inputs = {"position_ids": positions - 3, "attention_mask": torch.ones_like(ids)}
+        add_flash_attention_kwargs_from_position_ids(inputs)
+        if layout in ("q_only", "prebuilt"):
+            inputs.pop("cu_seq_lens_k")
+            inputs.pop("packed_sequence_slices_k")
+            # Two rows share one set of host boundaries.
+            ids = torch.cat((ids, ids + 1))
+            for name in ("position_ids", "attention_mask"):
+                inputs[name] = inputs[name].repeat(2, 1)
+            if layout == "prebuilt":
+                inputs["attention_mask"] = dict.fromkeys(config.layer_types)
+    inputs = torch.utils._pytree.tree_map_only(torch.Tensor, lambda x: x.to(device), inputs)
+    ids = ids.to(device)
     api = get_torch_device()
     previous = api.get_sync_debug_mode()
-    layer = model.model.layers[0].self_attn
-    calls = []
-
-    def check_sync(module, args):
-        calls.append(1)
-        api.set_sync_debug_mode("error")
-
-    layer.register_forward_pre_hook(check_sync)
-    layer.register_forward_hook(lambda *_: api.set_sync_debug_mode(previous), always_call=True)
     try:
+        api.set_sync_debug_mode("error")
         logits = model(ids, **inputs, use_cache=False).logits
         logits[:, -1].float().sum().backward()
     finally:
         api.set_sync_debug_mode(previous)
-    assert len(calls) == 2
+    assert model.model.layers[0].self_attn.q_proj.weight.grad is not None
+    if layout in ("q_only", "prebuilt"):
+        with torch.no_grad():
+            single = model(ids[1:], position_ids=inputs["position_ids"][1:], use_cache=False).logits
+        torch.testing.assert_close(logits[1:], single)
