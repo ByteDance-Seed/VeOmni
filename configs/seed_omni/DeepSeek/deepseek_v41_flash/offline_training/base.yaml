@@ -1,0 +1,77 @@
+# DeepSeek-V4.1-Flash Stage 2 of 2: standalone DSpark / MTP training on the
+# seedomni_cached dataset written by offline_cache/base.yaml.
+#
+#   bash train.sh tasks/omni/train_omni.py #     configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_training/base.yaml
+
+model:
+  model_path: DeepSeek-V4.1-Flash
+  model_config:
+    modules: configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_training/modules_train.yaml
+    train_graph: configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_training/graph_train.yaml
+  ops_implementation:
+    attn_implementation: flash_attention_2
+
+  accelerator:
+    init_device: meta
+    cp_size: 1
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+      reshard_after_backward: true
+      forward_prefetch: true
+      offload: false
+      max_load_broadcast_size: 20.0
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+
+  optimizer:
+    type: adamw
+    lr: 4.0e-5
+    lr_min: 4.0e-6
+    lr_start: 4.0e-7
+    lr_warmup_ratio: 0.10
+    lr_decay_style: cosine
+    lr_decay_ratio: 1.0
+    weight_decay: 0.1
+    max_grad_norm: 1.0
+
+data:
+  data_type: seedomni_cached
+  max_seq_len: 262144
+  train_path: outputs/deepseek_v41_flash_dspark_cache
+  datasets_type: mapping
+  dyn_bsz_buffer_size: 64
+  dataloader:
+    type: native
+    num_workers: 4
+    drop_last: true
+    pin_memory: true
+    prefetch_factor: 2
+    persistent_workers: true
+
+train:
+  training_task: offline_training
+  seed: 42
+  num_train_epochs: 1
+  global_batch_size: 16
+  micro_batch_size: 1
+  loss_reduction: token_mean
+  dyn_bsz: true
+  dyn_bsz_runtime: worker
+  bsz_warmup_ratio: 0.0
+  empty_cache_steps: 0
+
+  checkpoint:
+    output_dir: outputs/deepseek_v41_flash_dspark_offline_train
+    save_steps: 500
+    save_epochs: 0
+    save_hf_weights: false
+  wandb:
+    enable: true
+    project: VeOmni_omni
+    name: deepseek_v41_flash_dspark_offline_train

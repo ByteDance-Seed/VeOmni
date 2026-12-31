@@ -1,0 +1,72 @@
+# DeepSeek-V4.1-Flash Stage 1 of 2: produce a seedomni_cached dataset of target
+# embeddings and DSpark target-layer hiddens for standalone offline MTP training.
+#
+#   bash train.sh tasks/omni/train_omni.py #     configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_cache/base.yaml
+
+model:
+  model_path: DeepSeek-V4.1-Flash
+  model_config:
+    modules: configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_cache/modules_train.yaml
+    train_graph: configs/seed_omni/DeepSeek/deepseek_v41_flash/offline_cache/graph_train.yaml
+  ops_implementation:
+    attn_implementation: flash_attention_2
+
+  accelerator:
+    init_device: meta
+    cp_size: 16
+    skip_sp_gather_between_modules: true
+    gradient_checkpointing:
+      enable: false
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+      reshard_after_backward: true
+      forward_prefetch: true
+      offload: false
+      max_load_broadcast_size: 20.0
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+
+data:
+  data_type: seedomni
+  max_seq_len: 262144
+  train_path: configs/seed_omni/DeepSeek/deepseek_v41_flash/data.yaml
+  datasets_type: iterable
+  multisource_datasets_type: veomni_weighted_multisource
+  train_sample: 1000000
+  dyn_bsz_buffer_size: 64
+  dataloader:
+    type: native
+    num_workers: 4
+    drop_last: false
+    pin_memory: true
+    prefetch_factor: 2
+    persistent_workers: true
+  mm_configs:
+    use_audio_in_video: false
+    fps: 2.0
+    min_frames: 4
+    max_frames: 8
+
+train:
+  training_task: offline_embedding
+  offline_cache_dir: outputs/deepseek_v41_flash_dspark_cache
+  seed: 42
+  num_train_epochs: 1
+  micro_batch_size: 1
+  dyn_bsz: false
+  bsz_warmup_ratio: 0.0
+  empty_cache_steps: 0
+
+  checkpoint:
+    output_dir: outputs/deepseek_v41_flash_dspark_offline_cache
+    save_steps: 999999
+    save_epochs: 0
+    save_hf_weights: false
+  wandb:
+    enable: false
+    project: VeOmni_omni
+    name: deepseek_v41_flash_dspark_offline_cache

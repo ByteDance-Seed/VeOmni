@@ -1,0 +1,10 @@
+# DeepSeek-V4.1-Flash Stage 1 of 2: run the frozen target graph once and persist
+# per-item input embeddings + target-layer draft hiddens to train.offline_cache_dir.
+#
+#   deepseek_v41_vision -> deepseek_v41_ngram
+#   {deepseek_v41_ngram, deepseek_v41_text_encoder.encode}
+#       -> deepseek_v41_llm.offline_encode -> end
+- { from: deepseek_v41_vision,              to: deepseek_v41_ngram }
+- { from: deepseek_v41_ngram,               to: deepseek_v41_llm.offline_encode }
+- { from: deepseek_v41_text_encoder.encode, to: deepseek_v41_llm.offline_encode }
+- { from: deepseek_v41_llm.offline_encode,  to: end }

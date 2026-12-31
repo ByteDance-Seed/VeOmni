@@ -316,6 +316,11 @@ class DeepseekV41VisionPreprocessor(ModulePreprocessorBase):
         if not self._enable_vision:
             return
         for sample in conversation_list:
+            # ``seedomni_cached`` replays samples already encoded in Stage 1:
+            # image items carry (L, H) embeddings and items carry cached DSpark
+            # target hiddens, so skip patchify and dummy-anchor injection.
+            if _is_offline_cached_sample(sample):
+                continue
             expanded: list[ConversationItem] = []
             has_visual = False
             for item in sample:
@@ -367,6 +372,20 @@ class DeepseekV41VisionPreprocessor(ModulePreprocessorBase):
                         },
                     )
                 )
+
+
+def _is_offline_cached_sample(sample: list[ConversationItem]) -> bool:
+    for item in sample:
+        if "dspark_draft_hiddens" in (item.meta or {}):
+            return True
+        if (
+            item.type == "image"
+            and isinstance(item.value, torch.Tensor)
+            and item.value.dim() == 2
+            and not item.is_dummy
+        ):
+            return True
+    return False
 
 
 __all__ = [

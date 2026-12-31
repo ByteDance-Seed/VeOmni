@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 from .....auto import build_tokenizer
+from ....utils.conversation import ConversationItem
 from ...text_encoder.chat_template import TextEncoderChatTemplate
 from ...text_encoder.processing import TextEncoderPreprocessor
 from .chat_template import DeepseekV41ChatTemplate
@@ -50,6 +51,20 @@ class DeepseekV41TextEncoderPreprocessor(TextEncoderPreprocessor):
             reasoning_effort=config.reasoning_effort,
             drop_thinking=config.drop_thinking,
         )
+
+    def preprocess_conversations(
+        self,
+        conversation_list: list[list[ConversationItem]],
+        inference: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        # ``seedomni_cached`` replays samples the offline-embedding run already tokenized.
+        pending = [sample for sample in conversation_list or [] if not _is_tokenized(sample)]
+        super().preprocess_conversations(pending, inference=inference, **kwargs)
+
+
+def _is_tokenized(sample: list[ConversationItem]) -> bool:
+    return any(item.type == "text" and not isinstance(item.value, str) for item in sample)
 
 
 __all__ = ["DeepseekV41TextEncoderPreprocessor"]

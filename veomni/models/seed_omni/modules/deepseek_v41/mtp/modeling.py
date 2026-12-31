@@ -41,10 +41,13 @@ from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
+from ...base.llm_packing import pack_llm_conversations_for_forward
 from ...base.sp_shard import split_sp_sharded_tensor
 from ...module_modeling_base import PretrainedOmniModule
 from ..checkpoint_tensor_converter import quantized_storage_dtype
 from ..llm.modeling import (
+    DSPARK_DRAFT_HIDDENS_KEY,
+    DSPARK_ONLY_KEY,
     DeepseekV4RMSNorm,
     DeepseekV41Attention,
     DeepseekV41HyperConnection,
@@ -54,6 +57,7 @@ from ..llm.modeling import (
     DSparkMarkovHead,
     SequenceShard,
     apply_interleaved_rope,
+    build_packed_image_mask,
     dispatch_linear,
     expand_to_streams,
     identity_pre_mix,
@@ -66,6 +70,7 @@ from ..llm.modeling import (
     require_fp32_pre_mix,
     resolve_module_op_impl,
     round_window_kv,
+    shard_packed_row,
 )
 from ..ngram.modeling import pack_ngram_inputs
 from .configuration import DeepseekV41MtpConfig
@@ -324,6 +329,7 @@ class TrainingMixin(TrainingModuleMixin):
         self._conversation_carrier: list[list[ConversationItem]] | None = None
         self._pack_inputs_embeds_shape: torch.Tensor | None = None
         self._sequence_shard: Any = None
+        self._dspark_only: bool = False
 
     @pre_forward("forward")
     def forward_pre(
@@ -337,16 +343,16 @@ class TrainingMixin(TrainingModuleMixin):
         if not self.dspark_trains:
             self._pack_inputs_embeds_shape = None
             self._sequence_shard = None
+            self._dspark_only = False
             # PyTorch FSDP2's ``_root_pre_forward`` calls ``_to_kwargs(args, kwargs, ...)``
             # on CUDA and indexes ``args_tuple[0]``, which raises ``IndexError`` when both
             # ``args`` and ``kwargs`` are empty. Match ``vision``'s non-empty sentinel.
             return {"draft_hiddens": None}
         if not dspark_inputs:
-            raise ValueError(
-                "deepseek_v41_mtp is trainable in the graph but deepseek_v41_llm did not emit "
-                "`dspark_inputs`. Set `emit_draft_hiddens: true` on `deepseek_v41_llm` "
-                "(with non-empty `dspark_target_layer_ids` and `dspark_block_size > 0`)."
-            )
+            dspark_inputs = self._build_offline_dspark_inputs(conversation_list)
+            self._dspark_only = True
+        else:
+            self._dspark_only = False
 
         self._pack_inputs_embeds_shape = dspark_inputs["pack_shape"]
         self._sequence_shard = dspark_inputs["sequence_shard"]
@@ -366,14 +372,77 @@ class TrainingMixin(TrainingModuleMixin):
             "factored_markov": True,
         }
 
+    def _build_offline_dspark_inputs(
+        self,
+        conversation_list: list[list[ConversationItem]] | None,
+    ) -> dict[str, Any]:
+        """Pack cached ``inputs_embeds`` and ``dspark_draft_hiddens`` from ``conversation_list``."""
+        items = [part for sample in (conversation_list or []) for part in sample if not part.is_dummy]
+        if not items or any(DSPARK_DRAFT_HIDDENS_KEY not in part.meta for part in items):
+            raise ValueError(
+                "deepseek_v41_mtp is trainable in the graph but neither `dspark_inputs` from "
+                "`deepseek_v41_llm` nor cached `dspark_draft_hiddens` on `conversation_list` were found. "
+                "For online training set `emit_draft_hiddens: true` on `deepseek_v41_llm`; "
+                "for offline training read a cache produced by `deepseek_v41_llm.offline_encode`."
+            )
+
+        inputs_embeds, _, position_ids, pack_shape = pack_llm_conversations_for_forward(conversation_list, self.device)
+        image_mask = build_packed_image_mask(conversation_list, self.device)
+
+        n_targets = len(items[0].meta[DSPARK_DRAFT_HIDDENS_KEY])
+        draft_hiddens = [
+            torch.cat(
+                [
+                    part.meta[DSPARK_DRAFT_HIDDENS_KEY][layer_idx].to(
+                        device=self.device, dtype=inputs_embeds.dtype, non_blocking=True
+                    )
+                    for part in items
+                ],
+                dim=0,
+            ).unsqueeze(0)
+            for layer_idx in range(n_targets)
+        ]
+
+        sample_seqlens: list[int] = []
+        seq_slices: list[tuple[int, int]] = []
+        offset = 0
+        for sample in conversation_list or []:
+            slen = sum(int(part.value.size(0)) for part in sample if not part.is_dummy)
+            if slen > 0:
+                sample_seqlens.append(slen)
+                seq_slices.append((offset, offset + slen))
+                offset += slen
+        if sample_seqlens and offset == inputs_embeds.shape[1]:
+            position_ids._sequence_slices = tuple(seq_slices)
+            position_ids._unit_stride_slices = True
+
+        shard = None
+        ps = get_parallel_state()
+        if ps.cp_size > 1:
+            inputs_embeds, position_ids, draft_hiddens, image_mask, shard = shard_packed_row(
+                inputs_embeds, position_ids, draft_hiddens, image_mask, ps.cp_group, ps.cp_rank, ps.cp_size
+            )
+
+        return {
+            "inputs_embeds": inputs_embeds,
+            "position_ids": position_ids,
+            "draft_hiddens": draft_hiddens,
+            "image_mask": image_mask,
+            "sequence_shard": shard,
+            "pack_shape": pack_shape,
+            "sample_seqlens": sample_seqlens,
+        }
+
     @post_forward("forward")
     def forward_post(self, **outputs: Any) -> dict[str, Any]:
         conversation = self._conversation_carrier
         pack_shape = self._pack_inputs_embeds_shape
         shard = self._sequence_shard
+        dspark_only = self._dspark_only
         self._conversation_carrier = None
         self._pack_inputs_embeds_shape = None
         self._sequence_shard = None
+        self._dspark_only = False
 
         dspark_head_weight = outputs.get("dspark_markov_head_weight")
         dspark_rows = {
@@ -416,6 +485,12 @@ class TrainingMixin(TrainingModuleMixin):
                     first_non_dummy.meta["dspark_markov_head_weight"] = dspark_head_weight
                 if self.config.detach_backbone:
                     first_non_dummy.meta["dspark_detach_lm_head"] = True
+                if dspark_only:
+                    first_non_dummy.meta[DSPARK_ONLY_KEY] = True
+            if dspark_only:
+                for sample in conversation:
+                    for part in sample:
+                        part.meta.pop(DSPARK_DRAFT_HIDDENS_KEY, None)
 
         # Clear ``dspark_inputs`` on the shared batch so references to
         # ``draft_hiddens`` / ``inputs_embeds`` are released before decode.

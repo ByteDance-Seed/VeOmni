@@ -1,0 +1,5 @@
+# DeepSeek-V4.1-Flash Stage 2 of 2: standalone DSpark / MTP offline training.
+# Target vision / ngram / llm stay on meta (never loaded); inputs_embeds and
+# target-layer draft_hiddens come from the seedomni_cached dataset.
+- { from: deepseek_v41_mtp,                 to: deepseek_v41_text_encoder.decode }
+- { from: deepseek_v41_text_encoder.decode, to: end }

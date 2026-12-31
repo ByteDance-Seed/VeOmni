@@ -66,6 +66,7 @@ from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_positi
 from ......utils.tensor_utils import unflatten
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
+from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ....mixins.training_module_mixin import (
     TrainingModuleMixin,
     packed_post_forward,
@@ -73,7 +74,7 @@ from ....mixins.training_module_mixin import (
     post_forward,
     pre_forward,
 )
-from ....utils.conversation import ConversationItem
+from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from ...base.llm_packing import item_token_len, pack_llm_conversations_for_forward, scatter_llm_hidden_states
 from ...base.packing import PACKED_HIDDEN, ensure_packed_batch_dim, masked_scatter_embeds
 from ...base.sp_shard import (
@@ -145,6 +146,11 @@ DeepseekV4MLP = _generated.DeepseekV4MLP
 # ---------------------------------------------------------------------------
 # Storage rounding hooks (``kv_round``)
 # ---------------------------------------------------------------------------
+
+#: ConversationItem.meta key storing cached target-layer hiddens for offline DSpark training.
+DSPARK_DRAFT_HIDDENS_KEY = "dspark_draft_hiddens"
+#: ConversationItem.meta flag telling text_encoder.decode to compute only mtp_loss (skip main ce_loss).
+DSPARK_ONLY_KEY = "dspark_only"
 
 WINDOW_KV_FP8_BLOCK = 32
 COMPRESS_KV_FP4_GROUP = 16
@@ -1892,6 +1898,7 @@ class TrainingMixin(TrainingModuleMixin):
         self._pack_inputs_embeds_shape: torch.Tensor | None = None
         self._sequence_shard: SequenceShard | None = None
         self._dspark_handoff: dict[str, Any] | None = None
+        self._offline_inputs_embeds: torch.Tensor | None = None
 
     @property
     def _should_emit_draft_hiddens(self) -> bool:
@@ -2120,6 +2127,67 @@ class TrainingMixin(TrainingModuleMixin):
             if kl_tokens is not None:
                 forwarded["_loss_tokens"] = {"indexer_kl_loss": kl_tokens}
         return forwarded
+
+    @pre_forward("offline_encode")
+    def offline_encode_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        ngram_embeds: list[torch.Tensor] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if not self.config.dspark_target_layer_ids or self.config.dspark_block_size <= 0:
+            raise ValueError(
+                "deepseek_v41_llm.offline_encode requires non-empty `dspark_target_layer_ids` "
+                "and `dspark_block_size > 0`."
+            )
+        prepared = self.forward_pre(conversation_list=conversation_list, ngram_embeds=ngram_embeds, **kwargs)
+        self._offline_inputs_embeds = prepared["inputs_embeds"]
+        return prepared
+
+    @post_forward("offline_encode")
+    def offline_encode_post(self, **outputs: Any) -> dict[str, Any]:
+        conversation = self._conversation_carrier
+        pack_shape = self._pack_inputs_embeds_shape
+        shard = self._sequence_shard
+        inputs_embeds = self._offline_inputs_embeds
+        self._conversation_carrier = None
+        self._pack_inputs_embeds_shape = None
+        self._sequence_shard = None
+        self._dspark_handoff = None
+        self._offline_inputs_embeds = None
+
+        draft_hiddens = outputs.get("draft_hiddens")
+        if draft_hiddens is None:
+            raise RuntimeError("deepseek_v41_llm.offline_encode did not return `draft_hiddens`.")
+        if inputs_embeds is None or pack_shape is None or conversation is None:
+            raise RuntimeError("deepseek_v41_llm.offline_encode_post called without offline_encode_pre state.")
+
+        if shard is not None:
+            inputs_embeds = shard.gather(inputs_embeds).narrow(1, 0, shard.valid_len)
+            draft_hiddens = [shard.gather(h).narrow(1, 0, shard.valid_len) for h in draft_hiddens]
+
+        if inputs_embeds.dim() == 3 and inputs_embeds.size(0) == 1:
+            inputs_embeds = inputs_embeds.squeeze(0)
+        embed_chunks = list(unflatten(inputs_embeds, pack_shape))
+        per_layer_chunks = [
+            list(unflatten(h.squeeze(0) if h.dim() == 3 and h.size(0) == 1 else h, pack_shape)) for h in draft_hiddens
+        ]
+
+        idx = 0
+        for sample in conversation:
+            sample[:] = [part for part in sample if not part.is_dummy]
+            for part in sample:
+                part.value = embed_chunks[idx].detach()
+                part.meta[DSPARK_DRAFT_HIDDENS_KEY] = [layer_chunks[idx].detach() for layer_chunks in per_layer_chunks]
+                part.meta[_OMNI_TOKEN_LEN] = int(part.value.size(0))
+                part.meta.pop("_omni_vit_grid", None)
+                part.meta.pop("_omni_token_types", None)
+                idx += 1
+        if idx != len(embed_chunks):
+            raise RuntimeError(
+                f"deepseek_v41_llm.offline_encode_post wrote {idx} items but packed {len(embed_chunks)} chunks."
+            )
+        return {"conversation_list": conversation}
 
     @packed_pre_forward("forward")
     def packed_forward_pre(
@@ -2406,7 +2474,7 @@ class MeterMixin(MetricMeterMixin):
         return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
 
 
-class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule):
+class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, OfflineEncodingMixin, PretrainedOmniModule):
     """``deepseek_v41_llm`` -- the CED backbone as an OmniModule."""
 
     config_class = DeepseekV41LlmConfig
@@ -2512,6 +2580,26 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             image_mask=image_mask,
             return_draft_hiddens=return_draft_hiddens,
             shard=sequence_shard,
+        )
+
+    def offline_encode(
+        self,
+        inputs_embeds: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        ngram_embeds: list[torch.Tensor] | None = None,
+        image_mask: torch.Tensor | None = None,
+        sequence_shard: SequenceShard | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Stage-1 offline cache endpoint: run the frozen target backbone and emit ``draft_hiddens``."""
+        return self.forward(
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            ngram_embeds=ngram_embeds,
+            image_mask=image_mask,
+            return_draft_hiddens=True,
+            sequence_shard=sequence_shard,
+            **kwargs,
         )
 
 
@@ -2657,6 +2745,8 @@ __all__ = [
     "TOPK_NORM_EPS",
     "WINDOW_KV_FP8_BLOCK",
     "CompressionPlan",
+    "DSPARK_DRAFT_HIDDENS_KEY",
+    "DSPARK_ONLY_KEY",
     "DSparkConfidenceHead",
     "DSparkMarkovHead",
     "DeepseekV41Attention",

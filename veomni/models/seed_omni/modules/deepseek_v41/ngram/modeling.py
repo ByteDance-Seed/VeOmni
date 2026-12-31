@@ -49,6 +49,7 @@ from ......utils.device import is_nvidia_cuda_device
 from .....checkpoint.convert import ConvertedCheckpointTensor
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
+from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ....mixins.training_module_mixin import (
     TrainingModuleMixin,
     packed_post_forward,
@@ -679,7 +680,7 @@ class MeterMixin(MetricMeterMixin):
         return ParallelPlan(extra_parallel_plan={"emb": emb_plan})
 
 
-class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule):
+class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, OfflineEncodingMixin, PretrainedOmniModule):
     """Two n-gram hash tables plus the hashing that addresses them."""
 
     config_class = DeepseekV41NgramConfig
