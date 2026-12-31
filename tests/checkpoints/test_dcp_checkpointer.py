@@ -2561,6 +2561,91 @@ class TestStageDirValidation:
 
         assert [call.kwargs["slot"] for call in execute_save.call_args_list] == ["ckpt"]
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_weights_only_rewrite_removes_the_previous_optimizer_directory(self, tmp_path):
+        """A weights-only rewrite over a step that had an optimizer must still leave a complete step."""
+        from veomni.checkpoint import layout
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+        final = tmp_path / "ckpt"
+        step_root = layout.step_dir(str(final), 10)
+        weights = Path(layout.weights_dir(step_root))
+        optimizer = Path(layout.optimizer_dir(step_root))
+        weights.mkdir(parents=True)
+        optimizer.mkdir(parents=True)
+        (weights / layout.DCP_MARKER_FILENAME).write_text("old weights")
+        (optimizer / layout.DCP_MARKER_FILENAME).write_text("old optimizer")
+        layout.write_manifest(step_root, global_step=10, world_size=1)
+
+        def write_weights(**kwargs):
+            if kwargs["slot"] == "ckpt":
+                (weights / layout.DCP_MARKER_FILENAME).write_text("new weights")
+
+        with (
+            patch.object(DistributedCheckpointer, "execute_save", side_effect=write_weights),
+            patch.object(DistributedCheckpointer, "_create_storage_writer"),
+            patch.object(DistributedCheckpointer, "_save_extra_state"),
+            patch("veomni.checkpoint.dcp_checkpointer.ModelState"),
+        ):
+            DistributedCheckpointer.save(
+                path=str(final),
+                state={"model": MagicMock(), "optimizer": None},
+                save_async=False,
+                global_steps=10,
+            )
+
+        assert not optimizer.exists()
+        assert layout.checkpoint_is_complete(step_root)
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_node_leader_removes_optimizer_dir_without_touching_markers(self, tmp_path):
+        """A non-coordinator node leader cleans its optimizer tree so node-local merges stay complete."""
+        from veomni.checkpoint import layout
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+        final = tmp_path / "ckpt"
+        step_root = layout.step_dir(str(final), 10)
+        weights = Path(layout.weights_dir(step_root, "model"))
+        optimizer = Path(layout.optimizer_dir(step_root, "model"))
+        weights.mkdir(parents=True)
+        optimizer.mkdir(parents=True)
+        weight_marker = weights / layout.DCP_MARKER_FILENAME
+        weight_marker.write_text("old weights")
+        (optimizer / layout.DCP_MARKER_FILENAME).write_text("old optimizer")
+
+        with (
+            patch("veomni.checkpoint.dcp_checkpointer.dist.is_initialized", return_value=True),
+            patch("veomni.checkpoint.dcp_checkpointer.dist.get_rank", return_value=8),
+            patch("veomni.checkpoint.dcp_checkpointer._local_rank", return_value=0),
+            patch(
+                "veomni.utils.dist_utils.any_rank_failed",
+                side_effect=lambda failed, group=None: failed,
+            ),
+        ):
+            DistributedCheckpointer._remove_dcp_markers(str(step_root), "model", drop_optimizer_dir=True)
+            # Another node leader may already have removed the shared directory.
+            DistributedCheckpointer._remove_dcp_markers(str(step_root), "model", drop_optimizer_dir=True)
+
+        assert weight_marker.exists()
+        assert not optimizer.exists()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_coordinator_tolerates_concurrently_removed_marker(self, tmp_path):
+        """A marker deleted by a peer node leader between exists() and remove() is not a failure."""
+        from veomni.checkpoint import layout
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+        final = tmp_path / "ckpt"
+        step_root = layout.step_dir(str(final), 10)
+        weights = Path(layout.weights_dir(step_root, "model"))
+        weights.mkdir(parents=True)
+        marker = weights / layout.DCP_MARKER_FILENAME
+        marker.write_text("old weights")
+
+        with patch("veomni.checkpoint.dcp_checkpointer.os.remove", side_effect=FileNotFoundError("gone")) as remove:
+            DistributedCheckpointer._remove_dcp_markers(str(step_root), "model")
+        remove.assert_called_once_with(str(marker))
+
     def test_preparation_reduces_on_the_group_it_is_handed(self, tmp_path):
         """The staging directory's agreement belongs on the stage group like the promotion's."""
         from veomni.checkpoint.dcp_checkpointer import _prepare_stage_dir
