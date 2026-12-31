@@ -139,14 +139,19 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         )
 
         # MOE Step 5: apply the model's activation to linear layer 1-1.
-        # fc1_1_activation shape is (batch_size * sequence_len * topk, ffn_dim).
-        # The activation travels with the call because it is a property of the
-        # model, and it is evaluated through ``veomni.ops.activation`` so its
-        # backward matches HF's own autograd bit for bit.
-        fc1_1_activation = _expert_activation(fc1_1_output, activation)
+        # fc1_activation shape is (batch_size * sequence_len * topk, ffn_dim).
+        # On the SiLU path, fuse silu(gate) * up into one stride-aware Triton
+        # pass (the same kernel the merged-FC1 path uses) instead of separate
+        # silu and multiply launches. Other activations stay on
+        # ``_expert_activation`` so forward and backward evaluate the same
+        # callable through ``veomni.ops.activation``.
+        if is_silu(activation):
+            fc1_activation = swiglu.merged_swiglu_forward(fc1_1_output, fc1_2_output)
+        else:
+            fc1_1_activation = _expert_activation(fc1_1_output, activation)
 
-        # MOE Step 7: compute final result of linear layer 1
-        fc1_activation = fc1_1_activation * fc1_2_output
+            # MOE Step 7: compute final result of linear layer 1
+            fc1_activation = fc1_1_activation * fc1_2_output
 
         # MOE Step 8-10: compute linear layer 2 before applying routing weights so
         # the BF16 down-projection sees the same unweighted activation as EP, then
