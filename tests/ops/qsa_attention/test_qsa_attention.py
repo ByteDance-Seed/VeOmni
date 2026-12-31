@@ -25,12 +25,18 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.ops.utils import require_triton_ascend
+from veomni.arguments import OpsImplementationConfig
+from veomni.arguments.parser import parse_args
 from veomni.models.configuration_base import as_veomni_config
-from veomni.ops import resolve_op
+from veomni.ops import VeomniOp, resolve_op
+from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 DEVICE = get_device_type()
+_MASK_ENV = "VEOMNI_QSA_TRITON_MASK"
 _VENDOR_PACKAGE = "veomni.ops.kernels.qsa_attention.vendor"
 
 
@@ -49,7 +55,6 @@ def _eager_qsa():
     return resolve_op("qsa_attention", "standard", "eager").wrapper
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_vendor_package_does_not_import_tilelang_eagerly():
     sys.modules.pop(_VENDOR_PACKAGE, None)
     before = "tilelang" in sys.modules
@@ -59,7 +64,6 @@ def test_vendor_package_does_not_import_tilelang_eagerly():
     assert ("tilelang" in sys.modules) is before
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_eager_full_causal_selection_matches_hf_eager_attention():
     from transformers.models.qwen4_exp.modeling_qwen4_exp import eager_attention_forward
 
@@ -80,7 +84,6 @@ def test_eager_full_causal_selection_matches_hf_eager_attention():
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_eager_empty_selection_row_is_zero():
     torch.manual_seed(0)
     query = torch.randn(1, 2, 4, 8)
@@ -120,6 +123,7 @@ def _make_qsa_tensors(batch, seq_len, heads, kv_heads, dim, topk, seed=0):
     return q, k, v, indices
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize(
     "batch,seq_len,heads,kv_heads,dim,topk",
     [
@@ -151,6 +155,7 @@ def test_tilelang_qsa_forward_backward_matches_reference(batch, seq_len, heads, 
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_tilelang_qsa_default_scale_uses_unpadded_head_dim():
     _require_tilelang_cuda()
     from veomni.ops.kernels.qsa_attention.vendor.tilelang_qsa import qsa_attn_tilelang
@@ -167,6 +172,7 @@ def test_tilelang_qsa_default_scale_uses_unpadded_head_dim():
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize("topk", [0, 65, 333])
 def test_qsa_reverse_tiles_preserve_exact_selections(topk):
     _require_tilelang_cuda()
@@ -206,6 +212,7 @@ def test_qsa_reverse_tiles_preserve_exact_selections(topk):
     torch.testing.assert_close(indices, original)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_tilelang_qsa_unequal_lengths_and_unused_kv_gradients():
     qsa = _tilelang_qsa()
 
@@ -235,6 +242,7 @@ def test_tilelang_qsa_unequal_lengths_and_unused_kv_gradients():
     torch.testing.assert_close(grad, borrowed_grad)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_tilelang_qsa_causal_packed_indices_match_reference():
     """Indices that respect causality and packed-sample boundaries, as the QSA indexer emits."""
     qsa = _tilelang_qsa()
@@ -263,6 +271,7 @@ def test_tilelang_qsa_causal_packed_indices_match_reference():
         assert _cosine_similarity(actual_grad, expected_grad) > 0.95
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_tilelang_qsa_empty_selection_row_is_zero():
     qsa = _tilelang_qsa()
 
@@ -280,6 +289,7 @@ def test_tilelang_qsa_empty_selection_row_is_zero():
     assert torch.isfinite(k.grad).all() and torch.isfinite(v.grad).all()
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_tilelang_qsa_rejects_non_bf16_and_bad_shapes():
     qsa = _tilelang_qsa()
 
@@ -319,7 +329,6 @@ def _causal_indices(seq_len):
     return torch.where(positions[None, :] <= positions[:, None], positions[None, :], -1)[None]
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_tilelang_row_rejects_an_attention_mask():
     from veomni.ops.kernels.qsa_attention.standard import tilelang as tilelang_row
 
@@ -328,7 +337,6 @@ def test_tilelang_row_rejects_an_attention_mask():
         tilelang_row.wrapper(q, k, v, _causal_indices(4), scaling=0.25, attention_mask=torch.zeros(1, 1, 4, 4))
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_tilelang_row_dropout_falls_back_to_eager_with_warning(monkeypatch):
     from veomni.ops.kernels.qsa_attention.standard import tilelang as tilelang_row
 
@@ -351,6 +359,7 @@ def test_tilelang_row_dropout_falls_back_to_eager_with_warning(monkeypatch):
     assert len(warnings) == 1 and "no dropout path" in warnings[0]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
     """Full attention-layer integration: indexer -> compact selection -> TileLang kernel.
 
@@ -448,10 +457,7 @@ def _npu_reference_backward(q, k, v, grad, blocked, output, maximum, denominator
     return dq, dk.reshape(shape).sum(2), dv.reshape(shape).sum(2)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_pruned_gqa_output_gradients_and_saved_tensors(monkeypatch):
-    from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
-
     torch.manual_seed(71)
     calls = []
 
@@ -517,10 +523,7 @@ def test_torch_npu_pruned_gqa_output_gradients_and_saved_tensors(monkeypatch):
     assert torch.count_nonzero(result[:, :, -1]) == 0
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_ranges_cover_every_selected_index_with_partial_last_block():
-    from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
-
     indices = torch.tensor([[[300, -1, 300], [511, 420, -1], [768, -1, -1]]])
     ranges = npu_qsa._kv_ranges(indices, 769, 2)
     assert ranges == [(256, 512), (768, 769)]
@@ -530,10 +533,7 @@ def test_torch_npu_ranges_cover_every_selected_index_with_partial_last_block():
         assert torch.all((valid >= lo) & (valid < hi))
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_masked_rows_are_constant_zero_even_with_backend_residue(monkeypatch):
-    from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
-
     torch.manual_seed(83)
 
     def forward(*args):
@@ -564,10 +564,7 @@ def test_torch_npu_masked_rows_are_constant_zero_even_with_backend_residue(monke
         assert torch.count_nonzero(gradient) == 0
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_int8_scatter_mask_matches_boolean_reference_exactly():
-    from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
-
     # Non-contiguous indices, duplicates, padding and an entirely masked row.
     indices = torch.tensor([[[0, 0, -1, 6], [-1, -1, -1, -1], [5, 2, 5, -1]]])
     indices = indices.repeat(2, 1, 2)[..., ::2]
@@ -581,7 +578,6 @@ def test_torch_npu_int8_scatter_mask_matches_boolean_reference_exactly():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_row_rejects_an_attention_mask():
     from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_row
 
@@ -590,7 +586,6 @@ def test_torch_npu_row_rejects_an_attention_mask():
         npu_row.wrapper(q, k, v, _causal_indices(4), scaling=0.25, attention_mask=torch.zeros(1, 1, 4, 4))
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_torch_npu_row_dropout_falls_back_to_eager_with_warning(monkeypatch):
     from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_row
 
@@ -617,9 +612,9 @@ def _require_npu():
         pytest.skip("requires an Ascend NPU")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_torch_npu_native_int8_mask_and_fused_gqa_backward():
     _require_npu()
-    from veomni.ops.kernels.qsa_attention.standard import torch_npu as npu_qsa
 
     torch.manual_seed(71)
     # Two pruned KV intervals, duplicate indices, padding, one masked row,
@@ -652,3 +647,102 @@ def test_torch_npu_native_int8_mask_and_fused_gqa_backward():
     assert torch.count_nonzero(actual[:, :, 0]).item() == 0
     assert torch.count_nonzero(actual[:, :, 128:]).item() == 0
     assert torch.count_nonzero(actual_grads[0][:, :, 128:]).item() == 0
+
+
+@pytest.mark.parametrize(
+    "value,env,expected", [(None, None, False), (None, "1", True), ("false", "1", False), ("true", "0", True)]
+)
+def test_triton_mask_precedence_and_roundtrip(tmp_path, monkeypatch, value, env, expected):
+    """YAML takes precedence and the resolved flag survives environment changes."""
+    if env is None:
+        monkeypatch.delenv(_MASK_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_MASK_ENV, env)
+    selection = "torch_npu" if value is None else f"{{name: torch_npu, kwargs: {{use_triton_mask: {value}}}}}"
+    path = tmp_path / "ops.yaml"
+    path.write_text(f"qsa_attention_implementation: {selection}\n")
+    monkeypatch.setattr(sys, "argv", ["train", str(path)])
+    config = parse_args(OpsImplementationConfig)
+    monkeypatch.setenv(_MASK_ENV, "0" if expected else "1")
+    for ops in (config, OpsImplementationConfig(**config.to_dict())):
+        assert ops.qsa_attention_implementation.resolve() == ("torch_npu", {"use_triton_mask": expected})
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"name": "torch_npu", "kwargs": {"use_triton_mask": "false"}},
+        {"name": "torch_npu", "use_triton_mask": True},
+        {"name": "eager", "kwargs": {"use_triton_mask": True}},
+    ],
+)
+def test_triton_mask_rejects_invalid_options(selection):
+    with pytest.raises(ValueError, match="use_triton_mask|QSA|qsa_attention_implementation"):
+        OpsImplementationConfig(qsa_attention_implementation=selection)
+
+
+def test_triton_mask_requires_ascend_when_enabled(monkeypatch):
+    """Fail before launching attention if the requested backend is unavailable."""
+
+    def missing_backend():
+        raise RuntimeError("Triton Ascend unavailable")
+
+    monkeypatch.setattr(npu_qsa, "_require_triton_ascend", missing_backend)
+    x = torch.zeros(1, 1, 1, 8)
+    ids = torch.zeros(1, 1, 1, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="Triton Ascend"):
+        npu_qsa._CompactFusedAttention.apply(x, x, x, ids, 1.0, 1, True)
+
+
+def test_noncontiguous_rows_use_native_mask():
+    """An unsupported stride uses the native mask even when the flag is on."""
+    indices = torch.tensor([[[128, 0, 131, 0], [-1, 0, -1, 0]]])[..., ::2]
+    expected = npu_qsa._blocked_mask(indices - 128, 4)
+    assert torch.equal(npu_qsa._chunk_mask(indices, 128, 132, True), expected)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_native_triton_qsa_mask_and_gradients(monkeypatch, dtype):
+    """Check packed offsets, batch strides, padding, duplicate slots and backward dispatch."""
+    require_triton_ascend()
+
+    torch.manual_seed(71)
+    indices = torch.randint(128, 256, (2, 80, 16), dtype=dtype)
+    indices[:, 0] = -1
+    indices[:, 1, 1:] = -1
+    indices[:, 2, 1] = indices[:, 2, 0]
+    indices = indices.to("npu")[:, :64]
+    expected = npu_qsa._blocked_mask(indices - 128, 128)
+    calls = []
+    prepare = npu_qsa._blocked_mask_triton
+
+    def checked_mask(ids, lower, upper):
+        mask = prepare(ids, lower, upper)
+        assert mask.dtype == torch.bool and mask.is_contiguous()
+        assert torch.equal(mask, expected)
+        calls.append((lower, upper))
+        return mask
+
+    monkeypatch.setattr(npu_qsa, "_blocked_mask_triton", checked_mask)
+    q = torch.randn(2, 4, 64, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(2, 2, 256, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    grad = torch.randn_like(q.transpose(1, 2))
+
+    def run(enabled):
+        config = OpsImplementationConfig(
+            qsa_attention_implementation={"name": "torch_npu", "kwargs": {"use_triton_mask": enabled}}
+        )
+        handle = VeomniOp("qsa_attention", "standard", config.qsa_attention_implementation)
+        monkeypatch.setenv(_MASK_ENV, "0" if enabled else "1")
+        result, _ = handle(q, k, v, indices, scaling=0.125)
+        return result.detach(), *torch.autograd.grad(result, (q, k, v), grad)
+
+    native = run(False)
+    assert not calls
+    actual = run(True)
+    assert calls == [(128, 256), (128, 256)]
+    for candidate, reference in zip(actual, native, strict=True):
+        torch.testing.assert_close(candidate, reference, rtol=0.03, atol=0.02)

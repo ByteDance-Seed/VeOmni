@@ -88,7 +88,7 @@ from veomni.models.transformers.qwen4_exp.packed_ple import (
 )
 from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
 from veomni.ops import VeomniOp
-from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
+from veomni.ops.kernels.gated_delta_rule import split_conv_qkv, supports_grouped_value_heads, use_head_first_conv
 from veomni.utils import logging
 from veomni.utils.constants import IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin
@@ -711,6 +711,17 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 "Qwen4-Exp GatedDeltaNet does not support cache past-recording / assisted decoding rollback."
             )
 
+        # The fla_npu convolution consumes the host lengths already derived from cu_seq_lens_q.
+        # Other backends retain the upstream tensor-only interface.
+        conv_cu_seqlens = cu_seq_lens_q
+        conv_kwargs = {}
+        if self.veomni_causal_conv1d.impl == "fla_npu" and packed_seq_lens is not None:
+            conv_cu_seqlens = None
+            conv_kwargs["packed_seq_lens"] = packed_seq_lens
+            conv_kwargs["head_first"] = not sp_enabled and use_head_first_conv(
+                self.veomni_causal_conv1d, self.veomni_chunk_gated_delta_rule, self.head_k_dim, self.head_v_dim
+            )
+
         use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0)
         mixed_qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
@@ -789,16 +800,15 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 mixed_qkv,
                 conv_weight,
                 self.conv1d.bias,
-                cu_seq_lens_q,
+                conv_cu_seqlens,
                 activation=self.activation,
                 seq_idx=None,
                 backend="triton",
+                **conv_kwargs,
             )
         else:
             local_num_k_heads = self.num_k_heads
             local_num_v_heads = self.num_v_heads
-            local_key_dim = self.key_dim
-            local_value_dim = self.value_dim
             if packed_seq_lens is not None:
                 if cache is not None:
                     raise ValueError("Qwen4-Exp packed GDN training does not support recurrent cache state.")
@@ -825,10 +835,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         mixed_qkv,
                         conv_weight,
                         self.conv1d.bias,
-                        cu_seq_lens_q,
+                        conv_cu_seqlens,
                         activation=self.activation,
                         seq_idx=None,
                         backend="triton",
+                        **conv_kwargs,
                     )
             elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
                 cache.increase_count(self.layer_idx, 0)
@@ -858,10 +869,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 if cache is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
-        query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
-        query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
+        query, key, value = split_conv_qkv(
+            mixed_qkv, local_num_k_heads, local_num_v_heads, self.head_k_dim, self.head_v_dim
+        )
         beta = b.sigmoid()
 
         if sp_enabled:
@@ -871,13 +881,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         else:
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if self.num_v_heads // self.num_k_heads > 1 and not (
-            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS
-            and not use_precomputed_states
-            and (self.veomni_chunk_gated_delta_rule.impl != "fla_npu" or self.num_v_heads // self.num_k_heads <= 4)
+        ratio = self.num_v_heads // self.num_k_heads
+        if ratio > 1 and (
+            use_precomputed_states or not supports_grouped_value_heads(self.veomni_chunk_gated_delta_rule, ratio)
         ):
-            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            query = query.repeat_interleave(ratio, dim=2)
+            key = key.repeat_interleave(ratio, dim=2)
 
         recurrent_state = cache.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
         if sp_enabled or (packed_seq_lens is not None and self.veomni_chunk_gated_delta_rule.impl != "eager"):
@@ -1424,7 +1433,7 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
 
 # ======================================================================
 # [MODIFIED CLASS] Qwen4ExpTextGatedResidual
-# Methods patched: __init__
+# Methods patched: __init__, forward
 # ======================================================================
 
 
@@ -1440,24 +1449,17 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         self.input_mix_weight_down = nn.Linear(hc_hidden_size, config.hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
+        self.veomni_qhc = VeomniOp("qhc", "standard", config.ops_config.qhc_implementation)
 
-    def forward(
-        self, hyper_input: torch.Tensor
-    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    def forward(self, hyper_input: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
             raise ValueError(
                 f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
             )
-        hyper_input_normed = self.hc_norm(hyper_input)
-        input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
-        input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
-        input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
-        mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
-            dim=-2
-        )
+        result = self.veomni_qhc(self, hyper_input)
         if self.block_inject_weight is None:
-            return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
+            return result
+        mixed_input, injection_weights = result
         return mixed_input, hyper_input, injection_weights
 
 
@@ -1596,29 +1598,36 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         first_weight = first_embedding.weight
         if hasattr(first_weight, "to_local"):
             first_weight = first_weight.to_local()
-        output = first_weight.new_zeros(
-            (shard_ids.numel(), first_weight.shape[1]),
-            dtype=output_dtype or first_weight.dtype,
+        dtype = output_dtype or first_weight.dtype
+        if shard_ids.numel() == 0:
+            # An empty owner may still need to send gradients back for its own lookups.
+            # Keep AllToAll in the graph without allocating a full zero gradient for the table.
+            return first_weight.new_zeros(
+                (0, first_weight.shape[1]),
+                dtype=dtype,
+                requires_grad=torch.is_grad_enabled() and first_weight.requires_grad,
+            )
+
+        # A shard ID is bounded by the checkpoint's partition count. Small IDs
+        # sort exactly in FP32 on Ascend, avoiding the integer AiCPU kernel.
+        keys = (
+            shard_ids.float() if shard_ids.device.type == "npu" and len(self.ngram_embedding) <= 2**24 else shard_ids
         )
-        # --- Patch.7: Sort once and take a single host sync for the per-shard
-        # split sizes. The previous ``torch.where(shard_ids == shard_idx)[0]``
-        # nonzero-synced the match count to the host once per shard per lookup,
-        # serialising the host against the device on the PLE hot path. ---
-        order = torch.argsort(shard_ids, stable=True)
-        shard_counts = torch.bincount(shard_ids, minlength=len(self.ngram_embedding)).tolist()
-        shard_start = 0
-        for embedding, shard_count in zip(self.ngram_embedding.values(), shard_counts, strict=True):
-            shard_end = shard_start + shard_count
-            if shard_end > shard_start:
-                positions = order[shard_start:shard_end]
-                weight = embedding.weight
-                if hasattr(weight, "to_local"):
-                    weight = weight.to_local()
-                values = nn.functional.embedding(row_ids[positions], weight).to(output.dtype)
-                output = output.index_copy(0, positions, values)
-            shard_start = shard_end
-        # --- Patch.7 ---
-        return output
+        order = torch.argsort(keys, stable=True)
+        counts = torch.bincount(shard_ids, minlength=len(self.ngram_embedding)).tolist()
+        grouped_rows = row_ids.index_select(0, order)
+        parts = []
+        for embedding, rows in zip(self.ngram_embedding.values(), grouped_rows.split(counts), strict=True):
+            if not rows.numel():
+                continue
+            weight = embedding.weight
+            if hasattr(weight, "to_local"):
+                weight = weight.to_local()
+            parts.append(nn.functional.embedding(rows, weight).to(dtype))
+        # Scatter the grouped results only once instead of copying a full
+        # output per shard and building an equally long chain in backward.
+        values = torch.cat(parts, dim=0)
+        return torch.empty_like(values).index_copy_(0, order, values)
 
     def _distributed_lookup(
         self,
@@ -1675,7 +1684,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             routed_shard_ids = shard_ids
             routed_local_row_ids = local_row_ids
 
-        order = torch.argsort(destinations)
+        sort_keys = destinations.float() if destinations.device.type == "npu" and group_size <= 2**24 else destinations
+        order = torch.argsort(sort_keys)
         send_counts_tensor = torch.bincount(destinations, minlength=group_size).to(dtype=torch.int64)
         recv_counts_tensor = torch.empty_like(send_counts_tensor)
         dist.all_to_all_single(recv_counts_tensor, send_counts_tensor, group=group)
@@ -2008,6 +2018,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        self.veomni_qhc_inject = VeomniOp("qhc_inject", "standard", config.ops_config.qhc_inject_implementation)
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
@@ -2076,14 +2087,12 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_qhc_inject(hyper_input, hidden_states, injection_weights)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_qhc_inject(hyper_input, hidden_states, injection_weights)
         return hidden_states
 
 
