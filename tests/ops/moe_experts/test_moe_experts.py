@@ -1689,6 +1689,47 @@ def test_same_nk_device_prefix_matches_grouped_matmul(
         assert prefix is None
 
 
+@pytest.mark.parametrize("transpose_b", [False, True])
+def test_same_nk_etap_tail_matches_default_across_boundaries(transpose_b):
+    """Per-tile ETAP and SM100 BLOCK_K=64 match default math across 32/33 and 160/161 cutoffs."""
+    require_nvidia_cuda("triton")
+    from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm_module
+
+    torch.manual_seed(42)
+    device, value_dtype = torch.device("cuda"), torch.bfloat16
+    counts = (0, 1, 32, 33, 128, 129, 160, 161)
+    total, experts, hidden, output_dim = sum(counts), len(counts), 128, 256
+    cumsum = torch.tensor(counts, device=device, dtype=torch.int64).cumsum(0)
+    a = torch.randn(total, hidden, device=device, dtype=value_dtype)
+    weight_shape = (experts, output_dim, hidden) if transpose_b else (experts, hidden, output_dim)
+    weights = torch.randn(weight_shape, device=device, dtype=value_dtype)
+    prefix = gemm_module.merged_same_nk_tile_prefix(cumsum, total)
+    assert prefix is not None
+
+    baseline = gemm_module.group_gemm_same_nk(
+        a, weights, cumsum, max_M=max(counts), transpose_b=transpose_b, tile_cumsum=prefix, tile_total_M=total
+    )
+    etap = gemm_module.group_gemm_same_nk(
+        a,
+        weights,
+        cumsum,
+        max_M=max(counts),
+        transpose_b=transpose_b,
+        tile_cumsum=prefix,
+        tile_total_M=total,
+        etap_tail=True,
+    )
+    torch.testing.assert_close(etap, baseline, rtol=MOE_FUSED_RTOL, atol=MOE_FUSED_ATOL)
+
+    expected_outputs, start = [], 0
+    for expert, count in enumerate(counts):
+        weight = weights[expert].double()
+        reference = a[start : start + count].double() @ (weight.T if transpose_b else weight)
+        expected_outputs.append(reference.to(value_dtype))
+        start += count
+    torch.testing.assert_close(etap, torch.cat(expected_outputs), rtol=MOE_FUSED_RTOL, atol=MOE_FUSED_ATOL)
+
+
 @pytest.mark.parametrize("mode", ["accumulate", "silu_saved"])
 def test_same_nk_compact_epilogue_matches_shape_schedule(mode):
     """N-fast tiles must preserve accumulated outputs and saved preactivations."""
