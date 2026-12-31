@@ -261,3 +261,54 @@ def wrapper(
         lora_scale_up=lora_scale_up,
         lora_scale_down=lora_scale_down,
     )
+
+
+def swiglu_oai_wrapper(
+    hidden_states: Tensor,
+    routing_weights: Tensor,
+    selected_experts: Tensor,
+    fc1_1_2_weight: Tensor,
+    fc2_weight: Tensor,
+    lora_a_gate: Tensor,
+    lora_b_gate: Tensor,
+    lora_a_up: Tensor,
+    lora_b_up: Tensor,
+    lora_a_down: Tensor,
+    lora_b_down: Tensor,
+    *,
+    num_experts: int,
+    lora_scale_gate: float,
+    lora_scale_up: float,
+    lora_scale_down: float,
+    swiglu_alpha: float,
+    swiglu_limit: float | None = None,
+) -> Tensor:
+    """Run independent SwiGLU-OAI adapters through the shared Ascend expert math."""
+    from ..helper import npu_ep_forward
+
+    if swiglu_alpha is None:
+        raise ValueError("SwiGLU-OAI requires swiglu_alpha.")
+    gate_up, down = _bind_deltas(
+        lora_a_gate,
+        lora_b_gate,
+        lora_a_up,
+        lora_b_up,
+        lora_a_down,
+        lora_b_down,
+        lora_scale_gate,
+        lora_scale_up,
+        lora_scale_down,
+    )
+    # The shared dispatcher runs the local path when the EP size is one.
+    return npu_ep_forward(
+        num_experts,
+        routing_weights,
+        selected_experts,
+        hidden_states,
+        fc1_1_2_weight,
+        fc2_weight,
+        gate_up,
+        down,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
+    )

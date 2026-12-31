@@ -51,17 +51,17 @@ class _NpuLoRADeltasEP:
         fc2_weight: Tensor,
         gate_up_delta: GateUpDelta,
         down_delta: DownDelta,
+        swiglu_alpha: float | None = None,
+        swiglu_limit: float | None = None,
     ) -> Tensor:
         """Run both grouped GEMMs with the LoRA deltas added between them."""
-        import torch_npu
-
         from ....distributed.moe import cumsum_to_counts
-        from ..moe_experts.standard.npu import npu_group_gemm
+        from ..moe_experts.standard.npu import _swiglu, npu_group_gemm
 
         counts = cumsum_to_counts(cumsum)
         gate_up = npu_group_gemm(permute_tokens, fc1_1_2_weight.transpose(1, 2), counts)
         gate_up = gate_up + gate_up_delta(permute_tokens, counts)
-        intermediate = torch_npu.npu_swiglu(gate_up, dim=-1)
+        intermediate = _swiglu(gate_up, swiglu_limit, swiglu_alpha)
         output = npu_group_gemm(intermediate, fc2_weight.transpose(1, 2), counts)
         output = output + down_delta(intermediate, counts)
         # An empty rank must stay on the graph so its all-to-all backward runs.
@@ -77,11 +77,13 @@ def npu_non_ep_forward(
     fc2_weight: Tensor,
     gate_up_delta: GateUpDelta,
     down_delta: DownDelta,
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """NPU single-device fused MoE plus caller-supplied LoRA deltas."""
     import torch_npu
 
-    from ..moe_experts.standard.npu import npu_group_gemm
+    from ..moe_experts.standard.npu import _swiglu, npu_group_gemm
 
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
@@ -93,7 +95,7 @@ def npu_non_ep_forward(
 
     gate_up = npu_group_gemm(permuted_hidden_states, fc1_1_2_weight.transpose(1, 2), tokens_per_expert)
     gate_up = gate_up + gate_up_delta(permuted_hidden_states, tokens_per_expert)
-    intermediate = torch_npu.npu_swiglu(gate_up, dim=-1)
+    intermediate = _swiglu(gate_up, swiglu_limit, swiglu_alpha)
     output = npu_group_gemm(intermediate, fc2_weight.transpose(1, 2), tokens_per_expert)
     output = output + down_delta(intermediate, tokens_per_expert)
     return torch_npu.npu_moe_token_unpermute(output, row_ids_map, probs=routing_weights)
@@ -108,6 +110,8 @@ def npu_ep_forward(
     fc2_weight: Tensor,
     gate_up_delta: GateUpDelta,
     down_delta: DownDelta,
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """NPU expert-parallel fused MoE plus caller-supplied LoRA deltas.
 
@@ -138,6 +142,8 @@ def npu_ep_forward(
             fc2_weight,
             gate_up_delta,
             down_delta,
+            swiglu_alpha,
+            swiglu_limit,
         )
 
     return dispatch_to_ep_class(
@@ -150,5 +156,7 @@ def npu_ep_forward(
         fc2_weight,
         gate_up_delta,
         down_delta,
+        swiglu_alpha,
+        swiglu_limit,
         token_permute_impl="torch_npu",
     )
