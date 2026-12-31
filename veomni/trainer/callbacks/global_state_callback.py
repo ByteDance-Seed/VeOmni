@@ -171,9 +171,6 @@ class GlobalStateCallback(Callback):
         """
         args: "VeOmniArguments" = self.trainer.args
         step_root = layout.step_dir(args.train.checkpoint.save_path, state.global_step)
-        payload = self.state_dict(state)
-        loader_payload = {key: payload[key] for key in _LOADER_KEYS if key in payload}
-        extra_payload = {key: value for key, value in payload.items() if key not in _LOADER_KEYS}
 
         # A restarted run reaching this step again overwrites the cursor files, so
         # the manifest an earlier attempt left has to go before the first of them
@@ -185,11 +182,16 @@ class GlobalStateCallback(Callback):
         remove_error: Optional[Exception] = None
         if self.rank == 0:
             try:
+                layout.mark_step_rewrite(step_root)
                 layout.remove_manifest(step_root)
             except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
                 logger.error(f"[RANK {self.rank}] failed to remove the manifest under {step_root}", exc_info=True)
                 remove_error = e
         raise_if_any_rank_failed(remove_error, "removing the stale checkpoint manifest")
+
+        payload = self.state_dict(state)
+        loader_payload = {key: payload[key] for key in _LOADER_KEYS if key in payload}
+        extra_payload = {key: value for key, value in payload.items() if key not in _LOADER_KEYS}
 
         # Each rank writes its own files, so a full disk or a bad pickle starts out
         # visible to that rank alone. Reduce before the manifest: the manifest
@@ -265,6 +267,10 @@ class GlobalStateCallback(Callback):
         read_error: Optional[Exception] = None
         current_state = None
         try:
+            if layout.overwrite_in_progress(load_path):
+                raise RuntimeError("Checkpoint overwrite is still in progress or was interrupted")
+            if os.path.exists(layout.manifest_path(load_path)) and not layout.checkpoint_is_complete(load_path):
+                raise RuntimeError("Checkpoint is incomplete; refusing trainer-state resume")
             current_state = self._read_current(load_path)
         except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
             logger.error(f"[RANK {self.rank}] failed to read trainer state under {load_path}", exc_info=True)

@@ -63,3 +63,7 @@ python scripts/moe_ckpt_merge/moe_split.py \
     --merge_hf_path <fused_hf_ckpt_dir> \
     --split_hf_path <per_expert_output_dir>
 ```
+
+## Guarding Interrupted Same-Step Rewrites
+
+When a restarted run rewrites an existing `global_step_{N}/` directory, `DistributedCheckpointer` creates a `.veomni_checkpoint_in_progress` marker at the step root before dropping old DCP markers or promoting staged shards. While that marker is present, `checkpoint_is_complete()`, auto-resume discovery, and `GlobalStateCallback.load_global_state()` treat the step as incomplete so an old `checkpoint_manifest.json` can never certify partially overwritten model/optimizer shards. `write_manifest()` removes `.veomni_checkpoint_in_progress` only after every rank has committed the matching trainer cursor files.

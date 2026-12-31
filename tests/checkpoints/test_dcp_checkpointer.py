@@ -2527,6 +2527,7 @@ class TestStageDirValidation:
             patch("veomni.checkpoint.dcp_checkpointer.dist.is_initialized", return_value=True),
             patch("veomni.checkpoint.dcp_checkpointer.dist.get_rank", return_value=1),
             patch("veomni.utils.dist_utils.any_rank_failed", return_value=True),
+            patch.object(DistributedCheckpointer, "_drain_overlapping_saves"),
             patch.object(DistributedCheckpointer, "execute_save") as execute_save,
         ):
             with pytest.raises(RuntimeError, match="removing the old DCP markers"):

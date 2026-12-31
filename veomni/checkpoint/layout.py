@@ -62,6 +62,7 @@ ASSETS_DIRNAME = "model_assets"
 # Step-level completion marker.
 MANIFEST_FILENAME = "checkpoint_manifest.json"
 MANIFEST_FORMAT_VERSION = 1
+OVERWRITE_IN_PROGRESS_FILENAME = ".veomni_checkpoint_in_progress"
 
 # DCP's own marker, written last in each directory it owns. In this layout that
 # is one per DCP directory, nested inside ``model/``; the step root never has
@@ -138,6 +139,37 @@ def manifest_path(step_root: str) -> str:
     return os.path.join(step_root, MANIFEST_FILENAME)
 
 
+def overwrite_in_progress(step_root: str) -> bool:
+    return os.path.exists(os.path.join(step_root, OVERWRITE_IN_PROGRESS_FILENAME))
+
+
+def mark_step_rewrite(step_root: str) -> None:
+    """Prevent an old trainer manifest from certifying a rewritten model."""
+    existing_state = (
+        os.path.exists(manifest_path(step_root))
+        or os.path.exists(os.path.join(step_root, DCP_MARKER_FILENAME))
+        or os.path.isdir(os.path.join(step_root, LOADER_DIRNAME))
+        or os.path.isdir(os.path.join(step_root, EXTRA_STATE_DIRNAME))
+    )
+    if not existing_state and os.path.isdir(step_root):
+        with os.scandir(step_root) as entries:
+            existing_state = any(
+                entry.name.startswith("trainer_state_rank_") and entry.name.endswith(".pt") and entry.is_file()
+                for entry in entries
+            )
+    if not existing_state and not overwrite_in_progress(step_root):
+        return
+    with open(os.path.join(step_root, OVERWRITE_IN_PROGRESS_FILENAME), "a"):
+        pass
+
+
+def finish_step_rewrite(step_root: str) -> None:
+    try:
+        os.remove(os.path.join(step_root, OVERWRITE_IN_PROGRESS_FILENAME))
+    except FileNotFoundError:
+        pass
+
+
 def write_manifest(
     step_root: str,
     global_step: int,
@@ -171,6 +203,7 @@ def write_manifest(
     with open(tmp_path, "w") as handle:
         json.dump(payload, handle, indent=2)
     os.replace(tmp_path, path)
+    finish_step_rewrite(step_root)
     return path
 
 
@@ -184,9 +217,9 @@ def remove_manifest(step_root: str) -> None:
     -- ``load_path: auto`` would then pick a step whose cursor files are half
     overwritten.
 
-    Only the manifest, and only ``GlobalStateCallback`` calls it -- the same code
-    that writes it. The ``.metadata`` files are DCP's, and
-    ``DistributedCheckpointer`` drops those when it rewrites a module.
+    The DCP writer first creates an in-progress marker when replacing a completed
+    step. This prevents the old manifest from certifying newly published DCP
+    markers before ``GlobalStateCallback`` replaces the cursor and manifest.
     """
     path = manifest_path(step_root)
     if os.path.exists(path):
@@ -254,6 +287,8 @@ def checkpoint_is_complete(step_root: str) -> bool:
     Local filesystem calls: the writers are POSIX-only, so a step in this layout
     cannot be anywhere this cannot read.
     """
+    if overwrite_in_progress(step_root):
+        return False
     manifest = read_manifest(step_root)
     if manifest is None:
         return False
@@ -273,6 +308,7 @@ __all__ = [
     "MANIFEST_FORMAT_VERSION",
     "MODEL_DIRNAME",
     "OPTIMIZER_DIRNAME",
+    "OVERWRITE_IN_PROGRESS_FILENAME",
     "RANK_FILE_FORMAT",
     "WEIGHTS_DIRNAME",
     "assets_dir",
@@ -280,12 +316,15 @@ __all__ = [
     "dcp_markers",
     "discover_modules",
     "extra_state_path",
+    "finish_step_rewrite",
     "hf_export_dir",
     "loader_path",
     "lora_export_dir",
+    "mark_step_rewrite",
     "manifest_path",
     "model_dir",
     "optimizer_dir",
+    "overwrite_in_progress",
     "read_manifest",
     "remove_manifest",
     "step_dir",
