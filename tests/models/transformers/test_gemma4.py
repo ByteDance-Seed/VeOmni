@@ -891,3 +891,40 @@ def test_gemma4_npu_flash_sliding_window(packed, training):
         expected = torch.zeros_like(grad)
         expected[first : pos + 1] = 1 / (pos + 1 - first)
         torch.testing.assert_close(grad, expected)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("padded", [True, False])
+def test_gemma4_npu_sliding_reuses_layout(padded):
+    """Padding and position-only packing must not read back lengths inside a checkpointed layer."""
+    from veomni.utils.device import get_torch_device
+
+    config = _tiny_config(layer_types=["sliding_attention", "full_attention"])
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    model = _build_ours(config, ops).to(get_device_type(), dtype=torch.bfloat16).train()
+    model.activation_checkpointing_enable({"use_reentrant": False})
+    ids = torch.arange(3, 19, device=get_device_type())[None]
+    inputs = (
+        {"attention_mask": ids.gt(6).long()}
+        if padded
+        else {"position_ids": torch.cat([ids[:, :4], ids[:, :12]], 1) - 3}
+    )
+    api = get_torch_device()
+    previous = api.get_sync_debug_mode()
+    layer = model.model.layers[0].self_attn
+    calls = []
+
+    def check_sync(module, args):
+        calls.append(1)
+        api.set_sync_debug_mode("error")
+
+    layer.register_forward_pre_hook(check_sync)
+    layer.register_forward_hook(lambda *_: api.set_sync_debug_mode(previous), always_call=True)
+    try:
+        logits = model(ids, **inputs, use_cache=False).logits
+        logits[:, -1].float().sum().backward()
+    finally:
+        api.set_sync_debug_mode(previous)
+    assert len(calls) == 2
