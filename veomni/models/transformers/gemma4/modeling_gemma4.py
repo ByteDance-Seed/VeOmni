@@ -855,26 +855,49 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
+        supplied_positions = position_ids
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        # Masks must follow this instance's resolved attention impl.
+        for layer in self.layers[: self.config.num_hidden_layers]:
+            handle = getattr(getattr(layer, "self_attn", None), "veomni_attn", None)
+            if handle is not None:
+                attn_impl = handle.impl
+                break
+        else:
+            attn_impl = self.config.ops_config.attn_implementation
+
+        mask_positions = position_ids
+        # Reuse CPU mask metadata for the resolved FA2 row, including prebuilt
+        # masks. Keep the actual positions for RoPE and standalone callers.
+        if (
+            IS_NPU_AVAILABLE
+            and inputs_embeds.device.type == "npu"
+            and attn_impl == "veomni_flash_attention_2"
+            and cache is None
+            and self.config.use_bidirectional_attention != "all"
+            and "sliding_attention" in self.config.layer_types
+        ):
+            kwargs["attention_metadata"] = {"has_positions": supplied_positions is not None}
+            if (
+                kwargs.get("attention_mask_is_all_ones") is True
+                and torch.is_tensor(attention_mask)
+                and attention_mask.ndim == 2
+            ):
+                attention_mask = None
+            if cu_seq_lens_q is not None or supplied_positions is None:
+                mask_positions = None
+
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            # Masks must follow this instance's resolved attention impl.
-            for layer in self.layers[: self.config.num_hidden_layers]:
-                handle = getattr(getattr(layer, "self_attn", None), "veomni_attn", None)
-                if handle is not None:
-                    attn_impl = handle.impl
-                    break
-            else:
-                attn_impl = self.config.ops_config.attn_implementation
             causal_mask_mapping = create_gemma4_masks(
                 config=self.config,
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
                 past_key_values=cache,
-                position_ids=position_ids,
+                position_ids=mask_positions,
                 cu_seq_lens_q=cu_seq_lens_q,
                 attention_impl=attn_impl,
                 packed_sequence_slices=kwargs.get("packed_sequence_slices"),

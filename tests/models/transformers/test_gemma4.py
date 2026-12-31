@@ -53,7 +53,7 @@ from veomni.models.checkpoint.convert import (
     resolve_fqn_to_index_mapping_for_save,
 )
 from veomni.models.checkpoint.weights import load_model_weights
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -862,3 +862,87 @@ def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
     path.write_text(json.dumps({"model_type": "gemma4", "text_config": {"model_type": "other"}}))
     with pytest.raises(ValueError, match="gemma4_text"):
         build_config(str(tmp_path), text_only=True, ops_implementation=ops)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("packed, training", [(False, True), (True, True), (True, False)])
+def test_gemma4_npu_flash_sliding_window(packed, training):
+    config = _tiny_config()
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    layer = _build_ours(config, ops).model.layers[0].self_attn
+    layer.train(training)
+    device = get_device_type()
+    q = torch.zeros(1, config.num_attention_heads, 16, layer.head_dim, device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q[:, : config.per_layer_config[0].num_key_value_heads])
+    v = torch.zeros_like(k, requires_grad=True)
+    kwargs = {}
+    if packed:
+        cu = torch.tensor([0, 4, 16], dtype=torch.int32, device=device)
+        kwargs = dict(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=12, max_length_k=12)
+    out, _ = layer.veomni_attn(
+        layer, q, k, v, None, scaling=layer.scaling, sliding_window=layer.sliding_window, **kwargs
+    )
+    if not packed:
+        bidirectional, _ = layer.veomni_attn(
+            layer, q, k, v, None, scaling=layer.scaling, sliding_window=layer.sliding_window, is_causal=False
+        )
+        grad = torch.autograd.grad(bidirectional[0, 0, 0, 0], v)[0][0, 0, :, 0]
+        torch.testing.assert_close(grad, torch.full_like(grad, 1 / 16))
+    # With zero scores the V gradient is uniform over exactly the visible keys.
+    for pos in (4, 15):
+        grad = torch.autograd.grad(out[0, pos, 0, 0], v, retain_graph=pos == 4)[0][0, 0, :, 0]
+        first = max(4 if packed else 0, pos + 1 - layer.sliding_window)
+        expected = torch.zeros_like(grad)
+        expected[first : pos + 1] = 1 / (pos + 1 - first)
+        torch.testing.assert_close(grad, expected)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend FA2 sliding window")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("layout", ["contiguous", "packed", "q_only", "prebuilt", "padded"])
+def test_gemma4_npu_sliding_reuses_layout(layout):
+    """Check the entire training forward and non-reentrant replay after CPU collation."""
+    from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
+    from veomni.ops.kernels.attention.standard.flash import prepare_gemma4_padding
+    from veomni.utils.device import get_torch_device
+
+    config = _tiny_config(layer_types=["sliding_attention", "full_attention"])
+    config.enable_moe_block = False
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    device = get_device_type()
+    model = _build_ours(config, ops).to(device, dtype=torch.bfloat16).train()
+    model.activation_checkpointing_enable({"use_reentrant": False})
+    ids = torch.arange(3, 19)[None]
+    if layout == "padded":
+        inputs = prepare_gemma4_padding(ids.gt(6).long())
+    else:
+        positions = torch.cat([ids[:, :4], ids[:, :12]], 1) if layout in ("packed", "q_only", "prebuilt") else ids
+        inputs = {"position_ids": positions - 3, "attention_mask": torch.ones_like(ids)}
+        add_flash_attention_kwargs_from_position_ids(inputs)
+        if layout in ("q_only", "prebuilt"):
+            inputs.pop("cu_seq_lens_k")
+            inputs.pop("packed_sequence_slices_k")
+            # Two rows share one set of host boundaries.
+            ids = torch.cat((ids, ids + 1))
+            for name in ("position_ids", "attention_mask"):
+                inputs[name] = inputs[name].repeat(2, 1)
+            if layout == "prebuilt":
+                inputs["attention_mask"] = dict.fromkeys(config.layer_types)
+    inputs = torch.utils._pytree.tree_map_only(torch.Tensor, lambda x: x.to(device), inputs)
+    ids = ids.to(device)
+    api = get_torch_device()
+    previous = api.get_sync_debug_mode()
+    try:
+        api.set_sync_debug_mode("error")
+        logits = model(ids, **inputs, use_cache=False).logits
+        logits[:, -1].float().sum().backward()
+    finally:
+        api.set_sync_debug_mode(previous)
+    assert model.model.layers[0].self_attn.q_proj.weight.grad is not None
+    if layout in ("q_only", "prebuilt"):
+        with torch.no_grad():
+            single = model(ids[1:], position_ids=inputs["position_ids"][1:], use_cache=False).logits
+        torch.testing.assert_close(logits[1:], single)
