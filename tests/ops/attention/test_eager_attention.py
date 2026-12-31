@@ -550,13 +550,10 @@ def test_veomni_eager_skip_ulysses_skips_exchange(monkeypatch):
     assert weights is not None
 
 
-def test_eager_normalization_and_mask_utils_ulysses_routing(monkeypatch):
-    """``eager`` normalizes to ``veomni_eager`` only under ``MODELING_BACKEND=veomni``."""
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
-    assert OpsImplementationConfig(attn_implementation="eager").attn_implementation == "veomni_eager"
-
-    monkeypatch.setenv("MODELING_BACKEND", "hf")
-    assert OpsImplementationConfig(attn_implementation="eager").attn_implementation == "eager"
+def test_eager_normalization_and_mask_utils_ulysses_routing():
+    """``eager`` normalizes to ``veomni_eager`` only under ``modeling_backend='veomni'``."""
+    assert OpsImplementationConfig.normalize_attention_backend("eager", modeling_backend="veomni") == "veomni_eager"
+    assert OpsImplementationConfig.normalize_attention_backend("eager", modeling_backend="hf") == "eager"
 
     assert _resolve_skip_ulysses("eager", {}) is True
     assert _resolve_skip_ulysses("veomni_eager", {}) is False

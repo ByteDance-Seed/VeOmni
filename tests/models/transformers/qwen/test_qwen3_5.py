@@ -356,7 +356,6 @@ def test_qwen3_5_attention_binds_ops_and_runs_eager_forward_without_npu_varlen_h
         recorded.append(kwargs)
         return ([0, 6], None, None)
 
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     monkeypatch.setattr(fla_npu, "precompute_varlen_metadata", fake_precompute)
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["full_attention", "full_attention"])

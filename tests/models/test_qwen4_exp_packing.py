@@ -8,11 +8,16 @@ GDN, and PLE packing live on the text stack inside the registered
 
 import importlib
 
+import pytest
 import torch
 from transformers import Qwen4ExpConfig
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _load_text_model_class():
@@ -20,7 +25,7 @@ def _load_text_model_class():
     return module.Qwen4ExpTextModel
 
 
-def _forward_varlen(model, input_ids: torch.Tensor, packed_seq_lens: tuple[int, ...]) -> torch.Tensor:
+def _forward_varlen(model, input_ids: torch.Tensor, packed_seq_lens: tuple[int, ...], *, slices=None) -> torch.Tensor:
     text_positions = torch.cat([torch.arange(length) for length in packed_seq_lens]).view(1, -1)
     position_ids = text_positions.unsqueeze(0).expand(4, -1, -1)
     cu_seq_lens_q = torch.tensor(
@@ -34,6 +39,7 @@ def _forward_varlen(model, input_ids: torch.Tensor, packed_seq_lens: tuple[int, 
         attention_mask=None,
         use_cache=False,
         cu_seq_lens_q=cu_seq_lens_q,
+        packed_sequence_slices=slices,
     ).last_hidden_state
 
 
@@ -61,7 +67,8 @@ def test_qwen4_exp_packed_matches_separate_outputs_and_gradients():
 
     packed_seq_lens = (5, 7)
     input_ids = torch.randint(0, config.vocab_size, (1, sum(packed_seq_lens)))
-    packed_output = _forward_varlen(packed_model, input_ids, packed_seq_lens)
+    # Stale host slices have the right count and total but the wrong interior boundary.
+    packed_output = _forward_varlen(packed_model, input_ids, packed_seq_lens, slices=((0, 6), (6, 12)))
     separate_output = torch.cat(
         [
             _forward_varlen(separate_model, segment, (segment.shape[1],))

@@ -15,14 +15,13 @@
 import math
 import os
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from ..ops.registry import OpsSelection
 from ..utils import logging
-from ..utils.env import get_env
 
 
 if TYPE_CHECKING:
@@ -741,56 +740,6 @@ def validate_low_precision_reduce_scatter_comm(
     return True
 
 
-SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8")
-
-
-def normalize_low_precision_all_gather(value) -> tuple[str, ...]:
-    """Validate and normalize ``low_precision_all_gather`` into canonical mode names.
-
-    Returns ``()`` when disabled (standard ``mixed_precision.param_dtype`` all-gather).
-    Accepts ``None``, ``"none"``/``["none"]``, a single mode string (e.g. ``"mxfp8"``), or
-    a sequence of mode strings (e.g. ``["fp8", "mxfp8"]``). Rejects booleans and unknown modes.
-    """
-    if value is None:
-        return ()
-    if isinstance(value, bool):
-        raise ValueError(
-            "low_precision_all_gather must be a mode name or list of mode names "
-            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), not a boolean."
-        )
-    if isinstance(value, str):
-        raw_items = [value]
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        raw_items = list(value)
-    else:
-        raise ValueError(
-            "low_precision_all_gather must be a mode name or list of mode names "
-            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), got {type(value).__name__}."
-        )
-    if not raw_items:
-        return ()
-    modes: list[str] = []
-    for item in raw_items:
-        if not isinstance(item, str):
-            raise ValueError(f"low_precision_all_gather entries must be strings, got {type(item).__name__}.")
-        mode = item.strip().lower()
-        if mode == "none":
-            if len(raw_items) > 1:
-                raise ValueError("low_precision_all_gather cannot combine 'none' with other modes.")
-            return ()
-        if mode not in SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES:
-            raise ValueError(
-                f"Unsupported low_precision_all_gather mode {item!r}; expected one of "
-                f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty to use "
-                "mixed_precision.param_dtype such as bfloat16)."
-            )
-        if mode not in modes:
-            modes.append(mode)
-    if "auto" in modes:
-        return ("auto",)
-    return tuple(sorted(modes))
-
-
 def validate_expert_fsdp_shard_dim(dim, *, fsdp_mode="fsdp2"):
     """Validate an explicit expert FSDP placement independently of its optimizer."""
     if dim is not None and (type(dim) is not int or dim not in (0, 1) or fsdp_mode not in ("fsdp2", "hyper_fsdp2")):
@@ -880,19 +829,6 @@ class FSDPConfig:
             "help": "Override EP expert FSDP sharding: 0 keeps whole experts, 1 splits hidden dimensions. Null preserves existing placement/Muon policy. Dim 0 requires evenly divisible local expert stacks."
         },
     )
-    low_precision_all_gather: List[str] = field(
-        default_factory=list,
-        metadata={
-            "help": (
-                "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
-                "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
-                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
-                "projections), 'auto' (all supported low-precision ops bound on the model), or 'none' "
-                "to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed precision, "
-                "no CPU offload, and no torch.compile."
-            )
-        },
-    )
     low_precision_reduce_scatter_comm: bool = field(
         default=False,
         metadata={
@@ -944,7 +880,6 @@ class FSDPConfig:
             )
         if self.fsdp_scope not in ("module", "model"):
             raise ValueError(f"Unsupported fsdp_scope={self.fsdp_scope!r}; expected 'module' or 'model'.")
-        self.low_precision_all_gather = list(normalize_low_precision_all_gather(self.low_precision_all_gather))
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
             self.low_precision_reduce_scatter_comm,
@@ -1690,7 +1625,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "linear_implementation": frozenset({"qat"}),
     "kv_round_implementation": frozenset({"none", "triton"}),
     "load_balancing_loss_implementation": frozenset(),
-    "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
+    "cross_entropy_loss_implementation": frozenset({"chunk_loss", "cce"}),
     "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "qat"}),
     "engram_implementation": frozenset({"tilelang"}),
     "moe_router_implementation": frozenset({"tilelang"}),
@@ -1703,6 +1638,7 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
+    "cross_entropy_loss_implementation": frozenset({"cce"}),
     "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
@@ -1826,7 +1762,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "Attention implementation. Short names (eager, flash_attention_2, flex_attention, "
             "aiter, magi_attention, sage_attention, sdpa) rewrite to the matching veomni_* adapter when "
-            "MODELING_BACKEND=veomni. Pass a veomni_* name to select that adapter directly."
+            "modeling_backend='veomni'. Pass a veomni_* name to select that adapter directly."
         },
     )
     moe_implementation: Optional[str] | OpsSelection = field(
@@ -1847,7 +1783,16 @@ class OpsImplementationConfig:
             "requires VeOmni-patched modeling that passes hidden_states=/weights= to "
             "self.loss_function; unpatched HF models raise) | 'chunk_loss' (chunked "
             "F.linear+CE, hardware-agnostic) | 'eager' (PyTorch F.cross_entropy). "
+            "'cce' streams vocabulary tiles on Ascend for BF16 linear cross entropy. "
             "Unset: 'liger_kernel' on GPU/MLU, 'chunk_loss' on NPU."
+        },
+    )
+    qhc_inject_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp residual injection after attention and MLP. 'eager' uses broadcast multiplication "
+            "and addition. 'triton' combines both operations on Ascend for BF16 and FP32, "
+            "and supports FP16 on A3 with up to 16 streams."
         },
     )
     rms_norm_implementation: Optional[str] = field(
@@ -1915,7 +1860,8 @@ class OpsImplementationConfig:
             "'fla' (default) uses fla.modules.FusedRMSNormGated (requires flash-linear-attention, GPU, MLU, or NPU). "
             "'eager' uses the HuggingFace Qwen3_5RMSNormGated. "
             "'torch_npu' uses npu_rms_norm, fuses a SiLU gate with npu_swiglu (Qwen3.5), "
-            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type)."
+            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type). "
+            "'triton' opts into fused forward/backward on Ascend (requires triton-ascend)."
         },
     )
     causal_conv1d_implementation: str = field(
@@ -1926,6 +1872,7 @@ class OpsImplementationConfig:
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "
             "'triton' uses the vendored Triton-Ascend kernel (requires triton-ascend, NPU). "
+            "'fla_npu' uses the AscendC convolution with 128-wide heads on NPU. "
             "Only affects varlen (dyn_bsz) training; a non-eager value on hardware without a "
             "matching backend raises when the model resolves its kernel."
         },
@@ -1973,7 +1920,14 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
-    qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
+    qhc_implementation: Literal["eager", "cann"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp gated residual mixing. 'eager' preserves module calls. "
+            "'cann' uses CANN TextGatedResidual and TextGatedResidualGrad for BF16/FP16."
+        },
+    )
+    qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp QSA sparse attention. 'eager' expands the compact global token "
@@ -1981,6 +1935,8 @@ class OpsImplementationConfig:
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
+            "Set kwargs.use_triton_mask to true to enable Triton-Ascend mask preparation. "
+            "If omitted, VEOMNI_QSA_TRITON_MASK is read once at configuration time (default off). "
             "Both fused backends cover training forward/backward only, no KV cache, and raise on an "
             "attention mask. Nonzero attention dropout falls back to eager with a warning."
         },
@@ -2078,55 +2034,79 @@ class OpsImplementationConfig:
             "only chooses the implementation."
         },
     )
+    modeling_backend: InitVar[Literal["veomni", "hf"]] = "veomni"
+
+    _VEOMNI_ATTENTION_NAMES: ClassVar[Dict[str, str]] = {
+        "eager": "veomni_eager",
+        "flash_attention_2": "veomni_flash_attention_2",
+        "flash_attention_3": "veomni_flash_attention_3",
+        "flash_attention_4": "veomni_flash_attention_4",
+        "flex_attention": "veomni_flex_attention",
+        "magi_attention": "veomni_magi_attention",
+        "sage_attention": "veomni_sage_attention",
+        "sdpa": "veomni_sdpa",
+    }
+    _HF_ATTENTION_NAMES: ClassVar[Dict[str, str]] = {v: k for k, v in _VEOMNI_ATTENTION_NAMES.items()}
 
     @staticmethod
-    def validate_hub_attention_backend(implementation: Optional[str]) -> None:
-        """Reject unsupported Hub attention requests before HF kernel preloading."""
-        if implementation not in (
+    def resolve_attention_backend(
+        implementation: Optional[str],
+        *,
+        modeling_backend: Literal["veomni", "hf"] = "veomni",
+        veomni_names: bool = True,
+    ) -> Optional[str]:
+        """Validate and normalize an attention implementation for ``modeling_backend``."""
+        if modeling_backend not in ("veomni", "hf"):
+            raise ValueError(f"Unsupported modeling_backend {modeling_backend!r}; expected 'veomni' or 'hf'.")
+
+        aliases = _DEPRECATED_IMPLEMENTATION_ALIASES["attn_implementation"]
+        if implementation in aliases:
+            replacement = aliases[implementation]
+            OpsImplementationConfig._warn_deprecated("attn_implementation", implementation, replacement)
+            implementation = replacement
+
+        if implementation in _AITER_ATTENTION_IMPLEMENTATIONS:
+            from ..utils.device import IS_NPU_AVAILABLE
+
+            if IS_NPU_AVAILABLE:
+                raise ValueError(
+                    f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend."
+                )
+            if modeling_backend != "veomni":
+                raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
+            if implementation == "veomni_flash_attention_aiter_with_sp":
+                raise ValueError(
+                    "veomni_flash_attention_aiter_with_sp is not a supported attention implementation; "
+                    "use 'aiter' or 'veomni_flash_attention_aiter'."
+                )
+
+        if implementation in (
             "flash_attention_2_hub",
             "flash_attention_3_hub",
             "veomni_flash_attention_2_hub",
             "veomni_flash_attention_3_hub",
         ):
-            return
+            from ..utils.device import IS_NPU_AVAILABLE
 
-        from ..utils.device import IS_NPU_AVAILABLE
+            if IS_NPU_AVAILABLE:
+                raise ValueError(
+                    f"{implementation} is not supported on Ascend NPU; "
+                    "select a supported non-Hub attention backend instead."
+                )
+            if modeling_backend != "veomni":
+                raise ValueError(f"{implementation} requires modeling_backend='veomni'.")
 
-        if IS_NPU_AVAILABLE:
-            raise ValueError(
-                f"{implementation} is not supported on Ascend NPU; "
-                "select a supported non-Hub attention backend instead."
-            )
-        if get_env("MODELING_BACKEND") != "veomni":
-            raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
-
-    @staticmethod
-    def validate_attention_backend(implementation: Optional[str]) -> None:
-        """Reject AITER where its VeOmni ROCm adapter cannot be installed."""
-        if implementation not in _AITER_ATTENTION_IMPLEMENTATIONS:
-            return
-
-        from ..utils.device import IS_NPU_AVAILABLE
-
-        if IS_NPU_AVAILABLE:
-            raise ValueError(f"{implementation} is not supported on Ascend NPU; AITER is an AMD ROCm-only backend.")
-        if get_env("MODELING_BACKEND") != "veomni":
-            raise ValueError(f"{implementation} requires MODELING_BACKEND=veomni.")
-        if implementation == "veomni_flash_attention_aiter_with_sp":
-            raise ValueError(
-                "veomni_flash_attention_aiter_with_sp is not a supported attention implementation; "
-                "use 'aiter' or 'veomni_flash_attention_aiter'."
-            )
+        return OpsImplementationConfig.normalize_attention_backend(
+            implementation, veomni_names=veomni_names, modeling_backend=modeling_backend
+        )
 
     @staticmethod
-    def normalize_hub_attention_backend(implementation: Optional[str]) -> Optional[str]:
-        """Validate Hub and AITER requests and resolve their registered VeOmni names."""
-        OpsImplementationConfig.validate_attention_backend(implementation)
-        OpsImplementationConfig.validate_hub_attention_backend(implementation)
-        return OpsImplementationConfig.normalize_attention_backend(implementation, veomni_names=False)
-
-    @staticmethod
-    def normalize_attention_backend(implementation: Optional[str], *, veomni_names: bool = True) -> Optional[str]:
+    def normalize_attention_backend(
+        implementation: Optional[str],
+        *,
+        veomni_names: bool = True,
+        modeling_backend: Literal["veomni", "hf"] = "veomni",
+    ) -> Optional[str]:
         """Normalize names without validating an intermediate config selection."""
         aliases = _DEPRECATED_IMPLEMENTATION_ALIASES["attn_implementation"]
         if implementation in aliases:
@@ -2138,25 +2118,16 @@ class OpsImplementationConfig:
             "flash_attention_2_hub": "veomni_flash_attention_2_hub",
             "flash_attention_3_hub": "veomni_flash_attention_3_hub",
         }.get(implementation, implementation)
-        if veomni_names and get_env("MODELING_BACKEND") == "veomni":
-            return {
-                "eager": "veomni_eager",
-                "flash_attention_2": "veomni_flash_attention_2",
-                "flash_attention_3": "veomni_flash_attention_3",
-                "flash_attention_4": "veomni_flash_attention_4",
-                "flex_attention": "veomni_flex_attention",
-                "magi_attention": "veomni_magi_attention",
-                "sage_attention": "veomni_sage_attention",
-                "sdpa": "veomni_sdpa",
-            }.get(implementation, implementation)
+        if veomni_names and modeling_backend == "veomni":
+            return OpsImplementationConfig._VEOMNI_ATTENTION_NAMES.get(implementation, implementation)
         return implementation
 
-    def __post_init__(self):
+    def __post_init__(self, modeling_backend: Literal["veomni", "hf"] = "veomni"):
         self._normalize_selections()
         self._apply_deprecated_aliases()
-        self.validate_attention_backend(self.attn_implementation)
-        self.validate_hub_attention_backend(self.attn_implementation)
-        self.attn_implementation = self.normalize_attention_backend(self.attn_implementation)
+        self.attn_implementation = self.resolve_attention_backend(
+            self.attn_implementation, modeling_backend=modeling_backend
+        )
         self._validate_implementations()
 
     _PER_SITE_FIELDS = (
@@ -2167,7 +2138,19 @@ class OpsImplementationConfig:
     )
 
     def _normalize_selections(self) -> None:
-        """Convert mapping-form per-site op fields into ``OpsSelection``."""
+        """Convert mapping-form op fields into ``OpsSelection``."""
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, dict):
+            if qsa.keys() - {"name", "kwargs", "overrides"} or not isinstance(qsa.get("kwargs", {}), dict):
+                raise ValueError("Set the QSA mask flag under qsa_attention_implementation.kwargs.use_triton_mask.")
+            qsa = OpsSelection.from_config_value(qsa)
+        if qsa == "torch_npu":
+            qsa = OpsSelection(name=qsa)
+        if isinstance(qsa, OpsSelection) and qsa.name == "torch_npu" and not qsa.kwargs:
+            # Resolve the legacy flag once and persist the choice without mutating a shared selection.
+            qsa = replace(qsa, kwargs={"use_triton_mask": os.getenv("VEOMNI_QSA_TRITON_MASK") == "1"})
+        self.qsa_attention_implementation = qsa
+
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)
             if isinstance(value, dict):
@@ -2278,7 +2261,25 @@ class OpsImplementationConfig:
                 return seen
             return [value]
 
-        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+        if self.qhc_implementation not in ("eager", "cann"):
+            raise ValueError("qhc_implementation must be 'eager' or 'cann'.")
+
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, OpsSelection):
+            if qsa.name != "torch_npu" or qsa.overrides:
+                raise ValueError("QSA attention mappings require name='torch_npu' and do not support site overrides.")
+            if qsa.kwargs.keys() - {"use_triton_mask"} or not isinstance(
+                qsa.kwargs.get("use_triton_mask", False), bool
+            ):
+                raise ValueError("qsa_attention_implementation.kwargs only accepts a boolean use_triton_mask.")
+        elif qsa not in (None, "eager", "tilelang", "torch_npu"):
+            raise ValueError(f"qsa_attention_implementation={qsa!r} must be 'eager', 'tilelang', 'torch_npu' or None.")
+
+        for field_name in (
+            "dllm_hole_attention_implementation",
+            "qhc_inject_implementation",
+            "wide_varlen_attention_implementation",
+        ):
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
@@ -2385,6 +2386,10 @@ class BaseModelArguments:
         default_factory=dict,
         metadata={"help": "Config for lora."},
     )
+    modeling_backend: Literal["veomni", "hf"] = field(
+        default="veomni",
+        metadata={"help": "Modeling backend to use ('veomni' or 'hf')."},
+    )
     ops_implementation: OpsImplementationConfig = field(default_factory=OpsImplementationConfig)
 
     _fqn_to_index_mapping_cache: ClassVar[Dict[str, Optional[Dict[str, int]]]] = {}
@@ -2405,6 +2410,14 @@ class BaseModelArguments:
         self.safetensor_idx_path = _resolve_hdfs_path(self.safetensor_idx_path)
         if self.tokenizer_path is None:
             self.tokenizer_path = self.config_path
+        if self.modeling_backend not in ("veomni", "hf"):
+            raise ValueError(f"Unsupported modeling_backend {self.modeling_backend!r}; expected 'veomni' or 'hf'.")
+        if self.modeling_backend == "hf":
+            attn = self.ops_implementation.attn_implementation
+            attn = OpsImplementationConfig._HF_ATTENTION_NAMES.get(attn, attn)
+            self.ops_implementation.attn_implementation = OpsImplementationConfig.resolve_attention_backend(
+                attn, modeling_backend="hf"
+            )
 
     def _safetensor_idx_path(self) -> Optional[str]:
         """Honour an explicit index path, else the one under ``model_path``."""

@@ -41,7 +41,7 @@ from tests.ops.tol import (
     EAGER_GRAD_RTOL,
     EAGER_RTOL,
 )
-from tests.ops.utils import make_grad_leaf
+from tests.ops.utils import make_grad_leaf, require_triton_ascend
 from veomni.ops import resolve_op
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss as chunk_loss_impl
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import npu
@@ -1019,6 +1019,15 @@ def test_for_causal_lm_loss_forwards_chunk_size_only_to_chunk_loss():
 @pytest.mark.parametrize(
     ("impl", "device"),
     (
+        pytest.param(
+            "cce",
+            "npu",
+            marks=[
+                pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU"),
+                pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator")),
+            ],
+            id="cce",
+        ),
         pytest.param("chunk_loss", "cpu", id="chunk-loss"),
         pytest.param(
             "liger_kernel",
@@ -1029,6 +1038,8 @@ def test_for_causal_lm_loss_forwards_chunk_size_only_to_chunk_loss():
     ),
 )
 def test_hidden_state_implementations_require_weight(impl: str, device: str):
+    if impl == "cce":
+        require_triton_ascend()
     if impl == "liger_kernel":
         pytest.importorskip("liger_kernel")
     with pytest.raises(RuntimeError, match="nonempty ``weight``"):
@@ -1037,3 +1048,96 @@ def test_hidden_state_implementations_require_weight(impl: str, device: str):
             torch.zeros(4, dtype=torch.long, device=device),
             _empty_weight(device),
         )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_npu_cce_scales_fp32_hidden_gradient_before_cast():
+    """Uniform logits make the unscaled gradient exactly halfway between BF16 values."""
+    require_triton_ascend()
+    hidden = torch.zeros(1, 128, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    weight = hidden.new_zeros((256, 128))
+    weight[0] = 1
+    weight[1] = 1 / 256
+    labels = torch.tensor([255], device="npu")
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    loss = impl(hidden, labels, weight, num_items_in_batch=4)
+    (grad,) = torch.autograd.grad(3 * loss, hidden)
+    expected = (weight.float().mean(dim=0, keepdim=True) * 0.75).bfloat16()
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("case", ["train_both", "all_ignored", "frozen_head", "frozen_hidden"])
+def test_npu_cce_sparse_labels_and_partial_vocab_tile(case):
+    """Check partial vocabulary tiles, sparse labels and selective gradient allocation."""
+    require_triton_ascend()
+    torch.manual_seed(371)
+    hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=case != "frozen_hidden")
+    # The fourth full tile reuses the first buffer before the final partial tile.
+    tile = 8192
+    vocab = 4 * tile + 256
+    weight = (torch.randn(vocab, 128, dtype=torch.bfloat16, device="npu") * 0.04).requires_grad_(case != "frozen_head")
+    labels = torch.randint(vocab, (73,), device="npu")
+    labels[:10:2] = torch.tensor([tile - 1, tile, 2 * tile, 3 * tile, vocab - 1], device="npu")
+    labels[1::2] = -100
+    if case == "all_ignored":
+        labels.fill_(-100)
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    loss = impl(hidden, labels, weight, num_items_in_batch=43)
+    ref = F.cross_entropy((hidden @ weight.t()).float(), labels, ignore_index=-100, reduction="sum") / 43
+    torch.testing.assert_close(loss, ref, atol=0.002, rtol=0.002)
+
+    # A discarded gradient is invisible to autograd.grad, so also check backward allocations.
+    allocations = set()
+    tile_outputs = []
+
+    class TrackGradBuffers(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            output = func(*args, **(kwargs or {}))
+            if func in (torch.ops.aten.empty.memory_format, torch.ops.aten.zeros.default):
+                allocations.add(output.shape)
+            if func == torch.ops.aten.mm.out and output.shape[1] in (tile, 256):
+                assert output.is_contiguous()
+                tile_outputs.append(output.data_ptr())
+            return output
+
+    inputs = tuple(t for t in (hidden, weight) if t.requires_grad)
+    with TrackGradBuffers():
+        actual = torch.autograd.grad(loss, inputs)
+    if case != "all_ignored":
+        # The two final recomputations must reuse the first two buffers, including the tail.
+        assert len(tile_outputs) == 5 and tile_outputs[3:] == tile_outputs[:2]
+    if not weight.requires_grad:
+        assert weight.shape not in allocations
+    if not hidden.requires_grad:
+        assert hidden[::2].shape not in allocations  # Only even rows are supervised.
+    expected = torch.autograd.grad(ref, inputs)
+    for grad, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(grad.float(), reference.float(), atol=0.0015, rtol=0.03)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_npu_cce_checks_bounds_after_ignore_mask():
+    """Keep custom ignore values distinct from invalid labels, even in a mixed batch."""
+    require_triton_ascend()
+    impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
+    hidden = torch.zeros(3, 128, device="npu", dtype=torch.bfloat16)
+    weight = torch.zeros(256, 128, device="npu", dtype=torch.bfloat16)
+    labels = torch.tensor([0, 256, 255], device="npu")
+
+    class NoDeviceScalar(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default and args[0].device.type == "npu":
+                raise AssertionError("CCE read a device scalar for valid labels")
+            return func(*args, **(kwargs or {}))
+
+    with NoDeviceScalar():
+        loss = impl(hidden, labels, weight, ignore_index=256)
+    expected = F.cross_entropy((hidden @ weight.t()).float(), labels, ignore_index=256)
+    torch.testing.assert_close(loss, expected)
+    for targets in ([0, 256, -100], [0, 256, 257]):
+        with pytest.raises(IndexError, match="out of bounds"):
+            impl(hidden, torch.tensor(targets, device="npu"), weight, ignore_index=256)
