@@ -190,6 +190,33 @@ def _apply_extra_parallel_dim(
     return state_dict
 
 
+_EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+_EP_SHARED_STEP_SUFFIX = ".__ep_step_shared"
+
+
+def _apply_extra_parallel_step_metadata(state_dict: Dict[str, Any]) -> None:
+    """Restore per-EP-rank step counters from checkpoint-only metadata."""
+    for suffix in (_EP_SHARED_STEP_SUFFIX, _EP_LOCAL_STEP_SUFFIX):
+        for key in [k for k in state_dict if k.startswith("state.") and k.endswith(suffix)]:
+            value = state_dict.pop(key)
+            fqn = key[len("state.") : -len(suffix)]
+            if not torch.is_tensor(value) or value.numel() != 1:
+                continue
+            step = value.reshape(())
+            if float(step.item()) < 0:
+                continue
+            step_key = f"state.{fqn}.step"
+            existing = state_dict.get(step_key)
+            if isinstance(existing, int):
+                state_dict[step_key] = int(step.item())
+            elif existing is not None and not torch.is_tensor(existing):
+                state_dict[step_key] = float(step.item())
+            elif torch.is_tensor(existing):
+                state_dict[step_key] = step.to(dtype=existing.dtype)
+            else:
+                state_dict[step_key] = step
+
+
 class ModelState(Stateful):
     """A wrapper around a model to make it stateful.
 
@@ -318,7 +345,13 @@ class OptimizerState(Stateful):
             assert self.optimizer._is_multi_optimizer, (
                 "ExtraParallel is enabled but optimizer is not a MultiOptimizer instance"
             )
-            vanilla_optim_sd = self.optimizer.state_dict()
+            # Saves stay sparse too: a dense state_dict would synthesize zero state
+            # for unstepped sub-optimizers and write it into the checkpoint.
+            vanilla_optim_sd = (
+                self.optimizer.state_dict_for_load()
+                if self._load
+                else self.optimizer._sparse_state_dict(parallel_state=self.parallel_state)
+            )
             optim_sd_with_extra_parallel_dim = self.get_state_dict_with_extra_parallel_dim_preprocess(
                 vanilla_optim_sd, "restore"
             )
@@ -326,8 +359,8 @@ class OptimizerState(Stateful):
 
         if getattr(self.optimizer, "_is_multi_optimizer", False):
             if self._load:
-                return self.optimizer.state_dict()
-            return self.optimizer._sparse_state_dict()
+                return self.optimizer.state_dict_for_load()
+            return self.optimizer._sparse_state_dict(parallel_state=self.parallel_state)
 
         return get_optimizer_state_dict(model=self.model, optimizers=self.optimizer)
 
@@ -339,6 +372,7 @@ class OptimizerState(Stateful):
             optim_state_without_extra_parallel_dim = self.get_state_dict_with_extra_parallel_dim_preprocess(
                 optim_state_from_dcp_load, "drop"
             )
+            _apply_extra_parallel_step_metadata(optim_state_without_extra_parallel_dim)
             # Delegate to MultiOptimizer (it will split/filter correctly)
             self.optimizer.load_state_dict(optim_state_without_extra_parallel_dim)
             return
