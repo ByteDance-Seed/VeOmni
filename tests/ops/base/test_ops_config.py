@@ -25,6 +25,19 @@ from veomni.models.configuration_base import get_veomni_config_class
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+def test_fused_hyper_megamhc_uses_mhc_selection_on_npu(monkeypatch):
+    from veomni.arguments import OpsImplementationConfig
+
+    monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", True)
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    assert OpsImplementationConfig().mhc_implementation == "eager"
+    cfg = OpsImplementationConfig(mhc_implementation="fused_hyper_megamhc")
+    assert cfg.mhc_implementation == "fused_hyper_megamhc"
+    monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    with pytest.raises(ValueError, match="fused_hyper_megamhc.*requires Ascend NPU"):
+        OpsImplementationConfig(mhc_implementation="fused_hyper_megamhc")
+
+
 def test_unset_field_uses_registry_variant_default(monkeypatch):
     from veomni.arguments import OpsImplementationConfig
     from veomni.ops import VeomniOp

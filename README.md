@@ -48,11 +48,12 @@ Our guiding principles when building VeOmni are:
 - [**Torch Distributed Checkpoint**](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html) for checkpoint.
 - Support for NVIDIA GPU, AMD ROCm, Ascend NPU, Cambricon MLU, and Intel GPU training.
 - Optional [**HyperParallel**](docs/key_features/hyper_parallel.md) acceleration backend for Ascend SuperPoD training, providing FSDP/HSDP and distributed Muon.
+- Optional [**HyperMulticore**](docs/usage/ops.md#hypermulticore) support for MegaMoE (Clamped SwiGLU and HotReplica), MegaGate, and MegaMHC.
 - Experiment tracking with wandb
 
 ## 📝 Upcoming Features and Changes
 
-- Proposed HyperParallel optimizations for Ascend NPU training, including high-performance modules and MegaMoE ([RFC #1413](https://github.com/ByteDance-Seed/VeOmni/issues/1413)).
+- Proposed HyperParallel optimizations for Ascend NPU training, including high-performance modules ([RFC #1413](https://github.com/ByteDance-Seed/VeOmni/issues/1413)).
 - VeOmni v0.2 Roadmap https://github.com/ByteDance-Seed/VeOmni/issues/268, https://github.com/ByteDance-Seed/VeOmni/issues/271
 - Vit balance tool https://github.com/ByteDance-Seed/VeOmni/issues/280
 - Validation dataset during training https://github.com/ByteDance-Seed/VeOmni/issues/247

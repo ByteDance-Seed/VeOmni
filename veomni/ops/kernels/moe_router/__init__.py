@@ -17,6 +17,7 @@
 from ...platform import NpuKernelRequirement
 from ...registry import register_op
 from .deepseek_v41 import eager as dsv41_eager
+from .deepseek_v41 import hyper_megagate
 from .deepseek_v41 import tilelang as dsv41_tilelang
 
 
@@ -38,4 +39,14 @@ register_op(
     wrapper=dsv41_tilelang.wrapper,
     requirement=_TILELANG_NPU,
     requires=("tile_kernels",),
+)
+
+register_op(
+    "moe_router",
+    "deepseek_v41",
+    "fused_hyper_megagate",
+    description="HyperMulticore sqrtsoftplus Top-K routing for text and vision tokens",
+    wrapper=hyper_megagate.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("hyper_multicore",),
 )
