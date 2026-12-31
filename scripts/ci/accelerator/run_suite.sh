@@ -24,4 +24,12 @@ if changed \
     args+=("--include-conditional=moe-ep-balance-$2")
 fi
 
+if [[ $2 == unit ]] && changed \
+    veomni/utils/comm_audit.py veomni/trainer/callbacks/comm_audit_callback.py \
+    tests/utils/test_comm_audit.py \
+    scripts/ci/accelerator/{run_suite.sh,runner.py} \
+    "scripts/ci/accelerator/suites/$manifest.json"; then
+    args+=(--include-conditional=rsi-telemetry-unit)
+fi
+
 exec uv run --frozen python -m scripts.ci.accelerator "${args[@]}"

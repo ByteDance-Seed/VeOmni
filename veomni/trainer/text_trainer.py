@@ -162,33 +162,41 @@ class TextTrainer:
             f"Train epochs: {args.train.num_train_epochs}."
         )
 
-        for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.base.train_dataloader, "set_epoch"):
-                self.base.train_dataloader.set_epoch(epoch)
-            self.base.state.epoch = epoch
+        try:
+            for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.base.train_dataloader, "set_epoch"):
+                    self.base.train_dataloader.set_epoch(epoch)
+                self.base.state.epoch = epoch
 
-            self.on_epoch_begin()
+                self.on_epoch_begin()
 
-            # Create a batch generator
-            self.base.data_iterator = VeOmniIter(
-                self.base.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
-            )
+                # Create a batch generator
+                self.base.data_iterator = VeOmniIter(
+                    self.base.train_dataloader,
+                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                )
 
-            for _ in range(self.base.start_step, args.train_steps):
-                try:
-                    self.train_step(self.base.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+                for _ in range(self.base.start_step, args.train_steps):
+                    try:
+                        self.train_step(self.base.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            self.on_epoch_end()
+                self.on_epoch_end()
 
-            self.base.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if args.data.dataloader.use_background_prefetcher:
-                self.base.data_iterator.stop()
+                self.base.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if args.data.dataloader.use_background_prefetcher:
+                    self.base.data_iterator.stop()
 
-        self.on_train_end()
+            self.on_train_end()
+        finally:
+            comm_audit_cb = getattr(self.base, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()

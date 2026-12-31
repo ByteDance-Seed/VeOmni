@@ -75,6 +75,7 @@ from .callbacks import (
     RESERVED_TRAINING_METRIC_NAMES,
     ChannelLossCallback,
     CheckpointCallback,
+    CommAuditCallback,
     EnvironMeterCallback,
     EvaluateCallback,
     GlobalStateCallback,
@@ -533,6 +534,7 @@ class BaseTrainer(Stateful, ABC):
         self.global_state_callback = GlobalStateCallback(trainer)
         self.evaluate_callback = EvaluateCallback(trainer)
         self.moe_monitor_callback = MoERouterMonitorCallback(trainer)
+        self.comm_audit_callback = CommAuditCallback(trainer)
         self.channel_loss_callback = ChannelLossCallback(trainer)
         # Ordered dispatch list. Callbacks own their ParallelState explicitly:
         # each captured it at construction (``Callback.parallel_state``), and
@@ -540,8 +542,8 @@ class BaseTrainer(Stateful, ABC):
         # (EnvironMeter, DCP checkpointer) are handed the state directly, so
         # no ambient ``use_parallel_state`` scope is needed around hook dispatch.
         #
-        # Compute channel-loss and MoE metrics after the meter resets the step
-        # metrics and before Wandb reads them.
+        # Compute channel-loss, MoE, and comm-audit metrics after the meter resets
+        # the step metrics and before Wandb reads them.
         self._callbacks = [
             self.environ_meter_callback,
             self.tqdm_callback,
@@ -556,6 +558,7 @@ class BaseTrainer(Stateful, ABC):
             self.checkpoint_callback,
             self.global_state_callback,
             self.moe_monitor_callback,
+            self.comm_audit_callback,
             self.wandb_callback,
             self.tensorboard_callback,
             self.evaluate_callback,
@@ -598,6 +601,9 @@ class BaseTrainer(Stateful, ABC):
             callback.on_train_begin(self.state)
 
     def on_train_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.finalize(self.state)
         for callback in self._callbacks:
             callback.on_train_end(self.state)
 
@@ -606,6 +612,9 @@ class BaseTrainer(Stateful, ABC):
             callback.on_epoch_begin(self.state)
 
     def on_epoch_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.suspend()
         for callback in self._callbacks:
             callback.on_epoch_end(self.state)
 
@@ -833,35 +842,42 @@ class BaseTrainer(Stateful, ABC):
             f"Train epochs: {args.train.num_train_epochs}."
         )
 
-        for epoch in range(self.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.train_dataloader, "set_epoch"):
-                self.train_dataloader.set_epoch(epoch)
-            self.state.epoch = epoch
+        try:
+            for epoch in range(self.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.train_dataloader, "set_epoch"):
+                    self.train_dataloader.set_epoch(epoch)
+                self.state.epoch = epoch
 
-            self.on_epoch_begin()
+                self.on_epoch_begin()
 
-            # Create a batch generator
-            self.data_iterator = VeOmniIter(
-                self.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
-            )
+                # Create a batch generator
+                self.data_iterator = VeOmniIter(
+                    self.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
+                )
 
-            for _ in range(self.start_step, args.train_steps):
-                try:
-                    self.train_step(self.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+                for _ in range(self.start_step, args.train_steps):
+                    try:
+                        self.train_step(self.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            self.on_epoch_end()
+                self.on_epoch_end()
 
-            self.start_step = 0
+                self.start_step = 0
 
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
 
-            if args.data.dataloader.use_background_prefetcher:
-                self.data_iterator.stop()
+                if args.data.dataloader.use_background_prefetcher:
+                    self.data_iterator.stop()
 
-        self.on_train_end()
+            self.on_train_end()
+        finally:
+            comm_audit_cb = getattr(self, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
 
         if "data_iterator" in locals() and args.data.dataloader.use_background_prefetcher:
             self.data_iterator.stop()

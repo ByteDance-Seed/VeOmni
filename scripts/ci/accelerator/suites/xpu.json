@@ -290,5 +290,16 @@
       "-x",
       "tests/optim/test_muon_unit.py"
     ]
+  },
+  {
+    "name": "rsi-telemetry-unit",
+    "suite": "unit",
+    "conditional": true,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_comm_audit.py"
+    ]
   }
 ]

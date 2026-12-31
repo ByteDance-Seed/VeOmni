@@ -169,16 +169,27 @@ def run_environ_meter(args):
         train_meter.add(micro_batch)
 
     delta_time = 0.1
-    train_metrics = train_meter.step(delta_time, global_step=1)
+    train_metrics = train_meter.step(delta_time, global_step=1, step_compute_s=float(rank + 1))
+    assert train_metrics["tokens/max_over_mean"] == pytest.approx(1)
+    assert train_metrics["tokens/seqlen_sq_max_over_mean"] == pytest.approx(1)
+    assert train_metrics["timing/straggler_imbalance_ratio"] == pytest.approx(2 * world_size / (world_size + 1))
+    if "memory/peak_device_used(GB)" in train_metrics:
+        assert train_metrics["memory/headroom(GB)"] + train_metrics["memory/peak_device_used(GB)"] == pytest.approx(
+            train_metrics["memory/vram_total(GB)"]
+        )
     print(train_metrics)
+    dist.destroy_process_group()
 
 
 def test_environ_meter():
+    nproc = min(8, _usable_devices())
+    if nproc < 2:
+        pytest.skip("requires at least two usable accelerators for cross-rank telemetry")
     port = 12345 + random.randint(0, 100)
 
     command = [
         "torchrun",
-        "--nproc_per_node=8",
+        f"--nproc_per_node={nproc}",
         f"--master_port={port}",
         "tests/utils/test_helper.py",
         "--model.config_path=test",
@@ -260,9 +271,13 @@ def save_determinism_state():
 
 @pytest.fixture(autouse=True)
 def _restore_determinism_state():
-    """Apply :func:`save_determinism_state` around every test in this file."""
+    """Apply :func:`save_determinism_state` and reset memory watermarks around every test."""
+    helper._reset_memory_meter_state()
     with save_determinism_state():
-        yield
+        try:
+            yield
+        finally:
+            helper._reset_memory_meter_state()
 
 
 def test_full_determinism_strict_controls_warn_only(monkeypatch):
@@ -418,6 +433,50 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
             assert torch.equal(before[index], after[index]), f"device {index} RNG state was not restored"
     finally:
         device_module.set_device(previous_device)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_device_peak_is_paired_before_max_and_shares_compile_reduction(monkeypatch):
+    gib = 1024**3
+    events = []
+    dev = SimpleNamespace(
+        max_memory_allocated=lambda: 18 * gib,
+        max_memory_reserved=lambda: 24 * gib,
+        memory_reserved=lambda: events.append("reserved") or 16 * gib,
+        mem_get_info=lambda: events.append("driver") or (62 * gib, 80 * gib),
+        memory_stats=lambda: {"inactive_split_bytes.all.peak": gib // 2},
+        reset_peak_memory_stats=lambda: events.append("reset"),
+    )
+    monkeypatch.setattr(helper, "get_torch_device", lambda: dev)
+
+    def reduce(values, op):
+        assert op == "max"
+        events.append("max")
+        assert values[9:14] == (18, 26, 2, 0.25, 0.5)
+        # A peer has more outside-allocator memory but a smaller paired peak,
+        # and reports a per-step retry delta of 3 while its cumulative retries are 0.
+        peer = [*values[:9], 20, 23, 8, 0.1, 0, 3, 2, 1, 2, 3, 4, 5.5, 3, 10, 1]
+        return [max(a, b) for a, b in zip(values, peer, strict=True)]
+
+    monkeypatch.setattr(helper, "all_reduce", reduce)
+    metrics = helper.compute_device_memory_metrics(extra_max_scalars=[4, 8])
+    assert events == ["reserved", "driver", "reset", "max"]
+    assert metrics["memory/step_alloc_retries"] == 3
+    assert metrics["memory/device_used(GB)"] == 20
+    assert metrics["memory/peak_device_used(GB)"] == 26
+    assert metrics["memory/non_pytorch(GB)"] == 8
+    assert metrics["memory/headroom(GB)"] == 54
+    assert metrics["memory/allocator_headroom(GB)"] == 56
+    assert metrics["memory/frag_ratio"] == 0.25
+    assert metrics["memory/inactive_split_peak(GB)"] == 0.5
+    assert metrics["memory/step_device_allocs"] == 3
+    assert metrics["memory/step_device_frees"] == 2
+    assert metrics["memory/step_ooms"] == 1
+    assert metrics["compile/triton_compiles_delta"] == 2
+    assert metrics["compile/triton_cache_hits_delta"] == 3
+    assert metrics["compile/triton_loads_delta"] == 4
+    assert metrics["compile/triton_load_ms"] == 5.5
+    assert metrics["_extra_max_reduced"] == [10, 8]
 
 
 if __name__ == "__main__":

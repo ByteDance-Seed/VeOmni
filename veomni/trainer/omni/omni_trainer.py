@@ -88,8 +88,10 @@ from ...utils.omni_helper import OmniEnvironMeter
 from ..base import VeOmniIter
 from ..callbacks import (
     CheckpointCallback,
+    CommAuditCallback,
     EvaluateCallback,
     GlobalStateCallback,
+    MoERouterMonitorCallback,
     ProfileTraceCallback,
     TensorBoardTraceCallback,
     TqdmCallback,
@@ -387,6 +389,8 @@ class OmniTrainer:
         """Build orchestrator trace callbacks + global / per-module checkpoint schedulers."""
         self.step_metrics_callback = OmniStepMetricsCallback(self)
         self.tqdm_callback = TqdmCallback(self)
+        self.moe_monitor_callback = MoERouterMonitorCallback(self)
+        self.comm_audit_callback = CommAuditCallback(self)
         self.wandb_callback = WandbTraceCallback(self)
         self.tensorboard_callback = TensorBoardTraceCallback(self)
         self.profile_callback = ProfileTraceCallback(self)
@@ -397,6 +401,8 @@ class OmniTrainer:
         self._callbacks = [
             self.step_metrics_callback,
             self.tqdm_callback,
+            self.moe_monitor_callback,
+            self.comm_audit_callback,
             self.wandb_callback,
             self.tensorboard_callback,
             self.profile_callback,
@@ -494,12 +500,18 @@ class OmniTrainer:
         self._run_callbacks("train_begin")
 
     def on_train_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.finalize(self.state)
         self._run_callbacks("train_end")
 
     def on_epoch_begin(self):
         self._run_callbacks("epoch_begin")
 
     def on_epoch_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.suspend()
         self._run_callbacks("epoch_end")
 
     def on_step_begin(self, micro_batches=None, **kwargs):
@@ -667,35 +679,44 @@ class OmniTrainer:
             f"Train epochs: {args.train.num_train_epochs}."
         )
 
-        for epoch in range(self.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.train_dataloader, "set_epoch"):
-                self.train_dataloader.set_epoch(epoch)
-            self.state.epoch = epoch
+        try:
+            for epoch in range(self.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.train_dataloader, "set_epoch"):
+                    self.train_dataloader.set_epoch(epoch)
+                self.state.epoch = epoch
 
-            self.on_epoch_begin()
+                self.on_epoch_begin()
 
-            self.data_iterator = VeOmniIter(
-                self.train_dataloader,
-                use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
-            )
+                self.data_iterator = VeOmniIter(
+                    self.train_dataloader,
+                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                )
 
-            step_fn = self.offline_cache_step if args.train.training_task == "offline_embedding" else self.train_step
-            for _ in range(self.start_step, args.train_steps):
-                try:
-                    step_fn(self.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+                step_fn = (
+                    self.offline_cache_step if args.train.training_task == "offline_embedding" else self.train_step
+                )
+                for _ in range(self.start_step, args.train_steps):
+                    try:
+                        step_fn(self.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            self.on_epoch_end()
+                self.on_epoch_end()
 
-            self.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                self.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
 
-            if args.data.dataloader.use_background_prefetcher:
-                self.data_iterator.stop()
+                if args.data.dataloader.use_background_prefetcher:
+                    self.data_iterator.stop()
 
-        self.on_train_end()
+            self.on_train_end()
+        finally:
+            comm_audit_cb = getattr(self, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
         if self.offline_cache_writer is not None:
             self.offline_cache_writer.finalize()
 
