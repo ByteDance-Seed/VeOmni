@@ -19,7 +19,10 @@ import traceback
 from collections import deque
 from typing import Any, Callable, Dict, Generator, Iterator, Optional
 
+import torch
+
 from ..utils import logging
+from ..utils.device import get_device_type
 from .dataset import get_length_fn
 
 
@@ -253,6 +256,23 @@ class TextBatchingStrategy(BaseBatchingStrategy):
         return len(self.buffer) == 0
 
 
+def _pin_batch_tensors(obj: Any) -> Any:
+    """Recursively pin CPU tensors in a collated micro-batch."""
+    if isinstance(obj, torch.Tensor):
+        if obj.device.type == "cpu" and not obj.is_pinned():
+            return obj.pin_memory()
+        return obj
+    if isinstance(obj, dict):
+        return {k: _pin_batch_tensors(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pin_batch_tensors(v) for v in obj]
+    if isinstance(obj, tuple):
+        if hasattr(obj, "_fields"):
+            return type(obj)(*(_pin_batch_tensors(v) for v in obj))
+        return tuple(_pin_batch_tensors(v) for v in obj)
+    return obj
+
+
 class DynamicBatchSizeDataLoader:
     """Dynamic batch DataLoader.
 
@@ -263,6 +283,7 @@ class DynamicBatchSizeDataLoader:
         num_micro_batch: num_micro_batch, if num_micro_batch == 1, return micro_batch for gradient accumulation
         length: length of dataloader, if length == -1, length = sys.maxsize, default len(dataloader)
         drop_last: if True, drop last batch if batch size < num_micro_batch
+        pin_memory: if True, pin CPU tensors in each collated micro-batch when running on an accelerator
 
     """
 
@@ -274,6 +295,7 @@ class DynamicBatchSizeDataLoader:
         num_micro_batch: int = 1,
         length: int = 0,
         drop_last: bool = True,
+        pin_memory: bool = False,
     ) -> None:
         self.batching_strategy = batching_strategy
         self.num_micro_batch = num_micro_batch
@@ -283,6 +305,7 @@ class DynamicBatchSizeDataLoader:
         self._collate_fn = collate_fn
         self._dataloader = dataloader
         self._drop_last = drop_last
+        self.pin_memory = bool(pin_memory)
         self._data_iter: Iterator
         self._resume = False
         self._batch_data_iter: Generator
@@ -311,6 +334,18 @@ class DynamicBatchSizeDataLoader:
     def __next__(self):
         return next(self._batch_data_iter)
 
+    def _maybe_pin(self, micro_batch: Any) -> Any:
+        if not self.pin_memory or get_device_type() == "cpu":
+            return micro_batch
+        try:
+            return _pin_batch_tensors(micro_batch)
+        except RuntimeError as exc:
+            logger.warning(
+                f"Failed to pin collated micro-batch memory; disabling pin_memory for remaining batches: {exc}"
+            )
+            self.pin_memory = False
+            return micro_batch
+
     def batch_data_generator(self):
         batch = []
 
@@ -322,6 +357,7 @@ class DynamicBatchSizeDataLoader:
                 micro_batch = self.batching_strategy.get_micro_batch(self.step)
                 if self._collate_fn:
                     micro_batch = self._collate_fn(micro_batch)
+                micro_batch = self._maybe_pin(micro_batch)
                 batch.append(micro_batch)
                 if len(batch) == self.num_micro_batch:
                     yield batch
@@ -341,6 +377,7 @@ class DynamicBatchSizeDataLoader:
                             micro_batch = self.batching_strategy.get_micro_batch(self.step)
                             if self._collate_fn:
                                 micro_batch = self._collate_fn(micro_batch)
+                            micro_batch = self._maybe_pin(micro_batch)
                             batch.append(micro_batch)
                             if len(batch) == self.num_micro_batch:
                                 yield batch
@@ -370,10 +407,11 @@ class DynamicBatchSizeDataLoader:
     def state_dict(self):
         # save state
         state = self.__dict__.copy()
-        # remove internal fields
+        # remove internal and runtime-only fields
         for k in list(state.keys()):
             if k.startswith("_"):
                 del state[k]
+        state.pop("pin_memory", None)
 
         # save dataloader state
         if hasattr(self._dataloader, "state_dict"):
@@ -388,6 +426,8 @@ class DynamicBatchSizeDataLoader:
         return copy.deepcopy(state)
 
     def load_state_dict(self, state: Dict[str, Any]):
+        state = dict(state)
+        state.pop("pin_memory", None)
         if state["num_micro_batch"] != self.num_micro_batch:
             logger.warning(
                 f"num_micro_batch changed: [ {state['num_micro_batch']} -> {self.num_micro_batch} ], will clear prefetch buffer"
