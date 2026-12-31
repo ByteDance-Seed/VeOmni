@@ -416,6 +416,16 @@
     ]
   },
   {
+    "name": "veomni-lora-native-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/lora/test_veomni_lora_native.py"
+    ]
+  },
+  {
     "name": "npu-unit-37",
     "suite": "unit",
     "conditional": false,

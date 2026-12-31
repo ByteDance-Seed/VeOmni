@@ -539,8 +539,9 @@ class VeOmniModelRuntime:
         ``share_expert_lora``). On resume (``lora_config['lora_adapter']`` set)
         the wrappers are rebuilt from the on-disk ``adapter_config.json`` (MoE
         mode lives in its ``veomni_lora`` block); otherwise a fresh adapter is
-        initialised from the yaml config. Either way the actual adapter
-        *weights* are streamed in later during parallelization
+        initialised from the yaml config. Materialized models load adapter
+        weights immediately in :meth:`VeOmniLoraModel.from_pretrained`, while
+        meta-device models stream them during parallelization
         (``build_parallelize_model`` with ``adapter_path``).
 
         Recognised ``lora_config`` keys (in addition to ``rank`` / ``alpha`` /

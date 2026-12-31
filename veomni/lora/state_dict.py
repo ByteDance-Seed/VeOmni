@@ -27,13 +27,12 @@ import os
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn as nn
 
 from ..utils import logging
 
 
 if TYPE_CHECKING:
-    import torch.nn as nn
-
     from .config import VeOmniLoraConfig
 
 
@@ -44,6 +43,8 @@ BIN_NAME = "adapter_model.bin"
 
 # Segments that identify a LoRA tensor in a live-model FQN.
 _LORA_SEGMENTS = ("lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B")
+# Standard embedding/output-head module names auto-saved by PEFT (peft.utils.constants.EMBEDDING_LAYER_NAMES).
+_PEFT_EMBEDDING_LAYER_NAMES = ("embed_tokens", "lm_head")
 # MoE expert LoRA spec sub-module names (see moe_layers).
 _MOE_SPEC_NAMES = ("gate_proj", "up_proj", "down_proj")
 
@@ -51,6 +52,99 @@ _MOE_SPEC_NAMES = ("gate_proj", "up_proj", "down_proj")
 def _is_lora_key(key: str) -> bool:
     parts = key.split(".")
     return any(seg in parts for seg in _LORA_SEGMENTS)
+
+
+def is_adapter_lora_key(parts: list[str], adapter_name: str) -> bool:
+    """True when ``parts`` names a LoRA tensor belonging to ``adapter_name``."""
+    return any(
+        i + 1 < len(parts) and parts[i] in _LORA_SEGMENTS and parts[i + 1] == adapter_name for i in range(len(parts))
+    )
+
+
+def collect_lora_adapter_parameters(
+    model: nn.Module,
+    adapter_name: str = "default",
+    config: VeOmniLoraConfig | None = None,
+) -> dict[str, nn.Parameter]:
+    """Return live-model parameters belonging to ``adapter_name`` (independent of ``requires_grad``)."""
+    if config is None:
+        get_cfg = getattr(model, "get_lora_config", None)
+        if callable(get_cfg):
+            try:
+                config = get_cfg(adapter_name)
+            except KeyError:
+                config = None
+
+    bias_policy = config.bias if config is not None else "none"
+    modules_to_save = list(config.modules_to_save) if (config and config.modules_to_save) else []
+
+    lora_bias_param_ids: set[int] = set()
+    if bias_policy == "lora_only":
+        from .layers import LoraLinear
+
+        for module in model.modules():
+            if isinstance(module, LoraLinear) and getattr(module.base_layer, "bias", None) is not None:
+                lora_bias_param_ids.add(id(module.base_layer.bias))
+
+    out: dict[str, nn.Parameter] = {}
+    for name, param in model.named_parameters():
+        parts = name.split(".")
+        keep = is_adapter_lora_key(parts, adapter_name)
+        if not keep and bias_policy == "all" and (name.endswith("bias") or ".bias" in name):
+            keep = True
+        if not keep and bias_policy == "lora_only" and id(param) in lora_bias_param_ids:
+            keep = True
+        if not keep and modules_to_save and ".modules_to_save." in name:
+            keep = True
+        if keep:
+            out[name] = param
+    return out
+
+
+def collect_optional_lora_embedding_parameters(
+    model: nn.Module,
+    adapter_name: str = "default",
+) -> dict[str, nn.Parameter]:
+    """Return optional PEFT-saved ``base_layer`` parameters on wrapped input/output heads.
+
+    When an output head (e.g. ``lm_head``) is targeted by dense LoRA, PEFT's
+    ``get_peft_model_state_dict`` auto-saves ``<head>.base_layer.*`` alongside
+    the LoRA tensors even when ``bias="none"`` and ``modules_to_save`` is unset.
+    """
+    from .layers import LoraLinear
+
+    head_ids: set[int] = set()
+    get_base = getattr(model, "get_base_model", None)
+    base = get_base() if callable(get_base) else model
+    for getter_name in ("get_input_embeddings", "get_output_embeddings"):
+        getter = getattr(base, getter_name, None)
+        if not callable(getter):
+            continue
+        try:
+            emb = getter()
+        except NotImplementedError:
+            continue
+        if isinstance(emb, nn.Module):
+            head_ids.add(id(emb))
+            inner_base = getattr(emb, "base_layer", None)
+            if isinstance(inner_base, nn.Module):
+                head_ids.add(id(inner_base))
+
+    out: dict[str, nn.Parameter] = {}
+    for fqn, module in model.named_modules():
+        if not isinstance(module, LoraLinear) or adapter_name not in module.lora_A:
+            continue
+        leaf_name = fqn.rsplit(".", 1)[-1]
+        if (
+            id(module) not in head_ids
+            and id(module.base_layer) not in head_ids
+            and leaf_name not in _PEFT_EMBEDDING_LAYER_NAMES
+        ):
+            continue
+        prefix = f"{fqn}.base_layer." if fqn else "base_layer."
+        for pname, param in module.base_layer.named_parameters(remove_duplicate=False):
+            out[prefix + pname] = param
+    return out
 
 
 def strip_adapter_name(key: str, adapter_name: str) -> str:
@@ -81,24 +175,12 @@ def get_lora_state_dict(
     """Collect the adapter-only state dict in PEFT on-disk key format.
 
     Replaces ``peft.get_peft_model_state_dict``: returns ``lora_A`` / ``lora_B``
-    weights (plus, per ``bias`` policy, trainable biases and, if configured,
+    weights (plus, per ``bias`` policy, adapter biases and, if configured,
     ``modules_to_save`` copies), with the adapter-name infix stripped so the
     keys match a stock PEFT ``adapter_model`` file.
     """
-    full = dict(model.named_parameters())
-    bias_policy = config.bias if config is not None else "none"
-    modules_to_save = list(config.modules_to_save) if (config and config.modules_to_save) else []
-
-    out: dict[str, torch.Tensor] = {}
-    for name, param in full.items():
-        keep = _is_lora_key(name)
-        if not keep and bias_policy != "none" and name.endswith("bias") and param.requires_grad:
-            keep = True
-        if not keep and modules_to_save and ".modules_to_save." in name:
-            keep = True
-        if keep:
-            out[strip_adapter_name(name, adapter_name)] = param
-    return out
+    params = collect_lora_adapter_parameters(model, adapter_name=adapter_name, config=config)
+    return {strip_adapter_name(name, adapter_name): param for name, param in params.items()}
 
 
 def _find_adapter_file(adapter_path: str) -> tuple[str, bool]:
@@ -119,7 +201,15 @@ def load_adapter_state_dict(adapter_path: str, device: str = "cpu") -> dict[str,
         from safetensors.torch import load_file
 
         return load_file(file_path, device=device)
-    return torch.load(file_path, map_location=device, weights_only=True)
+    loaded = torch.load(file_path, map_location=device, weights_only=True)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected adapter checkpoint {file_path!r} to be a state dict, got {type(loaded).__name__}.")
+    for key, value in loaded.items():
+        if not isinstance(key, str) or not isinstance(value, torch.Tensor) or value.is_meta:
+            raise ValueError(
+                f"Expected materialized tensor for adapter key {key!r} in {file_path!r}, got {type(value).__name__}."
+            )
+    return loaded
 
 
 def save_adapter_file(
