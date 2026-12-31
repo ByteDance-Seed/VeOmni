@@ -57,7 +57,9 @@ when the selected implementation runs.
 | `load_balancing_loss` | `standard` | `eager`, `triton` |
 | `rms_norm_gated` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `torch_npu`, [`triton`](../../docs/usage/gdn_gated_rmsnorm_triton.md) (Triton-Ascend) |
 | `causal_conv1d` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `triton` (Triton-Ascend), [`fla_npu`](../../docs/usage/ops.md#qwen4-exp-gdn-convolution-on-ascend) (Ascend NPU, requires `fla_npu`) |
+| `causal_conv1d_update` | `standard` | `eager`, `fla` (CUDA, MLU, NPU) |
 | `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `triton` (Triton-Ascend), `fla_npu` |
+| `recurrent_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU) |
 | `qhc` | `standard` | `eager`, [`cann`](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing) (Ascend NPU) |
 | `qhc_inject` | `standard` | `eager`, [`triton`](../../docs/usage/ops.md#qwen4-exp-residual-injection) (Triton-Ascend) |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
