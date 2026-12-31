@@ -30,6 +30,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
 from transformers.models.gemma3.modeling_gemma3 import Gemma3ForCausalLM as HFGemma3ForCausalLM
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import (
     assert_eager_matches_hf,
     eager_ops_config,
@@ -37,7 +38,10 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_gemma3_text_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _build_ours(config: Gemma3TextConfig, ops: SimpleNamespace | None = None):
@@ -179,6 +183,7 @@ def test_gemma3_routes_full_and_sliding_flex_masks(monkeypatch, available_nvidia
     assert full_mask.mask_mod(zero, zero, query_idx, torch.tensor(0))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Gemma 3 packed FlexAttention requires CUDA")
 def test_gemma3_packed_flex_matches_independent_samples_from_input_ids():
     device = torch.device(get_device_type())
@@ -217,6 +222,7 @@ def test_gemma3_packed_flex_matches_independent_samples_from_input_ids():
     torch.testing.assert_close(packed_logits[:, 3:], second_logits, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Gemma 3 packed FlexAttention requires CUDA")
 def test_gemma3_packed_flex_matches_independent_samples_on_cuda():
     device = torch.device(get_device_type())
@@ -311,6 +317,7 @@ def test_gemma3_builds_global_pack_aware_flex_masks_with_ulysses(monkeypatch, av
         assert not block_mask.mask_mod(zero, zero, torch.tensor(5), torch.tensor(4))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Gemma 3 FlexAttention backward requires CUDA")
 def test_gemma3_flex_matches_math_sdpa_forward_and_backward():
     device = torch.device(get_device_type())
@@ -379,3 +386,66 @@ def test_gemma3_sliding_window_cached_decode_matches_hf():
     torch.testing.assert_close(ours_decode.logits, hf_decode.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(hf_decode.logits, hf_full.logits[:, -1:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(ours_decode.logits, ours_full.logits[:, -1:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Gemma 3 Ascend FA2")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("layout", ["dense", "packed", "positions", "padding", "cu_only"])
+def test_gemma3_npu_fa2_sliding_window(layout):
+    """A single local layer can only backpropagate to tokens inside its document and window."""
+    from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
+
+    torch.manual_seed(42)
+    config = _tiny_config(layer_types=["sliding_attention"])
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    device = get_device_type()
+    model = _build_ours(config, ops).model.to(device, dtype=torch.bfloat16).train()
+    inputs = {}
+    positions = torch.cat((torch.arange(4), torch.arange(12)))[None]
+    if layout == "cu_only":
+        inputs["cu_seq_lens_q"] = torch.tensor([0, 4, 16], dtype=torch.int32, device=device)
+    elif layout == "positions":
+        inputs["position_ids"] = (positions + 2).to(device)
+    elif layout == "padding":
+        inputs["attention_mask"] = (torch.arange(16, device=device) >= 4)[None].long()
+    elif layout == "packed":
+        inputs["position_ids"] = positions
+        add_flash_attention_kwargs_from_position_ids(inputs)
+        inputs = {key: x.to(device) if torch.is_tensor(x) else x for key, x in inputs.items()}
+
+    x = torch.randn(1, 16, config.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
+    out = model(inputs_embeds=x, use_cache=False, **inputs).last_hidden_state
+    for pos in (4, 15):
+        grad = torch.autograd.grad(out[0, pos, 0], x, retain_graph=pos == 4)[0]
+        first = max(0 if layout == "dense" else 4, pos + 1 - config.sliding_window)
+        indices = torch.arange(16, device=device)
+        torch.testing.assert_close(grad[0].ne(0).any(-1), (indices >= first) & (indices <= pos))
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Gemma 3 Ascend FA2")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@torch.no_grad()
+def test_gemma3_npu_fa2_cached_prefill():
+    """Changing a key outside the last window cannot affect a single local layer."""
+    torch.manual_seed(42)
+    config = _tiny_config(layer_types=["sliding_attention"])
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_flash_attention_2"
+    device = get_device_type()
+    model = _build_ours(config, ops).to(device, dtype=torch.bfloat16).eval()
+    ids = torch.arange(3, 4 + config.sliding_window, device=device)[None].repeat(2, 1)
+    ids[1, 0] = 30
+    logits = model(ids, use_cache=True).logits
+    torch.testing.assert_close(logits[0, -1], logits[1, -1], atol=0, rtol=0)
+    assert not torch.equal(logits[0, -2], logits[1, -2])
+    prefix = model(ids[:, :-2], use_cache=True)
+    suffix = model(ids[:, -2:], cache=prefix.cache, use_cache=True)
+    torch.testing.assert_close(suffix.logits[0, -1], suffix.logits[1, -1], atol=0, rtol=0)
+    assert not torch.equal(suffix.logits[0, -2], suffix.logits[1, -2])
+    padded = torch.nn.functional.pad(ids, (1, 0))
+    mask = padded.ne(0).long()
+    prefix = model(padded[:, :-2], attention_mask=mask[:, :-2], use_cache=True)
+    suffix = model(padded[:, -2:], attention_mask=mask, cache=prefix.cache, use_cache=True)
+    torch.testing.assert_close(suffix.logits[0, -1], suffix.logits[1, -1], atol=0, rtol=0)
+    assert not torch.equal(suffix.logits[0, -2], suffix.logits[1, -2])

@@ -23,7 +23,8 @@ from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
 from .....distributed.parallel_state import get_parallel_state
 from .....utils import logging
-from ..helper import ensure_npu_host_cu_seqlens
+from .....utils.device import IS_NPU_AVAILABLE
+from ..helper import _lengths_from_packed_slices, ensure_npu_host_cu_seqlens
 from ..ulysses import (
     prepare_ulysses_qkv,
     restore_ulysses_output,
@@ -122,6 +123,141 @@ def bind_flash_attention_forward(implementation: str) -> Callable[..., tuple[tor
     bound_flash_attention_forward.__name__ = f"flash_attention_forward_{implementation}"
     bound_flash_attention_forward.__qualname__ = bound_flash_attention_forward.__name__
     return bound_flash_attention_forward
+
+
+def _gemma3_npu_segments(kwargs: dict, batch: int, length: int) -> tuple[torch.Tensor, tuple[int, ...], int]:
+    """Resolve host boundaries once for both Band and HF FA2 self-attention."""
+    cu = kwargs["cu_seq_lens_q"]
+    kv = kwargs.get("cu_seq_lens_k")
+    slices = kwargs.get("packed_sequence_slices")
+    if slices is not None and (kv is None or kv is cu or kwargs.get("packed_sequence_slices_k") == slices):
+        _lengths_from_packed_slices(slices, cu_seqlens=cu, name="packed_sequence_slices")
+        if kv is not None and kv.shape != cu.shape:
+            raise ValueError("Gemma 3 self-attention requires matching Q/K slices.")
+        ends = tuple(end for _, end in slices)
+    else:
+        # Standalone calls may supply only cumulative lengths, without collator metadata.
+        host = ensure_npu_host_cu_seqlens(kwargs, "npu")
+        q = host["cu_seq_lens_q"]
+        k = host.get("cu_seq_lens_k")
+        if k is not None and not torch.equal(q, k):
+            raise ValueError("Gemma 3 self-attention requires matching Q/K boundaries.")
+        boundaries = q.tolist()
+        if not boundaries or boundaries[0] != 0:
+            raise ValueError("Expected cumulative lengths starting at zero.")
+        ends = tuple(boundaries[1:])
+    if batch > 1 and ends and ends[-1] == length:
+        ends = tuple(row * length + end for row in range(batch) for end in ends)
+    if not ends or ends[-1] != batch * length:
+        raise ValueError("Gemma 3 segments must cover the flattened batch.")
+    lengths = [b - a for a, b in zip((0, *ends[:-1]), ends, strict=True)]
+    if min(lengths) <= 0:
+        raise ValueError("Gemma 3 requires nonempty segments.")
+    return torch.tensor((0, *ends), dtype=torch.int32, device="cpu"), ends, max(lengths)
+
+
+def _gemma3_npu_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    *,
+    sliding_window: int,
+    dropout: float,
+    softmax_scale: Optional[float],
+    target_dtype: Optional[torch.dtype],
+    position_ids: Optional[torch.Tensor] = None,
+    segment_ends: tuple[int, ...] = (),
+    **kwargs,
+) -> torch.Tensor:
+    """Apply the causal Gemma 3 window after any Ulysses redistribution."""
+    from torch_npu import npu_fusion_attention
+    from transformers.integrations.npu_flash_attention import get_attn_mask_npu
+    from transformers.modeling_flash_attention_utils import fa_peft_integration_check
+
+    batch, length, heads, dim = query.shape
+    q, k, v = fa_peft_integration_check(query, key, value, target_dtype)
+    if sliding_window < 1 or kwargs.get("softcap") is not None or kwargs.get("block_table") is not None:
+        raise ValueError(
+            "Gemma 3 NPU sliding attention requires a positive window and non-paged attention without softcap."
+        )
+    # Gemma 3 counts the current token in the window. HF's Ascend FA2
+    # integration ignores window_size and would expose the entire prefix.
+    scale = dim**-0.5 if softmax_scale is None else softmax_scale
+    layout = "BSND"
+    options = dict(
+        sparse_mode=4, pre_tockens=sliding_window - 1, next_tockens=0, atten_mask=get_attn_mask_npu(q.device)
+    )
+    if segment_ends:
+        options.update(actual_seq_qlen=segment_ends, actual_seq_kvlen=segment_ends)
+        layout = "TND"
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+    elif attention_mask is not None and k.shape[1] != length:
+        # Cached queries correspond to the suffix of the retained keys. Count
+        # valid tokens so padding never consumes part of the local window.
+        valid = attention_mask[:, -k.shape[1] :].bool()
+        ranks = valid.int().cumsum(-1)
+        distance = ranks[:, -length:, None] - ranks[:, None, :]
+        blocked = ~valid[:, None, :] | (distance < 0) | (distance >= sliding_window)
+        out = npu_fusion_attention(
+            q,
+            k,
+            v,
+            heads,
+            layout,
+            scale=scale,
+            keep_prob=1.0 - dropout,
+            sparse_mode=0,
+            atten_mask=blocked[:, None].contiguous(),
+        )[0]
+        return out.masked_fill(~valid[:, -length:, None, None], 0)
+    elif attention_mask is not None:
+        # Move padding behind valid tokens without reading lengths back. Causality
+        # then hides every pad key, including for masks with interior holes.
+        if attention_mask.shape != (batch, length):
+            raise ValueError("Expected a 2D Gemma 3 padding mask.")
+        valid = attention_mask.bool()
+        ranks = valid.long().cumsum(-1)
+        # Assign distinct destinations to pads as well, so scatter has a unique inverse.
+        pads = torch.arange(length, device=q.device) - ranks + ranks[:, -1:]
+        dest = torch.where(valid, ranks - 1, pads)[:, :, None, None]
+        q, k, v = (torch.zeros_like(x).scatter(1, dest.expand_as(x), x) for x in (q, k, v))
+    elif position_ids is not None and batch == 1 and length > 1:
+        # Standalone position-only inputs can restart from a nonzero offset.
+        # Bound the device mask to one window of queries and its left context.
+        positions = position_ids.reshape(-1)
+        if positions.numel() != length:
+            raise ValueError("Expected one position per Gemma 3 token after redistribution.")
+        segments = (positions == positions.min()).int().cumsum(0)
+        offsets = torch.arange(length, device=q.device)
+        outputs = []
+        for start in range(0, length, sliding_window):
+            left = max(0, start + 1 - sliding_window)
+            stop = min(start + sliding_window, length)
+            distance = offsets[start:stop, None] - offsets[None, left:stop]
+            blocked = (distance < 0) | (distance >= sliding_window)
+            blocked |= segments[start:stop, None] != segments[None, left:stop]
+            outputs.append(
+                npu_fusion_attention(
+                    q[:, start:stop],
+                    k[:, left:stop],
+                    v[:, left:stop],
+                    heads,
+                    layout,
+                    scale=scale,
+                    keep_prob=1.0 - dropout,
+                    sparse_mode=0,
+                    atten_mask=blocked.contiguous(),
+                )[0]
+            )
+        return torch.cat(outputs, dim=1)
+    out = npu_fusion_attention(q, k, v, heads, layout, scale=scale, keep_prob=1.0 - dropout, **options)[0].reshape(
+        batch, length, heads, dim
+    )
+    if attention_mask is not None:
+        out = out.gather(1, dest.expand_as(out))
+        out = out.masked_fill(~valid[:, :, None, None], 0)
+    return out
 
 
 def flash_attention_forward(
@@ -264,13 +400,44 @@ def flash_attention_forward(
     if value_head_dim < head_dim:
         value = torch.nn.functional.pad(value, (0, head_dim - value_head_dim))
 
+    forward = _flash_attention_forward
+    if (
+        IS_NPU_AVAILABLE
+        and query.device.type == "npu"
+        and fa_kernel_implementation == "flash_attention_2"
+        and getattr(getattr(module, "config", None), "model_type", None) == "gemma3_text"
+        and is_causal
+        and not kwargs.pop("gemma3_vision_mask", False)
+        and (sliding_window is not None or "gemma3_text_metadata" in kwargs)
+    ):
+        metadata = kwargs.pop("gemma3_text_metadata", {})
+        if metadata.get("generated_positions"):
+            kwargs.pop("position_ids", None)
+        if kwargs.get("cu_seq_lens_q") is not None or kwargs.get("cu_seq_lens_k") is not None:
+            if kwargs.get("cu_seq_lens_q") is None or attention_mask is not None or query.shape[1] != key.shape[1]:
+                raise ValueError("Expected Gemma 3 self-attention segments without padding or cache.")
+            if "segments" not in metadata:
+                metadata["segments"] = _gemma3_npu_segments(kwargs, *query.shape[:2])
+            host, ends, maximum = metadata["segments"]
+            kwargs.update(cu_seq_lens_q=host, cu_seq_lens_k=host, max_length_q=maximum, max_length_k=maximum)
+            kwargs.pop("position_ids", None)
+            if sliding_window is not None:
+                kwargs["segment_ends"] = ends
+        if sliding_window is not None and (query.shape[1] == key.shape[1] or key.shape[1] > sliding_window):
+            # Band is right-aligned, so cached queries attend to the suffix of the retained keys.
+            if key.shape[1] < query.shape[1]:
+                raise ValueError("Gemma 3 NPU FA2 requires at least one key per query.")
+            if key.shape[1] != query.shape[1]:
+                kwargs.pop("position_ids", None)
+            forward = _gemma3_npu_sliding_attention
+
     # The bare ``flash_attention_2`` name in attention/__init__.py calls this too.
     kwargs = ensure_npu_host_cu_seqlens(kwargs, query.device.type)
     # Popped, not read: a caller (`wan`) may already have set it, and passing it
     # both explicitly and through ``**kwargs`` raises a duplicate-keyword TypeError.
     deterministic = _flash_deterministic(kwargs)
 
-    attn_output = _flash_attention_forward(
+    attn_output = forward(
         query,
         key,
         value,
