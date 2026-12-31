@@ -514,6 +514,7 @@ def _init_parallel_state(
     name: Optional[str] = "base",
     npu_ep_hccl_buffer_mib: Optional[int] = None,
     npu_ep_hccl_expansion_mode: Optional[str] = None,
+    global_ple_mesh: bool = False,
 ) -> "ParallelState":
     """
     Initialize a parallel state, register it under ``name``, and set it as the
@@ -571,6 +572,13 @@ def _init_parallel_state(
     extra_parallel_sizes = tuple(extra_parallel_sizes)
     extra_parallel_placement_innermost = tuple(extra_parallel_placement_innermost)
     extra_parallel_names = tuple(extra_parallel_names)
+    if global_ple_mesh and (
+        dict(zip(extra_parallel_names, extra_parallel_sizes)).get("ple", 1) <= 1
+        or pp_size != 1
+        or tp_size != 1
+        or dp_mode != "fsdp2"
+    ):
+        raise ValueError("global_ple_mesh requires FSDP2 with PLE enabled and PP=TP=1")
 
     # Note that Expert Parallel is included into Extra Parallel
     assert len(extra_parallel_sizes) == len(extra_parallel_placement_innermost) == len(extra_parallel_names), (
@@ -607,6 +615,7 @@ def _init_parallel_state(
         extra_parallel_only,
         npu_ep_hccl_buffer_mib,
         npu_ep_hccl_expansion_mode,
+        global_ple_mesh,
     )
     cached_state = _PARALLEL_STATE_CACHE.get(cache_key)
     if cached_state is not None:
@@ -704,10 +713,13 @@ def _init_parallel_state(
             # - ep_size=8, expert parallel device_mesh: (ep_replicate, ep_fsdp, ep)=(4, 32, 8)
             # Note that ep_size should be a factor of dp_shard_sp_size.
             param_mesh_shape, para_mesh_dim_names = [], []
-            if dp_replicate_size > 1:
+            global_table = para_name == "ple" and global_ple_mesh
+            if dp_replicate_size > 1 and not global_table:
                 param_mesh_shape.append(dp_replicate_size)
                 para_mesh_dim_names.append(f"{para_name}_replicate")
-            dp_shard_sp_size = device_mesh["dp_shard_sp"].size()
+            # PLE table owners retain exactly the flat-job row/column partition.
+            # Other axes keep the replica dimension and communicate within one node.
+            dp_shard_sp_size = device_mesh.size() if global_table else device_mesh["dp_shard_sp"].size()
             assert dp_shard_sp_size % para_size == 0, (
                 f"{para_name}_size({para_size}) must be a factor of dp_shard_sp_size({dp_shard_sp_size})"
             )
@@ -785,6 +797,7 @@ def init_parallel_state_from_config(accelerator: "AcceleratorConfig", name: Opti
         extra_parallel_sizes=extra_parallel_sizes,
         extra_parallel_placement_innermost=extra_parallel_placement_innermost,
         extra_parallel_names=extra_parallel_names,
+        global_ple_mesh=getattr(accelerator, "global_ple_mesh", False),
         dp_mode=accelerator.fsdp_config.fsdp_mode,
         async_enabled=accelerator.enable_async,
         skip_sp_gather_between_modules=accelerator.skip_sp_gather_between_modules,
