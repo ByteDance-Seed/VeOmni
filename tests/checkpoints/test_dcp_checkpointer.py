@@ -430,6 +430,41 @@ class TestCheckpointLayoutRoundTrip:
             f"optimizer state leaked into the weights directory: {sorted(weight_keys)}"
         )
 
+    def test_model_only_matches_full_checkpoint_conversion(self, mock_gps, tmp_path):
+        """Actual DCP writes preserve mixed dtype and frozen model tensors."""
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer, dcp_to_torch_state_dict
+
+        mock_gps.return_value = SimpleNamespace(dp_mode="fsdp2")
+        model = nn.Module()
+        model.vision = nn.Linear(3, 2, dtype=torch.float32)
+        model.ple = nn.Embedding(4, 3, dtype=torch.bfloat16)
+        model.mtp = nn.Linear(3, 2, dtype=torch.bfloat16)
+        model.vision.bias.requires_grad_(False)
+        optimizer = torch.optim.AdamW(model.parameters())
+        for param in model.parameters():
+            if param.requires_grad:
+                param.grad = torch.ones_like(param)
+        optimizer.step()
+        DistributedCheckpointer.save(str(tmp_path / "full"), {"model": model, "optimizer": optimizer}, global_steps=5)
+        DistributedCheckpointer.save(str(tmp_path / "light"), {"model": model}, global_steps=5)
+        full = tmp_path / "full" / "global_step_5" / "model"
+        light = tmp_path / "light" / "global_step_5" / "model"
+        assert (full / "optimizer" / ".metadata").is_file()
+        assert not (light / "optimizer").exists()
+        assert (light / "ckpt" / ".metadata").is_file()
+        assert list((light / "ckpt").glob("*.distcp"))
+        full_weights = dcp_to_torch_state_dict(full / "ckpt")
+        light_weights = dcp_to_torch_state_dict(light / "ckpt")
+        assert full_weights.keys() == light_weights.keys()
+        assert any("mtp" in key for key in light_weights)
+        for key in full_weights:
+            assert full_weights[key].dtype == light_weights[key].dtype
+            torch.testing.assert_close(full_weights[key], light_weights[key], rtol=0, atol=0)
+            torch.testing.assert_close(light_weights[key], model.state_dict()[key], rtol=0, atol=0)
+        assert light_weights["vision.weight"].dtype == torch.float32
+        assert light_weights["ple.weight"].dtype == torch.bfloat16
+        assert "vision.bias" in light_weights
+
     def test_resume_restores_weights_optimizer_and_scheduler(self, mock_gps, tmp_path):
         from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
 

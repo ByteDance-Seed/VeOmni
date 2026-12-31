@@ -63,3 +63,11 @@ python scripts/moe_ckpt_merge/moe_split.py \
     --merge_hf_path <fused_hf_ckpt_dir> \
     --split_hf_path <per_expert_output_dir>
 ```
+
+## Model-Only Save Cadence
+
+`train.checkpoint.weights_save_steps` and `train.checkpoint.weights_save_epochs` default to `0` (disabled). Setting one of them writes a model-only DCP under `checkpoints/weights_only/global_step_{N}/model/ckpt` containing all model parameters (including frozen parameters and attached MTP heads) without optimizer state, scheduler, RNG, or data cursor. It is an export snapshot rather than a resumable training checkpoint.
+
+- Configure either `weights_save_steps` or `weights_save_epochs` (not both), with `save_hf_weights=false` and no `stage_dir`; step-based model-only cadence also requires `save_epochs=0`.
+- When a full checkpoint is saved at the same step, the model-only snapshot is skipped because the full checkpoint already contains those weights.
+- By default the save is synchronous. Setting `train.checkpoint.weights_save_async=true` stages a consistent CPU snapshot before returning and writes it in the background; subsequent saves, loads, and normal training teardown drain any in-flight save.
