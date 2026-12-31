@@ -67,7 +67,7 @@ def _lb_loss_fwd_kernel():
         HAS_MASK: tl.constexpr,
     ):
         """Tiled softmax + top-k + accumulate. Each block writes its own partial sums."""
-        block_idx = tl.program_id(0)
+        block_idx = tl.program_id(0).to(tl.int64)
         row_start = block_idx * ROWS_PER_BLOCK
         expert_offs = tl.arange(0, BLOCK_E)
         emask = expert_offs < E
@@ -135,7 +135,7 @@ def _lb_loss_bwd_kernel():
         HAS_MASK: tl.constexpr,
     ):
         """``d(loss)/d(logits_n[j]) = scale * w * softmax_n[j] * (count[j] - dot(count, softmax_n))``."""
-        row_idx = tl.program_id(0)
+        row_idx = tl.program_id(0).to(tl.int64)
         expert_offs = tl.arange(0, BLOCK_E)
         emask = expert_offs < E
 
