@@ -389,7 +389,7 @@ class TextDPOTrainer:
         return all_logps_t[0::2], all_logps_t[1::2]
 
     def forward_backward_step(
-        self, micro_batch: Dict[str, torch.Tensor]
+        self, micro_batch: Dict[str, torch.Tensor], *, loss_scale: float = 1.0
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         channel_loss_callback = getattr(self, "channel_loss_callback", None)
         micro_step_context = (
@@ -446,7 +446,7 @@ class TextDPOTrainer:
                 self.base.model_bwd_context,
                 set_batch_invariant_mode(args.train.enable_batch_invariant_mode),
             ):
-                loss.backward()
+                (loss if loss_scale == 1.0 else loss * loss_scale).backward()
 
             del micro_batch
             return loss, loss_dict
@@ -464,15 +464,24 @@ class TextDPOTrainer:
         total_loss_dict: Dict[str, float] = defaultdict(float)
 
         num_micro_steps = len(micro_batches)
+        weights = [1.0] * num_micro_steps
+        if not self.base.args.train.dyn_bsz and not self.base.args.data.dataloader.drop_last and num_micro_steps > 1:
+            # A partial batch can split unevenly. Each pair contributes two segments,
+            # with at most one additional segment for coalesced SP padding.
+            pairs = [(batch["cu_seq_lens_q"].numel() - 1) // 2 for batch in micro_batches]
+            total_pairs = sum(pairs)
+            # Keep the existing sum of micro-batch means for equal-sized splits.
+            weights = [count * num_micro_steps / total_pairs for count in pairs]
         for micro_step, micro_batch in enumerate(micro_batches):
             mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
             self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
             self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
-            loss, loss_dict = self.forward_backward_step(micro_batch)
+            weight = weights[micro_step]
+            loss, loss_dict = self.forward_backward_step(micro_batch, loss_scale=weight)
 
-            total_loss += loss.item()
+            total_loss += loss.item() * weight
             for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
+                total_loss_dict[k] += v.item() * weight
 
         grad_norm = self.policy_model.clip_grad_norm()
 
