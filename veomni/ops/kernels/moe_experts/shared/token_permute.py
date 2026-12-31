@@ -30,10 +30,9 @@ through ``VeomniOp`` without backend branching:
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
-from .....distributed.moe.moe_utils import generate_weights_idx, permute, unpermute
+from .....distributed.moe.moe_utils import build_routing_map, generate_weights_idx, permute, unpermute
 
 
 def _validate_permute_inputs(tokens: Tensor, indices: Tensor) -> None:
@@ -64,26 +63,22 @@ def _validate_npu_unpermute_inputs(permuted_tokens: Tensor, row_ids_map: Tensor,
 
 def permute_eager(
     tokens: Tensor,
-    indices: Tensor | None = None,
+    indices: Tensor,
     *,
-    expert_mask: Tensor | None = None,
+    routing_map: Tensor | None = None,
     num_experts: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Permute tokens using the ``routing_map`` path in :mod:`veomni.distributed.moe.moe_utils`."""
-    if expert_mask is None:
-        if indices is None or num_experts is None:
-            raise ValueError("moe_token_permute(eager) requires expert_mask or both indices and num_experts.")
-        _validate_permute_inputs(tokens, indices)
-        expert_mask = F.one_hot(indices, num_classes=num_experts).permute(2, 1, 0)
-    elif tokens.ndim != 2:
-        raise ValueError(f"moe_token_permute expects 2-D tokens [N, H], got {tuple(tokens.shape)}.")
+    _validate_permute_inputs(tokens, indices)
+    if routing_map is None:
+        if num_experts is None:
+            raise ValueError("moe_token_permute(eager) requires routing_map or both indices and num_experts.")
+        routing_map = build_routing_map(indices, num_experts)
 
-    routing_map = expert_mask.sum(dim=1)
-    # ``expert_mask`` is [experts, top_k, tokens], so dim 1 is the routing width.
-    # Passing ``top_k`` validates that the routed entry count stays within
+    # Passing the routing width validates that the routed entry count stays within
     # ``[num_tokens, num_tokens * top_k]`` (allowing repeated hash-routing slots)
     # before entering the EP all-to-all collectives.
-    permuted_tokens, mapping = permute(tokens, routing_map, expert_mask.shape[1])
+    permuted_tokens, mapping = permute(tokens, routing_map, indices.shape[1])
     return permuted_tokens, mapping, routing_map
 
 
@@ -91,13 +86,13 @@ def permute_torch_npu(
     tokens: Tensor,
     indices: Tensor,
     *,
-    expert_mask: Tensor | None = None,
+    routing_map: Tensor | None = None,
     num_experts: int | None = None,
 ) -> tuple[Tensor, Tensor, None]:
     """Permute tokens on Ascend NPU via ``torch_npu.npu_moe_token_permute``."""
     import torch_npu
 
-    del expert_mask, num_experts
+    del routing_map, num_experts
     _validate_permute_inputs(tokens, indices)
     num_tokens, top_k = indices.shape
     if num_tokens == 0 or top_k == 0:
@@ -121,7 +116,7 @@ def unpermute_eager(
     if selected_experts is None or num_experts is None:
         raise ValueError("moe_token_unpermute(eager) requires selected_experts and num_experts.")
     if routing_map is None:
-        routing_map = F.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0).sum(dim=1)
+        routing_map = build_routing_map(selected_experts, num_experts)
 
     weights_idx = generate_weights_idx(probs, selected_experts, num_experts)
     return unpermute(

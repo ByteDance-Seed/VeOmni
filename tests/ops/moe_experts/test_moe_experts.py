@@ -2660,21 +2660,25 @@ def test_moe_layer_preprocess_single_host_transfer():
         torch.tensor([[1, 1], [0, 3], [2, 3]], dtype=torch.long),
         torch.tensor([[0, 2], [2, 3]], dtype=torch.long),
     ]
-    masks = [torch.nn.functional.one_hot(sel, num_classes=num_experts).permute(2, 1, 0) for sel in selected_by_rank]
-    per_rank_local = torch.stack([m.any(dim=1).sum(dim=1) for m in masks], dim=0)
+    from veomni.distributed.moe.moe_utils import build_routing_map
+
+    routing_maps = [build_routing_map(sel, num_experts) for sel in selected_by_rank]
+    per_rank_local = torch.stack([m.ne(0).sum(dim=1) for m in routing_maps], dim=0)
 
     def fake_all_gather(dst, src, group=None):
         dst.copy_(per_rank_local)
 
     ep_group = mock.MagicMock()
     ep_group.size.return_value = ep_size
+    with pytest.raises(ValueError, match="selected_experts"):
+        moe_layer.preprocess(torch.nn.functional.one_hot(selected_by_rank[0], num_experts), num_experts, ep_group)
     for rank in range(ep_size):
         with (
             mock.patch.object(moe_layer.dist, "get_rank", return_value=rank),
             mock.patch.object(moe_layer.dist, "all_gather_into_tensor", side_effect=fake_all_gather),
         ):
             in_splits, out_splits, per_rank_local_exp, sum_local_exp = moe_layer.preprocess(
-                masks[rank], num_experts, ep_group
+                selected_by_rank[rank], num_experts, ep_group, routing_map=routing_maps[rank]
             )
         start, end = rank * 2, (rank + 1) * 2
         expected_in = per_rank_local[rank].reshape(ep_size, 2).sum(dim=1).tolist()
@@ -2685,6 +2689,51 @@ def test_moe_layer_preprocess_single_host_transfer():
         assert sum_local_exp.device.type == "cpu"
         assert torch.equal(per_rank_local_exp, expected_per_rank)
         assert torch.equal(sum_local_exp, expected_per_rank.sum(dim=0))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_dispatch_to_ep_class_eager_reaches_permute_eager_with_routing_map():
+    """The eager EP dispatch threads its routing map through the real preprocess and ops.
+
+    ``test_dispatch_to_ep_class_calls_the_expert_math_in_cumsum_order`` stubs both
+    ``preprocess`` and ``token_pre_all2all``. Here the collectives are stubbed for a
+    single EP rank and the real eager ops run end to end on CPU tensors, including a
+    duplicate slot that ``preprocess`` must deduplicate before the expert math.
+    """
+    from unittest import mock
+
+    from veomni.distributed.moe import moe_layer
+
+    num_experts = 4
+    selected = torch.tensor([[0, 0], [0, 2], [3, 3]])
+    # Dyadic values keep every product and sum exact in float32, so the check can be
+    # bit-exact instead of tolerance-based.
+    routing_weights = torch.tensor([[0.5, 0.5], [0.5, 0.25], [0.25, 0.125]])
+    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+
+    def scale(tokens, cumsum):
+        return 2.0 * tokens
+
+    ep_group = mock.MagicMock()
+    ep_group.size.return_value = 1
+
+    def fake_gather(dst, src, group=None):
+        dst.copy_(src.unsqueeze(0))
+
+    with (
+        mock.patch.object(moe_layer, "get_parallel_state", lambda: mock.MagicMock(ep_group=ep_group)),
+        mock.patch.object(moe_layer.dist, "get_rank", return_value=0),
+        mock.patch.object(moe_layer.dist, "get_world_size", return_value=1),
+        mock.patch.object(moe_layer.dist, "all_gather_into_tensor", side_effect=fake_gather),
+    ):
+        out = moe_layer.dispatch_to_ep_class(
+            scale, num_experts, routing_weights, selected, hidden, token_permute_impl="eager"
+        )
+
+    weights_idx = torch.zeros((3, num_experts), dtype=routing_weights.dtype)
+    weights_idx.scatter_add_(1, selected, routing_weights)
+    expected = hidden * (2.0 * weights_idx.sum(dim=1, keepdim=True))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

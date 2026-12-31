@@ -301,3 +301,54 @@ def test_a_top_k_the_routing_contradicts_is_refused_before_the_experts_run(devic
 
     with pytest.raises(ValueError, match="covers"):
         permute(leaf, routing_map, TOP_K - 1)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("duplicate_slots", [False, True])
+def test_build_routing_map_matches_one_hot_reference(duplicate_slots):
+    """The 2-D ``scatter_add_`` routing map matches the 3-D one-hot sum, including duplicate slots."""
+    from veomni.distributed.moe.moe_utils import build_routing_map
+    from veomni.ops.kernels.moe_experts.shared.token_permute import permute_eager, unpermute_eager
+
+    num_tokens, num_experts, top_k, hidden_dim = 17, 8, 4, 32
+    gen = torch.Generator().manual_seed(19 if duplicate_slots else 23)
+    # distinct top-k slots per token, so the False case has no repeated expert within a token
+    selected = torch.argsort(torch.rand(num_tokens, num_experts, generator=gen), dim=1)[:, :top_k]
+    if duplicate_slots:
+        selected[::2, 1] = selected[::2, 0]
+    probs = torch.softmax(torch.randn(num_tokens, top_k, generator=gen), dim=-1).to(torch.bfloat16)
+
+    expert_mask = torch.nn.functional.one_hot(selected, num_classes=num_experts).permute(2, 1, 0)
+    expected = expert_mask.sum(dim=1)
+    routing_map = build_routing_map(selected, num_experts)
+    assert routing_map.dtype == torch.int32 and routing_map.shape == (num_experts, num_tokens)
+    assert torch.equal(routing_map, expected)
+    assert torch.equal(routing_map.ne(0).sum(dim=1), expert_mask.any(dim=1).sum(dim=1))
+
+    hidden = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16, generator=gen)
+    entries, mapping, returned_map = permute_eager(hidden, selected, routing_map=routing_map)
+    # the default eager path derives the same map from indices + num_experts
+    assert permute_eager(hidden, selected, num_experts=num_experts)[2].equal(routing_map)
+    ref_entries, ref_mapping = permute(hidden, expected, top_k)
+    assert torch.equal(returned_map, expected)
+    assert torch.equal(entries, ref_entries) and torch.equal(mapping, ref_mapping)
+
+    out = unpermute_eager(
+        entries, mapping, probs, selected_experts=selected, routing_map=routing_map, num_experts=num_experts
+    )
+    weights_idx = torch.zeros((num_tokens, num_experts), dtype=torch.bfloat16)
+    weights_idx.scatter_add_(1, selected, probs)
+    expected_out = unpermute(ref_entries, weights_idx, hidden.shape, ref_mapping, expected, top_k)
+    assert torch.equal(out, expected_out)
+    # the default fallback derives the same map from selected_experts + num_experts
+    fallback = unpermute_eager(entries, mapping, probs, selected_experts=selected, num_experts=num_experts)
+    assert torch.equal(fallback, expected_out)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_build_routing_map_refuses_non_2d_indices():
+    """``build_routing_map`` (and ``preprocess``) name a 3-D mask instead of failing inside scatter_add_."""
+    from veomni.distributed.moe.moe_utils import build_routing_map
+
+    with pytest.raises(ValueError, match="indices"):
+        build_routing_map(torch.zeros(2, 3, 4, dtype=torch.long), 4)
