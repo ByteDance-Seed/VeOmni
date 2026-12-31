@@ -388,25 +388,42 @@ def test_gemma4_shared_kv_checkpoint_ignores_redundant_shared_weights(tmp_path):
         )
 
 
-@pytest.mark.parametrize(
-    ("overrides", "ce_impl", "error", "match"),
-    [
-        ({"hidden_size_per_layer_input": 8}, None, NotImplementedError, "Per-Layer Embeddings"),
-        ({"final_logit_softcapping": 30.0}, "chunk_loss", ValueError, "final_logit_softcapping"),
-    ],
-    ids=["ple", "softcap-chunk-loss"],
-)
 @_CPU
-def test_gemma4_rejects_unsupported_config(overrides, ce_impl, error, match):
-    """PLE is unimplemented and softcap needs materialized logits; unsupported configs must raise."""
+def test_gemma4_rejects_softcap_chunk_loss():
     config = _tiny_config()
-    for name, value in overrides.items():
-        setattr(config, name, value)
     ops = eager_ops_config()
-    if ce_impl is not None:
-        ops.cross_entropy_loss_implementation = ce_impl
-    with pytest.raises(error, match=match):
+    ops.cross_entropy_loss_implementation = "chunk_loss"
+    with pytest.raises(ValueError, match="final_logit_softcapping"):
         _build_ours(config, ops)
+
+
+@_CPU
+def test_gemma4_e2b_dense_ple_and_shared_kv_match_hf():
+    torch.manual_seed(421)
+    config = _shared_kv_config()
+    config.final_logit_softcapping = None
+    config.enable_moe_block = False
+    config.hidden_size_per_layer_input = 8
+    config.vocab_size_per_layer_input = config.vocab_size
+    ref = HFGemma4ForCausalLM(config)
+    ours = _build_ours(config)
+    ours.load_state_dict(ref.state_dict(), strict=True)
+    ids = torch.randint(3, config.vocab_size, (2, 8))
+    assert_eager_matches_hf(ref, ours, input_ids=ids, logits_equal=False)
+    with torch.no_grad():
+        embeds = ours.get_input_embeddings()(ids)
+        token_ple = ours.model.get_per_layer_inputs(ids)
+        torch.testing.assert_close(
+            ours(input_ids=ids, use_cache=False).logits,
+            ours(inputs_embeds=embeds, per_layer_inputs=token_ple, use_cache=False).logits,
+        )
+        with pytest.raises(ValueError, match="per_layer_inputs must have shape"):
+            ours(inputs_embeds=embeds, per_layer_inputs=token_ple[:1], use_cache=False)
+        ours.eval()
+        gen = dict(max_new_tokens=2, min_new_tokens=2, do_sample=False, use_cache=True)
+        gen_from_tokens = ours.generate(input_ids=ids, **gen)
+        gen_from_embeds = ours.generate(inputs_embeds=embeds, per_layer_inputs=token_ple, **gen)
+        torch.testing.assert_close(gen_from_tokens[:, -2:], gen_from_embeds[:, -2:])
 
 
 @_CPU

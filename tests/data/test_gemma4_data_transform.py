@@ -84,3 +84,57 @@ def test_gemma4_transform(monkeypatch):
     indexed_feature = fn({"conversations": indexed, "images": ["one"]}, source_name="sharegpt4v_sft")[0]
     indexed_labels = indexed_feature["labels"]
     assert indexed_labels[indexed_labels != -100].tolist() == [ord(c) for c in "red!"]
+
+
+def test_gemma4_audio_transform_packs_variable_length_clips(monkeypatch):
+    from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
+    from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
+
+    from veomni.data import MainCollator
+    from veomni.data.multimodal import audio_utils
+
+    class Tokenizer:
+        bos_token_id, sot_token, eot_token = 2, "<turn>", "!"
+
+        def encode(self, text, **kwargs):
+            return [ord(c) for c in text]
+
+    extractor = Gemma4AudioFeatureExtractor()
+    processor = SimpleNamespace(
+        tokenizer=Tokenizer(),
+        image_token_id=1000,
+        video_token_id=1001,
+        audio_token_id=1002,
+        audio_token=chr(1002),
+        boa_token="{",
+        eoa_token="}",
+        feature_extractor=extractor,
+    )
+    processor.replace_audio_token = lambda audio, idx: Gemma4Processor.replace_audio_token(processor, audio, idx)
+    monkeypatch.setattr(audio_utils, "fetch_audios", lambda audios, **kw: [torch.zeros(n).numpy() for n in audios])
+    config = tiny_gemma4_config()
+    config._set_ops_implementation(make_eager_ops_config())
+    model = get_model_class(config)(config)
+    transform = build_data_transform("gemma4", processor=processor, position_id_func=model.get_position_id_func())
+
+    def sample(n):
+        content = [{"type": "audio"}] if n else [{"type": "text", "text": "test"}]
+        return transform(
+            dict(
+                messages=[dict(role="user", content=content), dict(role="assistant", content="yes")],
+                audios=[n] if n else [],
+            )
+        )[0]
+
+    features = [sample(1600), sample(0), sample(4800)]
+    assert features[0]["audio_features"].shape[1] < features[2]["audio_features"].shape[1]
+    assert features[1]["audio_mask"].sum() == 0
+    collator = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    batch = collator(features)
+    assert batch["audio_mask"].shape == batch["input_ids"].shape
+    valid = batch["input_features_mask"][:, ::4]
+    metadata = batch["multimodal_metadata"]["audio"]
+    assert torch.equal(metadata["indices"], valid.flatten().nonzero().flatten())
+    assert torch.equal(metadata["locations"], batch["audio_mask"].flatten().nonzero().flatten())

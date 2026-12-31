@@ -45,11 +45,9 @@ binds instead of the Gemma 3 one:
 * **``layer_scalar`` is a persistent buffer**, so it appears in the
   checkpoint and must survive ``load_state_dict``.
 
-Not implemented here (explicitly rejected rather than silently approximated):
-Per-Layer Embeddings (``hidden_size_per_layer_input != 0``) and audio.
 The 26B-A4B checkpoint uses a vision tower and no audio or PLE.
 
-Also not ported: Hugging Face's ``_maybe_slice_kv_shared_inputs`` drops the
+Not ported: Hugging Face's ``_maybe_slice_kv_shared_inputs`` drops the
 unselected prompt positions for ``logits_to_keep`` once the stack reaches the
 first ``reuse`` layer. Skipping that optimization cannot change results -- the
 shared layers still see the full sequence -- so this port always keeps the full
@@ -57,9 +55,10 @@ length and is only slower for that (unused by 26B-A4B, whose
 ``num_kv_shared_layers`` is 0).
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 
 import torch
 import torch.nn as nn
@@ -68,11 +67,14 @@ from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
-from transformers.masking_utils import create_masks_for_generate
+from transformers.masking_utils import (
+    create_bidirectional_mask,
+    create_masks_for_generate,
+)
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
-from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig, Gemma4VisionConfig
+from transformers.models.gemma4.configuration_gemma4 import Gemma4AudioConfig, Gemma4TextConfig, Gemma4VisionConfig
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
@@ -257,6 +259,17 @@ class Gemma4CausalLMOutputWithLogProbs(FusedLinearAuxOutputMixin, Gemma4CausalLM
         Per-token tensors produced by the fused-linear loss path. This is
         ``None`` on the plain loss path.
     """
+
+
+@auto_docstring
+@dataclass
+class Gemma4AudioModelOutput(BaseModelOutputWithPooling):
+    r"""
+    attention_mask (`torch.BoolTensor`, *optional*):
+        A torch.BoolTensor of shape `(batch_size, num_frames)`. True for valid positions, False for padding.
+    """
+
+    attention_mask: torch.BoolTensor | None = None
 
 
 class Gemma4TextScaledWordEmbedding(nn.Embedding):
@@ -767,6 +780,16 @@ class Gemma4PreTrainedModel(PreTrainedModel):
             for prefix in ("input", "output"):
                 init.constant_(getattr(module, prefix + "_min"), -float("inf"))
                 init.constant_(getattr(module, prefix + "_max"), float("inf"))
+        elif isinstance(module, Gemma4AudioRelPositionalEncoding):
+            min_timescale = 1.0
+            max_timescale = 10000.0
+            num_timescales = module.hidden_size // 2
+            log_timescale_increment = math.log(max_timescale / min_timescale) / max(num_timescales - 1, 1)
+            inv_timescales = min_timescale * torch.exp(torch.arange(num_timescales) * -log_timescale_increment)
+            init.copy_(module.inv_timescales, inv_timescales.unsqueeze(0).unsqueeze(0))
+        elif isinstance(module, Gemma4AudioAttention):
+            init.constant_(module.softcap, module.attention_logits_soft_cap)
+            init.zeros_(module.per_dim_scale)
         elif isinstance(module, Gemma4VisionModel) and module.config.standardize:
             init.zeros_(module.std_bias)
             init.ones_(module.std_scale)
@@ -792,12 +815,6 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
-        if config.hidden_size_per_layer_input:
-            raise NotImplementedError(
-                "Gemma 4 Per-Layer Embeddings (hidden_size_per_layer_input != 0) are not implemented in "
-                "VeOmni yet; the 26B-A4B config sets this to 0."
-            )
-
         self.embed_tokens = Gemma4TextScaledWordEmbedding(
             config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=config.hidden_size**0.5
         )
@@ -809,6 +826,24 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         self.gradient_checkpointing = False
 
         self.hidden_size_per_layer_input = config.hidden_size_per_layer_input
+        if self.hidden_size_per_layer_input:
+            self.embed_tokens_per_layer = Gemma4TextScaledWordEmbedding(
+                config.vocab_size_per_layer_input,
+                config.num_hidden_layers * config.hidden_size_per_layer_input,
+                self.padding_idx,
+                embed_scale=config.hidden_size_per_layer_input**0.5,
+            )
+            self.per_layer_input_scale = 2.0**-0.5
+            self.per_layer_model_projection = nn.Linear(
+                config.hidden_size,
+                config.num_hidden_layers * config.hidden_size_per_layer_input,
+                bias=False,
+            )
+            self.per_layer_model_projection_scale = config.hidden_size**-0.5
+            self.per_layer_projection_norm = Gemma4RMSNorm(
+                config.hidden_size_per_layer_input, eps=config.rms_norm_eps, config=config
+            )
+
         self._keys_to_ignore_on_load_unexpected = [
             f"layers.{i}.self_attn.{module}"
             for i, layer in enumerate(self.layers)
@@ -833,19 +868,22 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
+        per_layer_inputs: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Gemma4TextModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
-        if self.hidden_size_per_layer_input:
-            raise NotImplementedError(
-                "Gemma 4 Per-Layer Embeddings (hidden_size_per_layer_input != 0) are not implemented in "
-                "VeOmni yet; the 26B-A4B config sets this to 0."
-            )
-
+        if input_ids is not None and per_layer_inputs is not None:
+            raise ValueError("Provide input_ids or precomputed per_layer_inputs, not both.")
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        if self.hidden_size_per_layer_input:
+            if per_layer_inputs is None:
+                if input_ids is None:
+                    raise ValueError("Gemma 4 PLE requires per_layer_inputs when using inputs_embeds.")
+                per_layer_inputs = self.get_per_layer_inputs(input_ids)
+            per_layer_inputs = self.project_per_layer_inputs(inputs_embeds, per_layer_inputs)
 
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
         if cu_seq_lens_q is not None and (use_cache or cache is not None):
@@ -892,6 +930,7 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
                 hidden_states,
+                per_layer_input=per_layer_inputs[:, :, i, :] if per_layer_inputs is not None else None,
                 shared_kv_states=shared_kv_states,
                 position_embeddings=position_embeddings[self.config.layer_types[i]],
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
@@ -908,6 +947,51 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
             shared_kv_states=shared_kv_states if kwargs.get("return_shared_kv_states", False) else None,
         )
 
+    def get_per_layer_inputs(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Look up token-identity embeddings before replacing media token inputs."""
+        return self.embed_tokens_per_layer(input_ids).reshape(
+            *input_ids.shape, self.config.num_hidden_layers, self.hidden_size_per_layer_input
+        )
+
+    def project_per_layer_inputs(
+        self,
+        inputs_embeds: torch.Tensor,
+        per_layer_inputs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute the context-aware component of PLE and combine with token-identity.
+
+        Projects `inputs_embeds` through `per_layer_model_projection` (Linear), scales by
+        `1/sqrt(hidden_size)`, reshapes to `[batch, seq, num_layers, ple_dim]`, and normalizes
+        with `per_layer_projection_norm` (RMSNorm).
+
+        If `per_layer_inputs` (the token-identity component from `get_per_layer_inputs()`)
+        is provided, combines both: `(context_projection + token_identity) * (1/sqrt(2))`.
+        If `per_layer_inputs` is None (e.g. for multimodal inputs where input_ids are not
+        available), returns just the context projection.
+        """
+        if not self.hidden_size_per_layer_input:
+            raise RuntimeError(
+                "Attempting to call project_per_layer_inputs() from a model initialized with a config that does not"
+                f" support per-layer embeddings. {self.config}"
+            )
+
+        expected_shape = (*inputs_embeds.shape[:-1], self.config.num_hidden_layers, self.hidden_size_per_layer_input)
+        if per_layer_inputs is not None and per_layer_inputs.shape != expected_shape:
+            raise ValueError(f"Gemma 4 per_layer_inputs must have shape {expected_shape}.")
+
+        per_layer_projection = self.per_layer_model_projection(inputs_embeds) * self.per_layer_model_projection_scale
+        per_layer_projection = per_layer_projection.reshape(
+            *inputs_embeds.shape[:-1],
+            self.config.num_hidden_layers,
+            self.hidden_size_per_layer_input,
+        )
+        per_layer_projection = self.per_layer_projection_norm(per_layer_projection)
+
+        if per_layer_inputs is None:
+            return per_layer_projection
+
+        return (per_layer_projection + per_layer_inputs) * self.per_layer_input_scale
+
 
 # ======================================================================
 # [MODIFIED CLASS] Gemma4ForCausalLM
@@ -915,7 +999,7 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 # ======================================================================
 
 
-_VISION_PREFIXES = ("model.vision_tower.", "model.embed_vision.")
+_MEDIA_PREFIXES = ("model.vision_tower.", "model.embed_vision.", "model.audio_tower.", "model.embed_audio.")
 
 
 def _is_removed_decoder_layer(name: str, num_hidden_layers: int) -> bool:
@@ -929,7 +1013,7 @@ def _is_removed_decoder_layer(name: str, num_hidden_layers: int) -> bool:
 
 
 class _Gemma4TextCheckpoint:
-    """Discard the two vision subtrees before reading them from multimodal shards."""
+    """Discard the media subtrees before reading them from multimodal shards."""
 
     def __init__(self, model):
         self.model = model
@@ -943,7 +1027,7 @@ class _Gemma4TextCheckpoint:
 
     def _is_skipped(self, name: str) -> bool:
         return (
-            name.startswith(_VISION_PREFIXES)
+            name.startswith(_MEDIA_PREFIXES)
             or self._is_removed_layer(name)
             or _is_ignored_shared_kv_key(name, self.layers)
         )
@@ -986,12 +1070,12 @@ class _Gemma4TextCheckpoint:
     def finalize(self) -> list[ConvertedCheckpointTensor]:
         # Catch incomplete source shards before the generic loader initializes
         # missing parameters. Native text-only checkpoints keep their own policy.
-        seen_text = {key for key in self.seen if not key.startswith(_VISION_PREFIXES)}
+        seen_text = {key for key in self.seen if not key.startswith(_MEDIA_PREFIXES)}
         kept = {key for key in seen_text if not self._is_removed_layer(key)}
         if (
             getattr(self.model.config, "_from_composite_checkpoint", False)
             or len(kept) != len(seen_text)
-            or any(key.startswith(_VISION_PREFIXES) for key in self.seen)
+            or any(key.startswith(_MEDIA_PREFIXES) for key in self.seen)
         ):
             self.model._check_text_keys(kept)
         return []
@@ -1041,7 +1125,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         """Preserve original shard numbers when exporting the text-only HF index."""
         num_hidden_layers = model.config.num_hidden_layers
         layers = _gemma4_text_layers(model)
-        if not any(k.startswith(("model.language_model.", *_VISION_PREFIXES)) for k in fqn_to_index_mapping):
+        if not any(k.startswith(("model.language_model.", *_MEDIA_PREFIXES)) for k in fqn_to_index_mapping):
             kept = {
                 key: index
                 for key, index in fqn_to_index_mapping.items()
@@ -1051,7 +1135,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
                 model._check_text_keys(set(kept))
                 return kept
             return fqn_to_index_mapping
-        text = {k: v for k, v in fqn_to_index_mapping.items() if not k.startswith(_VISION_PREFIXES)}
+        text = {k: v for k, v in fqn_to_index_mapping.items() if not k.startswith(_MEDIA_PREFIXES)}
         mapped = rename_checkpoint_keys(text, model)
         if len(mapped) != len(text):
             raise ValueError("Duplicate Gemma4 text keys after checkpoint prefix conversion.")
@@ -1119,14 +1203,20 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        per_layer_inputs: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
+        r"""
+        per_layer_inputs (`torch.Tensor`, *optional*):
+            Token-identity PLE of shape `(batch, sequence, layers, ple_width)` for an `inputs_embeds` call.
+        """
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
             use_cache=use_cache,
             **kwargs,
         )
@@ -1175,6 +1265,20 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    def prepare_inputs_for_generation(
+        self, input_ids, use_cache=True, is_first_iteration=False, inputs_embeds=None, **kwargs
+    ):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids,
+            use_cache=use_cache,
+            is_first_iteration=is_first_iteration,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+        if use_cache and not is_first_iteration:
+            inputs.pop("per_layer_inputs", None)
+        return inputs
+
     def get_position_id_func(self):
         return get_gemma4_position_ids
 
@@ -1212,6 +1316,362 @@ class Gemma4ClippableLinear(nn.Module):
             hidden_states = torch.clamp(hidden_states, self.output_min, self.output_max)
 
         return hidden_states
+
+
+class Gemma4AudioRelPositionalEncoding(nn.Module):
+    """Sinusoidal relative positional encoding for the audio encoder.
+
+    Produces position embeddings of shape [1, context_size // 2 + 1, hidden_size] with
+    concatenated [sin..., cos...] layout matching the original Gemma4 convention.
+    """
+
+    inv_timescales: torch.Tensor
+
+    def __init__(self, config: Gemma4AudioConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.context_size = (
+            config.attention_chunk_size + config.attention_context_left - 1 + config.attention_context_right
+        )
+        min_timescale = 1.0
+        max_timescale = 10000.0
+        num_timescales = self.hidden_size // 2
+        log_timescale_increment = math.log(max_timescale / min_timescale) / max(num_timescales - 1, 1)
+        inv_timescales = min_timescale * torch.exp(torch.arange(num_timescales) * -log_timescale_increment)
+        self.inv_timescales = nn.Buffer(inv_timescales.unsqueeze(0).unsqueeze(0), persistent=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        position_ids = torch.arange(self.context_size // 2, -1, -1, device=hidden_states.device)
+        position_ids = position_ids[..., None]
+        scaled_time = position_ids * self.inv_timescales.to(device=hidden_states.device)
+        pos_embed = torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=-1)
+        return pos_embed.to(dtype=hidden_states.dtype)
+
+
+class Gemma4AudioAttention(nn.Module):
+    """Chunked local attention with relative position bias"""
+
+    def __init__(self, config: Gemma4AudioConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.attention_logits_soft_cap = config.attention_logit_cap
+        self.head_dim = config.hidden_size // config.num_attention_heads
+        self.num_heads = config.num_attention_heads
+
+        self.q_scale = (self.head_dim**-0.5) / math.log(2)
+        self.k_scale = math.log(1 + math.e) / math.log(2)
+
+        self.chunk_size = config.attention_chunk_size
+        self.max_past_horizon = config.attention_context_left - 1
+        self.max_future_horizon = config.attention_context_right
+        self.context_size = self.chunk_size + self.max_past_horizon + self.max_future_horizon
+
+        self.q_proj = Gemma4ClippableLinear(config, config.hidden_size, self.num_heads * self.head_dim)
+        self.k_proj = Gemma4ClippableLinear(config, config.hidden_size, self.num_heads * self.head_dim)
+        self.v_proj = Gemma4ClippableLinear(config, config.hidden_size, self.num_heads * self.head_dim)
+        self.post = Gemma4ClippableLinear(config, config.hidden_size, config.hidden_size)
+
+        self.relative_k_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.per_dim_scale = nn.Parameter(torch.zeros(self.head_dim))
+
+        self.softcap = nn.Buffer(torch.tensor(self.attention_logits_soft_cap), persistent=False)
+
+    def _convert_to_block(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Splits a `(batch_size, seq_len, num_heads, head_dim)` tensor into non-overlapping blocks of `chunk_size` along the sequence dim."""
+        batch_size, seq_len, num_heads, head_dim = hidden_states.shape
+        num_blocks = (seq_len + self.chunk_size - 1) // self.chunk_size
+        pad = num_blocks * self.chunk_size - seq_len
+        hidden_states = F.pad(hidden_states, (0, 0, 0, 0, 0, pad))
+        return hidden_states.reshape(batch_size, num_blocks, self.chunk_size, num_heads, head_dim).contiguous()
+
+    def _extract_block_context(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Extracts overlapping context windows of `context_size` for every block, strided by `chunk_size`."""
+        batch_size, seq_len, num_heads, head_dim = hidden_states.shape
+        hidden_states = F.pad(
+            hidden_states, (0, 0, 0, 0, self.max_past_horizon, self.max_future_horizon + self.chunk_size - 1)
+        )
+        hidden_states = hidden_states.unfold(1, self.context_size, self.chunk_size)
+        hidden_states = torch.movedim(hidden_states, -1, 2)
+        return hidden_states.contiguous()
+
+    def _rel_shift(self, x: torch.Tensor) -> torch.Tensor:
+        """Relative position shift for blocked attention. See appendix B of https://huggingface.co/papers/1901.02860."""
+        batch_size, num_heads, num_blocks, block_size, position_length = x.shape
+        context_size = self.context_size
+        x = F.pad(x, (0, context_size + 1 - position_length))
+        x = x.view(batch_size, num_heads, num_blocks, block_size * (context_size + 1))
+        x = x[..., : block_size * context_size]
+        return x.view(batch_size, num_heads, num_blocks, block_size, context_size)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, None]:
+        batch_size, seq_length, _ = hidden_states.shape
+        hidden_shape = (batch_size, seq_length, self.num_heads, self.head_dim)
+
+        query_states = self.q_proj(hidden_states).float().view(hidden_shape)
+        key_states = self.k_proj(hidden_states).float().view(hidden_shape)
+        value_states = self.v_proj(hidden_states).float().view(hidden_shape)
+
+        query_states = query_states * self.q_scale * F.softplus(self.per_dim_scale)
+        key_states = key_states * self.k_scale
+
+        query_states = self._convert_to_block(query_states)
+        key_states = self._extract_block_context(key_states)
+        value_states = self._extract_block_context(value_states)
+        num_blocks = query_states.shape[1]
+
+        relative_key_states = self.relative_k_proj(position_embeddings)
+        relative_key_states = relative_key_states.view(-1, self.num_heads, self.head_dim)
+        relative_key_states = relative_key_states.to(dtype=query_states.dtype)
+
+        queries = query_states.permute(0, 3, 1, 2, 4)
+        matrix_ac = queries @ key_states.permute(0, 3, 1, 4, 2)
+
+        queries_flat = queries.reshape(batch_size, self.num_heads, -1, self.head_dim)
+        matrix_bd = queries_flat @ relative_key_states.permute(1, 2, 0)
+        matrix_bd = matrix_bd.reshape(batch_size, self.num_heads, num_blocks, self.chunk_size, -1)
+        matrix_bd = self._rel_shift(matrix_bd)
+
+        attn_weights = matrix_ac + matrix_bd
+        attn_weights = attn_weights / self.softcap
+        attn_weights = torch.tanh(attn_weights)
+        attn_weights = attn_weights * self.softcap
+
+        if attention_mask is not None:
+            attn_weights = attn_weights.masked_fill(attention_mask != 0, self.config.attention_invalid_logits_value)
+
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(value_states.dtype)
+        attn_output = attn_weights @ value_states.permute(0, 3, 1, 2, 4)
+        attn_output = attn_output.permute(0, 2, 3, 1, 4).reshape(batch_size, num_blocks * self.chunk_size, -1)
+        attn_output = attn_output[:, :seq_length].contiguous()
+        attn_output = self.post(attn_output.to(hidden_states.dtype))
+
+        return attn_output, attn_weights
+
+
+class Gemma4AudioSubSampleConvProjectionLayer(nn.Module):
+    def __init__(self, in_channels, out_channels, norm_eps):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=(3, 3),
+            stride=(2, 2),
+            padding=1,
+            bias=False,
+        )
+        self.norm = nn.LayerNorm(out_channels, eps=norm_eps, elementwise_affine=True, bias=False)
+        self.act = nn.ReLU()
+
+    def forward(self, hidden_states: torch.Tensor, mask: torch.Tensor | None = None):
+        if mask is not None:
+            mask = mask.to(device=hidden_states.device)
+            hidden_states = hidden_states * mask[:, None, :, None]
+
+        hidden_states = self.conv(hidden_states.to(self.conv.weight.dtype))
+        hidden_states = self.act(self.norm(hidden_states.permute(0, 2, 3, 1)).permute(0, 3, 1, 2).contiguous())
+
+        if mask is not None:
+            mask = mask[:, ::2]
+
+        return hidden_states, mask
+
+
+class Gemma4AudioSubSampleConvProjection(nn.Module):
+    def __init__(self, config: Gemma4AudioConfig):
+        super().__init__()
+        self.layer0 = Gemma4AudioSubSampleConvProjectionLayer(
+            in_channels=1,
+            out_channels=config.subsampling_conv_channels[0],
+            norm_eps=config.rms_norm_eps,
+        )
+        self.layer1 = Gemma4AudioSubSampleConvProjectionLayer(
+            in_channels=config.subsampling_conv_channels[0],
+            out_channels=config.subsampling_conv_channels[1],
+            norm_eps=config.rms_norm_eps,
+        )
+        proj_input_dim = (config.subsampling_conv_channels[0] // 4) * config.subsampling_conv_channels[1]
+        self.input_proj_linear = nn.Linear(proj_input_dim, config.hidden_size, bias=False)
+
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states = input_features.unsqueeze(1)
+        hidden_states, mask = self.layer0(hidden_states, input_features_mask)
+        hidden_states, mask = self.layer1(hidden_states, mask)
+
+        batch_size, _, seq_len, _ = hidden_states.shape
+        hidden_states = hidden_states.permute(0, 2, 3, 1).contiguous().reshape(batch_size, seq_len, -1)
+        return self.input_proj_linear(hidden_states), mask
+
+
+class Gemma4AudioFeedForward(nn.Module):
+    def __init__(self, config: Gemma4AudioConfig):
+        super().__init__()
+        self.config = config
+
+        self.ffw_layer_1 = Gemma4ClippableLinear(config, config.hidden_size, config.hidden_size * 4)
+        self.ffw_layer_2 = Gemma4ClippableLinear(config, config.hidden_size * 4, config.hidden_size)
+
+        self.pre_layer_norm = Gemma4RMSNorm(config.hidden_size)
+        self.post_layer_norm = Gemma4RMSNorm(config.hidden_size)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+        self.gradient_clipping = config.gradient_clipping
+        self.post_layer_scale = config.residual_weight
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # This is needed to avoid any underflow/overflow issues when clipping
+        gradient_clipping = min(self.gradient_clipping, torch.finfo(hidden_states.dtype).max)
+
+        residual = hidden_states
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.pre_layer_norm(hidden_states)
+
+        hidden_states = self.ffw_layer_1(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        hidden_states = self.ffw_layer_2(hidden_states)
+
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.post_layer_norm(hidden_states)
+        hidden_states *= self.post_layer_scale
+        hidden_states += residual
+
+        return hidden_states
+
+
+class Gemma4AudioCausalConv1d(nn.Conv1d):
+    # def __init__(
+    #     self,
+    #     in_channels: int,
+    #     out_channels: int,
+    #     kernel_size: int,
+    #     # cache_key: str,
+    #     stride: int = 1,
+    #     dilation: int = 1,
+    #     bias: bool = True,
+    # ):
+    #     super().__init__(in_channels, out_channels, kernel_size, stride=stride, dilation=dilation, bias=bias)
+    # self.cache_key = cache_key
+
+    @cached_property
+    def left_pad(self):
+        effective_kernel_size = (self.kernel_size[0] - 1) * self.dilation[0] + 1
+        return effective_kernel_size - self.stride[0]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        # if padding_cache is not None:
+        #     x = padding_cache.update(x, self.cache_key, self)
+        # else:
+        #     x = nn.functional.pad(x, (self.left_pad, 0))
+        x = nn.functional.pad(x, (self.left_pad, 0))
+
+        return super().forward(x)
+
+
+class Gemma4AudioLightConv1d(nn.Module):
+    def __init__(self, config: Gemma4AudioConfig):
+        super().__init__()
+        self.config = config
+
+        self.linear_start = Gemma4ClippableLinear(config, config.hidden_size, config.hidden_size * 2)
+        self.linear_end = Gemma4ClippableLinear(config, config.hidden_size, config.hidden_size)
+        self.depthwise_conv1d = Gemma4AudioCausalConv1d(
+            in_channels=config.hidden_size,
+            out_channels=config.hidden_size,
+            kernel_size=config.conv_kernel_size,
+            groups=config.hidden_size,
+            bias=False,
+        )
+
+        self.pre_layer_norm = Gemma4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, with_scale=True)
+        self.conv_norm = Gemma4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, with_scale=True)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+        self.gradient_clipping = config.gradient_clipping
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        residual = hidden_states
+
+        hidden_states = self.pre_layer_norm(hidden_states)
+        hidden_states = self.linear_start(hidden_states)
+        hidden_states = nn.functional.glu(hidden_states, dim=-1)
+
+        hidden_states = self.depthwise_conv1d(hidden_states.transpose(1, 2)).transpose(1, 2)
+
+        # This is needed to avoid any underflow/overflow issues when clipping
+        gradient_clipping = min(self.gradient_clipping, torch.finfo(hidden_states.dtype).max)
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.conv_norm(hidden_states)
+
+        hidden_states = self.act_fn(hidden_states)
+        hidden_states = self.linear_end(hidden_states)
+        hidden_states += residual
+        return hidden_states
+
+
+class Gemma4AudioLayer(nn.Module):
+    def __init__(self, config: Gemma4AudioConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+
+        self.feed_forward1 = Gemma4AudioFeedForward(config)
+        self.feed_forward2 = Gemma4AudioFeedForward(config)
+        self.self_attn = Gemma4AudioAttention(config, layer_idx)
+        self.lconv1d = Gemma4AudioLightConv1d(config)
+
+        self.norm_pre_attn = Gemma4RMSNorm(config.hidden_size)
+        self.norm_post_attn = Gemma4RMSNorm(config.hidden_size)
+        self.norm_out = Gemma4RMSNorm(config.hidden_size)
+
+        self.gradient_clipping = config.gradient_clipping
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.BoolTensor | None,
+        position_embeddings: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # This is needed to avoid any underflow/overflow issues when clipping
+        gradient_clipping = min(self.gradient_clipping, torch.finfo(self.norm_pre_attn.weight.dtype).max)
+
+        hidden_states = self.feed_forward1(hidden_states)
+        residual = hidden_states
+
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.norm_pre_attn(hidden_states)
+
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+        )
+
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.norm_post_attn(hidden_states)
+        hidden_states += residual
+
+        hidden_states = self.lconv1d(hidden_states)
+        hidden_states = self.feed_forward2(hidden_states)
+
+        hidden_states = torch.clamp(hidden_states, -gradient_clipping, gradient_clipping)
+        hidden_states = self.norm_out(hidden_states)
+
+        return hidden_states
+
+
+# ---- Vision Encoder Layers ----
 
 
 class Gemma4VisionPatchEmbedder(nn.Module):
@@ -1711,12 +2171,120 @@ class Gemma4VisionModel(Gemma4PreTrainedModel):
         return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
 
 
+def sliding_window_mask_function(sliding_window: tuple[int, int]) -> Callable:
+    """
+    This creates uni/bidirectional attention mask with sliding window.
+    """
+
+    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        left_window_size, right_window_size = sliding_window
+
+        dist = q_idx - kv_idx
+        left_mask = (dist >= 0) & (dist < left_window_size)
+        right_mask = (dist < 0) & (-dist < right_window_size)
+        return left_mask | right_mask
+
+    return inner_mask
+
+
+class Gemma4AudioModel(Gemma4PreTrainedModel):
+    """An audio encoder based on the [Universal Speech Model](https://huggingface.co/papers/2303.01037) architecture."""
+
+    config: Gemma4AudioConfig
+    main_input_name = "input_features"
+    base_model_prefix = "model.audio_tower"  # prefix for Gemma4ForConditionalGeneration saved checkpoints, required for Gemma4AudioModel.from_pretrained()
+    # The chunked local attention is only implemented in eager
+    _supports_flash_attn = False
+    _supports_sdpa = False
+    _supports_flex_attn = False
+    _supports_attention_backend = False
+    _can_record_outputs = {
+        "hidden_states": Gemma4AudioLayer,
+        "attentions": Gemma4AudioAttention,
+    }
+
+    def __init__(self, config: Gemma4AudioConfig):
+        super().__init__(config)
+        self.config = config
+
+        self.subsample_conv_projection = Gemma4AudioSubSampleConvProjection(config)
+        self.rel_pos_enc = Gemma4AudioRelPositionalEncoding(config)
+        self.layers = nn.ModuleList(
+            [Gemma4AudioLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        )
+        self.output_proj = nn.Linear(config.hidden_size, config.output_proj_dims, bias=True)
+
+        self.post_init()
+
+    def _convert_4d_mask_to_blocked_5d(self, mask_4d: torch.Tensor) -> torch.Tensor:
+        """
+        Convert a standard 4D attention mask `[batch_size, 1, seq_len, seq_len]` to the 5D blocked format
+        `[batch_size, 1, num_blocks, chunk_size, context_size]` expected by the chunked local attention,
+        """
+        batch_size, _, seq_len, _ = mask_4d.shape
+        device = mask_4d.device
+
+        chunk_size = self.config.attention_chunk_size
+        max_past_horizon = self.config.attention_context_left - 1
+        max_future_horizon = self.config.attention_context_right
+
+        num_blocks = (seq_len + chunk_size - 1) // chunk_size
+        padded_seq_len = num_blocks * chunk_size
+        pad_amount = padded_seq_len - seq_len
+
+        min_dtype = torch.finfo(mask_4d.dtype).min
+        mask_4d = F.pad(mask_4d, (0, pad_amount, 0, pad_amount), value=min_dtype)
+        mask_5d = mask_4d.reshape(batch_size, 1, num_blocks, chunk_size, padded_seq_len)
+        mask_5d = F.pad(mask_5d, (max_past_horizon, max_future_horizon), value=min_dtype)
+
+        block_starts = torch.arange(num_blocks, device=device) * chunk_size
+        offsets = torch.arange(chunk_size + max_past_horizon + max_future_horizon, device=device)
+        kv_indices = block_starts[:, None] + offsets[None, :]
+        kv_indices = kv_indices[None, None, :, None, :].expand(batch_size, 1, -1, chunk_size, -1)
+
+        return mask_5d.gather(-1, kv_indices)
+
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring(custom_intro="Encodes audio features to soft tokens.")
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> Gemma4AudioModelOutput:
+        hidden_states, output_mask = self.subsample_conv_projection(input_features, attention_mask)
+        position_embeddings = self.rel_pos_enc(hidden_states)
+
+        attention_mask = create_bidirectional_mask(
+            config=self.config,
+            inputs_embeds=hidden_states,
+            attention_mask=output_mask,
+            and_mask_function=sliding_window_mask_function(
+                (self.config.attention_context_left - 1, self.config.attention_context_right)
+            ),
+        )
+        if attention_mask is not None:
+            attention_mask = self._convert_4d_mask_to_blocked_5d(attention_mask)
+
+        for encoder_layer in self.layers[: self.config.num_hidden_layers]:
+            hidden_states = encoder_layer(
+                hidden_states,
+                attention_mask=attention_mask,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+
+        hidden_states = self.output_proj(hidden_states)
+        return Gemma4AudioModelOutput(last_hidden_state=hidden_states, attention_mask=output_mask)
+
+
 class Gemma4MultimodalEmbedder(nn.Module):
     """Embeds token ids or soft tokens for multimodal content into language model space."""
 
     def __init__(
         self,
-        multimodal_config: Gemma4VisionConfig,
+        multimodal_config: Gemma4VisionConfig | Gemma4AudioConfig,
         text_config: Gemma4TextConfig,
     ):
         super().__init__()
@@ -1740,8 +2308,8 @@ class Gemma4MultimodalEmbedder(nn.Module):
         return self.embedding_projection(embs_normed)
 
 
-def _visual_span_lengths(mask: torch.Tensor) -> torch.Tensor:
-    """Lengths of contiguous visual spans, keeping batch rows independent."""
+def _media_span_lengths(mask: torch.Tensor) -> torch.Tensor:
+    """Lengths of contiguous media spans, keeping batch rows independent."""
     rows = mask if mask.ndim > 1 else mask.unsqueeze(0)
     edges = F.pad(rows.bool().int(), (1, 1)).diff(dim=-1)
     starts = (edges == 1).nonzero()[:, 1]
@@ -1779,10 +2347,33 @@ def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
         indices = (torch.arange(width)[None, :] < lengths[:, None]).flatten().nonzero().flatten()
         # The processor wraps each image or frame in a separate contiguous token span.
         # Matching just the total lets one sample consume another sample's features.
-        spans = _visual_span_lengths(mask)
+        spans = _media_span_lengths(mask)
         if not torch.equal(spans, lengths):
             raise ValueError(f"{kind} features and tokens do not match per image or frame.")
         metadata[kind] = {"indices": indices, "locations": locations}
+    audio_features = batch.pop("audio_features", None)
+    audio_feature_mask = batch.pop("audio_feature_mask", None)
+    audio_mask = batch.get("audio_mask")
+    if audio_features is not None:
+        if audio_feature_mask is None or audio_mask is None:
+            raise ValueError("Audio features require feature and placeholder masks.")
+        if isinstance(audio_features, list):
+            width = max(features.shape[1] for features in audio_features)
+            audio_features = torch.cat(
+                [F.pad(features, (0, 0, 0, width - features.shape[1])) for features in audio_features]
+            )
+            audio_feature_mask = torch.cat([F.pad(mask, (0, width - mask.shape[1])) for mask in audio_feature_mask])
+        valid = audio_feature_mask[:, ::4].bool()
+        if not torch.equal(_media_span_lengths(audio_mask), valid.sum(-1)):
+            raise ValueError("Audio features and tokens do not match per clip.")
+        metadata["audio"] = {
+            "indices": valid.flatten().nonzero().flatten(),
+            "locations": audio_mask.flatten().nonzero().flatten(),
+        }
+        batch["input_features"] = audio_features
+        batch["input_features_mask"] = audio_feature_mask.bool()
+    elif audio_mask is not None and audio_mask.any():
+        raise ValueError("Missing audio features for placeholder tokens.")
     batch["multimodal_metadata"] = metadata
 
 
@@ -1855,12 +2446,15 @@ class Gemma4Model(Gemma4PreTrainedModel):
     """Gemma 4 vision-language backbone with the native composite checkpoint layout."""
 
     config: Gemma4Config
-    _no_split_modules = ["Gemma4VisionEncoderLayer", "Gemma4VisionPatchEmbedder", "Gemma4TextDecoderLayer"]
+    _no_split_modules = [
+        "Gemma4VisionEncoderLayer",
+        "Gemma4VisionPatchEmbedder",
+        "Gemma4AudioLayer",
+        "Gemma4TextDecoderLayer",
+    ]
 
     def __init__(self, config):
         super().__init__(config)
-        if config.audio_config is not None:
-            raise NotImplementedError("Gemma 4 audio is not supported by the 26B-A4B vision recipe.")
         if config.vision_config is None:
             raise ValueError("Gemma 4 requires vision_config or explicit text_only=True.")
         for tower in (config.vision_config, config.text_config):
@@ -1869,6 +2463,12 @@ class Gemma4Model(Gemma4PreTrainedModel):
         self.vision_tower = Gemma4VisionModel(config.vision_config)
         self.language_model = Gemma4TextModel(config.text_config)
         self.embed_vision = Gemma4MultimodalEmbedder(config.vision_config, config.text_config)
+        if config.audio_config is not None:
+            config.audio_config._attn_implementation = "eager"
+        self.audio_tower = Gemma4AudioModel(config.audio_config) if config.audio_config is not None else None
+        self.embed_audio = (
+            Gemma4MultimodalEmbedder(config.audio_config, config.text_config) if self.audio_tower is not None else None
+        )
         self.post_init()
 
     def get_input_embeddings(self):
@@ -1908,7 +2508,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
             if (counts % area).any() or (counts == 0).any():
                 raise ValueError(f"Incomplete {kind} pooling block.")
             lengths = counts // area
-            spans = _visual_span_lengths(mask)
+            spans = _media_span_lengths(mask)
             if not torch.equal(spans, lengths):
                 raise ValueError(f"{kind} features and tokens do not match per image or frame.")
             indices, locations = None, mask.flatten().nonzero().flatten()
@@ -1918,6 +2518,35 @@ class Gemma4Model(Gemma4PreTrainedModel):
         features = self.embed_vision(hidden).to(embeds.dtype)
         if locations.numel() != features.shape[0]:
             raise ValueError(f"{kind} features and tokens do not match.")
+        return embeds.flatten(0, 1).index_copy(0, locations, features).view_as(embeds)
+
+    def _insert_audio(self, embeds, input_features, input_features_mask, audio_mask, metadata):
+        if input_features is None:
+            if metadata is None and audio_mask is not None and audio_mask.any():
+                raise ValueError("Missing audio features for placeholder tokens.")
+            if self.audio_tower is not None and get_parallel_state().fsdp_enabled:
+                feature_size = self.config.audio_config.subsampling_conv_channels[0]
+                dummy = embeds.new_zeros(1, 4, feature_size)
+                valid = torch.ones(dummy.shape[:2], dtype=torch.bool, device=dummy.device)
+                features = self.audio_tower(dummy, valid).last_hidden_state
+                embeds = embeds + self.embed_audio(features).sum() * 0.0
+            return embeds
+        if self.audio_tower is None:
+            raise ValueError("Audio features require an audio_config.")
+        if input_features_mask is None or audio_mask is None:
+            raise ValueError("Audio features require feature and placeholder masks.")
+        output = self.audio_tower(input_features, input_features_mask)
+        if metadata is None:
+            locations = audio_mask.flatten().nonzero().flatten()
+            features = output.last_hidden_state[output.attention_mask]
+            if not torch.equal(_media_span_lengths(audio_mask), output.attention_mask.sum(-1)):
+                raise ValueError("Audio features and tokens do not match per clip.")
+        else:
+            locations = metadata["audio"]["locations"]
+            features = output.last_hidden_state.flatten(0, 1).index_select(0, metadata["audio"]["indices"])
+        features = self.embed_audio(features).to(embeds.dtype)
+        if locations.numel() != features.shape[0]:
+            raise ValueError("Audio features and tokens do not match.")
         return embeds.flatten(0, 1).index_copy(0, locations, features).view_as(embeds)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -1937,7 +2566,11 @@ class Gemma4Model(Gemma4PreTrainedModel):
         use_cache=None,
         image_mask=None,
         video_mask=None,
+        audio_mask=None,
+        input_features=None,
+        input_features_mask=None,
         multimodal_metadata=None,
+        per_layer_inputs=None,
         **kwargs,
     ):
         if get_parallel_state().sp_enabled:
@@ -1946,8 +2579,6 @@ class Gemma4Model(Gemma4PreTrainedModel):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds.")
         if kwargs.get("mm_encoder_outputs") is not None:
             raise NotImplementedError("Precomputed Gemma 4 encoder outputs are not supported.")
-        if kwargs.get("input_features") is not None:
-            raise NotImplementedError("Audio is not supported.")
         if pixel_values_videos is not None:
             if num_frames_per_video is None:
                 raise ValueError("Video inputs require num_frames_per_video.")
@@ -1965,10 +2596,19 @@ class Gemma4Model(Gemma4PreTrainedModel):
                 image_mask = input_ids == self.config.image_token_id
             if video_mask is None:
                 video_mask = input_ids == self.config.video_token_id
-            tokens = input_ids.masked_fill(image_mask | video_mask, self.config.text_config.pad_token_id)
+            if audio_mask is None and self.config.audio_token_id is not None:
+                audio_mask = input_ids == self.config.audio_token_id
+            media_mask = image_mask | video_mask
+            if audio_mask is not None:
+                media_mask = media_mask | audio_mask
+            tokens = input_ids.masked_fill(media_mask, self.config.text_config.pad_token_id)
             inputs_embeds = self.get_input_embeddings()(tokens)
-        elif (pixel_values is not None and image_mask is None) or (
-            pixel_values_videos is not None and video_mask is None
+            if self.language_model.hidden_size_per_layer_input and per_layer_inputs is None:
+                per_layer_inputs = self.language_model.get_per_layer_inputs(tokens)
+        elif (
+            (pixel_values is not None and image_mask is None)
+            or (pixel_values_videos is not None and video_mask is None)
+            or (input_features is not None and audio_mask is None)
         ):
             raise ValueError("Media with inputs_embeds requires explicit placeholder masks.")
         embeds = self._insert(
@@ -1977,6 +2617,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
         embeds = self._insert(
             embeds, "video", pixel_values_videos, video_position_ids, video_mask, multimodal_metadata
         )
+        embeds = self._insert_audio(embeds, input_features, input_features_mask, audio_mask, multimodal_metadata)
         if mm_token_type_ids is None and (pixel_values is not None or pixel_values_videos is not None):
             mm_token_type_ids = torch.zeros(embeds.shape[:2], device=embeds.device, dtype=torch.long)
             if image_mask is not None:
@@ -1999,6 +2640,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
             )
         return self.language_model(
             inputs_embeds=embeds,
+            per_layer_inputs=per_layer_inputs,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
@@ -2042,6 +2684,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
     def get_extra_collate_infos(self):
         return {
             "mm_token_type_ids": (-1, False, 0, 1),
+            "audio_mask": (-1, False, 0, 1),
             **dict.fromkeys(
                 (
                     "pixel_values",
@@ -2079,9 +2722,13 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         mm_token_type_ids=None,
         image_mask=None,
         video_mask=None,
+        audio_mask=None,
+        input_features=None,
+        input_features_mask=None,
         labels=None,
         use_cache=None,
         logits_to_keep=0,
+        per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
     ):
         outputs = self.model(
@@ -2090,6 +2737,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
             use_cache=use_cache,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
@@ -2099,6 +2747,9 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             mm_token_type_ids=mm_token_type_ids,
             image_mask=image_mask,
             video_mask=video_mask,
+            audio_mask=audio_mask,
+            input_features=input_features,
+            input_features_mask=input_features_mask,
             **kwargs,
         )
         hidden = outputs.last_hidden_state
@@ -2181,15 +2832,37 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     video_owners = owners.index_select(0, counts.cumsum(0) - counts)
                     video_order = video_owners.repeat(expand_size).argsort(stable=True) % counts.shape[0]
                     media["num_frames_per_video"] = counts.index_select(0, video_order)
+        if expand_size > 1 and model_kwargs.get("input_features") is not None:
+            if model_kwargs.get("multimodal_metadata") is not None:
+                raise ValueError("Beam expansion requires unpacked Gemma 4 media.")
+            audio_mask = model_kwargs.get("audio_mask")
+            if audio_mask is None:
+                if input_ids is None:
+                    raise ValueError("Audio beam expansion without input_ids requires audio_mask.")
+                audio_mask = input_ids == self.config.audio_token_id
+            ends = (audio_mask & ~F.pad(audio_mask[:, :-1], (1, 0))).sum(-1).cumsum(0)
+            features = model_kwargs.pop("input_features")
+            if ends[-1] != features.shape[0]:
+                raise ValueError("Audio beam expansion requires one feature row per placeholder span.")
+            owners = torch.searchsorted(ends, torch.arange(features.shape[0], device=ends.device), right=True)
+            order = owners.repeat(expand_size).argsort(stable=True) % features.shape[0]
+            media["input_features"] = features.index_select(0, order)
+            media["input_features_mask"] = model_kwargs.pop("input_features_mask").index_select(0, order)
         input_ids, expanded = super()._expand_inputs_for_generation(
             expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
         )
         expanded.update(media)
         return input_ids, expanded
 
-    def prepare_inputs_for_generation(self, input_ids, use_cache=True, is_first_iteration=False, **kwargs):
+    def prepare_inputs_for_generation(
+        self, input_ids, use_cache=True, is_first_iteration=False, inputs_embeds=None, **kwargs
+    ):
         inputs = super().prepare_inputs_for_generation(
-            input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
+            input_ids,
+            use_cache=use_cache,
+            is_first_iteration=is_first_iteration,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
         if (
             is_first_iteration
@@ -2208,17 +2881,22 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                 "mm_token_type_ids",
                 "image_mask",
                 "video_mask",
+                "audio_mask",
+                "input_features",
+                "input_features_mask",
+                "per_layer_inputs",
                 "multimodal_metadata",
             ):
                 inputs.pop(key, None)
         elif not use_cache:
-            for key in ("mm_token_type_ids", "image_mask", "video_mask"):
+            for key in ("mm_token_type_ids", "image_mask", "video_mask", "audio_mask"):
                 if (values := inputs.get(key)) is not None and values.shape[-1] < input_ids.shape[-1]:
                     inputs[key] = F.pad(values, (0, input_ids.shape[-1] - values.shape[-1]))
         return inputs
 
 
 __all__ = [
+    "Gemma4AudioModel",
     "Gemma4ForCausalLM",
     "Gemma4ForConditionalGeneration",
     "Gemma4Model",

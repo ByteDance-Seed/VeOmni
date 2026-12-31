@@ -56,6 +56,7 @@ examples/qwen4_exp_frozen_ple.md
 examples/qwen4_moe_sft.md
 examples/qwen3_moe.md
 examples/qwen3_vl.md
+examples/gemma4_e2b.md
 examples/qwen_image_edit.md
 examples/qwen_image21.md
 examples/qwen3_omni_moe.md
