@@ -3,10 +3,12 @@ from functools import partial
 from typing import Literal
 
 import pytest
+import torch
 from utils import DummyDataset, process_dummy_example
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data import build_dataloader, build_dataset
+from veomni.data.data_collator import NoopDataCollator
 from veomni.data.dynamic_batching import DynamicBatchSizeDataLoader, TextBatchingStrategy
 
 
@@ -376,3 +378,33 @@ def test_build_dataloader_snapshot_interval_dyn_bsz_main_keeps_every_step(monkey
         hf_save_steps=30,
     )
     assert got == 1
+
+
+@pytest.mark.parametrize("collate_fn", [torch.utils.data.default_collate, NoopDataCollator(), None])
+@pytest.mark.parametrize(
+    "num_samples, num_micro_batch, train_steps, expected_tail",
+    [(9, 2, 8, [False, False]), (4, 3, 2, [False, False, True])],
+)
+def test_dynamic_batch_dataloader_drop_last_false_tail(
+    collate_fn, num_samples, num_micro_batch, train_steps, expected_tail
+):
+    """Drain two real micro batches, padding only when a third is needed to complete the step."""
+    loader = DynamicBatchSizeDataLoader(
+        dataloader=[{"id": i, "attention_mask": torch.ones(10, dtype=torch.long)} for i in range(num_samples)],
+        batching_strategy=TextBatchingStrategy(token_micro_bsz=10, buffer_size=3),
+        collate_fn=collate_fn,
+        num_micro_batch=num_micro_batch,
+        length=train_steps,
+        drop_last=False,
+    )
+
+    steps = list(loader)
+    assert len(steps) == train_steps + 1
+    for step_index, step in enumerate(steps):
+        assert len(step) == num_micro_batch
+        for index, micro_batch in enumerate(step):
+            samples = [micro_batch] if isinstance(micro_batch, dict) else micro_batch
+            expected = step_index == train_steps and expected_tail[index]
+            assert samples and all(sample.get("padding_flag", False) == expected for sample in samples)
+    if expected_tail[-1]:
+        assert steps[-1][-1] is not steps[-1][-2]
