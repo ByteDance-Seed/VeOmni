@@ -1141,3 +1141,34 @@ def test_residual_add_liger_supports_seven_tuple_num_stages(monkeypatch, fused):
     grads = fused.backward((torch.randn_like(y), torch.randn_like(s)), saved)
     assert seen_num_stages == expected_num_stages
     assert grads[0].shape == x.shape and grads[1].shape == residual.shape and grads[2].shape == weight.shape
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="deepinfer RMSNorm Triton kernels require CUDA")
+def test_deepseek_v4_and_unweighted_rms_norm_deepinfer():
+    """``deepinfer`` weighted and unweighted RMSNorm match eager and reject autograd."""
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    x = torch.randn(2, 5, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    w_eager = resolve_op("rms_norm", "deepseek_v4", "eager").wrapper
+    w_di = resolve_op("rms_norm", "deepseek_v4", "deepinfer").wrapper
+    u_eager = resolve_op("rms_norm", "unweighted", "eager").wrapper
+    u_di = resolve_op("rms_norm", "unweighted", "deepinfer").wrapper
+
+    with torch.no_grad():
+        torch.testing.assert_close(w_di(x, w, eps=1e-6), w_eager(x, w, eps=1e-6), atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(
+            w_di(x, w, eps=1e-6, fuse_fp8_quant=True), w_eager(x, w, eps=1e-6), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(u_di(x, eps=1e-6), u_eager(x, eps=1e-6), atol=1e-2, rtol=1e-2)
+
+    x_grad = x.detach().clone().requires_grad_(True)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        w_di(x_grad, w, eps=1e-6)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        u_di(x_grad, eps=1e-6)
+    with pytest.raises(ValueError, match="group_size"):
+        w_di(x, w, eps=1e-6, group_size=4)
+    with pytest.raises(ValueError, match="group_size"):
+        u_di(x, eps=1e-6, group_size=4)

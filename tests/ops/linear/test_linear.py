@@ -34,8 +34,8 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_linear_registry_entries():
-    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "deepgemm"]
-    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm"]
+    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "deepgemm", "deepinfer"]
+    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm", "deepinfer"]
     assert OP_REGISTRY.default_impl("linear", "standard", device="cpu") == "eager"
     assert OP_REGISTRY.default_impl("linear", "grouped", device="cpu") == "eager"
 
@@ -603,3 +603,121 @@ def test_the_deepgemm_rows_refuse_a_block_size_they_cannot_honor(block_size: int
     linear = torch.nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match=r"block_size in \(32, 128\)"):
         linear_standard.deepgemm.wrapper(linear, torch.randn(2, 256, dtype=torch.bfloat16), block_size=block_size)
+
+
+def test_linear_deepinfer_fail_fast_contracts():
+    """``deepinfer`` requires pre-quantized FP8 weights and refuses autograd."""
+    from torch import nn
+
+    from veomni.ops.kernels.linear.grouped import deepinfer as grouped_deepinfer
+    from veomni.ops.kernels.linear.standard import deepinfer as standard_deepinfer
+
+    plain = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        standard_deepinfer.wrapper(plain, x)
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        standard_deepinfer.wrapper(plain, x, dtype="fp4")
+    with pytest.raises(ValueError, match="only block_size=32"):
+        standard_deepinfer.wrapper(plain, x, block_size=128)
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        grouped_deepinfer.wrapper(plain, x)
+
+    quant = nn.Linear(64, 32, bias=False)
+    quant.weight = nn.Parameter(torch.empty(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+    quant.weight_scale = nn.Parameter(torch.empty(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+
+    with pytest.raises(ValueError, match="n_groups"):
+        grouped_deepinfer.wrapper(quant, x)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        standard_deepinfer.wrapper(quant, x.detach().clone().requires_grad_(True))
+    quant_with_grad_bias = nn.Linear(64, 32, bias=True)
+    quant_with_grad_bias.weight = nn.Parameter(torch.empty(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+    quant_with_grad_bias.weight_scale = nn.Parameter(
+        torch.empty(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False
+    )
+    with pytest.raises(RuntimeError, match="inference-only"):
+        standard_deepinfer.wrapper(quant_with_grad_bias, x)
+
+    class _LoraDelegatingWrapper(nn.Module):
+        def __init__(self, base: nn.Linear) -> None:
+            super().__init__()
+            self.base_layer = base
+
+        def __getattr__(self, name: str):
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.base_layer, name)
+
+    wrapped = _LoraDelegatingWrapper(quant)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        standard_deepinfer.wrapper(wrapped, x)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        standard_deepinfer.paired_wrapper(wrapped, quant, x)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        grouped_deepinfer.wrapper(wrapped, x)
+
+
+def _deepinfer_gemm_requires_sm90() -> None:
+    from veomni.utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability
+    from veomni.utils.import_utils import is_package_available
+
+    if (
+        not IS_CUDA_AVAILABLE
+        or torch.version.hip is not None
+        or get_gpu_compute_capability() < 90
+        or not is_package_available("tilelang")
+    ):
+        pytest.skip("DeepInfer TileLang GEMMs require tilelang on an SM90+ NVIDIA GPU")
+
+
+def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("block_size", [32, 128])
+def test_deepinfer_fp8_and_fp4_gemm_match_dequantized_operands(block_size: int):
+    """TileLang ``fp8_gemm`` and ``fp4_gemm`` match dequantized float32 operands and respect ``out_dtype``."""
+    _deepinfer_gemm_requires_sm90()
+    from veomni.ops.kernels.linear.shared.deepinfer import SCALE_DTYPE, fp4_gemm, fp8_gemm
+    from veomni.ops.qat import act_quant, fp4_act_quant, fp8_weight_quant
+    from veomni.utils.device import get_device_type
+
+    device = get_device_type()
+    torch.manual_seed(0)
+    x = torch.randn(64, 512, dtype=torch.bfloat16, device=device)
+    w = torch.randn(256, 512, dtype=torch.bfloat16, device=device) * 0.1
+
+    a, a_s = act_quant(x, block_size, "ue8m0", SCALE_DTYPE)
+    a_ref = act_quant(x, block_size, "ue8m0", SCALE_DTYPE, dequant=True).float()
+
+    b8, b8_s = fp8_weight_quant(w, block_size, "ue8m0", SCALE_DTYPE)
+    b8_ref = fp8_weight_quant(w, block_size, "ue8m0", SCALE_DTYPE, dequant=True).float()
+    expected8 = a_ref @ b8_ref.T
+    exact8 = fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=block_size, out_dtype=torch.float32)
+    rounded8 = fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=block_size)
+    assert exact8.dtype == torch.float32 and rounded8.dtype == torch.bfloat16
+    assert _rel_err(exact8, expected8) < 1e-6
+    assert _rel_err(rounded8, expected8) <= _rel_err(expected8.bfloat16(), expected8) * 1.05
+
+    b4, b4_s = fp4_act_quant(w, 32)
+    b4_ref = fp4_act_quant(w, 32, dequant=True).float()
+    expected4 = a_ref @ b4_ref.T
+    exact4 = fp4_gemm(a, a_s, b4, b4_s, scale_dtype=SCALE_DTYPE, act_block_size=block_size, out_dtype=torch.float32)
+    rounded4 = fp4_gemm(a, a_s, b4, b4_s, scale_dtype=SCALE_DTYPE, act_block_size=block_size)
+    assert exact4.dtype == torch.float32 and rounded4.dtype == torch.bfloat16
+    assert _rel_err(exact4, expected4) < 1e-6
+    assert _rel_err(rounded4, expected4) <= _rel_err(expected4.bfloat16(), expected4) * 1.05
+
+    if block_size == 128:
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float32)
+        try:
+            assert fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=128).dtype == torch.bfloat16
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        with pytest.raises(ValueError, match="out_dtype"):
+            fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=128, out_dtype=torch.float16)

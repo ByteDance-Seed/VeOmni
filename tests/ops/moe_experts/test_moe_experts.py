@@ -2964,3 +2964,240 @@ def test_gpt_oss_eager_refuses_weights_sharded_by_the_wrong_factor():
                 torch.randn(experts, hidden),
                 num_experts=experts,
             )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_moe_experts_deepinfer_fail_fast_contracts():
+    """``moe_experts/standard/deepinfer`` enforces FP4 weights, scales, recipe, and no-grad."""
+    from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
+
+    hidden, intermediate, experts = 64, 64, 2
+    x = torch.randn(4, hidden, dtype=torch.bfloat16)
+    routing_weights = torch.ones(4, 1, dtype=torch.bfloat16)
+    selected_experts = torch.zeros(4, 1, dtype=torch.long)
+    unused = torch.empty(0)
+    bf16_w1 = torch.randn(experts, 2 * intermediate, hidden, dtype=torch.bfloat16)
+    bf16_w2 = torch.randn(experts, hidden, intermediate, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="`fc1_1_2_scale` and `fc2_scale`"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+        )
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            dtype="fp8",
+        )
+    with pytest.raises(ValueError, match="only block_size=32"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            block_size=128,
+        )
+    with pytest.raises(RuntimeError, match="inference-only"):
+        moe_deepinfer.wrapper(
+            x.detach().clone().requires_grad_(True),
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+        )
+    with pytest.raises(ValueError, match="merged gate/up weights"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            bf16_w1,
+            bf16_w1,
+            bf16_w2,
+            None,
+            num_experts=experts,
+        )
+    scale_1 = torch.empty(experts, 2 * intermediate, hidden // 32, dtype=torch.float8_e8m0fnu)
+    scale_2 = torch.empty(experts, hidden, intermediate // 32, dtype=torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="packed FP4"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            fc1_1_2_scale=scale_1,
+            fc2_scale=scale_2,
+        )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_moe_experts_deepinfer_ep_always_dispatches_via_all_to_all(monkeypatch):
+    """``moe_experts/standard/deepinfer`` uses ``dispatch_to_ep_class`` even for small no-grad batches."""
+    from types import SimpleNamespace
+
+    from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
+
+    hidden, intermediate, num_experts, n_local = 64, 64, 4, 2
+    x = torch.randn(4, hidden, dtype=torch.bfloat16)
+    routing_weights = torch.ones(4, 1, dtype=torch.bfloat16)
+    selected_experts = torch.tensor([[0], [1], [2], [3]], dtype=torch.long)
+    unused = torch.empty(0)
+    w1 = torch.zeros(n_local, 2 * intermediate, hidden // 2, dtype=torch.int8)
+    w2 = torch.zeros(n_local, hidden, intermediate // 2, dtype=torch.int8)
+    s1 = torch.ones(n_local, 2 * intermediate, hidden // 32, dtype=torch.float8_e8m0fnu)
+    s2 = torch.ones(n_local, hidden, intermediate // 32, dtype=torch.float8_e8m0fnu)
+
+    calls: list[tuple[int, int]] = []
+    sentinel = torch.full_like(x, 3.0)
+
+    def _fake_dispatch(ep_cls, n_exp, rw, se, hs, *args):
+        assert ep_cls is moe_deepinfer.DeepInferEPExperts
+        calls.append((n_exp, hs.shape[0]))
+        return sentinel
+
+    monkeypatch.setattr(
+        moe_deepinfer,
+        "get_parallel_state",
+        lambda: SimpleNamespace(ep_enabled=True, ep_size=2, sp_enabled=False, ep_group=None),
+    )
+    monkeypatch.setattr(moe_deepinfer, "dispatch_to_ep_class", _fake_dispatch)
+
+    with torch.no_grad():
+        out_no_grad = moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            w2,
+            w1,
+            num_experts=num_experts,
+            fc1_1_2_scale=s1,
+            fc2_scale=s2,
+        )
+    with torch.inference_mode():
+        out_infer = moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            w2,
+            w1,
+            num_experts=num_experts,
+            fc1_1_2_scale=s1,
+            fc2_scale=s2,
+        )
+
+    assert out_no_grad is sentinel
+    assert out_infer is sentinel
+    assert calls == [(num_experts, 4), (num_experts, 4)]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("max_m", "n_tokens", "is_sm100"),
+    [(64, 64, False), (256, 256, False), (256, 256, True)],
+)
+def test_moe_experts_deepinfer_triton_grouped_launch_config_covers_all_tokens(max_m, n_tokens, is_sm100):
+    """Device-driven Triton grouped grid launches enough M-tiles for every routed token without host sync."""
+    from veomni.ops.kernels.moe_experts.standard.deepinfer import _triton_grouped_launch_config
+
+    experts, n_out = 4, 128
+    (grid_mn, grid_e), block_m, block_n = _triton_grouped_launch_config(
+        max_m, n_out, experts, n_tokens=n_tokens, is_sm100=is_sm100
+    )
+    assert grid_e == experts
+    num_n_tiles = (n_out + block_n - 1) // block_n
+    assert grid_mn % num_n_tiles == 0
+    num_m_tiles = grid_mn // num_n_tiles
+    assert num_m_tiles * block_m >= max_m
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton grouped FP4 MoE test")
+def test_moe_experts_deepinfer_small_batch_over_16_per_expert_triton():
+    """No-host-sync Triton grouped path computes all rows when an expert receives >16 tokens."""
+    pytest.importorskip("triton")
+    from veomni.ops.kernels.linear.shared.deepinfer import (
+        act_quant_ue8m0,
+        clamped_swiglu,
+        quantized_matmul_from_quantized_act,
+    )
+    from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
+    from veomni.utils.device import get_gpu_compute_capability
+
+    device = torch.device(get_device_type())
+    if torch.version.hip is not None or get_gpu_compute_capability(device) < 90:
+        pytest.skip("Triton fp8e4nv grouped FP4 kernel requires NVIDIA SM90+")
+
+    torch.manual_seed(0)
+    hidden, intermediate, experts = 64, 64, 2
+    n_tokens = 64  # <= 64 triggers no-host-sync fast path with [32, 32] tokens per expert (> 16).
+    x = torch.randn(n_tokens, hidden, device=device, dtype=torch.bfloat16)
+    routing_weights = torch.ones(n_tokens, 1, device=device, dtype=torch.bfloat16)
+    selected_experts = torch.cat(
+        [
+            torch.zeros(32, 1, device=device, dtype=torch.long),
+            torch.ones(32, 1, device=device, dtype=torch.long),
+        ],
+        dim=0,
+    )
+    unused = torch.empty(0, device=device)
+    # Non-zero packed FP4 nibbles (0x22 -> +1.0 in both nibbles) and unit UE8M0 scales.
+    w1 = torch.randint(0x11, 0x77, (experts, 2 * intermediate, hidden // 2), device=device, dtype=torch.int8)
+    w2 = torch.randint(0x11, 0x77, (experts, hidden, intermediate // 2), device=device, dtype=torch.int8)
+    s1 = torch.ones(experts, 2 * intermediate, hidden // 32, device=device, dtype=torch.float8_e8m0fnu)
+    s2 = torch.ones(experts, hidden, intermediate // 32, device=device, dtype=torch.float8_e8m0fnu)
+
+    with torch.inference_mode():
+        actual = moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            w2,
+            w1,
+            num_experts=experts,
+            fc1_1_2_scale=s1,
+            fc2_scale=s2,
+        )
+
+        # Reference via per-expert quantized matmul for each 32-token slice.
+        q_x, s_x = act_quant_ue8m0(x)
+        ref = torch.empty_like(x)
+        for expert_idx, (start, end) in enumerate(((0, 32), (32, 64))):
+            gu = quantized_matmul_from_quantized_act(
+                q_x[start:end], s_x[start:end], w1[expert_idx], s1[expert_idx], x.dtype
+            )
+            gated = clamped_swiglu(gu, None, activation="silu", fuse_fp8_quant=False)
+            q_g, s_g = act_quant_ue8m0(gated)
+            ref[start:end] = quantized_matmul_from_quantized_act(q_g, s_g, w2[expert_idx], s2[expert_idx], x.dtype)
+
+    # Verify rows past offset 16 within each expert are populated and match reference.
+    assert actual[16:32].abs().max() > 0
+    assert actual[48:64].abs().max() > 0
+    torch.testing.assert_close(actual, ref, atol=5e-2, rtol=5e-2)

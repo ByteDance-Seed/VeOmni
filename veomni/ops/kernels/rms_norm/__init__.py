@@ -26,6 +26,7 @@ MLU / NPU adapters.
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from .deepseek_v4 import deepinfer as deepseek_v4_deepinfer
 from .deepseek_v4 import eager as deepseek_v4_eager
 from .deepseek_v4 import liger_kernel as deepseek_v4_liger
 from .deepseek_v4 import torch_npu as deepseek_v4_npu
@@ -44,6 +45,7 @@ from .standard import eager as standard_eager
 from .standard import liger_kernel as standard_liger
 from .standard import torch_npu as standard_npu
 from .standard import triton as standard_triton
+from .unweighted import deepinfer as unweighted_deepinfer
 from .unweighted import eager as unweighted_eager
 from .unweighted import liger_kernel as unweighted_liger
 from .unweighted import torch_npu as unweighted_npu
@@ -154,6 +156,16 @@ register_op(
 
 register_op(
     "rms_norm",
+    "deepseek_v4",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4 RMSNorm with optional fused FP8 activation quantization",
+    wrapper=deepseek_v4_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
+)
+
+register_op(
+    "rms_norm",
     "offset",
     "eager",
     offset_eager.forward,
@@ -236,6 +248,16 @@ register_op(
     requirement=_MLU,
     requires=("liger_kernel",),
     default=True,
+)
+
+register_op(
+    "rms_norm",
+    "unweighted",
+    "deepinfer",
+    description="Inference-only Triton unweighted RMSNorm",
+    wrapper=unweighted_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
 )
 
 register_op(

@@ -1047,3 +1047,47 @@ def test_mhc_pre_eager_premix_matches_staggered_collapse():
     got_grads = torch.autograd.grad(outputs_f, (x_f, fn_f, scale_f, base_f, pm_f), grad_outputs)
     for got, ref in zip(got_grads, ref_grads, strict=True):
         torch.testing.assert_close(got, ref, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="deepinfer mHC Triton kernels require CUDA")
+def test_mhc_deepinfer_matches_eager_and_rejects_grad():
+    """``deepinfer`` mHC pre/collapse/post match eager on CUDA and refuse autograd."""
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    b, s, hc, d = 2, 5, 4, 64
+    mix = (2 + hc) * hc
+    x = torch.randn(b, s, hc, d, device="cuda", dtype=torch.bfloat16)
+    fn = torch.randn(mix, hc * d, device="cuda", dtype=torch.bfloat16) * 0.05
+    scale = torch.ones(3, device="cuda", dtype=torch.float32) * 0.1
+    base = torch.randn(mix, device="cuda", dtype=torch.float32) * 0.1
+    pre_mix = torch.rand(b, s, hc, device="cuda", dtype=torch.float32)
+    out = torch.randn(b, s, d, device="cuda", dtype=torch.bfloat16)
+
+    pre_e, pre_d = resolve_op("mhc", "pre", "eager").wrapper, resolve_op("mhc", "pre", "deepinfer").wrapper
+    col_e, col_d = resolve_op("mhc", "collapse", "eager").wrapper, resolve_op("mhc", "collapse", "deepinfer").wrapper
+    post_e, post_d = resolve_op("mhc", "post", "eager").wrapper, resolve_op("mhc", "post", "deepinfer").wrapper
+
+    with torch.no_grad():
+        outs_e = pre_e(x, fn, scale, base, 1e-6, hc, 4, 1e-6, collapse=False, pre_mix=pre_mix)
+        outs_d = pre_d(x, fn, scale, base, 1e-6, hc, 4, 1e-6, collapse=False, pre_mix=pre_mix)
+        for got, ref in zip(outs_d, outs_e, strict=True):
+            torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(col_d(x, pre_mix), col_e(x, pre_mix), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(
+            post_d(out, x, outs_e[1], outs_e[2]), post_e(out, x, outs_e[1], outs_e[2]), atol=2e-2, rtol=2e-2
+        )
+
+    x_grad = x.detach().clone().requires_grad_(True)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        pre_d(x_grad, fn, scale, base, 1e-6, hc, 4, 1e-6, collapse=False)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        col_d(x_grad, pre_mix)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        post_d(out, x_grad, outs_e[1], outs_e[2])
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        pre_d(x[:, :, :2, :], fn, scale, base, 1e-6, 2, 4, 1e-6, collapse=False)
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        col_d(x[:, :, :2, :], pre_mix[:, :, :2])
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        post_d(out, x[:, :, :2, :], outs_e[1][:, :, :2], outs_e[2][:, :, :2, :2])

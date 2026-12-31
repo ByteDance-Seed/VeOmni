@@ -1089,10 +1089,18 @@ def convert_deepseek_v41_checkpoint(
     if unknown:
         raise ValueError(f"unknown modules {sorted(unknown)}; expected a subset of {list(MODULES)}")
 
+    from ...configuration_omni import DEFAULT_GENERATION_GRAPH_FILE
+
+    has_existing_generation_graph = os.path.isfile(os.path.join(output_dir, DEFAULT_GENERATION_GRAPH_FILE))
+    default_generation: dict[str, str] = (
+        {}
+        if modules is not None and generation_graph is None and has_existing_generation_graph
+        else {"vision_understanding": "infer/graph_infer.yaml"}
+    )
     training_graphs, generation_graphs = load_family_graphs(
         _GRAPH_DIR,
         training="graph_train.yaml",
-        generation={},
+        generation=default_generation,
         training_graph=training_graph,
         generation_graph=generation_graph,
     )
@@ -1296,6 +1304,8 @@ def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
         tied_source_keys=tied_mtp_names(num_stages),
         graph_dir=_GRAPH_DIR,
         training_graphs="graph_train.yaml",
+        generation_graphs={"vision_understanding": "infer/graph_infer.yaml"},
+        infer_type="vision_understanding",
         load_hf_config=_read_release_config,
     )
     return layout

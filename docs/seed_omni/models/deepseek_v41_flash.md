@@ -47,6 +47,10 @@ Config dir: `configs/seed_omni/DeepSeek/deepseek_v41_flash/`
 | `deepgemm/no_ngram_mtp.yaml` | Launcher for DeepGEMM FP8 training without `deepseek_v41_ngram` and `deepseek_v41_mtp`. |
 | `deepgemm/modules_no_ngram_mtp.yaml` | Per-module overrides disabling Engram (`engram_layer_ids: []`) and DSpark (`dspark_block_size: 0`, `emit_draft_hiddens: false`). |
 | `deepgemm/graph_no_ngram_mtp.yaml` | 3-module training DAG (`vision`, `text_encoder`, `llm`). |
+| `infer/base.yaml` | Inference launcher for `tasks/omni/infer_omni.py` (`vision_understanding` scenario, SDPA vision attention). |
+| `infer/graph_infer.yaml` | 2-state SeedOmni generation FSM (`prompt_encode` → `text_ar` with DSpark speculative drafting and Engram n-gram cache). |
+| `infer/modules_infer_eager.yaml` | Single-rank / eager inference module overrides with `deepinfer` pre-quantized FP8/FP4 kernels. |
+| `infer/modules_infer_fsdp.yaml` | Multi-GPU FSDP2/EP inference module overrides with `deepinfer` pre-quantized FP8/FP4 kernels. |
 
 ---
 
@@ -198,9 +202,23 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   propagating gradients into the backbone, vision encoder, embeddings, or
   `lm_head`. Set `detach_backbone: false` on `deepseek_v41_mtp` to enable joint
   gradient propagation.
-- **Training-only scope**: This SeedOmni integration covers multimodal training
-  (image, video, and text SFT) and checkpoint load/export; no generation graph is
-  shipped yet.
+- **Inference (`infer_omni.py` & `deepinfer` kernels)**: Multimodal
+  (`vision_understanding`) generation is supported via the 2-state FSM in
+  `configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/graph_infer.yaml`,
+  including incremental KV/n-gram caches and DSpark speculative decoding. To
+  run inference directly on the pre-quantized FP8/FP4 release checkpoint with
+  `deepinfer` kernels:
+
+  ```bash
+  torchrun --nnodes=1 --nproc-per-node=8 --standalone tasks/omni/infer_omni.py \
+    configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/base.yaml \
+    --model.model_path /abs/path/to/DeepSeek-V4.1-Flash \
+    --model.model_config.modules configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/modules_infer_fsdp.yaml \
+    --infer.prompt "Describe this image." \
+    --infer.images /abs/path/to/image.jpg
+  ```
+
+  Use `infer/modules_infer_eager.yaml` for single-rank eager runs without FSDP2.
 - **Ascend NPU support**: Context parallelism is enabled for the DeepSeek-V4.1
   SeedOmni modules (`deepseek_v41_llm`, `deepseek_v41_mtp`, `deepseek_v41_ngram`,
   `deepseek_v41_text_encoder`). Under `cp_size > 1`, all four modules avoid

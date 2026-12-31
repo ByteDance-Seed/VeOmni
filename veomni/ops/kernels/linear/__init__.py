@@ -42,13 +42,15 @@ FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 
 from functools import partial
 
-from ...platform import GpuKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
+from .grouped import deepinfer as grouped_deepinfer
 from .grouped import eager as grouped_eager
 from .grouped import qat as grouped_qat
 from .standard import deepgemm as standard_deepgemm
+from .standard import deepinfer as standard_deepinfer
 from .standard import eager as standard_eager
 from .standard import qat as standard_qat
 from .standard import torchao as standard_torchao
@@ -56,6 +58,7 @@ from .standard import torchao as standard_torchao
 
 _NPU = NpuKernelRequirement()
 _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
+_NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 #: DeepGEMM ships Hopper and Blackwell kernels only. SM90 and SM100 are named
 #: explicitly so an SM89 host -- which has an E4M3 type but no DeepGEMM kernel --
 #: is refused at resolve time instead of failing inside the first launch.
@@ -156,3 +159,47 @@ register_op(
     requires=("deep_gemm", "triton"),
     all_gather=_GROUPED_FP32_ALL_GATHER,
 )
+
+register_op(
+    "linear",
+    "standard",
+    "deepinfer",
+    description="Pre-quantized FP8 inference dense linear (SM100 DeepGEMM, Triton, or TileLang)",
+    wrapper=standard_deepinfer.wrapper,
+    requirement=_NVIDIA_SM90_PLUS,
+    requires=("triton",),
+)
+
+register_op(
+    "linear",
+    "grouped",
+    "deepinfer",
+    description="Pre-quantized FP8 inference grouped linear (SM100 DeepGEMM, Triton, or TileLang)",
+    wrapper=grouped_deepinfer.wrapper,
+    requirement=_NVIDIA_SM90_PLUS,
+    requires=("triton",),
+)
+
+
+def paired_linear(x, linear_a, linear_b, *, op_a=None, op_b=None):
+    """Run two projections sharing input ``x``, fusing work when both bind ``deepinfer``.
+
+    Non-``deepinfer`` handles invoke each projection individually without altering
+    training or standard-backend execution.
+    """
+    if op_a is None:
+        op_a = getattr(linear_a, "veomni_linear", None)
+    if op_b is None:
+        op_b = getattr(linear_b, "veomni_linear", None)
+    if (
+        op_a is not None
+        and op_b is not None
+        and op_a.impl == "deepinfer"
+        and op_b.impl == "deepinfer"
+        and op_a.kwargs == op_b.kwargs
+    ):
+        return standard_deepinfer.paired_wrapper(linear_a, linear_b, x, **op_a.kwargs)
+
+    out_a = op_a(linear_a, x) if op_a is not None else linear_a(x)
+    out_b = op_b(linear_b, x) if op_b is not None else linear_b(x)
+    return out_a, out_b

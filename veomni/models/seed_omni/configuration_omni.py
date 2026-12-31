@@ -26,6 +26,7 @@ are the active entries. A single-scenario file uses the name ``default``.
 import json
 import os
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional, Tuple, Union
 
@@ -577,6 +578,12 @@ class OmniConfig(VeOmniPretrainedConfig):
             accepted["training_graphs"] = {}
         if "_module_entries" not in accepted:
             accepted["_module_entries"] = {}
+        for graphs_key, type_key in (("training_graphs", "train_type"), ("generation_graphs", "infer_type")):
+            caller_graphs = kwargs.get(graphs_key)
+            if caller_graphs and isinstance(caller_graphs, Mapping) and type_key not in kwargs:
+                stored_type = accepted.get(type_key)
+                if stored_type is not None and stored_type not in caller_graphs:
+                    accepted[type_key] = None
         return cls(**{**accepted, **kwargs})
 
 
