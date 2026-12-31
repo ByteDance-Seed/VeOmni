@@ -41,7 +41,6 @@ HIDDEN_SIZE = 8
 @pytest.fixture(autouse=True)
 def veomni_modeling_backend(monkeypatch):
     """The fake-module registry and normalized attention assertions use VeOmni loading."""
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
 
 
 def _chain_edges() -> list[dict]:

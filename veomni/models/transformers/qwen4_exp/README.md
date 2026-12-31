@@ -102,6 +102,13 @@ QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
 
+## Residual injection on Ascend
+
+`model.ops_implementation.qhc_inject_implementation` controls the residual
+update after each attention and MLP sublayer, independently of the input
+mixer. Choose `eager` (default) or `triton` for fused multiplication and
+addition on Ascend. See [supported shapes and dtypes](../../../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ## Two-device pipeline regression
 
 Run the daily toy regression with:
@@ -114,3 +121,14 @@ On a host with at least two CUDA or NPU devices, the test uses VLM dummy data,
 `ple_size=2`, `ep_size=2`, and `ulysses_size=2` to cover FSDP2 streaming load
 and a fused-MoE forward/backward training smoke with finite loss and gradient
 norm. It does not load the released 95 GiB PLE table.
+
+## Gated residual mixing on Ascend
+
+`model.ops_implementation.qhc_implementation` selects the input mixer for
+attention, the MLP and the final stream reduction. `eager` preserves the
+original module calls. Both implementations preserve the parameter names
+and checkpoint shapes. `cann` uses CANN's fused QHC forward and
+backward.
+The CANN extension handles training caches and skips them under `torch.no_grad()`.
+
+See [configuration and requirements](../../../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).

@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import os
-
 import pytest
 import torch
 
@@ -26,27 +24,6 @@ from veomni.ops import VeomniOp
 from veomni.ops import registry as op_registry
 from veomni.ops.platform import GpuKernelRequirement, NvidiaGpuPlatform
 from veomni.utils.import_utils import is_torch_npu_available
-
-
-@pytest.fixture(autouse=True)
-def restore_modeling_backend():
-    """Undo ``MODELING_BACKEND`` writes so test order cannot change behaviour.
-
-    ``utils.set_environ_param`` flips the variable with a raw ``os.environ``
-    assignment mid-test (it has to outlive the model build inside the same test),
-    which otherwise persists for the whole pytest process. Every later test module
-    then reads the last case's backend — and under ``hf`` the veomni-only config
-    normalization (``flex_attention`` -> ``veomni_flex_attention``) stops
-    happening, so unrelated suites fail only when run after this directory.
-    """
-    previous = os.environ.get("MODELING_BACKEND")
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("MODELING_BACKEND", None)
-        else:
-            os.environ["MODELING_BACKEND"] = previous
 
 
 @pytest.fixture(autouse=True)

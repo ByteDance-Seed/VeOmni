@@ -803,8 +803,6 @@ def test_qwen3_fused_lora_model_matches_eager_gradients_and_update(tmp_path, mod
     from tests.ops.utils import require_nvidia_cuda
 
     require_nvidia_cuda("triton")
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
-
     from transformers import Qwen3MoeConfig
 
     from tests.ops.moe_experts_lora.test_moe_experts_lora import (

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import functools
 import importlib
-import os
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -60,7 +59,6 @@ from veomni.models.model_runtime import VeOmniModelRuntime
 from veomni.ops import OP_REGISTRY, VeomniOp, apply_ops_patch
 from veomni.trainer.base import BaseTrainer, VeOmniArguments
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, is_sm90_or_above
-from veomni.utils.env import get_env
 from veomni.utils.import_utils import is_liger_kernel_available, is_package_available
 from veomni.utils.loss_utils import count_loss_token
 
@@ -164,12 +162,13 @@ def _kernel_ops(model_type: str) -> dict[str, str]:
 
 
 def _ops_config_for_mode(mode: ModelMode, model_type: str) -> OpsImplementationConfig:
-    """Build the mode's ops config. Call after ``MODELING_BACKEND`` is set for the mode."""
+    """Build the mode's ops config for ``mode.modeling_backend``."""
     kernel_ops = _kernel_ops(model_type) if mode.use_kernels else dict.fromkeys(_KERNEL_FIELDS, "eager")
     return OpsImplementationConfig(
         attn_implementation=mode.attn_implementation,
         moe_implementation=mode.moe_implementation,
         load_balancing_loss_implementation=_LOAD_BALANCING_LOSS_IMPL,
+        modeling_backend=mode.modeling_backend,
         **kernel_ops,
     )
 
@@ -358,8 +357,8 @@ def compare_multi_items(outputs: dict[ModelMode, dict[str, Any]], rtol: float, a
 
 
 def _set_modeling_backend(mode: ModelMode) -> None:
-    os.environ["MODELING_BACKEND"] = mode.modeling_backend
-    apply_ops_patch()
+    if mode.modeling_backend != "hf":
+        apply_ops_patch()
 
 
 class _NoParallelRuntime(VeOmniModelRuntime):
@@ -377,7 +376,6 @@ def single_process_trainer_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setenv("MASTER_ADDR", "localhost")
     monkeypatch.setenv("MASTER_PORT", str(find_free_port()))
-    monkeypatch.setenv("MODELING_BACKEND", get_env("MODELING_BACKEND"))
     try:
         yield
     finally:
@@ -389,6 +387,7 @@ def single_process_trainer_env(monkeypatch: pytest.MonkeyPatch):
 class TrainerTest(BaseTrainer):
     def __init__(self, first_mode: ModelMode, trainer_config: VeOmniArguments):
         _set_modeling_backend(first_mode)
+        trainer_config.model.modeling_backend = first_mode.modeling_backend
         super().__init__(trainer_config)
 
     def _build_model_runtime(self, model_name: str = "base") -> VeOmniModelRuntime:
@@ -436,6 +435,7 @@ class TrainerTest(BaseTrainer):
 
         model_type = self.model.model_config.model_type
         ops_config = _ops_config_for_mode(mode, model_type)
+        self.args.model.modeling_backend = mode.modeling_backend
         self.args.model.ops_implementation = ops_config
         self.model._build_model()
         _verify_selected_ops(self.model.model, mode, ops_config)
@@ -453,7 +453,7 @@ class TrainerTest(BaseTrainer):
         self.micro_batches_token_len = count_loss_token(batch)
         self.micro_batch_token_len = count_loss_token(batch)
 
-        modeling_backend = get_env("MODELING_BACKEND")
+        modeling_backend = mode.modeling_backend
         if model_type in ("qwen2_5_omni", "qwen3_omni_moe") and modeling_backend == "hf":
             # Upstream omni audio_forward expects (num_audios, mel, frames).
             audio_feature_lengths = batch["audio_feature_lengths"]
