@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM100+ CUDA FA4 kernel selection for MagiAttention."""
+"""SM10x CUDA FA4 kernel selection for MagiAttention."""
 
 from functools import cache
 
@@ -24,6 +24,8 @@ from ......utils.device import get_gpu_compute_capability
 KERNEL_UNSUPPORTED = "unsupported"
 KERNEL_CUTE_JIT = "cute_jit"
 CUDA_DEVICE_TYPE = "cuda"
+_SM10X_MIN_CC = 100
+_SM10X_MAX_CC = 109
 
 
 def get_kernel_mode(device: torch.device) -> str:
@@ -32,7 +34,7 @@ def get_kernel_mode(device: torch.device) -> str:
         return KERNEL_UNSUPPORTED
 
     compute_capability = get_gpu_compute_capability(device)
-    if compute_capability >= 100:
+    if _SM10X_MIN_CC <= compute_capability <= _SM10X_MAX_CC:
         return KERNEL_CUTE_JIT
     return KERNEL_UNSUPPORTED
 
@@ -48,6 +50,6 @@ def prepare_kernel(device: torch.device) -> None:
             compute_capability = get_gpu_compute_capability(device) if device.type == CUDA_DEVICE_TYPE else 0
             hardware = f"SM{compute_capability}" if compute_capability else device.type
         raise RuntimeError(
-            f"VeOmni `magi_attention` does not support {hardware}; use an NVIDIA SM100+ GPU with CUTE DSL/JIT."
+            f"VeOmni `magi_attention` does not support {hardware}; use an NVIDIA SM10x (SM100/SM103) GPU with CUTE DSL/JIT."
         )
-    # MagiAttention compiles and caches the SM100+ kernel on the first FA4 call.
+    # MagiAttention compiles and caches the SM10x kernel on the first FA4 call.
