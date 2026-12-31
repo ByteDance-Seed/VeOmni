@@ -37,8 +37,9 @@ def test_per_site_op_selection_and_overrides(monkeypatch):
     """End-to-end check for OpsSelection overrides, handle interning/pickle, config round-trip, and shipped YAML."""
     from veomni.ops.registry import SavedState
 
-    # Isolate from real host accelerator detection so ordinary pytest passes on GPU, NPU, and CPU hosts alike.
+    # Isolate from real host accelerator detection so ordinary pytest passes on GPU, NPU, XPU, and CPU hosts alike.
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    monkeypatch.setattr("veomni.utils.device.IS_XPU_AVAILABLE", False)
     monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
 
     # 1. Bare string / unset / ordered anchored regex matching / kwargs merge vs row-switch reset.
