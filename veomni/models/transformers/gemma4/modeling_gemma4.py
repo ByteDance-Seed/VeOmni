@@ -109,6 +109,77 @@ def _gemma4_text_layers(model):
     return layers
 
 
+def _fused_linear_lm_head_weight(lm_head: nn.Module) -> torch.Tensor:
+    """Return ``lm_head.weight`` for fused-linear CE, rejecting adapter wrappers.
+
+    LoRA replaces ``lm_head`` with a wrapper whose forward adds the adapter
+    delta. Reading ``base_layer.weight`` (or a wrapper weight) would silently
+    drop that delta, so reject the unsupported combination explicitly. Plain
+    ``nn.Linear`` (including FSDP2-managed layers exposing ``weight``) is
+    unchanged.
+    """
+    if hasattr(lm_head, "base_layer") and (hasattr(lm_head, "lora_A") or hasattr(lm_head, "lora_B")):
+        raise NotImplementedError(
+            "Gemma4 fused-linear cross entropy reads lm_head.weight directly and does not support "
+            "a LoRA-wrapped lm_head. Exclude lm_head from lora_modules or use an eager logits path."
+        )
+    weight = getattr(lm_head, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        raise NotImplementedError(
+            "Gemma4 fused-linear cross entropy requires lm_head to expose a weight tensor; "
+            f"got {type(lm_head).__name__}."
+        )
+    return weight
+
+
+def _gemma4_causal_lm_loss(
+    hidden_states: torch.Tensor,
+    labels: torch.Tensor,
+    lm_head: nn.Module,
+    loss_function: Callable,
+    *,
+    vocab_size: int,
+    ce_impl: str | None,
+    softcapping: float | None,
+    **kwargs,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, FusedLinearAuxOutput | None]:
+    """Shared Gemma4 causal-LM loss dispatch for text and multimodal forwards.
+
+    With softcapping enabled, ``chunk_loss`` applies the cap per chunk on the
+    fused-linear path unless ``return_log_probs`` requires materialized logits.
+    The LoRA guard runs only on weight-only paths; eager logits paths call
+    ``lm_head`` directly so adapters still apply.
+    """
+    if softcapping is not None:
+        if ce_impl == "chunk_loss" and not kwargs.get("return_log_probs", False):
+            return loss_function(
+                logits=None,
+                labels=labels,
+                vocab_size=vocab_size,
+                hidden_states=hidden_states,
+                weights=_fused_linear_lm_head_weight(lm_head),
+                softcapping=softcapping,
+                **kwargs,
+            )
+        logits = lm_head(hidden_states)
+        logits = logits / softcapping
+        logits = torch.tanh(logits)
+        logits = logits * softcapping
+        if kwargs.get("return_log_probs", False):
+            fused_linear_aux = Gemma4ForCausalLM._softcap_log_probs(logits, labels, **kwargs)
+            return None, None, fused_linear_aux
+        loss, _, _ = loss_function(logits=logits, labels=labels, vocab_size=vocab_size, **kwargs)
+        return loss, logits, None
+    return loss_function(
+        logits=None,
+        labels=labels,
+        vocab_size=vocab_size,
+        hidden_states=hidden_states,
+        weights=_fused_linear_lm_head_weight(lm_head),
+        **kwargs,
+    )
+
+
 def _is_ignored_shared_kv_key(name: str, layers) -> bool:
     """Whether ``name`` is a redundant k/v tensor for a KV-sharing reuse layer."""
     parts = name.split(".")
@@ -1085,25 +1156,22 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         return FusedLinearAuxOutput(log_probs=log_probs, entropy=entropy)
 
     def _check_softcap_cross_entropy(self, impl: str | None) -> None:
-        """Reject CE backends that cannot consume already-softcapped logits.
+        """Reject CE backends that cannot apply the configured logit softcap.
 
-        ``final_logit_softcapping`` is a nonlinear function of the LM-head
-        output, so the loss must see materialized logits. ``chunk_loss`` and
-        ``liger_kernel`` only accept the fused-linear path (hidden states plus
-        the LM-head weight) and have no logits path, so they would fail inside
-        the kernel with a message that names neither the model nor the
-        softcap. Fail at construction instead. ``chunk_loss`` is the NPU
-        default, so a checkpoint with softcapping must select ``eager``
-        explicitly (``configs/text/gemma4.yaml`` does).
+        ``final_logit_softcapping`` is nonlinear in the LM-head output. The
+        eager row receives already-softcapped logits; ``chunk_loss`` applies
+        the same cap per chunk through its optional ``softcapping`` argument.
+        ``liger_kernel`` has no softcap support and only accepts the
+        fused-linear path, so fail at construction instead of inside the
+        kernel. ``chunk_loss`` is the NPU default.
         """
         if self.config.final_logit_softcapping is None:
             return
-        if impl in ("chunk_loss", "liger_kernel"):
+        if impl == "liger_kernel":
             raise ValueError(
-                f"Gemma4 sets final_logit_softcapping={self.config.final_logit_softcapping}, so cross-entropy "
-                f"must consume materialized logits, but cross_entropy_loss/standard/{impl} requires the "
-                "fused-linear path (hidden_states + lm_head weight) and rejects logits. Set "
-                "model.ops_implementation.cross_entropy_loss_implementation: eager for this checkpoint."
+                f"Gemma4 sets final_logit_softcapping={self.config.final_logit_softcapping}, but "
+                "cross_entropy_loss/standard/liger_kernel does not support softcapped logits. Set "
+                "model.ops_implementation.cross_entropy_loss_implementation to 'eager' or 'chunk_loss'."
             )
 
     @can_return_tuple
@@ -1138,25 +1206,16 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         logits = None
         fused_linear_aux = None
         if labels is not None:
-            if self.config.final_logit_softcapping is not None:
-                logits = self.lm_head(hidden_states)
-                logits = logits / self.config.final_logit_softcapping
-                logits = torch.tanh(logits)
-                logits = logits * self.config.final_logit_softcapping
-                if kwargs.get("return_log_probs", False):
-                    fused_linear_aux = self._softcap_log_probs(logits, labels, **kwargs)
-                    logits = None
-                else:
-                    loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs)
-            else:
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.vocab_size,
-                    hidden_states=hidden_states,
-                    weights=self.lm_head.weight,
-                    **kwargs,
-                )
+            loss, logits, fused_linear_aux = _gemma4_causal_lm_loss(
+                hidden_states,
+                labels,
+                self.lm_head,
+                self.loss_function,
+                vocab_size=self.vocab_size,
+                ce_impl=self.veomni_ce.impl,
+                softcapping=self.config.final_logit_softcapping,
+                **kwargs,
+            )
         else:
             logits = self.lm_head(hidden_states[:, slice_indices, :])
             if self.config.final_logit_softcapping is not None:
@@ -2015,6 +2074,16 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
     _no_split_modules = Gemma4Model._no_split_modules
     accepts_loss_kwargs = False
 
+    @staticmethod
+    def _check_softcap_cross_entropy(softcapping: float | None, impl: str | None) -> None:
+        """Reject CE backends that cannot apply the multimodal logit softcap."""
+        if softcapping is None or impl != "liger_kernel":
+            return
+        raise ValueError(
+            f"Gemma 4 multimodal training with softcapped logits (final_logit_softcapping={softcapping}) "
+            "does not support liger_kernel. Use eager or chunk_loss."
+        )
+
     def __init__(self, config):
         super().__init__(config)
         self.model = Gemma4Model(config)
@@ -2022,11 +2091,9 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         self.veomni_ce = VeomniOp(
             "cross_entropy_loss", "standard", config.ops_config.cross_entropy_loss_implementation
         )
-        if config.text_config.final_logit_softcapping is not None and self.veomni_ce.impl in (
-            "chunk_loss",
-            "liger_kernel",
-        ):
-            raise ValueError("Gemma 4 multimodal training requires eager cross entropy for softcapped logits.")
+        self._check_softcap_cross_entropy(
+            config.text_config.final_logit_softcapping, getattr(self.veomni_ce, "impl", None)
+        )
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
         self.post_init()
 
@@ -2110,25 +2177,16 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         logits = None
         fused_linear_aux = None
         if labels is not None:
-            if cap is not None:
-                logits = self.lm_head(hidden)
-                logits = torch.tanh(logits / cap) * cap
-                if kwargs.get("return_log_probs", False):
-                    fused_linear_aux = Gemma4ForCausalLM._softcap_log_probs(logits, labels, **kwargs)
-                    logits = None
-                else:
-                    loss, _, _ = self.loss_function(
-                        logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs
-                    )
-            else:
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.config.text_config.vocab_size,
-                    hidden_states=hidden,
-                    weights=self.lm_head.weight,
-                    **kwargs,
-                )
+            loss, logits, fused_linear_aux = _gemma4_causal_lm_loss(
+                hidden,
+                labels,
+                self.lm_head,
+                self.loss_function,
+                vocab_size=self.config.text_config.vocab_size,
+                ce_impl=self.veomni_ce.impl,
+                softcapping=cap,
+                **kwargs,
+            )
         else:
             logits = self.lm_head(hidden)
             if cap is not None:

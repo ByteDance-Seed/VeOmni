@@ -102,10 +102,14 @@ Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It
   pre-projection norm) resolve to `eager`; explicit `torch_npu` raises `KeyError` because
   `rms_norm/gemma4` only registers `eager`. The eager row remains the default here until a
   separate rollout/parity decision.
-- **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
-  the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
-  accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
-  construction when the softcap and such a backend are combined.
+- **`cross_entropy_loss_implementation: eager`** — pinned in this recipe by default.
+  `final_logit_softcapping=30` is nonlinear in the logits; `eager` materializes logits, while
+  `chunk_loss` applies the same softcap per chunk in the LM-head output dtype before the fp32 CE
+  cast, avoiding the full `[B, S, V]` tensor. On a 6-layer reduced Gemma 4 fixture (8×910B3, 8K,
+  FSDP2 BF16), `chunk_loss` resolves the CE OOM (peak HBM ~21.9 GiB). `liger_kernel` does not
+  support softcap and is rejected at
+  construction. Switch to `chunk_loss` for memory-constrained runs; keep `eager` as the recipe
+  default until the rollout/parity decision.
 - **`attn_implementation: eager`** — the released checkpoint mixes `head_dim` 256
   (25 sliding layers) with `global_head_dim` 512 (5 full layers, 2 KV heads). FlashAttention-2
   CUDA kernels support head_dim up to 256 for fp16/bf16, so this is the only attention row that

@@ -148,6 +148,152 @@ def test_gemma4_bf16_layer_scalar_keeps_hidden_dtype():
     assert torch.isfinite(out.loss)
 
 
+@_CPU
+def test_gemma4_softcap_chunk_loss_matches_eager():
+    """Gemma4 softcap can use chunk_loss without materializing full logits; loss/grads match eager."""
+    torch.manual_seed(2)
+    config = _tiny_config(final_logit_softcapping=30.0)
+    eager = _build_ours(config)
+    chunk_ops = eager_ops_config()
+    chunk_ops.cross_entropy_loss_implementation = "chunk_loss"
+    chunk = _build_ours(config, chunk_ops)
+    chunk.load_state_dict(eager.state_dict())
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    out_e = eager(input_ids=input_ids, labels=labels, use_cache=False)
+    out_c = chunk(input_ids=input_ids, labels=labels, use_cache=False)
+    assert out_e.logits is not None
+    assert out_c.logits is None
+    torch.testing.assert_close(out_c.loss, out_e.loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    out_e.loss.backward()
+    out_c.loss.backward()
+    eager_params = dict(eager.named_parameters())
+    for name, param in chunk.named_parameters():
+        ref = eager_params[name]
+        if ref.grad is None:
+            assert param.grad is None
+        else:
+            assert param.grad is not None
+            torch.testing.assert_close(param.grad, ref.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@_CPU
+def test_gemma4_softcap_ce_guard_rejects_liger_but_allows_chunk_loss():
+    from veomni.models.transformers.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+
+    dummy = SimpleNamespace(config=SimpleNamespace(final_logit_softcapping=30.0))
+    with pytest.raises(ValueError, match="liger_kernel"):
+        Gemma4ForCausalLM._check_softcap_cross_entropy(dummy, "liger_kernel")
+    Gemma4ForCausalLM._check_softcap_cross_entropy(dummy, "eager")
+    Gemma4ForCausalLM._check_softcap_cross_entropy(dummy, "chunk_loss")
+    dummy.config.final_logit_softcapping = None
+    Gemma4ForCausalLM._check_softcap_cross_entropy(dummy, "liger_kernel")
+
+
+@_CPU
+def test_gemma4_softcap_chunk_loss_matches_eager_with_activation_checkpointing():
+    torch.manual_seed(3)
+    config = _tiny_config(final_logit_softcapping=30.0)
+    eager = _build_ours(config)
+    chunk_ops = eager_ops_config()
+    chunk_ops.cross_entropy_loss_implementation = "chunk_loss"
+    chunk = _build_ours(config, chunk_ops)
+    chunk.load_state_dict(eager.state_dict())
+    chunk.activation_checkpointing_enable({})
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    out_e = eager(input_ids=input_ids, labels=labels, use_cache=False)
+    out_c = chunk(input_ids=input_ids, labels=labels, use_cache=False)
+    torch.testing.assert_close(out_c.loss, out_e.loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    out_e.loss.backward()
+    out_c.loss.backward()
+    eager_params = dict(eager.named_parameters())
+    for name, param in chunk.named_parameters():
+        ref = eager_params[name]
+        if ref.grad is None:
+            assert param.grad is None, name
+        else:
+            assert param.grad is not None, name
+            torch.testing.assert_close(param.grad, ref.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@_CPU
+def test_gemma4_softcap_chunk_loss_return_log_probs_and_distill_contract():
+    torch.manual_seed(4)
+    config = _tiny_config(final_logit_softcapping=30.0)
+    eager = _build_ours(config)
+    chunk_ops = eager_ops_config()
+    chunk_ops.cross_entropy_loss_implementation = "chunk_loss"
+    chunk = _build_ours(config, chunk_ops)
+    chunk.load_state_dict(eager.state_dict())
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+
+    out_e = eager(input_ids=input_ids, labels=labels, use_cache=False, return_log_probs=True)
+    out_c = chunk(input_ids=input_ids, labels=labels, use_cache=False, return_log_probs=True)
+    assert out_c.logits is None and out_c.loss is None
+    torch.testing.assert_close(out_c.log_probs, out_e.log_probs, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(out_c.entropy, out_e.entropy, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+    teacher_ids = torch.zeros(2, 8, 2, dtype=torch.long)
+    teacher_log_probs = torch.zeros(2, 8, 2)
+    with pytest.raises(NotImplementedError, match="distillation or logits bias"):
+        chunk(
+            input_ids=input_ids,
+            labels=labels,
+            use_cache=False,
+            return_log_probs=True,
+            teacher_topk_ids=teacher_ids,
+            teacher_topk_log_probs=teacher_log_probs,
+        )
+    with pytest.raises(NotImplementedError, match="softcapping is not supported with distillation"):
+        chunk(
+            input_ids=input_ids,
+            labels=labels,
+            use_cache=False,
+            teacher_topk_ids=teacher_ids,
+            teacher_topk_log_probs=teacher_log_probs,
+        )
+
+
+@_CPU
+@pytest.mark.parametrize("softcap", [30.0, None], ids=["softcap", "no-softcap"])
+def test_gemma4_lora_wrapped_lm_head_rejected_for_fused_linear_loss(softcap):
+    from veomni.lora import LoraLinear
+
+    torch.manual_seed(6)
+    config = _tiny_config(final_logit_softcapping=softcap)
+    chunk_ops = eager_ops_config()
+    chunk_ops.cross_entropy_loss_implementation = "chunk_loss"
+    model = _build_ours(config, chunk_ops)
+    model.lm_head = LoraLinear(model.lm_head, "default", r=2, lora_alpha=4)
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    with pytest.raises(NotImplementedError, match="LoRA-wrapped lm_head"):
+        model(input_ids=input_ids, labels=labels, use_cache=False)
+
+
+@_CPU
+def test_gemma4_lora_wrapped_lm_head_works_with_softcap_eager_logits_path():
+    from veomni.lora import LoraLinear
+
+    torch.manual_seed(7)
+    config = _tiny_config(final_logit_softcapping=30.0)
+    model = _build_ours(config, eager_ops_config())
+    model.lm_head = LoraLinear(model.lm_head, "default", r=2, lora_alpha=4)
+    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    labels = input_ids.clone()
+    labels[:, :2] = -100
+    out = model(input_ids=input_ids, labels=labels, use_cache=False)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.lm_head.lora_B["default"].weight.grad is not None
+
+
 def _assert_softcap_parity(hf, ours):
     device = next(hf.parameters()).device
     input_ids = torch.randint(3, hf.config.vocab_size, (2, 8), device=device)
@@ -388,25 +534,13 @@ def test_gemma4_shared_kv_checkpoint_ignores_redundant_shared_weights(tmp_path):
         )
 
 
-@pytest.mark.parametrize(
-    ("overrides", "ce_impl", "error", "match"),
-    [
-        ({"hidden_size_per_layer_input": 8}, None, NotImplementedError, "Per-Layer Embeddings"),
-        ({"final_logit_softcapping": 30.0}, "chunk_loss", ValueError, "final_logit_softcapping"),
-    ],
-    ids=["ple", "softcap-chunk-loss"],
-)
 @_CPU
-def test_gemma4_rejects_unsupported_config(overrides, ce_impl, error, match):
-    """PLE is unimplemented and softcap needs materialized logits; unsupported configs must raise."""
+def test_gemma4_rejects_unsupported_config():
+    """PLE is unimplemented; unsupported configs must raise."""
     config = _tiny_config()
-    for name, value in overrides.items():
-        setattr(config, name, value)
-    ops = eager_ops_config()
-    if ce_impl is not None:
-        ops.cross_entropy_loss_implementation = ce_impl
-    with pytest.raises(error, match=match):
-        _build_ours(config, ops)
+    config.hidden_size_per_layer_input = 8
+    with pytest.raises(NotImplementedError, match="Per-Layer Embeddings"):
+        _build_ours(config, eager_ops_config())
 
 
 @_CPU

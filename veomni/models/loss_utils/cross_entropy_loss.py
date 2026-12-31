@@ -137,11 +137,27 @@ def ForCausalLMLoss(
     teacher_topk_log_probs = kwargs.pop("teacher_topk_log_probs", None)
     log_prob_min_clamp = kwargs.pop("log_prob_min_clamp", None)
     chunk_size = kwargs.pop("chunk_size", 1024)
+    softcapping = kwargs.pop("softcapping", None)
     logits_bias = kwargs.pop("logits_bias", None)
     logits_bias_weight = kwargs.pop("logits_bias_weight", None)
 
     if hidden_states is None and logits is None:
         raise ValueError("hidden_states or logits must be provided.")
+    if softcapping is not None:
+        if hidden_states is None or weights is None or logits is not None:
+            raise NotImplementedError(
+                "softcapping requires hidden_states and weights without materialized logits in ForCausalLMLoss; "
+                "the materialized-logits path must apply softcap before calling the loss."
+            )
+        if return_log_probs:
+            raise NotImplementedError("softcapping is not supported with return_log_probs in ForCausalLMLoss.")
+        if teacher_topk_ids is not None or teacher_topk_log_probs is not None:
+            raise NotImplementedError(
+                "softcapping is not supported with distillation (teacher_topk_ids/teacher_topk_log_probs) "
+                "in ForCausalLMLoss."
+            )
+        if logits_bias is not None or logits_bias_weight is not None:
+            raise NotImplementedError("softcapping is not supported with logits_bias in ForCausalLMLoss.")
     if logits_bias_weight is not None and logits_bias is None:
         raise ValueError("logits_bias_weight requires logits_bias to be provided.")
 
@@ -235,6 +251,12 @@ def ForCausalLMLoss(
     token_kwargs: dict[str, Any] = {}
     if getattr(token_op, "impl", None) == "chunk_loss":
         token_kwargs["chunk_size"] = chunk_size
+        if softcapping is not None:
+            token_kwargs["softcapping"] = softcapping
+    elif softcapping is not None:
+        raise NotImplementedError(
+            "softcapping is only supported by cross_entropy_loss_implementation='chunk_loss' in ForCausalLMLoss."
+        )
     if logits_bias is not None:
         token_kwargs["logits_bias"] = logits_bias
     if logits_bias_weight is not None:

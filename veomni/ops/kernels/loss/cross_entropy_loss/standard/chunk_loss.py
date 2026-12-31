@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any
@@ -44,6 +45,7 @@ def _ce_loss_func(
     logits_bias: Tensor | None = None,
     logits_bias_weight: Tensor | None = None,
     observe: Callable[[Tensor, Tensor], None] | None = None,
+    softcapping: float | None = None,
 ) -> Tensor:
     """Per-chunk projection and CE, optionally recording detached token losses."""
     labels_flat = labels.reshape(-1)
@@ -52,10 +54,18 @@ def _ce_loss_func(
         logits_bias is None
         and logits_bias_weight is None
         and observe is None
+        and softcapping is None
         and can_use_fused_ce(hidden_flat, weight, labels_flat)
     ):
         return fused_linear_ce(hidden_flat, weight, labels_flat, num_items_in_batch, ignore_index)
-    logits = F.linear(hidden_flat, weight).float()
+    logits = F.linear(hidden_flat, weight)
+    if softcapping is not None:
+        # Match Gemma 4 eager softcap ordering: apply the cap in the LM-head
+        # output dtype before casting to fp32 for cross-entropy.
+        logits = logits / softcapping
+        logits = torch.tanh(logits)
+        logits = logits * softcapping
+    logits = logits.float()
     if logits_bias is not None:
         bias_flat = logits_bias.reshape(-1, logits_bias.size(-1))
         if logits_bias_weight is not None:
@@ -79,6 +89,7 @@ def forward(
     *,
     ignore_index: int = -100,
     num_items_in_batch: int | Tensor | None = None,
+    softcapping: float | None = None,
     chunk_size: int = 1024,
     grad_enabled: bool | None = None,
 ) -> tuple[Tensor, SavedState]:
@@ -86,6 +97,9 @@ def forward(
 
     Split the sequence, run ``torch.func.grad_and_value`` on ``F.linear``
     plus CE (native fused CE on supported NPU inputs), and accumulate.
+    When ``softcapping`` is set, each chunk applies the same
+    ``tanh(logits / softcapping) * softcapping`` transform in the LM-head
+    output dtype before the fp32 CE cast, matching Gemma 4's eager path.
     Does not shift labels or reduce across
     SP. When ``num_items_in_batch`` is omitted, the shared denominator is
     the valid-token count. Unused ``V×H`` grads require both
@@ -101,6 +115,10 @@ def forward(
     """
     if weight.numel() == 0:
         raise RuntimeError("chunk_loss requires a nonempty ``weight`` (fused-linear path)")
+    if softcapping is not None and not (math.isfinite(softcapping) and softcapping > 0):
+        raise ValueError(f"softcapping must be positive and finite, got {softcapping}")
+    if softcapping is not None and logits_bias is not None:
+        raise NotImplementedError("softcapping is not supported with logits_bias in chunk_loss.")
     if logits_bias_weight is not None and logits_bias is None:
         raise ValueError("logits_bias_weight requires logits_bias to be provided.")
     if logits_bias is not None:
@@ -193,7 +211,15 @@ def forward(
     if not (hidden_needs_grad or weight_needs_grad or bias_needs_grad or bias_weight_needs_grad):
         for hidden_chunk, label_chunk, bias_chunk in zip(hidden_chunks, label_chunks, bias_chunks, strict=True):
             chunk_loss = _ce_loss_func(
-                hidden_chunk, weight, label_chunk, denom, ignore_index, bias_chunk, logits_bias_weight, observe_chunk
+                hidden_chunk,
+                weight,
+                label_chunk,
+                denom,
+                ignore_index,
+                bias_chunk,
+                logits_bias_weight,
+                observe_chunk,
+                softcapping,
             )
             accumulated_loss = accumulated_loss + chunk_loss
         finish_capture()
@@ -238,6 +264,7 @@ def forward(
             bias_chunk,
             logits_bias_weight,
             observe_chunk,
+            softcapping,
         )
         accumulated_loss = accumulated_loss + chunk_loss
         grad_iter = iter(grads)
