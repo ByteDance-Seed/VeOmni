@@ -111,6 +111,78 @@ def test_magi2_safetensors_and_microbatch(tmp_path):
     assert torch.isfinite(loaded.block.layers[0].attention.sinks.grad).all()
 
 
+def _check_fsdp_coordinates(weights_path):
+    from collections import Counter
+    from copy import deepcopy
+    from functools import partial
+
+    from veomni.arguments.arguments_types import AcceleratorConfig, MixedPrecisionConfig
+    from veomni.distributed.parallel_state import init_parallel_state_from_config, use_parallel_state
+    from veomni.distributed.torch_parallelize import build_parallelize_model
+
+    state = init_parallel_state_from_config(AcceleratorConfig(dp_shard_size=2, dp_replicate_size=1), name="magi2")
+    with use_parallel_state(state):
+        model = build_parallelize_model(
+            _build(tiny_magi2_config(), device="meta"),
+            weights_path=str(weights_path),
+            init_device="meta",
+            mixed_precision=MixedPrecisionConfig(enable=True, param_dtype="bfloat16"),
+            enable_gradient_checkpointing=True,
+            enable_reentrant=False,
+        )
+        reference = _build(tiny_magi2_config(), "bfloat16", "meta")
+        load_model_weights(reference, str(weights_path), init_device="cpu")
+        expected_state = reference.state_dict()
+        calls = Counter()
+
+        # Read the actual unsharded values, including both FP32 and BF16 projections.
+        def check_weights(path, module, _):
+            for name, tensor in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
+                key = f"{path}.{name}"
+                torch.testing.assert_close(tensor, expected_state[key], rtol=0, atol=0, msg=key)
+                calls[key] += 1
+
+        for path, module in model.named_modules():
+            module.register_forward_pre_hook(partial(check_weights, path))
+
+        torch.manual_seed(177)
+        sample = _sample()
+        coords = sample["coords"]
+        coords[4] = coords[0]
+        coords[0, 0], coords[4, 0] = 256, 257
+        expected = reference.pre_adapter.rope(coords)
+        assert not torch.equal(expected[0], expected[4])
+
+        def check_inputs(_, inputs):
+            x, table, _ = inputs
+            assert x.dtype == torch.bfloat16
+            torch.testing.assert_close(table, expected, rtol=0, atol=0)
+
+        for block in model.block.layers:
+            block.attention.register_forward_pre_hook(check_inputs)
+        ref_sample = deepcopy(sample)
+        ref = reference(**ref_sample)
+        out = model(**sample)
+        torch.testing.assert_close(out.predictions, ref.predictions, rtol=0, atol=0)
+        sum(ref.loss.values()).backward()
+        sum(out.loss.values()).backward()
+        assert calls.keys() == expected_state.keys()
+        for i in range(len(model.block.layers)):
+            assert calls[f"block.layers.{i}.attention.sinks"] == 2  # Forward and recompute.
+        for key in ("x", "text"):
+            assert torch.isfinite(sample[key].grad).all()
+            torch.testing.assert_close(sample[key].grad, ref_sample[key].grad, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_magi2_fsdp_preserves_rotary_coordinates(tmp_path):
+    from tests.tools.launch_utils import torchrun
+
+    torch.manual_seed(73)
+    save_file(_build(tiny_magi2_config()).state_dict(), tmp_path / "model.safetensors")
+    torchrun(_check_fsdp_coordinates, 2, tmp_path)
+
+
 def test_magi2_attention_selection():
     model = Magi2Transformer(tiny_magi2_config(), attn_implementation="eager")
     assert all(layer.attention.veomni_attn.impl == "eager" for layer in model.block.layers)

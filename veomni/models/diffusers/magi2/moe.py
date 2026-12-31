@@ -43,11 +43,15 @@ def _grouped_linear(x: torch.Tensor, weight: torch.Tensor, ends: torch.Tensor) -
     return output[:, :out_dim] if pad_out else output
 
 
+class MlpNorm(RMSNorm):
+    """Keep MLP normalization weights in FP32 without wrapping the MLP projections."""
+
+
 class Magi2MLP(nn.Module):
     def __init__(self, config: Magi2Config, num_modality: int):
         super().__init__()
         hidden, intermediate = config.hidden_size, config.intermediate_size
-        self.pre_norm = RMSNorm(config, hidden, num_modality)
+        self.pre_norm = MlpNorm(config, hidden, num_modality)
         self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality)
         self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
 
@@ -140,7 +144,7 @@ class Magi2MoELayer(nn.Module):
         shared = moe.shared_expert_intermediate_size
         specific = moe.modality_specific_expert_intermediate_size
         # Even layers with shared attention have three distinct MLP norms.
-        self.pre_norm = RMSNorm(config, hidden, 3)
+        self.pre_norm = MlpNorm(config, hidden, 3)
         self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared)
         self.shared_down_proj = GroupedLinear(shared, hidden)
         self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, 3)

@@ -17,7 +17,7 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel
 from .attention import FourierRope, Magi2Attention
 from .configuration_magi2 import Magi2Config, sink_attention
 from .layers import ForwardContext, GroupedLinear, RMSNorm, unweighted_norm
-from .moe import Magi2Experts, Magi2MLP, Magi2MoELayer, Magi2Router
+from .moe import Magi2Experts, Magi2MLP, Magi2MoELayer, Magi2Router, MlpNorm
 
 
 @dataclass
@@ -91,7 +91,14 @@ class Magi2HyperConnection(nn.Module):
                 mixing = mixing / (mixing.sum(axis, keepdim=True) + 1e-12)
         weights = read.sigmoid().to(streams.dtype).unsqueeze(1)
         branch_input = torch.bmm(weights.float(), streams.float()).squeeze(1)
-        return branch_input.to(streams.dtype), (2 * write.sigmoid()).to(streams.dtype), mixing.to(streams.dtype)
+        # Route the residual through the same FSDP input as both mHC branches.
+        # Splitting it outside the module changes BF16 gradient accumulation order.
+        return (
+            streams,
+            branch_input.to(streams.dtype),
+            (2 * write.sigmoid()).to(streams.dtype),
+            mixing.to(streams.dtype),
+        )
 
     @staticmethod
     def combine(streams, output, write, mixing):
@@ -112,9 +119,13 @@ class Magi2Block(GradientCheckpointingLayer):
             self.mlp = Magi2MLP(config, modalities)
 
     def forward(self, streams, rope, ctx):
-        x, write, mixing = self.mhc_attn(streams, ctx.sizes)
+        # This block owns the MLP projection. The separately sharded QKV weight
+        # still has its storage dtype here, before the attention forward.
+        projection = self.mlp.split_linear if isinstance(self.mlp, Magi2MoELayer) else self.mlp.gate_up_proj
+        streams = streams.to(projection.weight.dtype)
+        streams, x, write, mixing = self.mhc_attn(streams, ctx.sizes)
         streams = self.mhc_attn.combine(streams, self.attention(x, rope, ctx), write, mixing)
-        x, write, mixing = self.mhc_mlp(streams, ctx.sizes)
+        streams, x, write, mixing = self.mhc_mlp(streams, ctx.sizes)
         return self.mhc_mlp.combine(streams, self.mlp(x, ctx), write, mixing)
 
 
@@ -125,8 +136,10 @@ class Magi2Transformer(VeOmniPreTrainedModel):
     main_input_name = "x"
     _input_embed_layer = "pre_adapter"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["Magi2Block"]
+    _no_split_modules = ["Magi2Block", "AttentionProjection", "Magi2PreAdapter", "Magi2PostAdapter"]
     _activation_offload_target_classes = ["Magi2Block"]
+    # BF16 rounds adjacent coordinates such as 256 and 257 to the same value.
+    _fsdp_cast_forward_inputs = False
 
     def __init__(self, config: Magi2Config, attn_implementation=None, **kwargs):
         if attn_implementation is not None:
@@ -146,6 +159,14 @@ class Magi2Transformer(VeOmniPreTrainedModel):
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
         sink_attention(attn_implementation)
         return attn_implementation
+
+    def get_ignore_modules_in_mixed_precision(self):
+        """Keep adapters, stream mixing, gates, sinks, norms and routers in FP32.
+
+        FSDP2 shards the two AttentionProjection children before wrapping the
+        remaining attention parameters, so QKV and output still use mixed precision.
+        """
+        return (Magi2PreAdapter, Magi2PostAdapter, Magi2HyperConnection, Magi2Attention, MlpNorm, Magi2Router)
 
     def freeze_routed_experts(self):
         """Freeze only the two large expert banks. Keep the router and its input path differentiable."""
@@ -189,7 +210,7 @@ class Magi2Transformer(VeOmniPreTrainedModel):
             raise ValueError("Expected time features per token fitting in the residual stream width.")
 
         rope = self.pre_adapter.rope(coords)
-        hidden = self.pre_adapter(x, text, time_features, ctx).to(self.dtype)
+        hidden = self.pre_adapter(x, text, time_features, ctx)
         streams = hidden.unflatten(-1, (-1, self.config.hidden_size))
         for layer in self.block.layers:
             streams = layer(streams, rope, ctx)

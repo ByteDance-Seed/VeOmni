@@ -57,6 +57,10 @@ def apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     return torch.cat((left * cos - right * sin, right * cos + left * sin, x[..., width:]), dim=-1)
 
 
+class AttentionProjection(GroupedLinear):
+    """Shard QKV and output projections separately so they can use the backbone compute dtype."""
+
+
 class Magi2Attention(nn.Module):
     def __init__(self, config: Magi2Config, num_modality: int):
         super().__init__()
@@ -65,12 +69,12 @@ class Magi2Attention(nn.Module):
         self.head_dim = config.head_dim
         self.heads = (config.num_heads_q, config.num_heads_kv, config.num_heads_kv)
         self.pre_norm = RMSNorm(config, hidden, num_modality)
-        self.linear_qkv = GroupedLinear(hidden, sum(self.heads) * self.head_dim, num_modality)
+        self.linear_qkv = AttentionProjection(hidden, sum(self.heads) * self.head_dim, num_modality)
         self.q_norm = RMSNorm(config, self.head_dim, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(config, self.head_dim, num_modality, out_dtype=torch.float32)
         self.sinks = nn.Parameter(torch.zeros(config.num_heads_q, dtype=torch.float32))
         self.linear_g = GroupedLinear(hidden, config.num_heads_q, num_modality, dtype=torch.float32)
-        self.linear_proj = GroupedLinear(config.num_heads_q * self.head_dim, hidden, num_modality)
+        self.linear_proj = AttentionProjection(config.num_heads_q * self.head_dim, hidden, num_modality)
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
