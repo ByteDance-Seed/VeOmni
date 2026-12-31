@@ -31,8 +31,8 @@ import os
 import queue
 import sys
 import threading
+import time
 from abc import ABC
-from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List
@@ -71,6 +71,11 @@ from ..utils.device import (
     synchronize,
 )
 from ..utils.loss_utils import count_loss_token, mean_global_loss, reduce_global_loss_token
+from ..utils.startup_timer import (
+    begin_startup_timer,
+    get_active_startup_timer,
+    track_active_dataloader_init,
+)
 from .callbacks import (
     RESERVED_TRAINING_METRIC_NAMES,
     ChannelLossCallback,
@@ -204,6 +209,171 @@ def _resolve_model_offload_config(model) -> OffloadConfig:
     accelerator = model.args.accelerator
     config = getattr(accelerator, "offload_config", None)
     return config if config is not None else OffloadConfig()
+
+
+def _accumulate_step_scalar(acc: Any, value: Any) -> Any:
+    """Accumulate detached scalar tensors on device without per-micro-step host sync."""
+    if isinstance(value, torch.Tensor):
+        detached = value.detach().float()
+        if acc is None:
+            # Clone the first contribution so FP32 values do not alias a producer buffer.
+            return detached.clone()
+        return acc + detached
+    val = float(value)
+    return val if acc is None else acc + val
+
+
+class _StepStageTimer:
+    """Measure ``fwd_bwd_s`` and ``optim_s`` using device timing events on accelerators.
+
+    Host ``perf_counter`` stops immediately after kernel dispatch, so pending backward
+    work would be charged to ``optim_s`` when end-of-step scalar materialization syncs.
+    Recording device events at stage boundaries and resolving them at the existing
+    end-of-step sync point attributes async accelerator work to the stage that launched it.
+    """
+
+    def __init__(self) -> None:
+        self._use_events = get_device_type() != "cpu"
+        self._has_optim = False
+        if self._use_events:
+            device_api = get_torch_device()
+            self._fwd_start = device_api.Event(enable_timing=True)
+            self._fwd_end = device_api.Event(enable_timing=True)
+            self._optim_end = device_api.Event(enable_timing=True)
+            self._fwd_start.record()
+        else:
+            self._fwd_start_t = time.perf_counter()
+            self._fwd_end_t = self._fwd_start_t
+            self._optim_end_t = self._fwd_start_t
+
+    def mark_fwd_bwd_end(self) -> None:
+        if self._use_events:
+            self._fwd_end.record()
+        else:
+            self._fwd_end_t = time.perf_counter()
+
+    def mark_optim_end(self) -> None:
+        self._has_optim = True
+        if self._use_events:
+            self._optim_end.record()
+        else:
+            self._optim_end_t = time.perf_counter()
+
+    def resolve(self) -> tuple[float, float]:
+        if self._use_events:
+            end_event = self._optim_end if self._has_optim else self._fwd_end
+            end_event.synchronize()
+            fwd_bwd_s = max(0.0, float(self._fwd_start.elapsed_time(self._fwd_end)) / 1000.0)
+            optim_s = max(0.0, float(self._fwd_end.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
+            return fwd_bwd_s, optim_s
+        fwd_bwd_s = max(0.0, self._fwd_end_t - self._fwd_start_t)
+        optim_s = max(0.0, self._optim_end_t - self._fwd_end_t) if self._has_optim else 0.0
+        return fwd_bwd_s, optim_s
+
+
+def _materialize_step_scalar(acc: Any) -> float:
+    """Convert an accumulated scalar tensor (or float) to Python float once after micro-steps."""
+    if acc is None:
+        return 0.0
+    return float(acc.item()) if isinstance(acc, torch.Tensor) else float(acc)
+
+
+def _materialize_step_dict(acc_dict: Dict[str, Any]) -> Dict[str, float]:
+    """Convert accumulated scalar dict values to Python floats in a single transfer after micro-steps."""
+    if not acc_dict:
+        return {}
+    tensor_keys: List[str] = []
+    tensors: List[torch.Tensor] = []
+    out: Dict[str, float] = {}
+    for k, v in acc_dict.items():
+        if isinstance(v, torch.Tensor):
+            tensor_keys.append(k)
+            tensors.append(v.detach().float().reshape(()))
+        else:
+            out[k] = float(v)
+    if tensors:
+        if len(tensors) == 1:
+            out[tensor_keys[0]] = float(tensors[0].item())
+        else:
+            vals = torch.stack(tensors).cpu().tolist()
+            for k, fv in zip(tensor_keys, vals):
+                out[k] = float(fv)
+    return out
+
+
+def _materialize_step_metrics(
+    total_loss_acc: Any,
+    total_loss_dict_acc: Dict[str, Any],
+    total_aux_acc: Dict[str, Any] | None = None,
+    zero_token_error_flags: Dict[str, Any] | None = None,
+) -> tuple[float, Dict[str, float], Dict[str, float]]:
+    """Materialize accumulated step scalars in a single batched transfer after optimizer dispatch."""
+    aux_acc = total_aux_acc or {}
+    total_loss = 0.0
+    loss_dict: Dict[str, float] = {}
+    aux_dict: Dict[str, float] = {}
+    zero_token_errors: Dict[str, float] = {}
+
+    by_device: Dict[torch.device, List[tuple[str, str, torch.Tensor]]] = {}
+    if isinstance(total_loss_acc, torch.Tensor):
+        t = total_loss_acc.detach().float().reshape(())
+        by_device.setdefault(t.device, []).append(("total", "", t))
+    elif total_loss_acc is not None:
+        total_loss = float(total_loss_acc)
+
+    for k, v in total_loss_dict_acc.items():
+        if isinstance(v, torch.Tensor):
+            t = v.detach().float().reshape(())
+            by_device.setdefault(t.device, []).append(("loss", k, t))
+        else:
+            loss_dict[k] = float(v)
+
+    for k, v in aux_acc.items():
+        if isinstance(v, torch.Tensor):
+            t = v.detach().float().reshape(())
+            by_device.setdefault(t.device, []).append(("aux", k, t))
+        else:
+            aux_dict[k] = float(v)
+
+    if zero_token_error_flags:
+        err_keys = sorted(zero_token_error_flags)
+        tensor_err_keys: List[str] = []
+        tensor_err_vals: List[torch.Tensor] = []
+        for k in err_keys:
+            v = zero_token_error_flags[k]
+            if isinstance(v, torch.Tensor):
+                tensor_err_keys.append(k)
+                tensor_err_vals.append(v.detach().float().reshape(()))
+            else:
+                zero_token_errors[k] = float(v)
+        if tensor_err_vals:
+            packed_err = torch.stack(tensor_err_vals)
+            if dist.is_initialized():
+                dist.all_reduce(packed_err, op=dist.ReduceOp.MAX)
+            for idx, k in enumerate(tensor_err_keys):
+                t = packed_err[idx]
+                by_device.setdefault(t.device, []).append(("zero_err", k, t))
+
+    for entries in by_device.values():
+        if len(entries) == 1:
+            vals = [float(entries[0][2].item())]
+        else:
+            vals = [float(fv) for fv in torch.stack([item[2] for item in entries]).cpu().tolist()]
+        for (kind, key, _), fv in zip(entries, vals):
+            if kind == "total":
+                total_loss = fv
+            elif kind == "loss":
+                loss_dict[key] = fv
+            elif kind == "zero_err":
+                zero_token_errors[key] = fv
+            else:
+                aux_dict[key] = fv
+
+    for loss_name, flag in zero_token_errors.items():
+        if flag > 0.0:
+            raise ValueError(f"The all_reduced_len for {loss_name}_tokens is 0, but the cur_loss is not 0.")
+
+    return total_loss, loss_dict, aux_dict
 
 
 def mean_aux_metrics(total_aux_metrics: Dict[str, float], num_micro_steps: int) -> Dict[str, float]:
@@ -344,6 +514,7 @@ class BaseTrainer(Stateful, ABC):
         """
         # log args
         logger.info_rank0(json.dumps(asdict(args), indent=2))
+        startup_timer = begin_startup_timer()
 
         # init distributed environment
         device_str = f"{get_device_type()}:{args.train.local_rank}"
@@ -376,6 +547,7 @@ class BaseTrainer(Stateful, ABC):
 
         # Gradient checkpointing debug
         set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
+        startup_timer.dist_setup_s = max(0.0, time.perf_counter() - startup_timer.setup_start_perf)
         return device
 
     def destroy_distributed(self):
@@ -446,20 +618,21 @@ class BaseTrainer(Stateful, ABC):
         )
 
     def _build_dataset(self):
-        args: VeOmniArguments = self.args
-        # Build dataset
-        self.train_dataset = build_dataset(
-            dataset_name=args.data.dataset_name,
-            transform=self.data_transform,
-            seed=args.train.seed,
-            shuffle=args.data.dataloader.shuffle,
-            **asdict(args.data),
-        )
-        dataset_length = None if not hasattr(self.train_dataset, "__len__") else len(self.train_dataset)
-        if args.data.datasets_type == "mapping":
-            dataset_length = dataset_length / args.model.accelerator.dp_size
-        args.compute_train_steps(dataset_length)
-        self.train_steps = args.train_steps
+        with track_active_dataloader_init():
+            args: VeOmniArguments = self.args
+            # Build dataset
+            self.train_dataset = build_dataset(
+                dataset_name=args.data.dataset_name,
+                transform=self.data_transform,
+                seed=args.train.seed,
+                shuffle=args.data.dataloader.shuffle,
+                **asdict(args.data),
+            )
+            dataset_length = None if not hasattr(self.train_dataset, "__len__") else len(self.train_dataset)
+            if args.data.datasets_type == "mapping":
+                dataset_length = dataset_length / args.model.accelerator.dp_size
+            args.compute_train_steps(dataset_length)
+            self.train_steps = args.train_steps
 
     def _build_collate_fn(self):
         seq_classification = self.args.data.data_type == "classification"
@@ -470,33 +643,34 @@ class BaseTrainer(Stateful, ABC):
         )
 
     def _build_dataloader(self):
-        args: VeOmniArguments = self.args
-        dataloader_kwargs = asdict(args.data.dataloader)
-        dataloader_type = dataloader_kwargs.pop("type")
-        dataloader_kwargs.pop("use_background_prefetcher", None)
-        self.train_dataloader = build_dataloader(
-            dataloader_type=dataloader_type,
-            dataset=self.train_dataset,
-            micro_batch_size=args.train.micro_batch_size,
-            global_batch_size=args.train.global_batch_size,
-            dataloader_batch_size=args.train.dataloader_batch_size,
-            max_seq_len=args.data.max_seq_len,
-            train_steps=args.train_steps,
-            bsz_warmup_ratio=args.train.bsz_warmup_ratio,
-            bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
-            dyn_bsz=args.train.dyn_bsz,
-            dyn_bsz_runtime=args.train.dyn_bsz_runtime,
-            dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
-            dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
-            dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
-            seed=args.train.seed,
-            collate_fn=self.collate_fn,
-            save_steps=args.train.checkpoint.save_steps,
-            hf_save_steps=args.train.checkpoint.hf_save_steps,
-            save_hf_weights=args.train.checkpoint.save_hf_weights,
-            save_epochs=args.train.checkpoint.save_epochs,
-            **dataloader_kwargs,
-        )
+        with track_active_dataloader_init():
+            args: VeOmniArguments = self.args
+            dataloader_kwargs = asdict(args.data.dataloader)
+            dataloader_type = dataloader_kwargs.pop("type")
+            dataloader_kwargs.pop("use_background_prefetcher", None)
+            self.train_dataloader = build_dataloader(
+                dataloader_type=dataloader_type,
+                dataset=self.train_dataset,
+                micro_batch_size=args.train.micro_batch_size,
+                global_batch_size=args.train.global_batch_size,
+                dataloader_batch_size=args.train.dataloader_batch_size,
+                max_seq_len=args.data.max_seq_len,
+                train_steps=args.train_steps,
+                bsz_warmup_ratio=args.train.bsz_warmup_ratio,
+                bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
+                dyn_bsz=args.train.dyn_bsz,
+                dyn_bsz_runtime=args.train.dyn_bsz_runtime,
+                dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
+                dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
+                dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
+                seed=args.train.seed,
+                collate_fn=self.collate_fn,
+                save_steps=args.train.checkpoint.save_steps,
+                hf_save_steps=args.train.checkpoint.hf_save_steps,
+                save_hf_weights=args.train.checkpoint.save_hf_weights,
+                save_epochs=args.train.checkpoint.save_epochs,
+                **dataloader_kwargs,
+            )
 
     def _build_training_context(self, model) -> None:
         """Build fwd/bwd contexts from this model's offload config.
@@ -561,6 +735,7 @@ class BaseTrainer(Stateful, ABC):
             self.evaluate_callback,
         ]
         self.state = TrainerState()
+        self.state.startup_timing = get_active_startup_timer()
 
     def load(self) -> None:
         """Resume this job's model.
@@ -594,6 +769,7 @@ class BaseTrainer(Stateful, ABC):
         self.model.save_model_assets()
 
     def on_train_begin(self):
+        self._train_start_perf = time.perf_counter()
         for callback in self._callbacks:
             callback.on_train_begin(self.state)
 
@@ -614,6 +790,11 @@ class BaseTrainer(Stateful, ABC):
             callback.on_step_begin(self.state, micro_batches=micro_batches, **kwargs)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None, aux_metrics=None):
+        startup = getattr(self.state, "startup_timing", None)
+        if startup is not None and getattr(startup, "first_step_warmup_s", None) is None:
+            start_perf = getattr(self, "_train_start_perf", None)
+            if start_perf is not None and hasattr(startup, "record_first_step_done"):
+                startup.record_first_step_done(start_perf)
         for callback in self._callbacks:
             callback.on_step_end(
                 self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm, aux_metrics=aux_metrics
@@ -654,11 +835,16 @@ class BaseTrainer(Stateful, ABC):
         mean. A metric folded in would inherit that summation, and anything later
         taking ``sum(loss_dict.values())`` would train on it.
         """
+        zero_token_flags = getattr(self, "_zero_token_nonzero_loss", None)
+        loss_kwargs: Dict[str, Any] = {}
+        if zero_token_flags is not None:
+            loss_kwargs["zero_token_error_flags"] = zero_token_flags
         loss_dict: Dict[str, torch.Tensor] = mean_global_loss(
             outputs.loss,
             self.micro_batch_token_len,
             self.micro_batches_token_len,
             getattr(self, "global_micro_batches_token_len", None),
+            **loss_kwargs,
         )
         loss = torch.stack(list(loss_dict.values())).sum()
         aux_metrics: Dict[str, torch.Tensor] = {}
@@ -703,18 +889,20 @@ class BaseTrainer(Stateful, ABC):
             channel_forward_context = (
                 channel_loss_callback.model_forward_context() if channel_loss_callback is not None else nullcontext()
             )
-            with (
-                use_parallel_state(self.model.parallel_state),
-                self.model_fwd_context,
-                set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
-                channel_forward_context,
-            ):
-                outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
+            with torch.profiler.record_function("veomni/forward_mb"):
+                with (
+                    use_parallel_state(self.model.parallel_state),
+                    self.model_fwd_context,
+                    set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
+                    channel_forward_context,
+                ):
+                    outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
 
-            with use_parallel_state(self.model.parallel_state):
-                loss, loss_dict, aux_metrics = self.postforward(outputs, micro_batch)
+                with use_parallel_state(self.model.parallel_state):
+                    loss, loss_dict, aux_metrics = self.postforward(outputs, micro_batch)
 
             with (
+                torch.profiler.record_function("veomni/backward_mb"),
                 use_parallel_state(self.model.parallel_state),
                 self.model_bwd_context,
                 set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
@@ -772,49 +960,77 @@ class BaseTrainer(Stateful, ABC):
     ) -> Dict[str, float]:
         # Fetch first: an iterator that runs dry before ``train_steps`` raises
         # here, and must not leave a step counted that never ran.
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.state.phase = "dataloader"
+        data_start = time.perf_counter()
+        with torch.profiler.record_function("veomni/data_wait"):
+            micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
         self.state.global_step += 1
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.state.step_timing = step_timing
 
         self._reset_async_activation_offload_if_enabled(self.model)
         self.on_step_begin(micro_batches=micro_batches)
 
         # Forward and backward for each micro batch
+        self.state.phase = "fwd_bwd"
+        stage_timer = _StepStageTimer()
         self.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict = defaultdict(int)
-        total_aux_metrics = defaultdict(float)
+        total_loss_acc: Any = None
+        total_loss_dict_acc: Dict[str, Any] = {}
+        total_aux_acc: Dict[str, Any] = {}
+        self._zero_token_nonzero_loss: Dict[str, torch.Tensor] = {}
 
         # token num for fixed_ce_loss in postforward
         self.micro_batches_token_len = count_loss_token(micro_batches)
         self.global_micro_batches_token_len = reduce_global_loss_token(self.micro_batches_token_len)
         num_micro_steps = len(micro_batches)
         # forward and backward pass with gradient_accumulationsteps
-        for micro_step, micro_batch in enumerate(micro_batches):
-            mark_compile_step_begin(getattr(self.model, "_veomni_compile_uses_cuda_graphs", False))
-            self.model_reshard(micro_step, num_micro_steps)
-            self._configure_hsdp_allreduce(micro_step, num_micro_steps)
-            loss: torch.Tensor
-            loss_dict: Dict[str, torch.Tensor]
-            aux_metrics: Dict[str, torch.Tensor]
-            # token num for fixed_ce_loss in postforward
-            self.micro_batch_token_len = count_loss_token(micro_batch)
-            loss, loss_dict, aux_metrics = self.forward_backward_step(micro_batch)
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                mark_compile_step_begin(getattr(self.model, "_veomni_compile_uses_cuda_graphs", False))
+                self.model_reshard(micro_step, num_micro_steps)
+                self._configure_hsdp_allreduce(micro_step, num_micro_steps)
+                loss: torch.Tensor
+                loss_dict: Dict[str, torch.Tensor]
+                aux_metrics: Dict[str, torch.Tensor]
+                # token num for fixed_ce_loss in postforward
+                self.micro_batch_token_len = count_loss_token(micro_batch)
+                loss, loss_dict, aux_metrics = self.forward_backward_step(micro_batch)
 
-            total_loss += loss.item()
-            for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
-            for k, v in aux_metrics.items():
-                total_aux_metrics[k] += v.item()
+                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
+                for k, v in loss_dict.items():
+                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
+                for k, v in aux_metrics.items():
+                    total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        # Gradient clipping (reads FSDP/EP groups from this model's ParallelState)
-        grad_norm = self.model.clip_grad_norm()
+        total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
+            total_loss_acc,
+            total_loss_dict_acc,
+            total_aux_acc,
+            zero_token_error_flags=self._zero_token_nonzero_loss,
+        )
+        stage_timer.mark_fwd_bwd_end()
 
-        # Optimizer and scheduler step
-        self.model.optimizer.step()
-        self.model.lr_scheduler.step()
-        self.model.optimizer.zero_grad()
+        # Gradient clipping and optimizer/scheduler step
+        self.state.phase = "optimizer"
+        with torch.profiler.record_function("veomni/clip_grad_norm"):
+            grad_norm = self.model.clip_grad_norm()
 
+        with torch.profiler.record_function("veomni/optimizer_step"):
+            self.model.optimizer.step()
+            self.model.lr_scheduler.step()
+            self.model.optimizer.zero_grad()
+
+        stage_timer.mark_optim_end()
+        fwd_bwd_s, optim_s = stage_timer.resolve()
+
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
+
+        self.state.phase = "step_end"
         self.on_step_end(
             loss=total_loss,
             loss_dict=total_loss_dict,
@@ -824,6 +1040,9 @@ class BaseTrainer(Stateful, ABC):
 
     def train(self):
         args: VeOmniArguments = self.args
+        if getattr(self, "state", None) is None:
+            self.state = TrainerState()
+        self.state.phase = "train_begin"
         self.on_train_begin()
         logger.info(
             f"Rank{args.train.local_rank} Start training. "
@@ -852,6 +1071,7 @@ class BaseTrainer(Stateful, ABC):
                     logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
                     break
 
+            self.state.phase = "epoch_end"
             self.on_epoch_end()
 
             self.start_step = 0
@@ -861,6 +1081,7 @@ class BaseTrainer(Stateful, ABC):
             if args.data.dataloader.use_background_prefetcher:
                 self.data_iterator.stop()
 
+        self.state.phase = "train_end"
         self.on_train_end()
 
         if "data_iterator" in locals() and args.data.dataloader.use_background_prefetcher:

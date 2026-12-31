@@ -62,19 +62,31 @@ class OmniStepMetricsCallback(Callback):
         )
 
     def on_step_begin(self, state: TrainerState, micro_batches: List[Dict[str, Any]] = None, **kwargs) -> None:
-        for micro_batch in micro_batches:
-            self.trainer.environ_meter.add(micro_batch)
-        self.start_time = time.time()
+        if micro_batches is not None:
+            for micro_batch in micro_batches:
+                self.trainer.environ_meter.add(micro_batch)
+        self.start_time = time.perf_counter()
 
     def on_step_end(
         self, state: TrainerState, loss: float, loss_dict: Dict[str, float], grad_norm: float, **kwargs
     ) -> None:
-        delta_time = time.time() - self.start_time
-        step_env_metrics = self.trainer.environ_meter.step(
-            delta_time,
-            global_step=state.global_step,
-            module_metrics=self.trainer.model.metric_meter_collect(),
-        )
+        step_timing = getattr(state, "step_timing", None) or {}
+        step_compute_s = step_timing.get("step_compute_s", 0.0)
+        if step_compute_s and step_compute_s > 0:
+            delta_time = float(step_compute_s)
+        else:
+            start_t = getattr(self, "start_time", 0.0)
+            delta_time = max(0.0, time.perf_counter() - start_t) if start_t > 0 else 0.0
+
+        step_kwargs: Dict[str, Any] = {
+            "global_step": state.global_step,
+            "module_metrics": self.trainer.model.metric_meter_collect(),
+        }
+        if getattr(self.trainer.environ_meter, "supports_step_timing", False) is True:
+            step_kwargs["step_compute_s"] = delta_time
+            step_kwargs["data_wait_s"] = float(step_timing.get("data_wait_s", 0.0))
+
+        step_env_metrics = self.trainer.environ_meter.step(delta_time, **step_kwargs)
 
         group = self.parallel_state.fsdp_group
         # A node records a loss only when its batch produced one, and ranks see
