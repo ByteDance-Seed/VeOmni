@@ -33,6 +33,34 @@ checkpoints/global_step_{N}/
 
 Only the split layout above is supported for training resume; pre-split checkpoints from VeOmni 0.1.x / 0.2.x can still be converted offline to HuggingFace format with `scripts/merge_dcp_to_hf.py`.
 
+### Resume constraints
+
+When main-process dynamic batching emits padded micro-batches in single-process
+SFT, padding is excluded from loss token counts, channel loss and auxiliary
+metrics, and its model forward/backward is skipped. Distributed main-process
+dynamic batching must use `drop_last=True` until tail step counts can be
+coordinated across ranks. All distributed loaders, including finite native
+worker-based loaders, must coordinate fetch failures and EOF before entering
+the trainer and avoid injecting padded micro-batches. DPO and Omni reject padded
+micro-batches; custom data loaders must not inject padding into those objectives.
+DiT also rejects marked padding.
+The distributed padding guard adds one small collective before step-begin
+callbacks. SFT propagates callback errors in its existing loss-token reduction;
+DPO, Omni and DiT use a separate small error synchronization after callbacks.
+SFT still counts valid loss tokens after step-begin callbacks, so callbacks can
+adjust labels before the loss denominator is computed. Distributed training
+rejects unequal microbatch counts across ranks. Step-begin callbacks must not
+replace or reorder microbatches, or change the microbatch count, target-key
+structure or padding flags. Callback-internal collectives must coordinate their
+own failures; a failure before such a collective can still strand another rank.
+If any rank has auxiliary target keys, their union is synchronized once per
+step; missing targets contribute zero and keys are reduced in sorted order.
+This includes MTP inputs; object-gather overhead on accelerators is unmeasured.
+Environment-meter token and FLOP estimates likewise count useful batches only.
+The main dynamic loader's configured `train_steps` limit is unchanged: a
+normal trainer does not consume extra flush batches beyond that limit, and a
+restartable source can be replayed to fill the requested number of steps.
+
 ## Converting DCP to HuggingFace Format
 
 Use `scripts/merge_dcp_to_hf.py` to convert a `global_step_{N}` (or direct DCP) directory shard-by-shard to HuggingFace safetensors (floating tensors cast to `save_dtype`; integer/boolean buffers preserve their native dtype):
