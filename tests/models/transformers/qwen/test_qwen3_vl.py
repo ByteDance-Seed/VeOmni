@@ -38,6 +38,7 @@ from tests.models.compare import (
     qwen_video_inputs,
 )
 from tests.models.tiny_configs import tiny_qwen3_vl_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 IMAGE_TOKEN_ID = 120
@@ -50,7 +51,7 @@ def _qwen3_vl_cls():
     return Qwen3VLForConditionalGeneration
 
 
-def _build_ours(config: Qwen3VLConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen3VLConfig, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _qwen3_vl_cls()(config)
 

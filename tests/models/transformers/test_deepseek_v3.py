@@ -19,8 +19,6 @@ Direct-import the generated class. Compare a toy CausalLM against Hugging Face.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
@@ -31,6 +29,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_deepseek_v3_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 def _dsv3_cls():
@@ -39,7 +38,7 @@ def _dsv3_cls():
     return DeepseekV3ForCausalLM
 
 
-def _build_ours(config: DeepseekV3Config, ops: SimpleNamespace | None = None):
+def _build_ours(config: DeepseekV3Config, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _dsv3_cls()(config)
 

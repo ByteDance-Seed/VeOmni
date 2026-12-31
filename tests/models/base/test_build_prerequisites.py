@@ -88,7 +88,7 @@ def test_magi_context_parallelism_is_refused_before_config_load(
         if entry == "ops":
             auto.build_foundation_model(
                 config_path="unused",
-                ops_implementation=SimpleNamespace(attn_implementation=attn_implementation),
+                ops_implementation=OpsImplementationConfig(attn_implementation=attn_implementation),
             )
         elif entry == "override":
             auto.build_foundation_model(

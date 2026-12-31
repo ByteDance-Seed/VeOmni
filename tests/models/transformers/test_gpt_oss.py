@@ -19,8 +19,6 @@ Direct-import the generated class. Compare a toy CausalLM against Hugging Face.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
@@ -32,11 +30,12 @@ from tests.models.compare import (
     named_trainable,
 )
 from tests.models.tiny_configs import tiny_gpt_oss_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.utils.device import get_device_type
 from veomni.utils.import_utils import is_quack_gemm_available
 
 
-def _build_ours(config: GptOssConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: GptOssConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.gpt_oss.modeling_gpt_oss import (
         GptOssForCausalLM,
     )

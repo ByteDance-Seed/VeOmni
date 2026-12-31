@@ -45,6 +45,7 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_qwen3_omni_moe_config
 from tests.models.tiny_configs import tiny_qwen3_omni_moe_thinker_config as _tiny_thinker_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 IMAGE_TOKEN_ID = 120
@@ -70,7 +71,7 @@ def _qwen3_omni_moe_thinker_cls():
     return _qwen3_omni_moe_classes()[1]
 
 
-def _build_ours(config: Qwen3OmniMoeThinkerConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen3OmniMoeThinkerConfig, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _qwen3_omni_moe_thinker_cls()(config)
 

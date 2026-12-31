@@ -29,6 +29,7 @@ from tests.models.compare import assert_outputs_and_grads_match, eager_ops_confi
 from tests.models.tiny_configs import tiny_minimax_h3_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_minimax_h3_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import (
     MiniMaxH3Attention,
     VeomniRMSNorm,
@@ -48,7 +49,7 @@ def _torch_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
     return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
 
 
-def _sdpa_ops_config() -> SimpleNamespace:
+def _sdpa_ops_config() -> OpsImplementationConfig:
     """Portable MiniMax H3 attention path. This family has no local eager forward."""
     ops = eager_ops_config()
     ops.attn_implementation = "sdpa"

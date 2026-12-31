@@ -21,7 +21,6 @@ both the text-only and image+text paths.
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -41,6 +40,7 @@ from tests.models.compare import (
 from tests.models.tiny_configs import tiny_qwen2_vl_config as _tiny_config
 from tests.ops.tol import EAGER_GRAD_ATOL, EAGER_GRAD_RTOL
 from tests.tools.launch_utils import torchrun
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
@@ -112,7 +112,7 @@ def test_qwen2_vl_default_vision_rope_with_fsdp_checkpoint():
     torchrun(_qwen2_vl_vision_fsdp_checkpoint_worker, world_size=_CI_ACCELERATOR_2.nproc)
 
 
-def _build_ours(config: Qwen2VLConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen2VLConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.qwen2_vl.modeling_qwen2_vl import (
         Qwen2VLForConditionalGeneration,
     )

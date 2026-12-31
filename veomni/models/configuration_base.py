@@ -20,7 +20,6 @@ import copy
 import dataclasses
 from collections.abc import Mapping
 from functools import cache
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 from transformers import PretrainedConfig
@@ -163,7 +162,7 @@ class VeOmniPretrainedConfig(PretrainedConfig):
 
     def _set_ops_implementation(
         self,
-        ops_implementation: dict[str, Any] | OpsImplementationConfig | Any | None,
+        ops_implementation: Mapping[str, Any] | OpsImplementationConfig | None,
         *,
         modeling_backend: Literal["veomni", "hf"] | None = None,
         _is_post_init: bool = False,
@@ -173,11 +172,9 @@ class VeOmniPretrainedConfig(PretrainedConfig):
         from ..arguments import OpsImplementationConfig
 
         backend = modeling_backend if modeling_backend is not None else vars(self).get("_modeling_backend", "veomni")
-        replace = isinstance(ops_implementation, (OpsImplementationConfig, SimpleNamespace))
+        replace = isinstance(ops_implementation, OpsImplementationConfig)
         if isinstance(ops_implementation, OpsImplementationConfig):
             override = ops_implementation.to_dict()
-        elif isinstance(ops_implementation, SimpleNamespace):
-            override = vars(ops_implementation)
         elif ops_implementation is None or isinstance(ops_implementation, Mapping):
             override = dict(ops_implementation or {})
         else:
@@ -219,7 +216,7 @@ class VeOmniPretrainedConfig(PretrainedConfig):
     def _apply_ops_overrides(
         self,
         *,
-        ops_implementation: dict[str, Any] | OpsImplementationConfig | Any | None = None,
+        ops_implementation: Mapping[str, Any] | OpsImplementationConfig | None = None,
         attn_implementation: str | dict[str, Any] | None = None,
         modeling_backend: Literal["veomni", "hf"] | None = None,
         _validate: bool = True,
@@ -298,8 +295,6 @@ def _ops_dict(value):
 
     if isinstance(value, OpsImplementationConfig):
         return value.to_dict()
-    if isinstance(value, SimpleNamespace):
-        return {key: selection for key, selection in vars(value).items() if selection is not None}
     return dict(value or {})
 
 

@@ -1142,3 +1142,17 @@ def test_ops_config_refreshes_on_nested_kwargs_and_override_mutations(monkeypatc
     config.ops_implementation["linear_implementation"]["overrides"][0]["name"] = "torchao"
     assert config.ops_config.linear_implementation.resolve("layers.0.q_proj") == ("torchao", {"dtype": "mxfp4"})
     assert "mxfp4" in config.to_json_string()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_set_ops_implementation_rejects_simplenamespace():
+    """``_set_ops_implementation`` accepts only dicts or ``OpsImplementationConfig``, not ``SimpleNamespace``."""
+    from types import SimpleNamespace
+
+    from transformers import Qwen3Config
+
+    from veomni.models.configuration_base import as_veomni_config
+
+    config = as_veomni_config(Qwen3Config(vocab_size=64, hidden_size=32, num_hidden_layers=1))
+    with pytest.raises(ValueError, match="ops_implementation must be a dict or OpsImplementationConfig"):
+        config._set_ops_implementation(SimpleNamespace(attn_implementation="eager"))

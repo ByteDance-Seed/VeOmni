@@ -33,6 +33,7 @@ from tests.models.compare import assert_sequence_classification_matches_hf, eage
 from tests.models.tiny_configs import tiny_qwen3_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.data.data_collator import MainCollator
 from veomni.models import build_foundation_model
 from veomni.ops import VeomniOp
@@ -51,7 +52,7 @@ def _qwen3_classes():
     return Qwen3ForCausalLM, Qwen3ForSequenceClassification, Qwen3ForTokenClassification, Qwen3Model
 
 
-def _build_qwen3(config: Qwen3Config, ops: SimpleNamespace | None = None):
+def _build_qwen3(config: Qwen3Config, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     causal_cls, _, _, _ = _qwen3_classes()
     return causal_cls(config)
@@ -626,7 +627,7 @@ _cpu = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def _qwen3_with_ops(config: Qwen3Config, **ops):
     import copy
 
-    return _build_qwen3(copy.deepcopy(config), SimpleNamespace(**{**vars(eager_ops_config()), **ops}))
+    return _build_qwen3(copy.deepcopy(config), eager_ops_config(**ops))
 
 
 @_cpu

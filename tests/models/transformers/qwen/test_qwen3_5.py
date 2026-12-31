@@ -21,7 +21,6 @@ full-attention text, linear-attention (GDN) text, and image+text.
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -47,6 +46,7 @@ from tests.models.tiny_configs import (
     tiny_qwen3_5_text_config as _tiny_text_config,
 )
 from tests.tools.gdn_reference import pin_hf_gdn_module_globals
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 IMAGE_TOKEN_ID = 120
@@ -62,14 +62,14 @@ def _qwen3_5_classes():
     return Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
 
-def _build_causal(config: Qwen3_5TextConfig, ops: SimpleNamespace | None = None):
+def _build_causal(config: Qwen3_5TextConfig, ops: OpsImplementationConfig | None = None):
     ops = ops if ops is not None else eager_ops_config()
     config._set_ops_implementation(ops)
     causal_cls, _ = _qwen3_5_classes()
     return causal_cls(config)
 
 
-def _build_vlm(config: Qwen3_5Config, ops: SimpleNamespace | None = None):
+def _build_vlm(config: Qwen3_5Config, ops: OpsImplementationConfig | None = None):
     ops = ops if ops is not None else eager_ops_config()
     config._set_ops_implementation(ops)
     _, vlm_cls = _qwen3_5_classes()

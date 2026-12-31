@@ -783,7 +783,7 @@ def test_decoder_layer_forward_runs():
     config = _tiny_config().text_config
     # All-eager rows: the raw module is exercised outside build_foundation_model,
     # so stamp the eager selection the builder would have applied.
-    config.ops_implementation.update(vars(eager_ops_config()))
+    config.ops_implementation.update(eager_ops_config().to_dict())
     config._attn_implementation = "eager"
     torch.manual_seed(0)
     hidden_states = torch.randn(1, 32, config.hidden_size)
@@ -1505,7 +1505,7 @@ def test_ep_selective_recompute_replays_only_attention(monkeypatch, subclass_wra
         pass
 
     config = _tiny_config().text_config
-    config.ops_implementation.update(vars(eager_ops_config()))
+    config.ops_implementation.update(eager_ops_config().to_dict())
     config._attn_implementation = "eager"
 
     layer_cls = _DynamicSubclass if subclass_wrapper else KimiDecoderLayer

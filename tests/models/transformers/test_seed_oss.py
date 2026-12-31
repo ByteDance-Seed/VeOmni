@@ -19,8 +19,6 @@ Direct-import the generated class. Compare a toy CausalLM against Hugging Face.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 from transformers.models.seed_oss.configuration_seed_oss import SeedOssConfig
 from transformers.models.seed_oss.modeling_seed_oss import SeedOssForCausalLM as HFSeedOssForCausalLM
@@ -30,6 +28,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_seed_oss_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 def _seed_oss_cls():
@@ -38,7 +37,7 @@ def _seed_oss_cls():
     return SeedOssForCausalLM
 
 
-def _build_ours(config: SeedOssConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: SeedOssConfig, ops: OpsImplementationConfig | None = None):
     config._set_ops_implementation(ops if ops is not None else eager_ops_config())
     return _seed_oss_cls()(config)
 

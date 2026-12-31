@@ -37,10 +37,11 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_gemma3_text_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
-def _build_ours(config: Gemma3TextConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Gemma3TextConfig, ops: OpsImplementationConfig | None = None):
     from veomni.models.transformers.gemma3.modeling_gemma3 import (
         Gemma3ForCausalLM,
     )
@@ -50,7 +51,7 @@ def _build_ours(config: Gemma3TextConfig, ops: SimpleNamespace | None = None):
     return Gemma3ForCausalLM(config)
 
 
-def _flex_ops_config() -> SimpleNamespace:
+def _flex_ops_config() -> OpsImplementationConfig:
     config = eager_ops_config()
     config.attn_implementation = "veomni_flex_attention"
     return config

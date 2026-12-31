@@ -20,8 +20,6 @@ both the text-only and image+text paths.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeConfig,
@@ -37,6 +35,7 @@ from tests.models.compare import (
     qwen_image_inputs,
 )
 from tests.models.tiny_configs import tiny_qwen3_vl_moe_config as _tiny_config
+from veomni.arguments.arguments_types import OpsImplementationConfig
 
 
 IMAGE_TOKEN_ID = 120
@@ -51,7 +50,7 @@ def _qwen3_vl_moe_cls():
     return Qwen3VLMoeForConditionalGeneration
 
 
-def _build_ours(config: Qwen3VLMoeConfig, ops: SimpleNamespace | None = None):
+def _build_ours(config: Qwen3VLMoeConfig, ops: OpsImplementationConfig | None = None):
     ops = ops if ops is not None else eager_ops_config()
     config._set_ops_implementation(ops)
     return _qwen3_vl_moe_cls()(config)
