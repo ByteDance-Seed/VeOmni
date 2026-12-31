@@ -36,6 +36,7 @@ Config dir: `configs/seed_omni/DeepSeek/deepseek_v41_flash/`
 | File | Role |
 |------|------|
 | `data.yaml` | Weighted multisource SFT mix (`sharegpt4v_cap_100k`, `llava_video`, `tulu-3-sft-mixture`). Shared by all recipes. |
+| `data_tool.yaml` | Multimodal tool-use SFT mix (`insight_doc`, converted from `InSight-doc-SFT-18k` shards). |
 | `graph_train.yaml` | Full 5-module training DAG (`vision → ngram`, `{ngram, text_encoder.encode} → llm → mtp → text_encoder.decode → end`). |
 | `bf16/base.yaml` | Launcher for 128-GPU (256k context, CP=16) BF16 training (`fused_triton` MoE, `eager` linear, `liger_kernel` MLP). |
 | `bf16/modules_train.yaml` | Per-module BF16 overrides (`vision`, `text_encoder`, `ngram`, `llm`, `mtp`). |
@@ -99,6 +100,21 @@ Replace every entry in `sources` with a readable local directory, file, or
 `hdfs://` URL; leave `names` unchanged. Video decoding parameters live under
 `data.mm_configs` (`use_audio_in_video: false`, `fps: 2.0`, `min_frames: 4`,
 `max_frames: 8`). See [Data Format](../usage/data_format.md) for the row schema.
+
+For **multimodal tool-use SFT** (for example `m-Just/InSight-doc-SFT-18k`),
+convert raw shards to the standard OpenAI tool-use schema and point
+`--data.train_path` at `configs/seed_omni/DeepSeek/deepseek_v41_flash/data_tool.yaml`:
+
+```bash
+python scripts/multimodal/convert_data/insight_doc_to_parquet.py \
+  --inputs '/abs/path/to/InSight-doc-SFT-18k/data/*.parquet' \
+  --output_dir /abs/path/to/insight_doc
+```
+
+`DeepseekV41ChatTemplate` renders `role="tool"` turns natively as merged
+`<tool_result>...</tool_result>` blocks inside `<｜User｜>` (supporting
+interleaved text and images with `loss_mask=0`), matching DeepSeek-V4.1's
+official `encoding/encoding.py`.
 
 ---
 
@@ -193,9 +209,10 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   `deepseek_v41_ngram` slices `hash_ids` to its local `1 / cp_size` window
   before sharded table lookup and dequantization, and `deepseek_v41_text_encoder`
   operates on `sp_group == cp_group` local slices (`skip_sp_gather_between_modules: true`).
-  On Ascend NPU, set `dsa_indexer_implementation: eager`,
-  `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
-  `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
+  On Ascend NPU, set `dsa_indexer_implementation: eager` (or `cann` with
+  `cann_ops_transformer` for eligible BF16 dense selections on 910C),
+  `dsa_attention_implementation: eager`, `kv_round_implementation: triton` (or
+  `eager`, or `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
   GPU-only op selections in the shipped recipes with NPU-supported values:
   - `deepseek_v41_llm` / `deepseek_v41_mtp`: `linear_implementation` (`eager`),
     `mhc_implementation`, `gated_mlp_implementation`,

@@ -35,22 +35,57 @@ Two consequences matter here:
 
 from __future__ import annotations
 
+import inspect
+
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
+
+def _unwrap_hub_kernel_torch_impl(fn, *, expected_name: str | None = None):
+    """Extract the undecorated HF pure-torch callable from a hub-kernel fallback wrapper.
+
+    ``transformers`` decorates ``torch_chunk_gated_delta_rule``, ``causal_conv1d_fn``,
+    and ``causal_conv1d_update`` in-place with ``@use_kernel_func_from_hub_with_fallback``
+    without exposing a separate public pure-torch symbol. That decorator wraps the
+    pure-torch function with ``@functools.wraps`` and passes it to
+    ``use_kernel_forward_from_hub``. When ``kernels>=0.19`` is installed, the outer
+    object is a ``Func(nn.Module)`` whose ``forward`` captures that wrapper in its
+    ``func`` nonlocal rather than setting ``__wrapped__`` on the module instance.
+    """
+    if fn is None:
+        return None
+    candidate = None
+    if hasattr(fn, "__wrapped__"):
+        candidate = inspect.unwrap(fn)
+    else:
+        fwd = getattr(fn, "forward", None)
+        if callable(fwd):
+            captured = inspect.getclosurevars(fwd).nonlocals.get("func")
+            if captured is not None and hasattr(captured, "__wrapped__"):
+                candidate = inspect.unwrap(captured)
+    if not callable(candidate):
+        return None
+    if not getattr(candidate, "__module__", "").startswith("transformers."):
+        return None
+    if expected_name is not None and getattr(candidate, "__name__", None) != expected_name:
+        return None
+    return candidate
 
 
 def torch_gdn_reference():
     """Return HF's pure-torch chunk gated-delta-rule, regardless of the FLA binding.
 
     ``functools.wraps`` in the fallback decorator leaves the undecorated
-    implementation on ``__wrapped__``. Using it keeps these comparisons pinned to
-    the reference math VeOmni implements, which is what the eager and fused
-    kernels are supposed to match, instead of to whichever kernel the
-    environment resolved.
+    implementation on ``__wrapped__`` (directly or on the ``func`` nonlocal of
+    ``kernels``'s ``Func.forward``). Using it keeps these comparisons pinned to
+    the reference math HF defines, which is what the eager and fused kernels are
+    supposed to match, instead of to whichever kernel the environment resolved.
     """
-    reference = getattr(torch_chunk_gated_delta_rule, "__wrapped__", None)
+    reference = _unwrap_hub_kernel_torch_impl(
+        torch_chunk_gated_delta_rule, expected_name="torch_chunk_gated_delta_rule"
+    )
     assert reference is not None, (
-        "torch_chunk_gated_delta_rule has no __wrapped__; transformers changed how the "
-        "hub-kernel fallback exposes its torch implementation"
+        "torch_chunk_gated_delta_rule has no __wrapped__ transformers callable; "
+        "transformers/kernels changed how the hub-kernel fallback exposes its torch implementation"
     )
     return reference
 
@@ -71,6 +106,6 @@ def pin_hf_gdn_module_globals(modeling_module, monkeypatch) -> None:
     """
     monkeypatch.setattr(modeling_module, "torch_chunk_gated_delta_rule", torch_gdn_reference())
     for name in ("causal_conv1d_fn", "causal_conv1d_update"):
-        torch_impl = getattr(getattr(modeling_module, name, None), "__wrapped__", None)
+        torch_impl = _unwrap_hub_kernel_torch_impl(getattr(modeling_module, name, None), expected_name=name)
         if torch_impl is not None:
             monkeypatch.setattr(modeling_module, name, torch_impl)

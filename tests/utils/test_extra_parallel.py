@@ -205,6 +205,31 @@ def _meta_model(converter_cls=Qwen3MoeCheckpointTensorConverter, with_mtp: bool 
     return model
 
 
+def test_dispatch_parameter_rejects_shape_mismatch():
+    from veomni.models.checkpoint.weights import _dispatch_parameter
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(2, 4))
+
+    model = _Model()
+    with pytest.raises(RuntimeError, match="Shape mismatch"):
+        _dispatch_parameter(model, "weight", torch.ones(2, 1))
+    _dispatch_parameter(model, "weight", torch.ones(2, 4))
+    assert torch.equal(model.weight.data, torch.ones(2, 4))
+
+
+def test_duplicate_mapped_checkpoint_keys_are_rejected(monkeypatch, tmp_path):
+    state = _write_checkpoint(tmp_path)
+    state["alias.lm_head.weight"] = state["lm_head.weight"].clone()
+    save_file(state, str(tmp_path / "model.safetensors"))
+    model = _meta_model()
+    model._checkpoint_conversion_mapping = {r"^alias\.": ""}
+    with pytest.raises(ValueError, match="both map"):
+        _load_as_rank(monkeypatch, tmp_path, 0, model)
+
+
 @pytest.mark.parametrize("ep_rank", range(EP_SIZE))
 def test_per_expert_mtp_experts_stream_into_the_local_fused_slice(monkeypatch, tmp_path, ep_rank):
     state = _write_checkpoint(tmp_path)

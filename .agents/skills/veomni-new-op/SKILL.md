@@ -34,5 +34,6 @@ Read `veomni/ops/CONTRACT.md` and inspect the closest peer family under `veomni/
    python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
    pytest tests/ops/<family>/ tests/ops/base/ tests/arguments/
    ```
-   - Test forward & backward numerical parity against eager, dtype/shape edge cases, `OpEntry` registration, single-tensor `torch.compile` inference if applicable, and explicit failure when requirements are unmet (no silent eager fallback).
+   - Follow `tests/AGENTS.md`: keep tests concise and parametrized (`@pytest.mark.parametrize`) rather than cloning separate functions per dtype/shape/error case; declare `LaunchSpec(device="cpu")` on pure-CPU tests.
+   - Test forward & backward numerical parity against eager, key dtype/shape boundaries, `OpEntry` registration, single-tensor `torch.compile` inference if applicable, and explicit failure when requirements are unmet (no silent eager fallback).
    - GPU and NPU unit CI manifests collect `tests/ops/` (excluding benchmark tests and `test_op_documentation.py`, which runs in lint CI); verify cases skip cleanly on non-matching hardware via requirement markers.

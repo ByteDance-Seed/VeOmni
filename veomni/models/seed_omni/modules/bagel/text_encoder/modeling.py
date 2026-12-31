@@ -182,9 +182,7 @@ class BagelTextEncoder(TextEncoder):
             return dummy
 
         anchor = None
-        for item in iter_desired_items(
-            conversation_list, types=["text", "image", "output"], roles=["user", "assistant"]
-        ):
+        for item in iter_desired_items(conversation_list, types=["text", "image", "output"], exclude_roles=["system"]):
             if item.is_dummy:
                 continue
             value = item.value

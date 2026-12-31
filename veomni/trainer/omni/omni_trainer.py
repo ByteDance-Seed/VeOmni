@@ -91,6 +91,7 @@ from ..callbacks import (
     EvaluateCallback,
     GlobalStateCallback,
     ProfileTraceCallback,
+    TensorBoardTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
@@ -358,6 +359,9 @@ class OmniTrainer:
             seed=args.train.seed,
             collate_fn=self.collate_fn,
             save_steps=args.train.checkpoint.save_steps,
+            hf_save_steps=args.train.checkpoint.hf_save_steps,
+            save_hf_weights=args.train.checkpoint.save_hf_weights,
+            save_epochs=args.train.checkpoint.save_epochs,
             **dataloader_kwargs,
         )
 
@@ -384,6 +388,7 @@ class OmniTrainer:
         self.step_metrics_callback = OmniStepMetricsCallback(self)
         self.tqdm_callback = TqdmCallback(self)
         self.wandb_callback = WandbTraceCallback(self)
+        self.tensorboard_callback = TensorBoardTraceCallback(self)
         self.profile_callback = ProfileTraceCallback(self)
         self.graph_profile_callback = GraphProfileCallback(self)
         self.checkpoint_callback = CheckpointCallback(self)
@@ -393,6 +398,7 @@ class OmniTrainer:
             self.step_metrics_callback,
             self.tqdm_callback,
             self.wandb_callback,
+            self.tensorboard_callback,
             self.profile_callback,
             self.graph_profile_callback,
             # Weights first, then the cursor — same order and reasons as

@@ -121,9 +121,21 @@ python3 scripts/download_hf_model.py \
 
 ## Start training on GPU/NPU
 
+On GPU, use the `fused_triton` MoE backend selected by `qwen3_omni.yaml`.
+
 ```shell
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
     --model.model_path Qwen3-Omni-30B-A3B-Instruct
+```
+
+### Qwen3-Omni on Ascend NPU
+
+On Ascend, override the MoE backend in the same configuration with `fused_npu`.
+
+```shell
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
+    --model.model_path Qwen3-Omni-30B-A3B-Instruct \
+    --model.ops_implementation.moe_implementation fused_npu
 ```
 
 > **Note.** VeOmni's runtime `CheckpointTensorConverter` folds per-expert HF

@@ -21,8 +21,8 @@ The image takes its OS layer from `rocm/primus:v26.4` and installs VeOmni's depe
 | triton | `3.7.1+git0263a6a6.rocm7.14.0` |
 | flash-attn | `2.8.3` |
 | aiter | `0.1.12.post2.dev214+gb5e03ed19` |
-| transformers | `5.24.1` |
-| diffusers | `0.37.0` |
+| transformers | `5.27.0` |
+| diffusers | `0.43.0` |
 | python | `3.12` |
 
 flash-attn and aiter have no ROCm wheels, so `docker/rocm/Dockerfile.ROCm7.14` builds them from source at the commits `rocm/primus:v26.4` ships.
@@ -136,7 +136,7 @@ python -c "from importlib.metadata import version; print(version('amd_aiter'))"
 
 Measured against a `flash_attention_2` baseline with the same seed and data,
 on 8×MI308X. These numbers were collected under `transformers==5.16.1` and have
-not been re-measured on 5.24.1:
+not been re-measured on 5.27.0:
 
 | model | run | result |
 |---|---|---|
@@ -146,7 +146,7 @@ not been re-measured on 5.24.1:
 ### Expected speedup
 
 Measured in end-to-end training with the default configs, on 8×MI308X. As
-above, collected under `transformers==5.16.1` and not re-measured on 5.24.1:
+above, collected under `transformers==5.16.1` and not re-measured on 5.27.0:
 
 | model | attention share of kernel time | s/step FA2 → aiter | speedup |
 |---|---|---|---|
@@ -183,4 +183,4 @@ Validated on 8×MI308X / ROCm 7.14. End-to-end training (FSDP2 sharding, Ulysses
 - **`aiter` cannot train with an attention logits softcap.** Its varlen forward applies the cap, but its backward ignores it. VeOmni raises under autograd and permits the correct inference-only forward; use `eager` for training.
 - **`aiter` rejects a `window_size` tuple that is neither 2 nor 3 elements wide.** `None` is accepted and selects full attention.
 - **GatedDeltaNet (qwen3_5 / qwen3_5_moe)** runs on FLA's Triton kernels. TileLang is not part of the `rocm` extra; its ROCm backend has a HIP wrapper/codegen defect, so if you install it, set `FLA_TILELANG=0` to keep FLA on Triton.
-- **DCP → HF weight consolidation**: the version guard in `veomni/checkpoint/dcp_consolidation.py` only allows torch `2.9`/`2.11` and rejects the image's torch `2.12`. Relax the guard or use a 2.9/2.11 ROCm torch build; otherwise disable `save_hf_weights`.
+- **DCP → HF weight consolidation**: torch `2.12` is supported by the allow-listed patch in `veomni/checkpoint/dcp_consolidation.py`. Newer torch releases still need their `_process_output_file` hash added before `save_hf_weights` consolidation will succeed.

@@ -55,7 +55,12 @@ from veomni.distributed.sequence_parallel import (
 from veomni.ops import VeomniOp
 
 from ....mixins.base_mixin import BaseMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DeepseekV41VisionEncoderConfig
@@ -68,6 +73,7 @@ from .processing import (
     IMAGE_START,
     DeepseekV41VisionImageProcessor,
     DeepseekV41VisionPreprocessor,
+    image_token_types,
 )
 
 
@@ -133,7 +139,9 @@ class DeepseekV41VisionAttention(nn.Module):
         self.is_causal = False
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
-        rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
+        rope_impl = config.ops_implementation.get("rotary_pos_emb_vision_implementation")
+        if rope_impl is None:
+            rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",
@@ -293,6 +301,8 @@ def build_deepseek_v41_vit_metadata(
     rope_dim: int,
     rope_theta: float,
     device: torch.device,
+    *,
+    padded_total: int | None = None,
 ) -> dict[str, Any]:
     """``cu_seqlens`` at the image boundaries plus the concatenated 2D RoPE tables."""
     cu: list[int] = [0]
@@ -305,9 +315,22 @@ def build_deepseek_v41_vit_metadata(
     cos = torch.cat(cos_parts, dim=0).to(device)
     sin = torch.cat(sin_parts, dim=0).to(device)
     if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
-        pad = -cu[-1] % get_parallel_state().sp_size
+        sp_size = get_parallel_state().sp_size
+        if padded_total is not None:
+            if padded_total < cu[-1] or padded_total % sp_size != 0:
+                raise ValueError(
+                    f"padded_total={padded_total} must be >= {cu[-1]} and divisible by sp_size={sp_size}."
+                )
+            pad = padded_total - cu[-1]
+        else:
+            pad = -cu[-1] % sp_size
         if pad:
             cu.append(cu[-1] + pad)
+            if padded_total is not None:
+                pad_shape = list(cos.shape)
+                pad_shape[0] = pad
+                cos = torch.cat((cos, cos.new_zeros(pad_shape)), dim=0)
+                sin = torch.cat((sin, sin.new_zeros(pad_shape)), dim=0)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
     return {
@@ -383,7 +406,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not getattr(self.config, "enable_vision", True):
             self._visual_output_slots = []
             return {"pixel_values": None}
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
         real_items = [item for item in image_items if not item.is_dummy]
         # Mirror ``modality_groups``: run real images when any exist; fall back to
         # the dummy placeholder(s) only on an all-dummy micro-batch so SP scatter
@@ -427,16 +450,43 @@ class TrainingMixin(TrainingModuleMixin):
                 scatter_deepseek_v41_visual_embeds(slots, image_embeds)
         return {"conversation_list": conversation}
 
+    @packed_pre_forward("forward")
+    def packed_forward_pre(
+        self,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_hw: torch.Tensor | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if not getattr(self.config, "enable_vision", True):
+            return {"pixel_values": None}
+        if pixel_values is None or pixel_values.numel() == 0:
+            return self.dummy_inputs()
+        if image_grid_hw is None:
+            raise ValueError("`image_grid_hw` must be provided alongside `pixel_values`.")
+        grids = [[int(h), int(w)] for h, w in image_grid_hw.detach().reshape(-1, 2).cpu().tolist()]
+        ratio = self.config.downsample_ratio
+        token_types = [image_token_types(-(-h // ratio), -(-w // ratio)) for h, w in grids]
+        patches = pixel_values.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        vit_metadata = build_deepseek_v41_vit_metadata(
+            grids, self.config.rope_dim, self.config.rope_theta, self.device
+        )
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
+            patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+        return {
+            "pixel_values": patches,
+            "grids": grids,
+            "token_types": token_types,
+            "vit_metadata": vit_metadata,
+        }
+
     def dummy_inputs(self) -> dict[str, Any]:
         ratio, patch = self.config.downsample_ratio, self.config.patch_size
         grids = [[ratio, ratio]]
-        from .processing import image_token_types
-
         pixel_values = torch.zeros(ratio * ratio, 3, patch, patch, device=self.device, dtype=self.dtype)
         vit_metadata = build_deepseek_v41_vit_metadata(
             grids, self.config.rope_dim, self.config.rope_theta, self.device
         )
-        if get_parallel_state().sp_size > 1:
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0)
         return {
             "pixel_values": pixel_values,

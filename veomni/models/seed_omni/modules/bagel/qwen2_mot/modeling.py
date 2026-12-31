@@ -676,7 +676,7 @@ class TrainingMixin(TrainingModuleMixin):
         for item in iter_desired_items(
             conversation_list or [],
             types=types,
-            roles=["user", "assistant"],
+            exclude_roles=["system"],
             meta_keys=meta_keys,
             meta=meta,
         ):

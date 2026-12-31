@@ -60,11 +60,13 @@ logger = logging.get_logger(__name__)
 CONTEXT_PARALLEL_MODEL_TYPES = frozenset(
     {
         "deepseek_v4",
+        "deepseek_v41",
         "deepseek_v41_llm",
         "deepseek_v41_mtp",
         "deepseek_v41_ngram",
         "deepseek_v41_text_encoder",
         "qwen4_exp",
+        "qwen4_moe",
     }
 )
 
@@ -155,10 +157,14 @@ def build_processor(processor_path: str, **kwargs) -> ProcessorMixin:
     return get_model_processor(processor_path, padding_side="right", trust_remote_code=True, **kwargs)
 
 
-def build_config(config_path: str, **config_kwargs) -> PretrainedConfig:
+def build_config(
+    config_path: str, modeling_backend: Literal["veomni", "hf"] = "veomni", **config_kwargs
+) -> PretrainedConfig:
     """Build a model config from ``config_path``."""
     trust_remote_code = config_kwargs.pop("trust_remote_code", True)
-    return get_model_config(config_path, trust_remote_code=trust_remote_code, **config_kwargs)
+    return get_model_config(
+        config_path, modeling_backend=modeling_backend, trust_remote_code=trust_remote_code, **config_kwargs
+    )
 
 
 def _iter_configs(config: PretrainedConfig) -> list[PretrainedConfig]:
@@ -225,6 +231,7 @@ def build_foundation_model(
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
     ops_implementation: OpsImplementationConfig | None = None,
+    modeling_backend: Literal["veomni", "hf"] = "veomni",
 ) -> PreTrainedModel:
     """Build a foundation model from the models registry.
 
@@ -243,12 +250,17 @@ def build_foundation_model(
         )
 
     from .configuration_base import as_veomni_config
+    from .registry import validate_modeling_backend
+
+    modeling_backend = validate_modeling_backend(modeling_backend)
 
     if isinstance(config_path, PretrainedConfig):
         config_path = as_veomni_config(config_path, validate=False)
 
     if attn_implementation is not None:
-        attn_implementation = OpsImplementationConfig.normalize_hub_attention_backend(attn_implementation)
+        attn_implementation = OpsImplementationConfig.resolve_attention_backend(
+            attn_implementation, modeling_backend=modeling_backend, veomni_names=False
+        )
         _validate_attention_parallelism(attn_implementation)
 
     if ops_implementation is not None:
@@ -256,23 +268,25 @@ def build_foundation_model(
             attn_implementation if attn_implementation is not None else ops_implementation.attn_implementation
         )
         _validate_attention_parallelism(effective_attn)
-    else:
+    elif attn_implementation is None:
         for cfg in _iter_configs(config_path):
-            _validate_attention_parallelism(
-                attn_implementation if attn_implementation is not None else cfg.ops_config.attn_implementation
-            )
+            _validate_attention_parallelism(cfg.ops_config.attn_implementation)
 
     if config_kwargs is None:
         config_kwargs = {}
 
     if isinstance(config_path, PretrainedConfig):
         config = config_path
-        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+        config._apply_ops_overrides(
+            ops_implementation=ops_implementation,
+            attn_implementation=attn_implementation,
+            modeling_backend=modeling_backend,
+        )
     else:
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:
             load_kwargs["attn_implementation"] = attn_implementation
-        config = build_config(config_path, **load_kwargs)
+        config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
     effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
@@ -300,7 +314,7 @@ def build_foundation_model(
     else:
         config.encoder_data_balance = False
 
-    loader = get_loader(config)
+    loader = get_loader(config, modeling_backend=modeling_backend)
 
     init_kwargs = {
         "config": config,

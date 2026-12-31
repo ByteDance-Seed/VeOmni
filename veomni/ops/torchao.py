@@ -172,6 +172,37 @@ def _require_fp8_device(target):
         )
 
 
+@torch._dynamo.allow_in_graph
+class _EmptyFP8LinearFunction(torch.autograd.Function):
+    """Linear over a gathered FP8 weight for an input without elements.
+
+    Nothing is multiplied, so the weight is only read for its shape and original
+    precision. Dequantizing it would keep a full-precision copy of the whole
+    projection in the autograd graph until backward.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        """Return the empty ``[*x.shape[:-1], out_features]`` output."""
+        ctx.input_shape, ctx.input_dtype = x.shape, x.dtype
+        ctx.weight_shape, ctx.weight_dtype = weight.shape, weight.dtype
+        ctx.bias_shape, ctx.bias_dtype = (None, None) if bias is None else (bias.shape, bias.dtype)
+        # torchao's float8 GEMM returns the activation's original precision, so the empty output takes it too.
+        return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Return an empty ``grad_input`` and zero ``grad_weight`` and ``grad_bias``."""
+        grad_input = grad_weight = grad_bias = None
+        if ctx.needs_input_grad[0]:
+            grad_input = grad_output.new_empty(ctx.input_shape, dtype=ctx.input_dtype)
+        if ctx.needs_input_grad[1]:
+            grad_weight = grad_output.new_zeros(ctx.weight_shape, dtype=ctx.weight_dtype)
+        if ctx.needs_input_grad[2]:
+            grad_bias = grad_output.new_zeros(ctx.bias_shape, dtype=ctx.bias_dtype)
+        return grad_input, grad_weight, grad_bias
+
+
 def torchao_fp8_linear(
     x: Tensor,
     weight: Tensor,
@@ -194,7 +225,8 @@ def torchao_fp8_linear(
             math (no SM89+ hardware required).
 
     Returns:
-        Output tensor of shape ``[*x.shape[:-1], out_features]``.
+        Output tensor of shape ``[*x.shape[:-1], out_features]``. An input without
+        elements gives an empty output without reading the weight.
     """
     validate_float8_recipe(recipe)
     if type(emulated) is not bool:
@@ -212,12 +244,21 @@ def torchao_fp8_linear(
         _require_fp8_device(weight.device)
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
-    if x.numel() == 0:
-        from torchao.float8.float8_training_tensor import Float8TrainingTensor
+    from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
 
-        if isinstance(weight, Float8TrainingTensor):
-            weight = weight.to_original_precision()
-        return F.linear(x, weight, bias)
+    weight = unwrap_gathered_weight(weight)
+    if x.numel() == 0:
+        if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
+            raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
+        if bias is not None and bias.shape != (weight.shape[0],):
+            raise ValueError(f"Expected bias of shape ({weight.shape[0]},), got {tuple(bias.shape)}.")
+        # Nothing runs on this path to reject the mismatch, as the GEMM path below does.
+        if weight.device != x.device or (bias is not None and bias.device != x.device):
+            raise ValueError("torchao float8 linear operands must be on the same device.")
+        # Same autocast precision as the GEMM path below.
+        if torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
+        return _EmptyFP8LinearFunction.apply(x, weight, bias)
 
     from torchao.float8.float8_linear import matmul_with_hp_or_float8_args
 
@@ -291,9 +332,9 @@ def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
 
 
 def _mxfp8_weight_operand(weight: Tensor, emulated: bool, *, transposed: bool = False) -> Tensor:
-    from ..distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
+    from ..distributed.fsdp2.low_precision_weight import GatheredWeight
 
-    if isinstance(weight, MXFP8GatheredWeight):
+    if isinstance(weight, GatheredWeight) and weight.fmt == "mxfp8":
         return weight.mx(transposed=transposed, emulated=emulated)
     return _quantize_mxfp8(weight.t() if transposed else weight, emulated)
 
@@ -373,6 +414,9 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     if x.dtype not in (torch.bfloat16, torch.float32) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"MXFP8 linear requires BF16 or FP32 inputs and weights, got {x.dtype} and {weight.dtype}.")
     _require_mxfp8_runtime(None if emulated else x.device)
+    from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+
+    weight = unwrap_gathered_weight(weight)
     output = _MXFP8LinearFunction.apply(x, weight, emulated)
     return output if bias is None else output + bias.to(output.dtype)
 
@@ -460,9 +504,13 @@ def torchao_fake_quant(dtype: str):
         if x.numel() == 0:
             return x
         _check_fp4_operand(x, dtype, width)
+        from ..distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+
+        out_dtype = x.dtype
+        x_val = unwrap_gathered_weight(x)
         with torch.no_grad():
-            rounded = _nvfp4_roundtrip(x, width) if dtype == "nvfp4" else _mxfp4_roundtrip(x, width)
-        return rounded.detach() + (x - x.detach())
+            rounded = _nvfp4_roundtrip(x_val, width) if dtype == "nvfp4" else _mxfp4_roundtrip(x_val, width)
+        return (rounded.detach() + (x_val - x_val.detach())).to(out_dtype)
 
     return quantize
 
@@ -475,28 +523,34 @@ def nvfp4_fake_quant(x: Tensor, block_size: int = NVFP4_BLOCK_SIZE) -> Tensor:
 def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *, get_child_names):
     """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
 
-    Only MXFP8 and the standard tensorwise FP8 recipe have gathered weight layouts.
+    * ``mxfp8`` and ``tensorwise`` ``fp8`` quantize FP32 shards before all-gather.
+    * ``nvfp4``, ``mxfp4``, and ``rowwise`` / ``rowwise_with_gw_hp`` ``fp8``
+      transport raw FP32 weights (``fp32``) so quantizers read untruncated
+      FP32 master weights without BF16 intermediate rounding.
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
-    recipe = op.kwargs.get("recipe")
-    if dtype == "fp8" and recipe is not None:
-        validate_float8_recipe(recipe)
-    tensorwise = dtype == "fp8" and (DEFAULT_FLOAT8_RECIPE if recipe is None else recipe) == "tensorwise"
-    if dtype != "mxfp8" and not tensorwise:
-        return None
 
     from functools import partial
 
-    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook, build_tensorwise_fp8_dense_hook
+    from ..distributed.fsdp2.low_precision_all_gather import (
+        build_mxfp8_dense_hook,
+        build_tensorwise_fp8_dense_hook,
+        make_fp32_all_gather_spec,
+    )
     from .registry import AllGatherSpec
 
-    label = "Tensorwise FP8" if tensorwise else "MXFP8"
-    builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
-    emulated = op.kwargs.get("emulated")
-    if emulated is None:
-        emulated = False
-    elif type(emulated) is not bool:
-        raise ValueError(f"{label} emulated must be a bool or None: {path}.")
+    if dtype == "fp8":
+        recipe = op.kwargs.get("recipe")
+        recipe = validate_float8_recipe(DEFAULT_FLOAT8_RECIPE if recipe is None else recipe)
+        if recipe != "tensorwise":
+            return make_fp32_all_gather_spec(owner, path, get_child_names(path, attr))
+        label, builder = "Tensorwise FP8", build_tensorwise_fp8_dense_hook
+    elif dtype in FP4_SUPPORTED_DTYPES:
+        return make_fp32_all_gather_spec(owner, path, get_child_names(path, attr))
+    elif dtype == "mxfp8":
+        label, builder = "MXFP8", build_mxfp8_dense_hook
+    else:
+        return None
 
     def collect_targets():
         targets = []
@@ -513,10 +567,15 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
             targets.append((fqn, layer.weight))
         return tuple(targets)
 
+    emulated = op.kwargs.get("emulated")
+    if emulated is None:
+        emulated = False
+    elif type(emulated) is not bool:
+        raise ValueError(f"{label} emulated must be a bool or None: {path}.")
+
     return AllGatherSpec(
         dtype=dtype,
         collect_targets=collect_targets,
         build_hook=partial(builder, emulated=emulated),
         key=(builder, emulated),
-        reject_unselected_aliases=True,
     )

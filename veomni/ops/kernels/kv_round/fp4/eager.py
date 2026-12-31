@@ -82,7 +82,10 @@ def _round_to_fp4(values: Tensor) -> Tensor:
             ),
         ),
     )
-    return torch.where(torch.signbit(values), -nearest, nearest)
+    # Read the IEEE-754 sign bit directly rather than calling ``torch.signbit``:
+    # ``torch_npu``'s ``signbit`` returns ``False`` for ``-0.0`` on Ascend NPU.
+    negative = values.float().contiguous().view(torch.int32) < 0
+    return torch.where(negative, -nearest, nearest)
 
 
 def _pow2_scale(amax: Tensor) -> Tensor:

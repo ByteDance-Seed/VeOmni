@@ -64,6 +64,7 @@ from .arguments_types import (
     DataloaderConfig,
     ModelArguments,
     ProfileConfig,
+    TensorBoardConfig,
     WandbConfig,
 )
 from .omni_model_arguments import (
@@ -360,6 +361,13 @@ def build_omni_module_runtime_args(
         merged_acc = merged.setdefault("accelerator", {})
         if isinstance(merged_acc, dict):
             merged_acc["skip_sp_gather_between_modules"] = global_skip_sp_gather
+            fsdp_cfg = merged_acc.get("fsdp_config")
+            if (
+                isinstance(fsdp_cfg, dict)
+                and fsdp_cfg.get("fsdp_mode") == "fsdp2"
+                and fsdp_cfg.get("extra_parallel_only")
+            ):
+                fsdp_cfg["offload"] = False
         runtime_modules[name] = _instantiate_recursive(OmniModuleRuntimeArguments, merged)
     return runtime_modules
 
@@ -769,6 +777,7 @@ class OmniTrainingArguments:
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    tensorboard: TensorBoardConfig = field(default_factory=TensorBoardConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
@@ -948,16 +957,6 @@ def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, O
         )
     if fsdp_config.fsdp_mode == "eager":
         return
-    conflicting = [
-        name
-        for name, module in modules.items()
-        if module.accelerator.fsdp_config.low_precision_all_gather != fsdp_config.low_precision_all_gather
-    ]
-    if conflicting:
-        raise ValueError(
-            f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
-            f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
-        )
     if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so top-level "

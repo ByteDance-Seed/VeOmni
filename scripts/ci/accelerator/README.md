@@ -17,7 +17,9 @@ uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --c
 `--backend xpu` schedules workers on Intel GPU, with each worker's lease passed
 through `ZE_AFFINITY_MASK`. It reads `suites/xpu.json`, which lists the unit
 selections that do not need kernels missing on Intel GPU; it has no e2e
-selections yet.
+selections yet. CPU cases hide every Intel GPU with an out-of-range mask and
+point `UR_ADAPTERS_FORCE_LOAD` at a missing path, because the Level Zero driver
+crashes when the mask leaves it no device.
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank

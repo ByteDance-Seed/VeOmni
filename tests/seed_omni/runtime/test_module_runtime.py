@@ -238,7 +238,7 @@ def test_only_a_cacheable_module_is_built_on_meta_for_offline_training(monkeypat
         return model
 
     monkeypatch.setattr("veomni.models.build_foundation_model", fake_build_foundation_model)
-    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config: model_cls)
+    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config, **_kw: model_cls)
     runtime = _offline_cache_runtime(training_task)
 
     assert runtime.reads_offline_cache is on_meta
@@ -252,7 +252,6 @@ def test_the_class_the_omni_registry_builds_decides_the_meta_build(monkeypatch, 
     """The class the registry resolves (as BAGEL's VAE does) decides the meta build."""
     from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 
-    monkeypatch.delenv("MODELING_BACKEND", raising=False)
     model_type = "offline_cache_marker_test"
     OMNI_MODEL_REGISTRY[model_type] = (lambda: module_cls) if module_cls is not None else (lambda: nn.Linear)
     try:
@@ -280,7 +279,7 @@ def test_a_cache_reading_module_is_frozen_and_never_wrapped_trained_or_saved(mon
         self.model = nn.Linear(2, 2)
 
     monkeypatch.setattr(OmniModuleRuntime, "_build_model", fake_build_model)
-    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config: _CacheableModule)
+    monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config, **_kw: _CacheableModule)
     train = SimpleNamespace(training_task="offline_training", checkpoint=SimpleNamespace(load_path=None))
 
     runtime = OmniModuleRuntime(
@@ -696,7 +695,6 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     def parallelize(runtime):
         fsdp = runtime.args.accelerator.fsdp_config
         assert fsdp.mixed_precision.enable is False
-        assert fsdp.low_precision_all_gather == []
         calls.append("_build_parallelized_model")
 
     monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", parallelize)
@@ -706,7 +704,6 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
     accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
-    accelerator.fsdp_config.low_precision_all_gather = ["fp8", "mxfp8"]
 
     OmniModuleRuntime(
         SimpleNamespace(accelerator=accelerator),
@@ -718,7 +715,6 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
 
     assert calls.index("_setup_lora") < calls.index("_build_parallelized_model")
     assert accelerator.fsdp_config.mixed_precision.enable is True
-    assert accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
 
 
 def test_a_module_the_lora_config_missed_stays_frozen_instead_of_failing():

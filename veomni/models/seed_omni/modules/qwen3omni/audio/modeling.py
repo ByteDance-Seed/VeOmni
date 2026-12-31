@@ -60,7 +60,7 @@ class InferenceMixin:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        items = [p for p in conversation_list if p.type == "audio" and p.role == "user"]
+        items = [p for p in conversation_list if p.type == "audio" and p.role != "assistant"]
         encode_qwen3omni_audio_items(self, items)
         return {"conversation_list": conversation_list}
 
@@ -106,7 +106,7 @@ class TrainingMixin(TrainingModuleMixin):
         # When real user clips are present, encode only those; fall back to the
         # worker-injected ``is_dummy=True`` anchors only on all-dummy batches so
         # the encoder's ordering matches SP producer regathering.
-        items = list(iter_desired_items(conversation_list, types=["audio"], roles=["user"]))
+        items = list(iter_desired_items(conversation_list, types=["audio"], exclude_roles=["assistant"]))
         real_items = [item for item in items if not item.is_dummy]
         if real_items:
             items = real_items

@@ -16,11 +16,10 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.linear.test_linear import _mxfp8_reference, _mxfp8_roundtrip
 from veomni.distributed.fsdp2.low_precision_all_gather import (
     _validate_dense_param,
-    prepare_low_precision_all_gather,
     register_low_precision_all_gather,
     register_mxfp8_all_gather,
 )
-from veomni.distributed.fsdp2.low_precision_weight import MXFP8AllGather, MXFP8GatheredWeight
+from veomni.distributed.fsdp2.low_precision_weight import GatheredWeight, MXFP8AllGather
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.torchao import torchao_fp8_linear, torchao_mxfp8_linear
 
@@ -47,7 +46,7 @@ def _gather_inputs(hooks, master, world):
         payload, metadata = hooks.pre(shard, mesh, master.shape, master.stride(), None, None)
         assert metadata is (world == 1)
         if world == 1:
-            assert len(payload) == 1 and payload[0].dtype == torch.bfloat16
+            assert len(payload) == 1 and payload[0].dtype == master.dtype
         else:
             assert len(payload) == 4
             assert all(p.dtype == torch.uint8 and p.is_contiguous() for p in payload)
@@ -57,7 +56,7 @@ def _gather_inputs(hooks, master, world):
     return tuple(torch.cat(parts) for parts in zip(*inputs, strict=True)), metadata
 
 
-@pytest.mark.parametrize(("world", "master_dtype"), [(1, torch.bfloat16), (2, torch.float32)])
+@pytest.mark.parametrize(("world", "master_dtype"), [(1, torch.float32), (2, torch.float32)])
 def test_gathered_mxfp8_layout_and_storage_reuse(world, master_dtype):
     pytest.importorskip("torchao")
     generator = torch.Generator().manual_seed(472)
@@ -77,7 +76,7 @@ def test_gathered_mxfp8_layout_and_storage_reuse(world, master_dtype):
         for transposed in (False, True):
             mx = weight.mx(transposed=transposed, emulated=True)
             operand = master.T if transposed else master
-            torch.testing.assert_close(mx.dequantize(), _mxfp8_roundtrip(operand.bfloat16()), rtol=0, atol=0)
+            torch.testing.assert_close(mx.dequantize(), _mxfp8_roundtrip(operand), rtol=0, atol=0)
 
     check_values()
     # Reshard frees the native gather outputs and any extra storage returned by post().
@@ -112,7 +111,8 @@ def test_gathered_mxfp8_forward_and_gradients(tokens):
     output = torchao_mxfp8_linear(x, weight, bias, emulated=True)
     output.backward(dy)
     if tokens:
-        reference = _mxfp8_reference(x.detach(), master.bfloat16(), bias.detach(), dy)
+        reference = _mxfp8_reference(x.detach(), master, bias.detach(), dy)
+        reference = (reference[0], reference[1], reference[2].to(weight.dtype), reference[3])
     else:
         reference = (dy, torch.zeros_like(x), torch.zeros_like(master, dtype=weight.dtype), torch.zeros_like(bias))
     for actual, expected in zip((output, x.grad, weight.grad, bias.grad), reference, strict=True):
@@ -141,22 +141,119 @@ def test_tensorwise_payload_and_gradients(mesh, tokens):
     def run(w):
         w = nn.Parameter(w)
         y = torchao_fp8_linear(x, w, bias, recipe="tensorwise", emulated=True)
-        return y, *torch.autograd.grad(y, (x, w, bias), dy)
+        dx, dw, db = torch.autograd.grad(y, (x, w, bias), dy)
+        return y, dx, dw.to(weight.dtype), db
 
-    torch.testing.assert_close(run(weight), run(master.bfloat16()), rtol=0, atol=0)
+    torch.testing.assert_close(run(weight), run(master), rtol=0, atol=0)
+
+
+def test_tensorwise_empty_input_never_materializes_the_weight(mesh):
+    """No GEMM runs, and the only weight-sized high-precision tensor is the zero ``grad_weight``."""
+    pytest.importorskip("torchao")
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
+    from veomni.ops.torchao import _float8_linear_configs
+
+    gen = torch.Generator().manual_seed(138)
+    master = torch.randn(48, 96, generator=gen)
+    _, mm_config = _float8_linear_configs("tensorwise", True)
+    hook = TensorwiseFP8AllGather(mm_config)
+    outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
+    weight = nn.Parameter(hook.post(master, outputs, scale, torch.bfloat16)[0])
+    x = torch.randn(2, 0, 96, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(48, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(2, 0, 48, generator=gen, dtype=torch.bfloat16)
+
+    class _Trace(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.gemms, self.weight_sized = [], []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            del types
+            out = func(*args, **(kwargs or {}))
+            name = str(func)
+            if name.startswith(("aten.linear.", "aten.mm.", "aten.addmm.")):
+                self.gemms.append(name)
+            self.weight_sized += [
+                (name, t)
+                for t in (out if isinstance(out, (tuple, list)) else (out,))
+                if isinstance(t, torch.Tensor) and t.numel() == master.numel() and t.dtype != torch.float8_e4m3fn
+            ]
+            return out
+
+    trace = _Trace()
+    with trace:
+        output = torchao_fp8_linear(x, weight, bias, recipe="tensorwise", emulated=True)
+        torch.autograd.grad(output, (x, weight, bias), dy)
+
+    assert not trace.gemms, trace.gemms
+    # Count storages, not operator outputs: a later view of one storage is not another copy.
+    copies = {t.data_ptr() for _, t in trace.weight_sized}
+    assert len(copies) == 1 and trace.weight_sized[-1][1].count_nonzero() == 0, trace.weight_sized
+
+
+def test_tensorwise_empty_input_rejects_mismatched_operands(mesh):
+    """An empty input still has to match the weight and the bias, and all operands have to share one device."""
+    pytest.importorskip("torchao")
+    from torchao.float8.float8_training_tensor import Float8TrainingTensor, GemmInputRole
+
+    from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
+    from veomni.ops.torchao import _float8_linear_configs
+
+    master = torch.randn(48, 96)
+    _, mm_config = _float8_linear_configs("tensorwise", True)
+    hook = TensorwiseFP8AllGather(mm_config)
+    outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
+    weight = hook.post(master, outputs, scale, torch.bfloat16)[0]
+    # A second device without a second accelerator: the wrapper only records it.
+    meta_weight = Float8TrainingTensor(
+        torch.empty(48, 96, device="meta", dtype=torch.float8_e4m3fn),
+        torch.empty((), device="meta"),
+        torch.bfloat16,
+        mm_config,
+        GemmInputRole.WEIGHT,
+    )
+
+    with pytest.raises(ValueError, match="Expected 96 input features"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 95, dtype=torch.bfloat16), weight, None, recipe="tensorwise", emulated=True
+        )
+
+    with pytest.raises(ValueError, match="Expected bias of shape"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16),
+            weight,
+            torch.empty(47, dtype=torch.bfloat16),
+            recipe="tensorwise",
+            emulated=True,
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16), meta_weight, None, recipe="tensorwise", emulated=True
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16),
+            weight,
+            torch.empty(48, dtype=torch.bfloat16, device="meta"),
+            recipe="tensorwise",
+            emulated=True,
+        )
 
 
 def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
-    from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
-
     def payload(rows, cols):
         return torch.empty((rows, cols), device="meta", dtype=torch.uint8)
 
-    mxfp8_weight = MXFP8GatheredWeight(payload(64, 96), payload(64, 3), payload(64, 96), payload(2, 96))
-    fp8_weight = FP8ExpertWeight(
-        torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn),
-        torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
-    )
+    mxfp8_payload = (payload(64, 96), payload(64, 3), payload(64, 96), payload(2, 96))
+    mxfp8_weight = GatheredWeight(mxfp8_payload[0], fmt="mxfp8", payload=mxfp8_payload)
+    fp8_q = torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn)
+    fp8_s = torch.empty((2, 1, 1), device="meta", dtype=torch.float32)
+    fp8_weight = GatheredWeight(fp8_q, fmt="fp8", payload=(fp8_q, fp8_s))
     _check_activation_offload(mxfp8_weight, fp8_weight)
 
 
@@ -209,7 +306,7 @@ def test_shared_weight_consumers(mesh, shared):
 @pytest.mark.parametrize(
     ("other", "error"),
     [
-        ({"dtype": "fp8", "recipe": "rowwise"}, "also used by"),
+        ({"dtype": "fp8", "recipe": "rowwise"}, "conflicting all-gather configs"),
         ({"dtype": "mxfp8"}, "conflicting all-gather configs"),
     ],
 )
@@ -218,7 +315,7 @@ def test_shared_tensorwise_weight_rejects_incompatible_consumers(other, error):
     model = nn.Sequential(_linear_target("q_proj", dtype="fp8"), _linear_target("k_proj", **other))
     model[1].k_proj.weight = model[0].q_proj.weight
     with pytest.raises(ValueError, match=error):
-        prepare_low_precision_all_gather(model, ["auto"])
+        register_low_precision_all_gather(model)
 
 
 def test_invalid_shard_leaves_all_hooks_uninstalled(mesh):
@@ -282,7 +379,7 @@ def _check_lifecycle(mesh, dtype):
     # Tensorwise GEMMs require aligned full weights, but each of two shards may have 24 rows.
     width = 48 if dtype == "fp8" else 64
     kwargs = {"dtype": dtype, "emulated": True}
-    weight_type = Float8TrainingTensor if dtype == "fp8" else MXFP8GatheredWeight
+    weight_type = Float8TrainingTensor if dtype == "fp8" else GatheredWeight
 
     class _Block(nn.Module):
         def __init__(self):
@@ -314,7 +411,11 @@ def _check_lifecycle(mesh, dtype):
                 block.proj.weight[width // 2 :].mul_(8)
     state_dict = {k: v.detach().clone() for k, v in base.state_dict().items()}
     gathered, opt_gathered = build_model(state_dict, gather=True)
-    ordinary, opt_ordinary = build_model(state_dict, gather=False)
+    # Reference runs directly on unsharded FP32 master weights (matching FP32-direct quantization
+    # without BF16 weight truncation) and reduces BF16 parameter gradients in FP32 like FSDP2.
+    ref = nn.Sequential(_Block(), _Block())
+    ref.load_state_dict(state_dict)
+    opt_ref = torch.optim.AdamW(ref.parameters(), lr=1e-3, foreach=False)
 
     for step in range(2):
         gen = torch.Generator().manual_seed(900 + step)
@@ -330,18 +431,23 @@ def _check_lifecycle(mesh, dtype):
                 assert all(t.untyped_storage().nbytes() == 0 for t in payload)
         loss_g.backward()
 
-        loss_o = ordinary(x).float().square().mean()
-        loss_o.backward()
+        loss_r = ref(x).float().square().mean()
+        loss_r.backward()
+        for pr in ref.parameters():
+            grad = pr.grad.to(torch.bfloat16).float()
+            if mesh.size() > 1:
+                dist.all_reduce(grad, group=mesh.get_group(), op=dist.ReduceOp.AVG)
+            pr.grad = grad
 
-        torch.testing.assert_close(loss_g, loss_o, rtol=0, atol=0)
-        for (_, pg), (_, po) in zip(gathered.named_parameters(), ordinary.named_parameters(), strict=True):
-            torch.testing.assert_close(pg.grad.to_local(), po.grad.to_local(), rtol=0, atol=0)
+        torch.testing.assert_close(loss_g, loss_r, rtol=0, atol=0)
+        for (_, pg), (_, pr) in zip(gathered.named_parameters(), ref.named_parameters(), strict=True):
+            torch.testing.assert_close(pg.grad.full_tensor(), pr.grad, rtol=0, atol=0)
         opt_gathered.step()
-        opt_ordinary.step()
+        opt_ref.step()
         opt_gathered.zero_grad(set_to_none=True)
-        opt_ordinary.zero_grad(set_to_none=True)
-        for (_, pg), (_, po) in zip(gathered.named_parameters(), ordinary.named_parameters(), strict=True):
-            torch.testing.assert_close(pg.to_local(), po.to_local(), rtol=0, atol=0)
+        opt_ref.zero_grad(set_to_none=True)
+        for (_, pg), (_, pr) in zip(gathered.named_parameters(), ref.named_parameters(), strict=True):
+            torch.testing.assert_close(pg.full_tensor(), pr.data, rtol=0, atol=0)
 
 
 def _fake_fsdp_param(*, dtensor=False, local_shape=(64, 96), orig_shape=(128, 96), world=2, **overrides):
@@ -386,10 +492,10 @@ def test_gathered_weight_repr_and_unsupported_op_messages():
     """``print(model)`` must work, and unsupported ops must point at the master weights."""
     pytest.importorskip("torchao")
     payload = (torch.zeros(8, 4), torch.zeros(8, 1), torch.zeros(8, 4), torch.zeros(1, 4))
-    weight = MXFP8GatheredWeight(*payload)
+    weight = GatheredWeight(payload[0], fmt="mxfp8", payload=payload)
 
     text = repr(weight)
-    assert "MXFP8GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text
+    assert "GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text
     assert "row=(8, 4)" in str(weight)
 
     with pytest.raises(NotImplementedError, match="read the FP32 master parameter"):

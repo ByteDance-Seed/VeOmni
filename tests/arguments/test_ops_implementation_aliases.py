@@ -31,7 +31,6 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     messages: list[str] = []
     monkeypatch.setattr(arguments_types.logger, "warning_rank0", lambda msg, *a, **k: messages.append(msg))
-    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     # Ascend NPU rejects Hub attention and re-resolves GPU defaults, which these name tests do not cover.
     monkeypatch.setattr(device, "IS_NPU_AVAILABLE", False)
     # Cambricon MLU rejects non-MLU values for the same reason; a simulated NPU or GPU host must
@@ -108,6 +107,12 @@ def test_device_named_values_resolve_to_the_implementation_they_call(
 def test_qwen3_5_rms_norm_value_is_rejected_at_parse_time(warnings: list[str]):
     with pytest.raises(ValueError, match="variant name .*'offset'"):
         OpsImplementationConfig(rms_norm_implementation="qwen3_5")
+
+
+def test_compressor_implementation_is_validated_at_parse_time(warnings: list[str]):
+    assert OpsImplementationConfig(compressor_implementation="cann").compressor_implementation == "cann"
+    with pytest.raises(ValueError, match="compressor_implementation='typo'"):
+        OpsImplementationConfig(compressor_implementation="typo")
 
 
 def test_current_names_do_not_warn(warnings: list[str]):

@@ -358,27 +358,19 @@ def build_hf_reference_model(config_path: str, *, torch_dtype: str, init_device:
     """Build an upstream HF model through the models entry point.
 
     Reference-weight materialization must work before a model family is added to
-    ``MODELING_REGISTRY``. Select the explicit HF backend for only this build and
-    restore the caller's environment afterwards; the VeOmni runtime keeps its
-    strict no-fallback registry behavior.
+    ``MODELING_REGISTRY``. Pass ``modeling_backend="hf"`` explicitly for this build
+    while keeping VeOmni's strict no-fallback default elsewhere.
     """
     from veomni.models import build_foundation_model
 
-    previous_backend = os.environ.get("MODELING_BACKEND")
-    os.environ["MODELING_BACKEND"] = "hf"
-    try:
-        return build_foundation_model(
-            config_path=config_path,
-            weights_path=None,
-            torch_dtype=torch_dtype,
-            init_device=init_device,
-            ops_implementation=make_eager_ops_config(),
-        )
-    finally:
-        if previous_backend is None:
-            os.environ.pop("MODELING_BACKEND", None)
-        else:
-            os.environ["MODELING_BACKEND"] = previous_backend
+    return build_foundation_model(
+        config_path=config_path,
+        weights_path=None,
+        torch_dtype=torch_dtype,
+        init_device=init_device,
+        ops_implementation=make_eager_ops_config(modeling_backend="hf"),
+        modeling_backend="hf",
+    )
 
 
 def materialize_weights(config_path: str, output_path: str, save_original_format: bool = True) -> None:

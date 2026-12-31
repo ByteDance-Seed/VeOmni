@@ -170,8 +170,8 @@ class InferenceMixin:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        image_items = [item for item in conversation_list if item.type == "image" and item.role == "user"]
-        video_items = [item for item in conversation_list if item.type == "video" and item.role == "user"]
+        image_items = [item for item in conversation_list if item.type == "image" and item.role != "assistant"]
+        video_items = [item for item in conversation_list if item.type == "video" and item.role != "assistant"]
         if not image_items and not video_items:
             return {"conversation_list": conversation_list}
 
@@ -226,8 +226,8 @@ class TrainingMixin(TrainingModuleMixin):
         # failing the call.
         del kwargs
         self._conversation_carrier = conversation_list
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
-        video_items = list(iter_desired_items(conversation_list, types=["video"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
+        video_items = list(iter_desired_items(conversation_list, types=["video"], exclude_roles=["assistant"]))
         real_image_items = [it for it in image_items if not it.is_dummy]
         dummy = not (real_image_items or video_items)
         if not dummy:

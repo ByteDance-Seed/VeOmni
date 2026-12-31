@@ -34,7 +34,7 @@ class InferenceMixin:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        pending = [part for part in conversation_list if part.type == "image" and part.role == "user"]
+        pending = [part for part in conversation_list if part.type == "image" and part.role != "assistant"]
         if not pending:
             return {"conversation_list": conversation_list}
         pixel_values = torch.stack([part.value for part in pending], dim=0).to(self.device, self.dtype)
@@ -70,7 +70,7 @@ class TrainingMixin(TrainingModuleMixin):
         # keys from failing the call.
         del kwargs
         self._conversation_carrier = conversation_list
-        items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
         pixel_values = torch.stack([it.value for it in items], dim=0).to(
             device=self.device, dtype=self.dtype, non_blocking=True
         )
@@ -96,7 +96,7 @@ class TrainingMixin(TrainingModuleMixin):
             image_embeds = image_embeds.narrow(0, 0, self._sp_own_len)
         conversation = self._conversation_carrier
         self._conversation_carrier = None
-        items = list(iter_desired_items(conversation, types=["image"], roles=["user"]))
+        items = list(iter_desired_items(conversation, types=["image"], exclude_roles=["assistant"]))
         for item, emb in zip(items, image_embeds, strict=True):
             item.value = emb
         return {"conversation_list": conversation}

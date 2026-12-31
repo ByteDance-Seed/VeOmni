@@ -18,10 +18,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
 
 from ....registry import SavedState
-from ..group import apply_group_size_fallback_weighted
+from ..group import apply_group_size_fallback_weighted, apply_group_size_weighted
 from . import eager as _eager
 
 
@@ -75,4 +76,37 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
     return torch_npu.npu_rms_norm_backward(grad_output.contiguous(), x, scale, rstd)
 
 
-forward, backward = apply_group_size_fallback_weighted(forward, backward, _eager.forward, _eager.backward)
+def _grouped_forward(x: Tensor, weight: Tensor, *, eps: float) -> tuple[Tensor, SavedState]:
+    """Normalize groups in FP32 with a shared unit scale, then apply distinct per-channel offsets."""
+    if x.numel() == 0 or x.device.type != "npu" or x.dtype not in (torch.bfloat16, torch.float32):
+        return _eager_fallback(x, weight, eps)
+
+    import torch_npu
+
+    grouped = x.float().contiguous()
+    norm, rstd = torch_npu.npu_rms_norm(grouped, grouped.new_ones(x.shape[-1]), eps)
+    return (norm * (1.0 + weight.float())).to(x.dtype), SavedState((x, weight, rstd), _Meta(False, eps))
+
+
+def _grouped_backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
+    """Recover normalized values from the input and inverse RMS without saving FP32 activations."""
+    meta = saved.metadata
+    assert isinstance(meta, _Meta)
+    if meta.use_eager:
+        return _eager.backward(grad_output, SavedState(saved.tensors, _eager._Meta(meta.empty, meta.eps)))
+
+    import torch_npu
+
+    x, weight, rstd = saved.tensors
+    grouped = x.float().contiguous()
+    dy = grad_output.float()
+    normalized = grouped * rstd.reshape(*grouped.shape[:-1], 1)
+    dw = (dy * normalized).sum_to_size(weight.shape).to(weight.dtype)
+    del normalized
+    dy = dy * (1.0 + weight.float())
+    dx, _ = torch_npu.npu_rms_norm_backward(dy.contiguous(), grouped, grouped.new_ones(x.shape[-1]), rstd)
+    return dx.to(x.dtype), dw
+
+
+_grouped_forward, _grouped_backward = apply_group_size_weighted(_grouped_forward, _grouped_backward)
+forward, backward = apply_group_size_fallback_weighted(forward, backward, _grouped_forward, _grouped_backward)

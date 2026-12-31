@@ -67,6 +67,32 @@ def _blocked_mask(indices: Tensor, kv_length: int) -> Tensor:
     return blocked[..., :kv_length].unsqueeze(1).bool().contiguous()
 
 
+def _require_triton_ascend() -> None:
+    try:
+        from triton._C import libtriton
+    except ImportError as exc:
+        raise RuntimeError("The QSA Triton mask requires triton-ascend") from exc
+    if not hasattr(libtriton, "ascend"):
+        raise RuntimeError("The QSA Triton mask requires the Triton Ascend backend")
+
+
+def _blocked_mask_triton(indices: Tensor, lower: int, upper: int) -> Tensor:
+    """Fuse slot preparation and reinterpret contiguous 0/1 bytes as a Bool mask."""
+    from ._triton_mask import prepare_slots
+
+    width = upper - lower
+    slots = prepare_slots(indices, lower, width)
+    blocked = torch.ones((*indices.shape[:-1], width + 1), dtype=torch.int8, device=indices.device)
+    blocked.scatter_(-1, slots, 0)
+    return blocked[..., :width].contiguous().view(torch.bool).unsqueeze(1)
+
+
+def _chunk_mask(indices: Tensor, lower: int, upper: int, use_triton: bool) -> Tensor:
+    if use_triton and indices.stride(-1) == 1 and indices.stride(-2) == indices.shape[-1]:
+        return _blocked_mask_triton(indices, lower, upper)
+    return _blocked_mask(indices - lower, upper - lower)
+
+
 def _kv_ranges(indices: Tensor, kv_length: int, chunk_size: int) -> list[tuple[int, int]]:
     # One host synchronization per attention call, not per query block.
     bounds = []
@@ -134,8 +160,19 @@ class _CompactFusedAttention(torch.autograd.Function):
     """Chunked Ascend fused attention over per-block KV intervals and int8 scatter masks."""
 
     @staticmethod
-    def forward(ctx, query: Tensor, key: Tensor, value: Tensor, indices: Tensor, scale: float, chunk_size: int):
+    def forward(
+        ctx,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        indices: Tensor,
+        scale: float,
+        chunk_size: int,
+        use_triton_mask: bool = False,
+    ):
         """Run chunked BNSD fused attention over pruned KV intervals and save softmax statistics."""
+        if use_triton_mask:
+            _require_triton_ascend()
         key, value = key.contiguous(), value.contiguous()
         output = torch.empty_like(query, memory_format=torch.contiguous_format)
         statistics = []
@@ -144,8 +181,7 @@ class _CompactFusedAttention(torch.autograd.Function):
             section = slice(start, start + chunk_size)
             q = query[:, :, section].contiguous()
             lo, hi = ranges[block]
-            local_indices = indices[:, section] - lo
-            blocked = _blocked_mask(local_indices, hi - lo)
+            blocked = _chunk_mask(indices[:, section], lo, hi, use_triton_mask)
             result, maximum, denominator, *_ = _forward(
                 q, key[:, :, lo:hi].contiguous(), value[:, :, lo:hi].contiguous(), blocked, scale
             )
@@ -155,6 +191,7 @@ class _CompactFusedAttention(torch.autograd.Function):
             statistics.extend((maximum, denominator))
         ctx.save_for_backward(query, key, value, indices, output, *statistics)
         ctx.ranges = ranges
+        ctx.use_triton_mask = use_triton_mask
         ctx.scale = scale
         ctx.chunk_size = chunk_size
         return output
@@ -171,7 +208,7 @@ class _CompactFusedAttention(torch.autograd.Function):
         for block, start in enumerate(range(0, query.shape[2], ctx.chunk_size)):
             section = slice(start, start + ctx.chunk_size)
             lo, hi = ctx.ranges[block]
-            blocked = _blocked_mask(indices[:, section] - lo, hi - lo)
+            blocked = _chunk_mask(indices[:, section], lo, hi, ctx.use_triton_mask)
             valid_rows = (indices[:, section] >= 0).any(-1)[:, None, :, None]
             dq, dk, dv = _backward(
                 query[:, :, section].contiguous(),
@@ -193,7 +230,7 @@ class _CompactFusedAttention(torch.autograd.Function):
             grad_query[:, :, section].copy_(dq)
             grad_key[:, :, lo:hi].add_(dk)
             grad_value[:, :, lo:hi].add_(dv)
-        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None, None, None
+        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None, None, None, None
 
 
 def qsa_attn_npu_fused(
@@ -203,6 +240,8 @@ def qsa_attn_npu_fused(
     selected_indices: Tensor,
     sm_scale: float | None = None,
     query_chunk_size: int = 2048,
+    *,
+    use_triton_mask: bool = False,
 ) -> Tensor:
     """Return ``[B, S, H, D]`` QSA output on Ascend NPU, preserving global selection semantics.
 
@@ -219,7 +258,9 @@ def qsa_attn_npu_fused(
     if not isinstance(query_chunk_size, int) or query_chunk_size <= 0:
         raise ValueError("QSA query_chunk_size must be a positive integer")
     scale = query.shape[-1] ** -0.5 if sm_scale is None else sm_scale
-    result = _CompactFusedAttention.apply(query, key, value, selected_indices, scale, query_chunk_size)
+    result = _CompactFusedAttention.apply(
+        query, key, value, selected_indices, scale, query_chunk_size, use_triton_mask
+    )
     return result.transpose(1, 2).contiguous()
 
 
@@ -232,6 +273,7 @@ def wrapper(
     scaling: float,
     dropout: float = 0.0,
     attention_mask: Tensor | None = None,
+    use_triton_mask: bool = False,
 ) -> tuple[Tensor, None]:
     """Run bounded-mask Ascend fused attention over the compact QSA selection.
 
@@ -242,7 +284,8 @@ def wrapper(
 
     The selection already encodes causality and packed-sample boundaries, so an
     additive or boolean *attention_mask* raises. Nonzero *dropout* falls back
-    to the dense eager reference with a one-time warning.
+    to the dense eager reference with a one-time warning. Set ``use_triton_mask``
+    to enable Triton-Ascend mask preparation for contiguous index rows.
     """
     if attention_mask is not None:
         raise ValueError(
@@ -255,4 +298,6 @@ def wrapper(
         )
         return eager.wrapper(query, key, value, selected_indices, scaling=scaling, dropout=dropout)
 
-    return qsa_attn_npu_fused(query, key, value, selected_indices, sm_scale=scaling), None
+    return qsa_attn_npu_fused(
+        query, key, value, selected_indices, sm_scale=scaling, use_triton_mask=use_triton_mask
+    ), None

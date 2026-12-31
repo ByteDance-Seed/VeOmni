@@ -37,6 +37,7 @@ from .kimi_k3 import fused_npu as kimi_k3_fused_npu
 from .shared import token_permute, unpermute, weighted_combine
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
+from .standard import hyper_megamoe as standard_hyper_megamoe
 from .standard import mlu as standard_mlu
 from .standard import npu as standard_npu
 from .standard import qat as standard_qat
@@ -208,6 +209,18 @@ register_op(
     wrapper=standard_qat.wrapper,
     requirement=_QAT_GPU,
     requires=("triton",),
+    all_gather=standard_qat.all_gather_spec,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "qat",
+    description="Blockwise FP8/FP4 fake-quantized torch_npu grouped-GEMM routed SwiGLU MoE experts",
+    wrapper=standard_qat.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("tilelang",),
+    all_gather=standard_qat.all_gather_spec,
 )
 
 register_op(
@@ -231,6 +244,16 @@ register_op(
     wrapper=standard_npu.wrapper,
     requirement=NpuKernelRequirement(),
     default=True,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "fused_hyper_megamoe",
+    description="Hyper MegaMoE BF16 merged SwiGLU experts (experimental)",
+    wrapper=standard_hyper_megamoe.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("hyper_multicore",),
 )
 
 register_op(

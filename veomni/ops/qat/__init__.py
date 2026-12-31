@@ -19,8 +19,9 @@ tensor gets quantized at which granularity is a property of the model's
 quantization recipe rather than a selectable op implementation.
 
 The recipes implemented here are DeepSeek-V4's: block-wise FP8 everywhere except
-the routed experts of a V4-Flash checkpoint, whose weights are FP4. NVIDIA uses
-the TileLang quantizers and AMD gfx942/gfx950 uses their Triton FP8 port.
+the routed experts of a V4-Flash checkpoint, whose weights are FP4. NVIDIA SM90+
+and Ascend NPU use the TileLang quantizers (``quant_cuda`` / ``quant_asc`` behind
+the unified ``quant`` facade) and AMD gfx942/gfx950 uses their Triton FP8 port.
 
 These are *primitives*, not a selection mechanism. Which tensor is rounded, at
 what block width, is chosen by the op row that calls them -- ``linear`` /
@@ -37,10 +38,14 @@ from . import fp8_blockwise
 from ._hardware import require_tilelang_sm90
 from .fp4_blockwise import (
     FP4_BLOCK_SIZE,
+    FP4_SHIFTED_SCALE_DIVISOR,
+    fp4_dequant_weight,
     fp4_fake_quant_weight,
+    fp4_unpack_nibbles,
 )
 from .fp8_blockwise import (
     DEFAULT_SCALE_FMT,
+    FP8_SHIFTED_SCALE_DIVISOR,
     fp8_fake_quant_act,
     fp8_fake_quant_act_prefix,
     fp8_fake_quant_stacked_weight,
@@ -69,9 +74,13 @@ def fp8_weight_quant(*args, **kwargs):
 __all__ = [
     "DEFAULT_SCALE_FMT",
     "FP4_BLOCK_SIZE",
+    "FP4_SHIFTED_SCALE_DIVISOR",
+    "FP8_SHIFTED_SCALE_DIVISOR",
     "act_quant",
     "fp4_act_quant",
+    "fp4_dequant_weight",
     "fp4_fake_quant_weight",
+    "fp4_unpack_nibbles",
     "fp8_fake_quant_act",
     "fp8_fake_quant_act_prefix",
     "fp8_fake_quant_stacked_weight",

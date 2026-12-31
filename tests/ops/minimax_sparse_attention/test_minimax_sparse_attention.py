@@ -33,6 +33,7 @@ from veomni.ops.kernels.minimax_sparse_attention._common import (
     _packed_to_padded_indices,
     _unpack,
 )
+from veomni.ops.kernels.minimax_sparse_attention.npu import _prepare_bnsd_inputs
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -71,11 +72,12 @@ def _upstream_indexer():
         rotary_dim=_HEAD_DIM,
         num_local_experts=2,
         num_experts_per_tok=1,
-        layer_types=["minimax_m3_sparse"],
+        layer_types=["indexed_attention"],
         mlp_layer_types=["dense"],
         bos_token_id=1,
         eos_token_id=2,
     )
+    config._attn_implementation = "eager"
     torch.manual_seed(0)
     indexer = upstream.MiniMaxM3VLIndexer(config, layer_idx=0).eval()
     for norm in (indexer.q_norm, indexer.k_norm):
@@ -111,14 +113,16 @@ def _per_sample_inputs():
         hidden_states = torch.randn(1, seq_len, config.hidden_size)
         position_ids = torch.arange(seq_len).unsqueeze(0)
         position_embeddings = rotary(hidden_states, position_ids)
+        compression_mask = torch.arange(seq_len + 1).unsqueeze(0)
         with torch.no_grad():
-            reference_indices = indexer(hidden_states, position_embeddings, None, position_ids)
+            reference_indices, reference_topk_indices = indexer(hidden_states, position_embeddings, compression_mask)
             index_q, index_k = _project_index_qk(indexer, hidden_states, position_embeddings)
         samples.append(
             SimpleNamespace(
                 seq_len=seq_len,
                 position_ids=position_ids,
                 reference_indices=reference_indices,
+                reference_topk_indices=reference_topk_indices,
                 index_q=index_q,
                 index_k=index_k,
                 q=torch.randn(seq_len, _NUM_QUERY_HEADS, _HEAD_DIM),
@@ -129,14 +133,14 @@ def _per_sample_inputs():
     return indexer, samples
 
 
-def _upstream_attention(indexer, sample, q, k, v, block_indices):
-    """Upstream ``build_block_mask`` + ``eager_attention_forward`` on one unpadded sample."""
+def _upstream_attention(indexer, sample, q, k, v, topk_indices):
+    """Upstream ``build_attention_mask_from_topk`` + ``eager_attention_forward`` on one unpadded sample."""
     upstream = _upstream()
     query, key, value = (tensor.transpose(0, 1).unsqueeze(0) for tensor in (q, k, v))
-    attention_mask = indexer.build_block_mask(
-        block_indices, None, sample.seq_len, query.dtype, query.device, sample.position_ids
-    )
     module = SimpleNamespace(num_key_value_groups=_NUM_QUERY_HEADS // _NUM_GROUPS, training=False)
+    attention_mask = upstream.build_attention_mask_from_topk(
+        indexer.config, topk_indices, query, key.shape[2]
+    ).repeat_interleave(module.num_key_value_groups, dim=1)
     output, _ = upstream.eager_attention_forward(module, query, key, value, attention_mask, scaling=_HEAD_DIM**-0.5)
     return output[0]
 
@@ -192,7 +196,7 @@ def test_attention_matches_upstream_per_sample_forward_and_backward(dtype):
     offset = 0
     for sample in samples:
         q, k, v = (getattr(sample, name).clone().requires_grad_(True) for name in ("q", "k", "v"))
-        expected = _upstream_attention(indexer, sample, q, k, v, sample.reference_indices)
+        expected = _upstream_attention(indexer, sample, q, k, v, sample.reference_topk_indices)
         grads = torch.autograd.grad(expected, (q, k, v), grad_output[offset : offset + sample.seq_len])
         expected_outputs.append(expected)
         for accumulated, grad in zip(expected_grads, grads):
@@ -287,6 +291,27 @@ def test_bfloat16_block_expansion_matches_boolean_expansion(seq_len, block_size)
     assert actual.dtype == torch.bool
     assert actual.shape == (2, _NUM_GROUPS, seq_len, seq_len)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(("groups", "mask_shape"), [(1, (2, 1)), (2, (4, 1)), (4, (2, 4))])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_npu_bnsd_inputs_keep_one_mask_per_kv_group(groups, mask_shape):
+    torch.manual_seed(42)
+    q, k, v = (torch.randn(2, 5, heads, 8).transpose(1, 2) for heads in (4, groups, groups))
+    keep = torch.rand(2, groups, 5, 5) > 0.5
+    keep[..., 0] = True
+
+    query, key, value, blocked = _prepare_bnsd_inputs(q, k, v, keep)
+    assert blocked.shape == (*mask_shape, 5, 5)
+    actual = F.scaled_dot_product_attention(query, key, value, attn_mask=~blocked)
+    repeats = q.size(1) // groups
+    expected = F.scaled_dot_product_attention(
+        q,
+        k.repeat_interleave(repeats, dim=1),
+        v.repeat_interleave(repeats, dim=1),
+        attn_mask=keep.repeat_interleave(repeats, dim=1),
+    )
+    torch.testing.assert_close(actual.reshape_as(q), expected)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend NPU")

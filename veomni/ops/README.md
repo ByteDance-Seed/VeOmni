@@ -45,26 +45,47 @@ when the selected implementation runs.
 |---|---|---|
 | `attention` | `standard` | `eager`, `veomni_eager`, `sdpa`, `veomni_sdpa`, and FlashAttention/AITER/FlexAttention/MagiAttention/SageAttention names |
 | `async_ulysses_qkv`, `async_ulysses_o` | `standard`, `dit`, `bagel` | `eager` orchestration |
-| `rms_norm` | `standard`, `deepseek_v4`, `unweighted`, `offset` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; all accept optional `group_size` (fused weighted rows delegate grouped calls to eager) |
+| `rms_norm` | `standard`, `deepseek_v4`, `unweighted`, `gemma4`, `offset`, `residual_add`, `residual_add_offset` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported. All variants accept an optional `group_size`. For grouped `offset`, `torch_npu` uses native FP32 normalization and per-channel scaling for nonempty BF16 or FP32 tensors on Ascend. It falls back to `eager` otherwise. `residual_add` and `residual_add_offset` fuse `s = residual + x` with standard/offset RMSNorm and return `(normed, s)` |
 | `layer_norm` | `standard` | `eager`, `apex` (`fused_layer_norm_cuda`); nested by async Ulysses QKV when `norm_type="layernorm"` |
 | `rope` | `full`, `partial`, `interleave`, `mrope`, `deepseek_v4`, `wan` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; `full` also accepts rank-3 vision layout |
 | `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. `standard` rows take the MLP **module** (`op(self, x, activation=..., swiglu_limit=..., clamp_dtype=...)`) and pick weights or projections themselves. Optional `swiglu_limit` / `clamp_dtype` (`fp32` default for DeepSeek-V4 eager, or `input` for HF GLM-5) are **`standard` only** — `geglu` wrappers accept only `activation=` and raise on those clamp kwargs. Quantizing `standard` rows (`qat`, `torchao`) default to `clamp_dtype="input"` (model dtype) while honoring explicit `clamp_dtype="fp32"`; `deepgemm` always clamps in the model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set |
 | `linear` | `standard`, `grouped` | `eager`, `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100). Rows take the projection **module** (`op(self.q_a_proj, x)`), not a weight tensor. A non-quantizing row calls the module, so adapters work; `qat`, `torchao` and `deepgemm` read `weight` and therefore **refuse** a LoRA-wrapped projection — use `eager` for adapter training |
-| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_mlu` as supported by the variant |
+| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_hyper_megamoe` (standard, Ascend), `fused_mlu` as supported by the variant |
 | `moe_experts_lora` | `independent`, `shared` | `eager`, `fused_triton`, `fused_npu` |
-| `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only) |
+| `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only), [`cce`](../../docs/usage/ops.md#cut-cross-entropy-on-ascend) (`standard` only, Ascend NPU, BF16) |
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
 | `load_balancing_loss` | `standard` | `eager`, `triton` |
-| `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
+| `rms_norm_gated` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `torch_npu`, [`triton`](../../docs/usage/gdn_gated_rmsnorm_triton.md) (Triton-Ascend) |
+| `causal_conv1d` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `triton` (Triton-Ascend), [`fla_npu`](../../docs/usage/ops.md#qwen4-exp-gdn-convolution-on-ascend) (Ascend NPU, requires `fla_npu`) |
+| `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `triton` (Triton-Ascend), `fla_npu` |
+| `qhc` | `standard` | `eager`, [`cann`](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing) (Ascend NPU) |
+| `qhc_inject` | `standard` | `eager`, [`triton`](../../docs/usage/ops.md#qwen4-exp-residual-injection) (Triton-Ascend) |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
-| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant |
-| `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA-only). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
+| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm`, `glm5_next` (indexer) | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant; `glm5_next` uses `cann` `pool_key_indexer` |
+| `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+ and Ascend NPU; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA SM89+ and Ascend NPU). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
 | `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
+
+### Hyper MegaMoE
+
+Install and activate HyperMulticore as described in the [MegaMoE setup guide](../../docs/usage/ops.md#hyper-megamoe).
+
+Select MegaMoE in the training YAML and use the usual VeOmni launch command.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: fused_hyper_megamoe
+```
+
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no
+clamping on Ascend. This integration requires EP > 1.
+
+### Other backend notes
 
 The MLU `liger_kernel` rows reuse the CUDA adapters and use
 `MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon
@@ -94,7 +115,10 @@ atomic scatter, at the cost of sorting and a partial-gradient workspace.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
-replay.
+replay. The optional `use_triton_mask` row kwarg fuses slot preparation for
+contiguous rows on Ascend and reinterprets contiguous 0/1 bytes as booleans.
+The operator configuration fixes this choice before the first forward pass. See the
+[QSA mask configuration](../../docs/usage/ops.md#qwen4-exp-qsa-mask-on-ascend).
 
 `qsa_indexer` is the block top-k in front of that selection. It receives
 ReLU block scores and a visibility mask. Projections, RoPE, packed metadata,
@@ -143,8 +167,9 @@ uv sync --extra gpu --extra magi --dev
 
 The opt-in `deepgemm` MoE backend uses native FP8 grouped GEMMs
 for forward, input gradients and weight gradients on Hopper and Blackwell SM100.
-Its hidden states and weight interface remain BF16; optional FSDP2
-`low_precision_all_gather: [fp8]` supplies block-quantized expert payloads directly. Routing
+Its hidden states and weight interface remain BF16; under native FSDP2 with
+BF16 mixed precision, automatic FP8 parameter all-gather supplies
+block-quantized expert payloads directly from FP32 master shards. Routing
 weights retain their supplied dtype. Hopper uses a bounded FP32 wgrad workspace; SM100 writes BF16
 gradients directly from the FP32 accumulator in the GEMM epilogue. Recomputing
 Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/low_precision_training.md)
@@ -276,7 +301,7 @@ variant's device default.
 
 The `veomni_eager` row implements pure-PyTorch eager attention with Ulysses SP
 support under `veomni/ops/kernels/attention/standard/eager.py`. Under
-`MODELING_BACKEND=veomni`, `OpsImplementationConfig` normalizes `eager` to
+`modeling_backend="veomni"`, `OpsImplementationConfig` normalizes `eager` to
 `veomni_eager`, while direct `eager` lookup runs the same pure-PyTorch kernel
 locally with `skip_ulysses=True`.
 
@@ -331,9 +356,9 @@ when callers enable skip hints. Transformers still checks padding before any
 permitted elision. Eager shape masks always request an explicit mask.
 
 `install.py` contains idempotent process-wide integration only. Currently it
-registers VeOmni attention names and mask builders on Transformers registries
+registers `veomni_*` attention names and mask builders on Transformers registries
 and patches the Transformers hub-kernel loader for local FlashAttention
-implementations. It is skipped when `MODELING_BACKEND=hf`.
+implementations without overriding native HuggingFace attention names.
 
 `batch_invariant/` is deliberately separate from `kernels/`: it temporarily
 patches ATen implementations through `set_batch_invariant_mode(...)` and is not
@@ -352,6 +377,14 @@ requirement, and optional-package requirements. When adding model-specific
 argument policy, test it in `tests/models` rather than duplicating it in
 the raw-kernel suite.
 
+### Qwen4-Exp residual injection
+
+`qhc_inject/standard` provides an eager reference and an opt-in Ascend Triton
+implementation. The fused forward writes the updated residual directly.
+Backward reuses the upstream residual gradient and computes the requested
+hidden and gate gradients together without cross-program atomics.
+See [HC injection selection](../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ### GDN projection exchange
 
 Qwen4-Exp, Qwen3.5 and Qwen3.5-MoE automatically coalesce same-dtype Q/K/V,
@@ -362,3 +395,20 @@ The packed width retains the key/value head ratio. Peer packets are padded to
 same permutation without rescaling. Output exchange, recurrence and packed
 boundaries are unchanged, and existing head-divisibility requirements remain.
 No `OpsImplementationConfig` flag is needed for this layout optimization.
+
+### Opt-in Ascend GDN gated RMSNorm fusion
+
+Set `model.ops_implementation.rms_norm_gated_implementation: triton` to fuse
+RMSNorm, affine scaling, and the SiLU/sigmoid gate, including backward.
+This does not change GroupRMSNorm or other GDN backend selections. Existing
+configuration defaults are unchanged. Requires `triton-ascend`, NPU tensors,
+a last dimension from 1 to 4096, and FP16/BF16/FP32 inputs with same-dtype or
+FP32 weights. Unsupported inputs fail explicitly. See
+`docs/usage/gdn_gated_rmsnorm_triton.md` for usage and verification.
+
+### Qwen4-Exp gated residual mixing
+
+`qhc/standard` registers `eager` and `cann`. The default `eager` path
+preserves the original module calls. On Ascend, `cann` uses CANN
+TextGatedResidual and TextGatedResidualGrad for BF16 and FP16.
+See [QHC selection](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).

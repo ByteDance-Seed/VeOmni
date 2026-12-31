@@ -66,9 +66,24 @@ def _allreduce_ddp_sp_grads(model: torch.nn.Module, parallel_state: ParallelStat
         grad.div_(group_size)
 
 
+def _is_grad_clip_disabled(max_norm: float | None) -> bool:
+    """Return True when ``max_norm`` follows the disabled-clipping convention (``None`` or ``<= 0``)."""
+    return max_norm is None or max_norm <= 0
+
+
 def veomni_clip_grad_norm(
-    model, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach: bool | None = None
+    model,
+    max_norm: float | None,
+    norm_type: float = 2.0,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
 ):
+    """Clip model gradients under the active ``ParallelState``.
+
+    Non-positive (``<= 0``) or ``None`` ``max_norm`` disables gradient clipping,
+    skips the grad-norm reduction pass, and returns ``0.0`` after completing any
+    required DDP+SP or ``extra_parallel_only`` gradient synchronization.
+    """
     parallel_state = get_parallel_state()
     dp_mode = parallel_state.dp_mode
     if dp_mode == "fsdp2":
@@ -76,6 +91,8 @@ def veomni_clip_grad_norm(
     elif dp_mode == "ddp":
         if parallel_state.sp_size > 1:
             _allreduce_ddp_sp_grads(model, parallel_state)
+        if _is_grad_clip_disabled(max_norm):
+            return 0.0
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm, foreach=foreach)
         if isinstance(grad_norm, DTensor):
             # TP grads would make the norm a DTensor too, and ``.item()`` below
@@ -99,7 +116,7 @@ def veomni_clip_grad_norm(
 
 def veomni_omni_module_clip_grad_norm(
     model: torch.nn.Module,
-    max_norm: float,
+    max_norm: float | None,
     norm_type: float = 2.0,
 ) -> float:
     """Gradient-norm clipping for a single OmniModule under its own parallelism.
@@ -118,6 +135,10 @@ def veomni_omni_module_clip_grad_norm(
     * DDP + SP (``sp_size > 1``): first average grads over ``fsdp_group``
       (see :func:`_allreduce_ddp_sp_grads`), then local p-th-sum.
 
+    When ``max_norm`` is ``None`` or ``<= 0``, gradient clipping and norm
+    reduction are skipped (returning ``0.0``) after any required DDP+SP or
+    ``extra_parallel_only`` gradient synchronization has completed.
+
     The reduced scalar is identical across ranks, so the returned norm is
     rank-consistent.
     """
@@ -127,6 +148,9 @@ def veomni_omni_module_clip_grad_norm(
         _allreduce_ddp_sp_grads(model, ps)
     elif getattr(ps, "extra_parallel_only", False):
         _average_extra_parallel_only_replicated_grads(model)
+
+    if _is_grad_clip_disabled(max_norm):
+        return 0.0
 
     pth_sums: list[torch.Tensor] = []
     groups_to_clip: list[list[torch.nn.Parameter]] = []
@@ -186,7 +210,7 @@ def veomni_omni_module_clip_grad_norm(
 
 def veomni_omni_model_clip_grad_norm(
     module_runtimes: Mapping[str, "OmniModuleRuntime"],
-    max_grad_norm: float,
+    max_grad_norm: float | None,
     grad_clip_scope: str = "per_module",
 ) -> float:
     """Clip grads across OmniModule runtimes according to ``grad_clip_scope``.
@@ -218,9 +242,14 @@ def veomni_omni_model_clip_grad_norm(
     if scope != "global":
         raise ValueError(f"Unknown grad_clip_scope={scope!r}; expected 'per_module' or 'global'")
 
+    if _is_grad_clip_disabled(max_grad_norm):
+        for rt in runtimes:
+            rt.clip_grad_norm(0.0)
+        return 0.0
+
     module_norms = [rt.clip_grad_norm(float("inf")) for rt in runtimes]
     total = math.sqrt(sum(g * g for g in module_norms))
-    if max_grad_norm is not None and max_grad_norm > 0 and total > float(max_grad_norm):
+    if total > float(max_grad_norm):
         coeff = float(max_grad_norm) / (total + 1e-6)
         for rt in runtimes:
             with rt._scoped():

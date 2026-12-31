@@ -84,7 +84,7 @@ _CREATE_CAUSAL_MASK_POSITIONALS = (
     "config",
     "inputs_embeds",
     "attention_mask",
-    "past_key_values",
+    "cache",
     "position_ids",
     "or_mask_function",
     "and_mask_function",

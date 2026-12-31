@@ -36,6 +36,7 @@ top-k distillation autograd Functions live in ``token_logprobs/chunked.py``.
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from .cross_entropy_loss.standard import cce as ce_cce
 from .cross_entropy_loss.standard import chunk_loss as ce_chunk
 from .cross_entropy_loss.standard import eager as ce_eager
 from .cross_entropy_loss.standard import liger_kernel as ce_liger
@@ -125,6 +126,17 @@ register_op(
     description="Chunked token-level cross-entropy loss",
     requirement=_NPU,
     default=True,
+)
+
+register_op(
+    "cross_entropy_loss",
+    "standard",
+    "cce",
+    ce_cce.forward,
+    ce_cce.backward,
+    description="Ascend BF16 vocabulary-tiled linear cross entropy for supervised tokens",
+    requirement=_NPU,
+    requires=("triton",),
 )
 
 register_op(

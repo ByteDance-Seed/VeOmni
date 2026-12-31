@@ -5,6 +5,11 @@ from typing import Optional, Sequence
 from ...module_configuration_base import OmniModuleConfig
 
 
+# How many generation-tower rows this item holds. The MoT writes it before the
+# forward replaces ``value``, then splits the packed output by it.
+GEN_LENGTH_KEY = "cosmos3_gen_length"
+
+
 class Cosmos3MotConfig(OmniModuleConfig):
     """The released ``transformer/config.json`` fields the decoder blocks and the mRoPE read.
 

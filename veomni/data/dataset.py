@@ -92,12 +92,18 @@ class MappingDataset(Dataset):
             self._cycle_indices = cycle_indices
         return cycle_indices[index]
 
+    def _transform_sample(self, sample):
+        return self._transform(sample) if self._transform is not None else sample
+
     def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
         mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            return self._transform(self._data[mapped_idx])
-        else:
+        if self._transform is None:
             return self._data[mapped_idx]
+        for offset in range(self.data_len):
+            features = self._transform_sample(self._data[(mapped_idx + offset) % self.data_len])
+            if features:
+                return features
+        raise ValueError("All transformed samples are empty; cannot assemble a sample.")
 
 
 class IterativeDataset(IterableDataset):
@@ -108,7 +114,10 @@ class IterativeDataset(IterableDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                yield self._transform(sample)
+                features = self._transform(sample)
+                if not features:
+                    continue
+                yield features
             else:
                 yield sample
 
@@ -291,6 +300,20 @@ class ShardedIterableDataset(IterableDataset):
             resumed_this_pass = False
 
 
+def _transform_interleaved_sample(transform, sample):
+    ds_idx = sample["ds_idx"]
+    source_name = sample.get("source_name", None)
+    transformed_sample = transform(sample, source_name=source_name)
+    if not transformed_sample:
+        return None
+    if isinstance(transformed_sample, List):
+        for idx in range(len(transformed_sample)):
+            transformed_sample[idx]["ds_idx"] = ds_idx
+    else:
+        transformed_sample["ds_idx"] = ds_idx
+    return transformed_sample
+
+
 class InterleavedIterableDataset(IterativeDataset):
     def __init__(self, data: "HFIterableDataset", transform: Optional[Callable] = None):
         self._data = data
@@ -299,36 +322,16 @@ class InterleavedIterableDataset(IterativeDataset):
     def __iter__(self):
         for sample in self._data:
             if self._transform is not None:
-                ds_idx = sample["ds_idx"]
-                source_name = sample.get("source_name", None)
-                transformed_sample = self._transform(sample, source_name=source_name)
-                if isinstance(transformed_sample, List):
-                    for idx in range(len(transformed_sample)):
-                        transformed_sample[idx]["ds_idx"] = ds_idx
-                    yield transformed_sample
-                else:
-                    transformed_sample["ds_idx"] = ds_idx
+                transformed_sample = _transform_interleaved_sample(self._transform, sample)
+                if transformed_sample:
                     yield transformed_sample
             else:
                 yield sample
 
 
 class InterleavedMappingDataset(MappingDataset):
-    def __getitem__(self, index: int) -> List[Dict[str, "torch.Tensor"]]:
-        mapped_idx = self._get_mapped_index(index)
-        if self._transform is not None:
-            sample = self._data[mapped_idx]
-            ds_idx = sample["ds_idx"]
-            source_name = sample.get("source_name", None)
-            transformed_sample = self._transform(sample, source_name=source_name)
-            if isinstance(transformed_sample, List):
-                for idx in range(len(transformed_sample)):
-                    transformed_sample[idx]["ds_idx"] = ds_idx
-            else:
-                transformed_sample["ds_idx"] = ds_idx
-            return transformed_sample
-        else:
-            return self._data[mapped_idx]
+    def _transform_sample(self, sample):
+        return _transform_interleaved_sample(self._transform, sample)
 
 
 class EnergonDataset(IterativeDataset):
@@ -385,7 +388,9 @@ class EnergonDataset(IterativeDataset):
                     sample = sample_dict
 
                 if self._transform is not None:
-                    yield self._transform(sample)
+                    transformed_sample = self._transform(sample)
+                    if transformed_sample:
+                        yield transformed_sample
                 else:
                     yield sample
         finally:
@@ -767,6 +772,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         self.output_index_for_resume = output_index_for_resume
 
         self._just_resumed = False
+        self._epoch_rng_initialized = False
+        self._epoch_rng_epoch = 0
 
     @property
     def output_index_for_resume(self) -> bool:
@@ -831,6 +838,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         Args:
             epoch: Current epoch number.
         """
+        if epoch != self._epoch:
+            self._epoch_rng_initialized = False
         self._epoch = epoch
         self._shared_epoch.fill_(epoch)
         for dataset in self._datasets:
@@ -852,6 +861,8 @@ class WeightedMultiSourceDataset(IterableDataset):
             self._epoch = int(self._shared_epoch.item())
             for ds in self._datasets:
                 _detach_hf_epoch_for_worker(ds)
+        self._epoch_rng_initialized = True
+        self._epoch_rng_epoch = self._epoch
         if not self._just_resumed:
             # Without upstream sharding every rank reads the same full upstream
             # streams and keeps every ``dp_size``-th draw, so all ranks must draw
@@ -1051,6 +1062,17 @@ class WeightedMultiSourceDataset(IterableDataset):
                 "reset_counts": reset_counts_by_id,
                 "global_sample_idx": self._global_sample_idx,
                 "dataset_states": dataset_states_by_id,
+                "epoch_rng_initialized": (
+                    self._epoch_rng_initialized and self._epoch_rng_epoch == int(self._shared_epoch.item())
+                )
+                or (
+                    int(self._shared_epoch.item()) == self._epoch
+                    and (
+                        self._global_sample_idx > 0
+                        or any(self._reset_counts)
+                        or any(count > 0 for count in self._avg_len_count)
+                    )
+                ),
             },
         }
 
@@ -1132,7 +1154,9 @@ class WeightedMultiSourceDataset(IterableDataset):
         else:
             self._reset_counts = [0 for _ in range(self._ds_num)]
 
-        self._just_resumed = True
+        self._epoch_rng_initialized = bool(runtime.get("epoch_rng_initialized", True))
+        self._epoch_rng_epoch = self._epoch
+        self._just_resumed = self._epoch_rng_initialized
 
 
 class _MapStyleSamplerWrapper(IterableDataset):

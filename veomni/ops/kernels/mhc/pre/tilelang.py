@@ -12,13 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""mHC pre TileKernels adapter (SM90+)."""
+"""mHC pre TileKernels adapter (SM90+ and Ascend NPU)."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
+from ....registry import VeomniOp
+from .._tile_kernels_bridge import (
+    tile_kernels_collapse,
+    tile_kernels_sinkhorn,
+    tile_kernels_split_mixes,
+)
+from ..collapse import tilelang as _collapse
 from ..helper import (
     FUSED_TOKEN_ALIGN,
     POST_MULTIPLIER,
@@ -28,6 +38,57 @@ from ..helper import (
     trim_token_axis,
 )
 from . import eager as _eager
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_unweighted_rms_norm() -> VeomniOp:
+    """Resolve and cache the NPU unweighted RMSNorm op once per process."""
+    return VeomniOp("rms_norm", "unweighted", "torch_npu")
+
+
+def _npu_wrapper(
+    hidden_streams: Tensor,
+    fn: Tensor,
+    scale: Tensor,
+    base: Tensor,
+    norm_eps: float,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    hc_eps: float,
+    *,
+    collapse: bool,
+    pre_mix: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Ascend NPU mHC pre using CANN unweighted RMSNorm + ``tile_kernels.mhc``."""
+    if not (
+        hidden_streams.dtype in (torch.bfloat16, torch.float32)
+        and hidden_streams.ndim == 4
+        and hc_mult == 4
+        and hidden_streams.shape[-2] == 4
+        and sinkhorn_iters >= 1
+        and (not collapse or hidden_streams.shape[-1] % 64 == 0)
+    ):
+        if not collapse and pre_mix is not None:
+            pre, post, comb = _eager.wrapper(
+                hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+            )
+            return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
+        return _eager.wrapper(
+            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=collapse
+        )
+
+    with torch.amp.autocast(device_type=hidden_streams.device.type, enabled=False):
+        flat = _npu_unweighted_rms_norm()(hidden_streams.flatten(start_dim=2).float(), eps=norm_eps)
+        mixes = F.linear(flat, fn.float())
+        pre, post, comb = tile_kernels_split_mixes(mixes, scale, base, hc_mult, POST_MULTIPLIER, hc_eps)
+        comb = tile_kernels_sinkhorn(comb, sinkhorn_iters, hc_eps)
+
+    if not collapse:
+        if pre_mix is None:
+            return pre, post, comb
+        return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
+    collapsed = tile_kernels_collapse(hidden_streams, pre)
+    return post, comb, collapsed
 
 
 def wrapper(
@@ -41,20 +102,44 @@ def wrapper(
     hc_eps: float,
     *,
     collapse: bool = True,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``."""
+    pre_mix: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
+    """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``.
+
+    With ``collapse=False`` and *pre_mix*, the ``mhc/collapse`` TileKernels
+    collapse of *hidden_streams* by *pre_mix* is appended as a fourth output.
+    """
+    if hidden_streams.device.type == "npu":
+        return _npu_wrapper(
+            hidden_streams,
+            fn,
+            scale,
+            base,
+            norm_eps,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            collapse=collapse,
+            pre_mix=pre_mix,
+        )
     if not collapse and not (
         torch.is_grad_enabled()
-        and hidden_streams.is_cuda
+        and hidden_streams.device.type != "cpu"
         and hidden_streams.dtype == torch.bfloat16
         and hidden_streams.ndim == 4
         and hc_mult == 4
         and hidden_streams.shape[-2] == 4
         and sinkhorn_iters >= 1
     ):
-        return _eager.wrapper(
+        if pre_mix is None:
+            return _eager.wrapper(
+                hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+            )
+        # The collapse adapter dispatches independently of grad mode, so evaluation keeps the TileKernels collapse.
+        pre, post, comb = _eager.wrapper(
             hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
         )
+        return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
 
     from tile_kernels.modeling.mhc.ops import (
         mhc_pre_apply_mix,
@@ -70,9 +155,6 @@ def wrapper(
     base = base.float().contiguous()
 
     if collapse and not torch.is_grad_enabled():
-        # Inference: ``mhc_pre_big_fuse`` launches per token but its inner
-        # ``_mhc_pre_norm_fn_fwd_mul`` tiles the query axis at 32, so that is the
-        # granularity this path has to pad to.
         hs, seq_len = pad_token_axis(hidden_streams, FUSED_TOKEN_ALIGN)
         post, comb, collapsed = mhc_pre_big_fuse(
             hs,
@@ -108,11 +190,12 @@ def wrapper(
     )
     comb = sinkhorn_normalize(comb, repeat=sinkhorn_iters, eps=hc_eps)
     if not collapse:
-        return (
-            trim_token_axis(pre, seq_len).squeeze(-1),
-            trim_token_axis(post, seq_len).squeeze(-1),
-            trim_token_axis(comb, seq_len),
-        )
+        pre = trim_token_axis(pre, seq_len).squeeze(-1)
+        post = trim_token_axis(post, seq_len).squeeze(-1)
+        comb = trim_token_axis(comb, seq_len)
+        if pre_mix is None:
+            return pre, post, comb
+        return pre, post, comb, _collapse.wrapper(hidden_streams, pre_mix)
     collapsed = mhc_pre_apply_mix(hs, pre)
     post, comb = trim_token_axis(post, seq_len), trim_token_axis(comb, seq_len)
     collapsed = trim_token_axis(collapsed, seq_len)

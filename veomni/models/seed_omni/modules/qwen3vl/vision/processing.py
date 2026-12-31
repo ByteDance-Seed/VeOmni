@@ -181,10 +181,14 @@ class Qwen3VLVisionPreprocessor(ModulePreprocessorBase):
         del kwargs  # generation_kwargs unused: prep is kwarg-independent
         for sample in conversation_list:
             sample_image_items = [
-                it for it in iter_desired_items([sample], types=["image"], roles=["user"]) if not it.is_dummy
+                it
+                for it in iter_desired_items([sample], types=["image"], exclude_roles=["assistant"])
+                if not it.is_dummy
             ]
             sample_video_items = [
-                it for it in iter_desired_items([sample], types=["video"], roles=["user"]) if not it.is_dummy
+                it
+                for it in iter_desired_items([sample], types=["video"], exclude_roles=["assistant"])
+                if not it.is_dummy
             ]
             if sample_image_items or sample_video_items:
                 if sample_image_items:

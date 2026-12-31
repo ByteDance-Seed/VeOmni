@@ -26,9 +26,22 @@ The first check verifies task paths in documentation shell examples. The second
 checks repository paths and skill references in agent documentation. Both use
 the repository root by default and accept `--repo-root` for another checkout.
 
+## Test hygiene check
+
+```sh
+python3 scripts/ci/check_test_hygiene.py --diff-base origin/main
+```
+
+Checks newly added/modified `tests/**/*.py` files against objective rules in
+`tests/AGENTS.md` (`unmarked-cpu-test`, `sys-modules-mutation`,
+`importlib-scripts-load`, `private-framework-internals`,
+`local-checkpoint-skip`). Enforced on CPU-only CI by
+`.github/workflows/check_test_hygiene.yml`.
+
 ## Layout
 
 - `docs/`: documentation validation scripts.
+- `check_test_hygiene.py`: diff-scoped AST check for `tests/AGENTS.md` rules.
 - `accelerator/`: shared GPU/NPU test tooling; see its
   [module layout](accelerator/README.md#module-layout).
 - `tests/ci/`, at the repository root: CPU tests for CI tooling, collected by

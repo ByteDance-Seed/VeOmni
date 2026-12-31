@@ -49,8 +49,16 @@ import torch
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.core_model_loading import WeightRenaming, rename_source_key
 
-from veomni.models.checkpoint.convert import ConvertedCheckpointTensor, export_weights
+from veomni.models.checkpoint.convert import (
+    ConvertedCheckpointTensor,
+    ExportNameMapper,
+    _step_unwrap_model,
+    default_map_expert,
+    export_weights,
+    unwrap_checkpoint_model,
+)
 from veomni.utils import logging
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 from .configuration_deepseek_v4 import _effective_moe_qat_dtypes
 
@@ -369,10 +377,11 @@ def validate_deepseek_v4_export_quant_support(
     should_quantize: Callable[[str], bool] | None = None,
     enable_mtp: bool = False,
 ) -> None:
-    """Validate that the export quantizers run on this GPU when ``.scale`` keys will be quantized on export.
+    """Validate that the export quantizers run on this device when ``.scale`` keys will be quantized on export.
 
-    FP8 weights need an SM90+ NVIDIA or AMD gfx942/gfx950 GPU; FP4 experts, read
-    from ``model.config.expert_dtype``, need an SM90+ NVIDIA GPU.
+    FP8 weights need an SM90+ NVIDIA GPU, AMD gfx942/gfx950 GPU, or Ascend NPU;
+    FP4 experts, read from ``model.config.expert_dtype``, need an SM90+ NVIDIA
+    GPU or Ascend NPU.
     """
     if fqn_to_index_mapping is None and model is not None:
         fqn_to_index_mapping = getattr(model, "_veomni_fqn_to_index_mapping", None)
@@ -441,6 +450,16 @@ def _weight_name_from_scale_name(name: str) -> str | None:
     if name.endswith(".weight_scale_inv"):
         return f"{name.removesuffix('.weight_scale_inv')}.weight"
     return None
+
+
+def _scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint block scales to float32, avoiding unsupported UE8M0 casts on Ascend NPU."""
+    if IS_NPU_AVAILABLE and scale.dtype == torch.float8_e8m0fnu and scale.device.type != "cpu":
+        # OCP MXFP8 UE8M0: 8-bit unsigned exponent with bias 127 (0 -> 2^-127, 255 -> NaN).
+        raw = scale.contiguous().view(torch.uint8).to(torch.int32)
+        bits = torch.where(raw == 0, 0x00400000, torch.where(raw == 255, 0x7FC00000, raw << 23))
+        return bits.view(torch.float32)
+    return scale.float()
 
 
 def _dequantize_scaled_weight(weight: torch.Tensor, scale: torch.Tensor, *, packed_fp4: bool = False) -> torch.Tensor:
@@ -753,6 +772,101 @@ class DeepseekV4CheckpointTensorConverter:
             enable_mtp=self.enable_mtp,
         )
 
+    def get_export_name_mapper(self, model: torch.nn.Module) -> ExportNameMapper:
+        """Pure release-format name mapper for sharded weight export (without quantization)."""
+        fqn_to_index_mapping = None
+        cur: torch.nn.Module | None = model
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            cached = getattr(cur, "_veomni_fqn_to_index_mapping", None)
+            if cached is not None:
+                fqn_to_index_mapping = cached
+                break
+            cur = _step_unwrap_model(cur)
+        if fqn_to_index_mapping is None:
+            fqn_to_index_mapping = _build_default_deepseek_v4_fqn_to_index_mapping(
+                unwrap_checkpoint_model(model),
+                target_model_prefix=self.target_model_prefix,
+                enable_mtp=self.enable_mtp,
+            )
+
+        # Expand any fused expert keys locally without mutating fqn_to_index_mapping.
+        resolved_origins: list[str] = []
+        for key in fqn_to_index_mapping:
+            if key.endswith(".mlp.experts.gate_up_proj"):
+                prefix = key.removesuffix(".gate_up_proj")
+                n_exp = self.mtp_num_experts if _is_mtp_expert_prefix(prefix) else self.num_experts
+                for e in range(n_exp):
+                    for w_name in ("w1", "w3"):
+                        resolved_origins.append(
+                            _revert_deepseek_v4_checkpoint_key(
+                                f"{prefix}.{e}.{w_name}.weight",
+                                target_model_prefix=self.target_model_prefix,
+                                enable_mtp=self.enable_mtp,
+                            )
+                        )
+            elif key.endswith(".mlp.experts.down_proj"):
+                prefix = key.removesuffix(".down_proj")
+                n_exp = self.mtp_num_experts if _is_mtp_expert_prefix(prefix) else self.num_experts
+                for e in range(n_exp):
+                    resolved_origins.append(
+                        _revert_deepseek_v4_checkpoint_key(
+                            f"{prefix}.{e}.w2.weight",
+                            target_model_prefix=self.target_model_prefix,
+                            enable_mtp=self.enable_mtp,
+                        )
+                    )
+            else:
+                resolved_origins.append(key)
+
+        origin_names: dict[str, str] = {}
+        for origin in resolved_origins:
+            if origin.endswith(".scale") or (not self.enable_mtp and _is_mtp_checkpoint_key(origin)):
+                continue
+            converted = convert_deepseek_v4_checkpoint_key(
+                origin, target_model_prefix=self.target_model_prefix, enable_mtp=self.enable_mtp
+            )
+            if "mlp.experts." in converted:
+                fields = converted.split(".")
+                if len(fields) >= 2 and fields[-2] in _PROJ_NAME_TO_W_NAME:
+                    fields[-2] = _PROJ_NAME_TO_W_NAME[fields[-2]]
+                    converted = ".".join(fields)
+            origin_names[converted] = origin
+
+        target_model_prefix = self.target_model_prefix
+        enable_mtp = self.enable_mtp
+
+        def _revert(name: str) -> str | None:
+            origin = origin_names.get(name)
+            if origin is not None:
+                return origin
+            if not fqn_to_index_mapping:
+                return _revert_deepseek_v4_checkpoint_key(
+                    name, target_model_prefix=target_model_prefix, enable_mtp=enable_mtp
+                )
+            return None
+
+        def _map_expert(name: str, expert_id: int) -> list[tuple[str, str]]:
+            if name.endswith(".gate_up_proj"):
+                base = name[: -len(".gate_up_proj")]
+                w1 = _revert(f"{base}.{expert_id}.w1.weight")
+                w3 = _revert(f"{base}.{expert_id}.w3.weight")
+                if w1 is None or w3 is None:
+                    return []
+                return [(w1, "gate"), (w3, "up")]
+            if name.endswith(".down_proj"):
+                base = name[: -len(".down_proj")]
+                w2 = _revert(f"{base}.{expert_id}.w2.weight")
+                return [] if w2 is None else [(w2, "down")]
+            return default_map_expert(name, expert_id)
+
+        return ExportNameMapper(
+            map_dense=_revert,
+            map_expert=_map_expert,
+            keep_fp32=lambda hf_name: not hf_name.endswith(".weight"),
+        )
+
     def export_weights(
         self,
         model: torch.nn.Module,
@@ -864,11 +978,10 @@ class DeepseekV4CheckpointTensorConverter:
             if should_quantize is not None and not should_quantize(origin):
                 continue
 
-            # 4. quantize the weight
+            # 4. quantize the weight directly from FP32 without BF16 intermediate rounding
             fp4_quantize = "ffn.experts." in origin and expert_dtype == "fp4"
             from veomni.models.transformers.deepseek_v4.export_quant import fp4_act_quant, fp8_weight_quant
 
-            param = param.to(torch.bfloat16)
             if fp4_quantize:
                 weight, scale = fp4_act_quant(param, block_size=32)
                 weight = weight.view(torch.int8)

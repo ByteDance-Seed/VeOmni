@@ -187,7 +187,12 @@ class DiTModelRuntime(VeOmniModelRuntime):
     def _build_model(self):
         logger.info_rank0("Build model")
         args: DiTModelArguments = self.args
-        dit_config = build_config(args.config_path, ops_implementation=args.ops_implementation, **args.model_config)
+        dit_config = build_config(
+            args.config_path,
+            ops_implementation=args.ops_implementation,
+            modeling_backend=args.modeling_backend,
+            **args.model_config,
+        )
         self.model_config = dit_config
         logger.info_rank0(f"Detected DiT model type: {dit_config.model_type}.")
         self._build_condition_model(dit_config.condition_model_type)
@@ -200,6 +205,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
                 init_device=args.accelerator.init_device,
                 ops_implementation=args.ops_implementation,
                 config_kwargs=args.model_config,
+                modeling_backend=args.modeling_backend,
             )
             self.model_config = getattr(self.model, "config", None)
         else:
@@ -463,6 +469,9 @@ class DiTTrainer:
                 shuffle=args.data.dataloader.shuffle,
                 collate_fn=DiTDataCollator(),
                 save_steps=args.train.checkpoint.save_steps,
+                hf_save_steps=args.train.checkpoint.hf_save_steps,
+                save_hf_weights=args.train.checkpoint.save_hf_weights,
+                save_epochs=args.train.checkpoint.save_epochs,
             )
         else:
             self.base.train_dataloader = None
@@ -556,8 +565,6 @@ class DiTTrainer:
         return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        self.base.state.global_step += 1
-
         # SP broadcast of micro_batches
         with use_parallel_state(self.base.model.parallel_state):
             if get_parallel_state().sp_enabled:
@@ -575,6 +582,8 @@ class DiTTrainer:
                 micro_batches = obj_list[0]
             else:
                 micro_batches = next(data_iterator)
+
+        self.base.state.global_step += 1
 
         self.base._reset_async_activation_offload_if_enabled(self.base.model)
         self.on_step_begin(micro_batches=micro_batches)

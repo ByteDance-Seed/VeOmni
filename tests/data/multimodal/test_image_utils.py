@@ -21,6 +21,16 @@ def _encode_image(image: "PIL.Image.Image", fmt: str = "PNG") -> bytes:
     return buffer.getvalue()
 
 
+def test_load_image_preserves_requested_alpha(tmp_path):
+    image = PIL.Image.new("RGBA", (3, 5), (10, 20, 30, 47))
+    path = tmp_path / "alpha.png"
+    payload = _encode_image(image)
+    path.write_bytes(payload)
+    for source in (str(path), payload, image, {"path": str(path)}, {"bytes": payload}, {"image": image}):
+        assert load_image(source, mode="RGBA").tobytes() == image.tobytes()
+        assert load_image(source).mode == "RGB"
+
+
 def test_load_image_from_path(tmp_path):
     image_path = tmp_path / "image.jpg"
     _make_image().save(image_path)

@@ -35,7 +35,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from ....activation import apply_activation
-from ....qat import fp8_fake_quant_act, fp8_fake_quant_weight
+from ....qat import DEFAULT_SCALE_FMT, fp8_fake_quant_act, fp8_fake_quant_weight
 from . import eager as _eager
 
 
@@ -46,6 +46,7 @@ def wrapper(
     swiglu_limit: float | None = None,
     dtype: str = "fp8",
     block_size: int = 128,
+    scale_fmt: str | None = DEFAULT_SCALE_FMT,
     activation: str = "silu",
     clamp_dtype: _eager.ClampDtype = "input",
 ) -> Tensor:
@@ -68,14 +69,36 @@ def wrapper(
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="qat", activation=activation).weights
-    x_gate_q = fp8_fake_quant_act(x, block_size=block_size) if x.numel() > 0 else x
-    gate = F.linear(x_gate_q, fp8_fake_quant_weight(gate_w, block_size=block_size), _eager.optional_bias(gate_b))
-    up = F.linear(x_gate_q, fp8_fake_quant_weight(up_w, block_size=block_size), _eager.optional_bias(up_b))
+    x_gate_q = fp8_fake_quant_act(x, block_size=block_size, scale_fmt=scale_fmt) if x.numel() > 0 else x
+    gate = F.linear(
+        x_gate_q,
+        fp8_fake_quant_weight(gate_w, block_size=block_size, scale_fmt=scale_fmt),
+        _eager.optional_bias(gate_b),
+    )
+    up = F.linear(
+        x_gate_q,
+        fp8_fake_quant_weight(up_w, block_size=block_size, scale_fmt=scale_fmt),
+        _eager.optional_bias(up_b),
+    )
 
     gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)
 
-    hidden_q = fp8_fake_quant_act(hidden, block_size=block_size) if hidden.numel() > 0 else hidden
-    return F.linear(hidden_q, fp8_fake_quant_weight(down_w, block_size=block_size), _eager.optional_bias(down_b))
+    hidden_q = fp8_fake_quant_act(hidden, block_size=block_size, scale_fmt=scale_fmt) if hidden.numel() > 0 else hidden
+    return F.linear(
+        hidden_q,
+        fp8_fake_quant_weight(down_w, block_size=block_size, scale_fmt=scale_fmt),
+        _eager.optional_bias(down_b),
+    )
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 FP32 pass-through all-gather for ``gated_mlp/standard/qat``."""
+    if op.kwargs.get("dtype", "fp8") != "fp8":
+        return None
+
+    from .....distributed.fsdp2.low_precision_all_gather import make_fp32_all_gather_spec
+
+    return make_fp32_all_gather_spec(owner, path, ("gate_proj", "up_proj", "down_proj"))

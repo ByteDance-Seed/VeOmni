@@ -1,9 +1,15 @@
+import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.distributed.clip_grad_norm import veomni_clip_grad_norm, veomni_omni_module_clip_grad_norm
 from veomni.distributed.fsdp2.clip_grad_norm import _fsdp_grad_norm_reduce_groups, _local_pth_sum
+
+
+_fsdp2_clip_grad_norm_mod = importlib.import_module("veomni.distributed.fsdp2.clip_grad_norm")
 
 
 def _parallel_state(
@@ -111,3 +117,52 @@ def test_local_pth_sum_matches_previous_fp32_conversion(dtype, p):
 
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual.cpu(), expected.cpu())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("clip_fn", [veomni_clip_grad_norm, veomni_omni_module_clip_grad_norm])
+@pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
+@pytest.mark.parametrize(
+    ("dp_mode", "sp_size", "extra_parallel_only", "expected_sync"),
+    [
+        ("fsdp2", 1, False, []),
+        ("ddp", 2, False, ["ddp_sp"]),
+        ("fsdp2", 1, True, ["extra_parallel_only"]),
+    ],
+)
+def test_disabled_clip_grad_norm_skips_clip_and_preserves_grad_sync(
+    monkeypatch, clip_fn, max_norm, dp_mode, sp_size, extra_parallel_only, expected_sync
+):
+    model = torch.nn.Linear(2, 2)
+    model(torch.ones(1, 2)).sum().backward()
+    original_grads = [param.grad.detach().clone() for param in model.parameters()]
+
+    ps = SimpleNamespace(
+        dp_mode=dp_mode, sp_size=sp_size, extra_parallel_only=extra_parallel_only, any_extra_parallel_enabled=False
+    )
+    sync_calls: list[str] = []
+
+    def fail(*args, **kwargs):
+        raise AssertionError("disabled grad clipping should skip norm reduction and clipping")
+
+    monkeypatch.setattr("veomni.distributed.clip_grad_norm.get_parallel_state", lambda: ps)
+    monkeypatch.setattr(_fsdp2_clip_grad_norm_mod, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(
+        "veomni.distributed.clip_grad_norm._allreduce_ddp_sp_grads", lambda *_: sync_calls.append("ddp_sp")
+    )
+    monkeypatch.setattr(
+        "veomni.distributed.clip_grad_norm._average_extra_parallel_only_replicated_grads",
+        lambda *_: sync_calls.append("extra_parallel_only"),
+    )
+    monkeypatch.setattr(
+        _fsdp2_clip_grad_norm_mod,
+        "_average_extra_parallel_only_replicated_grads",
+        lambda *_: sync_calls.append("extra_parallel_only"),
+    )
+    monkeypatch.setattr("torch.nn.utils.clip_grad_norm_", fail)
+    monkeypatch.setattr("veomni.distributed.clip_grad_norm._fsdp2_reduce_group", fail)
+
+    assert clip_fn(model, max_norm=max_norm) == 0.0
+    assert sync_calls == expected_sync
+    for param, original_grad in zip(model.parameters(), original_grads):
+        torch.testing.assert_close(param.grad, original_grad)
