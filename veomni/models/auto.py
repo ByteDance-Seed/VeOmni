@@ -30,6 +30,7 @@ from veomni.distributed.parallel_state import get_parallel_state, is_parallel_st
 from veomni.models.loader import get_loader
 from veomni.models.registry import get_model_config, get_model_processor
 from veomni.utils import logging
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 if TYPE_CHECKING:
@@ -69,6 +70,8 @@ CONTEXT_PARALLEL_MODEL_TYPES = frozenset(
         "qwen4_moe",
     }
 )
+USP_CONTEXT_PARALLEL_MODEL_TYPES = frozenset({"qwen3"})
+_USP_ATTN_BACKENDS = frozenset({"veomni_flash_attention_2", "veomni_flash_attention_4"})
 
 _VEOMNI_SP_ATTN = (
     "veomni_eager",
@@ -110,7 +113,11 @@ def check_model_build_prerequisites(config: PretrainedConfig) -> None:
         validate()
 
 
-def check_context_parallel_supported(config: PretrainedConfig) -> None:
+def check_context_parallel_supported(
+    config: PretrainedConfig,
+    attn_implementation: str | None = None,
+    modeling_backend: Literal["veomni", "hf"] = "veomni",
+) -> None:
     """Raise unless this model type implements context parallelism.
 
     A no-op when context parallelism is off, which is every other configuration.
@@ -123,6 +130,29 @@ def check_context_parallel_supported(config: PretrainedConfig) -> None:
         return
 
     if not get_parallel_state().cp_enabled:
+        return
+
+    state = get_parallel_state()
+    if getattr(state, "cp_layout", "contiguous") == "zigzag":
+        if modeling_backend != "veomni":
+            raise NotImplementedError("USP requires modeling_backend='veomni' for its attention and shifted loss.")
+        if IS_NPU_AVAILABLE or getattr(state, "device_type", "cuda") != "cuda":
+            raise NotImplementedError("GPU USP requires a CUDA parallel state.")
+        implementation = (
+            attn_implementation
+            or getattr(config, "_attn_implementation", None)
+            or getattr(getattr(config, "ops_config", None), "attn_implementation", None)
+        )
+        model_type = getattr(config, "model_type", None)
+        if model_type not in USP_CONTEXT_PARALLEL_MODEL_TYPES or implementation not in _USP_ATTN_BACKENDS:
+            supported = ", ".join(sorted(USP_CONTEXT_PARALLEL_MODEL_TYPES))
+            raise NotImplementedError(
+                f"USP zigzag CP currently supports {supported} with VeOmni FlashAttention 2 or 4 only. "
+                "Use contiguous CP for DeepSeek V4 or cp_size=1 for other models/backends."
+            )
+        architectures = getattr(config, "architectures", None)
+        if architectures and any("ForSequenceClassification" in arch for arch in architectures):
+            raise NotImplementedError("USP zigzag CP does not support sequence classification models.")
         return
 
     check_cp_platform_support(config)
@@ -290,7 +320,7 @@ def build_foundation_model(
 
     effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
-    check_context_parallel_supported(config)
+    check_context_parallel_supported(config, effective_attn, modeling_backend=modeling_backend)
     check_model_build_prerequisites(config)
 
     if encoder_data_balance:

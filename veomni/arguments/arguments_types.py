@@ -1017,6 +1017,10 @@ class AcceleratorConfig:
         default=1,
         metadata={"help": "Context parallel size."},
     )
+    cp_layout: Literal["contiguous", "zigzag"] = field(
+        default="contiguous",
+        metadata={"help": "CP token layout: contiguous for model-specific CP, zigzag for USP Ring Attention."},
+    )
     skip_sp_gather_between_modules: bool = field(
         default=False,
         metadata={
@@ -1089,7 +1093,12 @@ class AcceleratorConfig:
             )
         assert self.tp_size == 1, "Tensor parallel size not supported yet."
         assert self.pp_size == 1, "Pipeline parallel size not supported yet."
-        if self.cp_size > 1 and self.ulysses_size > 1:
+        if self.cp_size > 1 and self.enable_async:
+            raise NotImplementedError("Context parallelism cannot be combined with async Ulysses yet.")
+
+        if self.cp_layout not in ("contiguous", "zigzag"):
+            raise ValueError(f"Unsupported cp_layout: {self.cp_layout!r}.")
+        if self.cp_size > 1 and self.ulysses_size > 1 and self.cp_layout != "zigzag":
             raise NotImplementedError(
                 "Context parallelism cannot be combined with Ulysses yet; "
                 f"got cp_size={self.cp_size} with ulysses_size={self.ulysses_size}. "

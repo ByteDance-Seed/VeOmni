@@ -732,5 +732,25 @@
     "env": {
       "VEOMNI_REQUIRE_EP_BALANCE_E2E": "1"
     }
+  },
+  {
+    "name": "usp-ring-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/parallel/ring"
+    ]
+  },
+  {
+    "name": "usp-training-e2e",
+    "suite": "e2e",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/e2e/test_usp_training_equivalence.py"
+    ]
   }
 ]
