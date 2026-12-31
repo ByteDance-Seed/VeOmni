@@ -75,6 +75,7 @@ from veomni.models.transformers.deepseek_v4.packed_utils import (
 )
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.dsa.sparse_mqa_target import sparse_mqa_target_fwd
+from veomni.ops.kernels.rope.tables import RotaryTables
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs, MoeModelOutputWithIndexerKL
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
@@ -210,22 +211,15 @@ class DeepseekV4RotaryEmbedding(nn.Module):
         return cos, sin
 
 
-class DeepseekV4RotaryTables:
+class DeepseekV4RotaryTables(RotaryTables):
     """Share compact FP32 coefficients across layers for every RoPE backend.
 
     A plain object keeps the tables outside FSDP2 input casting so the first
     forward and checkpoint recomputation use the same coefficients.
     """
 
-    __slots__ = ("values", "inverse_sin")
-
     def __init__(self, values: tuple[torch.Tensor, torch.Tensor]) -> None:
-        cos, sin = values
-        self.values = (cos.float(), sin.float())
-        self.inverse_sin = -self.values[1]
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        return self.values[index]
+        super().__init__(values[0], values[1], with_inverse_sin=True)
 
 
 class _DeepseekV4CompressionCacheState:
