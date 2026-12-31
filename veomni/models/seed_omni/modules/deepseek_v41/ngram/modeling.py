@@ -451,6 +451,29 @@ class NgramTablePadding:
                 counts[f"tables.{index}.weight_scale"] = (logical, padded)
         return counts
 
+    def crop_hf_export_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Remove trailing runtime dim-0 padding from a full table weight or scale."""
+        match = _TABLE_TENSOR.fullmatch(name)
+        if match is None:
+            return tensor
+        if match.group(2) == "weight_scale" and not self.include_scale:
+            return tensor
+        index = int(match.group("index"))
+        if index >= len(self.num_embeddings):
+            raise ValueError(
+                f"{name} references table {index}, but only {len(self.num_embeddings)} tables are configured."
+            )
+        logical_rows = self.num_embeddings[index]
+        padded_rows = self.padded_num_embeddings[index]
+        if tensor.ndim == 0 or tensor.shape[0] not in (logical_rows, padded_rows):
+            raise ValueError(
+                f"{name}: expected {logical_rows} (logical) or {padded_rows} (padded) export rows, "
+                f"got shape {tuple(tensor.shape)}."
+            )
+        if tensor.shape[0] == logical_rows:
+            return tensor
+        return tensor.narrow(0, 0, logical_rows).contiguous()
+
     def can_handle(self, name: str) -> bool:
         return _TABLE_TENSOR.match(name) is not None
 

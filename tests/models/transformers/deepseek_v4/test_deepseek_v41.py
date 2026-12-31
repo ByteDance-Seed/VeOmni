@@ -20,8 +20,10 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.checkpoint.row_crop import checkpoint_row_counts
 from veomni.models.seed_omni.modules.deepseek_v41.llm import modeling as dsv41_llm_modeling
 from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import shrink_layer_schedule
+from veomni.models.transformers.deepseek_v41 import register_deepseek_v41_modeling
 from veomni.models.transformers.deepseek_v41.checkpoint_tensor_converter import (
     convert_deepseek_v41_fqn_to_index_mapping,
     create_deepseek_v41_checkpoint_tensor_converter,
@@ -212,7 +214,7 @@ def test_deepseek_v41_release_source_converter_keys_and_passthrough():
     assert bare_conv.module_key("layers.0.self_attn.q_a_proj.weight") == "layers.0.self_attn.q_a_proj.weight"
 
 
-def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
+def _quantized_engram_config(divisor):
     cfg = _tiny_v41_config(enable_vision=False, enable_engram=True)
     cfg.text_config.engram_layer_ids = [0]
     cfg.text_config.engram_head_dim = 32
@@ -224,15 +226,48 @@ def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
     cfg.ngram_config.head_dim = 32
     cfg.ngram_config.n_heads = 1
     cfg.ngram_config.max_ngram_size = 2
-    cfg.ngram_config.num_embeddings = [16]
+    cfg.ngram_config.num_embeddings = [11]
+    cfg.ngram_config.make_table_rows_divisible_by = divisor
     cfg.ngram_config.weight_quantization = {
         "quant_method": "fp8",
         "weight_block_size": [32, 32],
         "scale_fmt": "ue8m0",
     }
+    return cfg
 
-    model = DeepseekV41ForCausalLM(cfg)
+
+@pytest.mark.parametrize("model_cls", [DeepseekV41ForCausalLM, DeepseekV41Model])
+def test_deepseek_v41_export_crops_engram_without_registration(monkeypatch, model_cls):
+    monkeypatch.delattr(model_cls, "_create_checkpoint_tensor_converter", raising=False)
+    model = model_cls(_quantized_engram_config(divisor=8))
     conv = create_deepseek_v41_checkpoint_tensor_converter(model)
+    table = getattr(model, "model", model).ngram.tables[0]
+    assert table.weight.shape[0] == table.weight_scale.shape[0] == 16
+    exported = dict(conv.export_weights(model, skip_frozen_engram=False))
+    assert exported["layers.0.engram.embed.weight"].shape == table.weight[:11].shape
+    assert exported["layers.0.engram.embed.scale"].shape == table.weight_scale[:11].shape
+
+
+@pytest.mark.parametrize(
+    ("architecture", "prefix", "divisor"),
+    [
+        ("DeepseekV41ForCausalLM", "model.ngram.", 8),
+        ("DeepseekV41Model", "ngram.", 8),
+        ("DeepseekV41Model", "ngram.", 1),
+    ],
+)
+def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales(architecture, prefix, divisor):
+    cfg = _quantized_engram_config(divisor)
+    model_cls = register_deepseek_v41_modeling(architecture)
+    model = model_cls(cfg)
+    conv = create_deepseek_v41_checkpoint_tensor_converter(model)
+    counts = {f"{prefix}tables.0.weight": (11, 16), f"{prefix}tables.0.weight_scale": (11, 16)}
+    assert checkpoint_row_counts(model) == (counts if divisor == 8 else {})
+    params = dict(model.named_parameters())
+    # Distinct row bytes let us compare both FP8 formats exactly on CPU.
+    for name in counts:
+        rows = params[name].view(torch.uint8)
+        rows.copy_(torch.arange(rows.size(0), dtype=torch.uint8)[:, None])
 
     # HF saves must keep native normalized FQNs rather than invoking rollout-only export_weights.
     assert conv.use_export_weights_for_hf_save is False
@@ -244,10 +279,15 @@ def test_deepseek_v41_export_weights_hf_save_flag_and_quantized_engram_scales():
 
     # With skip_frozen_engram=False, quantized Engram weight and weight_scale export together.
     exported = dict(conv.export_weights(model, skip_frozen_engram=False))
-    assert "layers.0.engram.embed.weight" in exported
-    assert "layers.0.engram.embed.scale" in exported
-    assert exported["layers.0.engram.embed.weight"].dtype == model.model.ngram.tables[0].weight.dtype
-    assert exported["layers.0.engram.embed.scale"].dtype == model.model.ngram.tables[0].weight_scale.dtype
+    for local, released in (("weight", "weight"), ("weight_scale", "scale")):
+        param = params[f"{prefix}tables.0.{local}"]
+        actual = exported[f"layers.0.engram.embed.{released}"]
+        assert actual.shape == (11, param.shape[1])
+        assert actual.dtype == param.dtype
+        assert torch.equal(actual.view(torch.uint8), param[:11].view(torch.uint8))
+        assert conv.crop_hf_export_tensor(f"{prefix}tables.0.{local}", actual) is actual
+    other = params[f"{prefix}tables.0.weight"]
+    assert conv.crop_hf_export_tensor("norm.weight", other) is other
 
     # should_quantize filters the n-gram weight and its scale together without dropping one half.
     filtered = dict(

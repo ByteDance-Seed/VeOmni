@@ -328,6 +328,52 @@ def test_a_wrapped_module_reads_only_its_own_keys(hf_root):
     assert converter.should_skip_without_loading("head.weight")
 
 
+def test_hf_source_preserves_ngram_checkpoint_rows(tmp_path):
+    from veomni.checkpoint.row_crop import checkpoint_row_counts
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
+
+    text = {"num_hidden_layers": 2, "engram_layer_ids": [1]}
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": text}))
+    config = DeepseekV41NgramConfig(
+        layer_ids=[1],
+        num_embeddings=[11],
+        max_ngram_size=2,
+        n_heads=1,
+        head_dim=32,
+        hash_vocab_size=8,
+        make_table_rows_divisible_by=8,
+        weight_quantization={"quant_method": "fp8"},
+    )
+    model = DeepseekV41Ngram(config)
+    source = hf_layout.HFSource(str(tmp_path), "deepseek_v41")
+    hf_layout.attach_hf_source_converter(model, source, config.model_type)
+    converter = model._create_checkpoint_tensor_converter(model)
+    assert checkpoint_row_counts(model) == {"tables.0.weight": (11, 16), "tables.0.weight_scale": (11, 16)}
+    for name, param in model.named_parameters():
+        logical = converter.crop_hf_export_tensor(name, param)
+        assert logical.shape == (11, param.shape[1])
+        assert converter.crop_hf_export_tensor(name, logical) is logical
+        for shape in [(), (10, 1), (12, 1), (17, 1)]:
+            with pytest.raises(ValueError, match="export rows"):
+                converter.crop_hf_export_tensor(name, torch.empty(shape))
+    assert converter.crop_hf_export_tensor("token_map", model.token_map) is model.token_map
+
+
+def test_ngram_dequant_export_crops_only_configured_weights():
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import NgramTableDequant
+
+    converter = NgramTableDequant([16, 11], num_embeddings=[11, 11])
+    rows = torch.arange(16).reshape(16, 1)
+    assert torch.equal(converter.crop_hf_export_tensor("tables.0.weight", rows), rows[:11])
+    assert converter.crop_hf_export_tensor("tables.0.weight_scale", rows) is rows
+    assert converter.crop_hf_export_tensor("tables.0.weight\n", rows) is rows
+    with pytest.raises(ValueError, match="export rows"):
+        converter.crop_hf_export_tensor("tables.1.weight", rows[:12])
+    with pytest.raises(ValueError, match="references table 2"):
+        converter.crop_hf_export_tensor("tables.2.weight", rows)
+
+
 def test_auto_dtype_is_the_checkpoint_dtype(hf_root):
     root, _ = hf_root
     model = OmniModel.from_pretrained(str(root), torch_dtype="auto", device_map="cpu")
