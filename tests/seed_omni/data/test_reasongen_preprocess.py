@@ -44,7 +44,7 @@ def _row(**overrides: object) -> dict[str, object]:
 def test_reasongen_r1_emits_caption_plan_and_image():
     constructed, media_refs = conv_preprocess("reasongen_r1", None, _row())
 
-    plan = "First, paint the bike. Next, place the dock."
+    plan = "The goal is to generate an image of A red bike on a dock. First, paint the bike. Next, place the dock."
     assert constructed == [
         ["user", ("text", "A red bike on a dock.")],
         ["assistant", ("text", plan), ("image", None, {_IMG_TAG_KEY: "gen"})],

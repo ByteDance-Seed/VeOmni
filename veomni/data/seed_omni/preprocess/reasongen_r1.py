@@ -43,6 +43,13 @@ def _reasongen_step_by_step(example: Mapping[str, object]) -> str:
     return _reasongen_text(cots.get("step_by_step"), "augmented_cots.step_by_step")
 
 
+def _reasongen_plan(caption: str, step_by_step: str) -> str:
+    """ReasonGen's trace has no opening goal, so state one before ``First, ...``."""
+    if caption[-1] not in ".!?":
+        caption = f"{caption}."
+    return f"The goal is to generate an image of {caption} {step_by_step}"
+
+
 def _reasongen_image_bytes(image: object) -> bytes:
     """Decode a ReasonGen ``image`` cell to raw bytes.
 
@@ -79,7 +86,8 @@ def reasongen_r1_preprocess(conversations, example, **kwargs):
 
     * ``brief_caption`` — the user request. ``raw_prompt`` and ``sft_prompt``
       are ignored.
-    * ``augmented_cots.step_by_step`` — the planning trace, as plain text.
+    * ``augmented_cots.step_by_step`` — the planning trace. ReasonGen starts at
+      ``First, ...`` and has no goal sentence, so this preprocessor adds one.
     * ``image`` — ``data:image/...;base64,...`` target image.
 
     Model chat templates own prompt text and special tokens such as ``<think>``.
@@ -95,6 +103,6 @@ def reasongen_r1_preprocess(conversations, example, **kwargs):
     image = _reasongen_image_bytes(example.get("image"))
     constructed = [
         ["user", ("text", caption)],
-        ["assistant", ("text", step_by_step), ("image", None, {_IMG_TAG_KEY: "gen"})],
+        ["assistant", ("text", _reasongen_plan(caption, step_by_step)), ("image", None, {_IMG_TAG_KEY: "gen"})],
     ]
     return constructed, {"image": [image]}
