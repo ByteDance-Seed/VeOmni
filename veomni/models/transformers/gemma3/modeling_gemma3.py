@@ -63,6 +63,7 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask, create_sliding_window_causal_mask
 from veomni.ops import VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
+from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs, FusedLinearAuxOutputMixin
 
 
@@ -584,28 +585,51 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
+        generated_positions = position_ids is None
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        # --- Patch.1 ---
+        # Mask builders must follow this instance's attention impl.
+        for layer in self.layers[: self.config.num_hidden_layers]:
+            handle = getattr(getattr(layer, "self_attn", None), "veomni_attn", None)
+            if handle is not None:
+                attn_impl = handle.impl
+                break
+        else:
+            attn_impl = self.config.ops_config.attn_implementation
+        # The collator already identified padding and packed boundaries on
+        # CPU. Do not ask HF to reduce the same device tensors again.
+        mask_positions = position_ids
+        if (
+            IS_NPU_AVAILABLE
+            and inputs_embeds.device.type == "npu"
+            and not kwargs.get("gemma3_vision_mask", False)
+            and attn_impl == "veomni_flash_attention_2"
+            and not self.config.use_bidirectional_attention
+            and "sliding_attention" in self.config.layer_types
+        ):
+            # Share host segment boundaries across local and full layers, including recomputation.
+            kwargs["gemma3_text_metadata"] = {"generated_positions": generated_positions}
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            # --- Patch.1 ---
-            # Mask builders must follow this instance's attention impl.
-            for layer in self.layers[: self.config.num_hidden_layers]:
-                handle = getattr(getattr(layer, "self_attn", None), "veomni_attn", None)
-                if handle is not None:
-                    attn_impl = handle.impl
-                    break
-            else:
-                attn_impl = self.config.ops_config.attn_implementation
+            if "gemma3_text_metadata" in kwargs:
+                if (
+                    kwargs.get("attention_mask_is_all_ones") is True
+                    and torch.is_tensor(attention_mask)
+                    and attention_mask.ndim == 2
+                ):
+                    attention_mask = None
+                if kwargs.get("cu_seq_lens_q") is not None or generated_positions:
+                    mask_positions = None
             mask_kwargs = {
                 **kwargs,
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "cache": cache,
-                "position_ids": position_ids,
+                "position_ids": mask_positions,
                 "attn_implementation": attn_impl,
             }
             sliding_mask_kwargs = mask_kwargs.copy()
@@ -956,6 +980,13 @@ class Gemma3Model(Gemma3PreTrainedModel):
                 attention_mask_is_all_ones=lm_kwargs.get("attention_mask_is_all_ones"),
             )
 
+        if (
+            IS_NPU_AVAILABLE
+            and inputs_embeds.device.type == "npu"
+            and (pixel_values is not None or token_type_ids is not None)
+            and self.language_model.layers[0].self_attn.veomni_attn.impl == "veomni_flash_attention_2"
+        ):
+            lm_kwargs["gemma3_vision_mask"] = True
         outputs = self.language_model(
             attention_mask=causal_mask_mapping,
             position_ids=position_ids,
