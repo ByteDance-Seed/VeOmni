@@ -1,0 +1,80 @@
+# Per-module recipe for DeepSeek-V4.1-Flash Stage 2 (offline_training).
+# vision / ngram / llm mix in OfflineEncodingMixin so OmniModuleRuntime keeps
+# them on meta without loading weights; text_encoder is frozen; only mtp trains.
+
+deepseek_v41_vision:
+  model_path: deepseek_v41_vision
+
+deepseek_v41_ngram:
+  model_path: deepseek_v41_ngram
+
+deepseek_v41_llm:
+  model_path: deepseek_v41_llm
+
+deepseek_v41_text_encoder:
+  model_path: deepseek_v41_text_encoder
+  model_config:
+    freeze: true
+  ops_implementation:
+    cross_entropy_loss_implementation: chunk_loss
+  accelerator:
+    cp_size: 1
+    ulysses_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: false
+      mixed_precision:
+        enable: false
+    gradient_checkpointing:
+      enable: false
+
+deepseek_v41_mtp:
+  model_path: deepseek_v41_mtp
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  model_config:
+    dspark_block_size: 5
+    num_nextn_predict_layers: 3
+    detach_backbone: true
+    freeze: false
+  ops_implementation:
+    moe_implementation: fused_triton
+    linear_implementation: eager
+    gated_mlp_implementation: liger_kernel
+    kv_round_implementation: none
+    mhc_implementation: tilelang
+    dsa_attention_implementation: tilelang
+    rotary_pos_emb_implementation: triton
+    rms_norm_implementation: liger_kernel
+  optimizer:
+    type: muon
+    lr: 4.0e-5
+    lr_start: 4.0e-7
+    lr_min: 4.0e-6
+    lr_warmup_ratio: 0.10
+    lr_decay_style: cosine
+    lr_decay_ratio: 1.0
+    weight_decay: 0.1
+    muon_lr: 4.0e-5
+    muon_momentum: 0.95
+    muon_nesterov: true
+    muon_weight_decay: 0.1
+    muon_expert_zero_comm: true
+    muon_ns_implementation: std
+    muon_head_group_size: 1
+    muon_head_split_modules:
+      - self_attn.wq_b
+  accelerator:
+    cp_size: 1
+    ulysses_size: 1
+    ep_size: 8
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false

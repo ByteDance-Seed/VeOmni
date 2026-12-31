@@ -55,6 +55,7 @@ from veomni.distributed.sequence_parallel import (
 from veomni.ops import VeomniOp
 
 from ....mixins.base_mixin import BaseMixin
+from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ....mixins.training_module_mixin import (
     TrainingModuleMixin,
     packed_pre_forward,
@@ -496,7 +497,7 @@ class TrainingMixin(TrainingModuleMixin):
         }
 
 
-class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
+class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, OfflineEncodingMixin, PretrainedOmniModule):
     """DeepSeek-V4.1 vision tower: ViT + aligner + the three learned span delimiters."""
 
     config_class = DeepseekV41VisionEncoderConfig

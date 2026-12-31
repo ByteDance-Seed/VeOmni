@@ -39,7 +39,7 @@ from ...base.llm_packing import item_token_len
 from ...base.packing import shift_packed_labels
 from ...base.sp_shard import sp_local_len, sp_valid_in_window
 from ...text_encoder.modeling import TextEncoder
-from ..llm.modeling import resolve_module_op_impl
+from ..llm.modeling import DSPARK_ONLY_KEY, resolve_module_op_impl
 from .chat_template import DeepseekV41ChatTemplate
 from .configuration import DeepseekV41TextEncoderConfig
 from .processing import DeepseekV41TextEncoderPreprocessor
@@ -83,9 +83,32 @@ class TrainingMixin(TrainingModuleMixin):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        packed = super().decode_pre(conversation_list)
+        dspark_only = False
+        for sample in conversation_list or []:
+            for part in sample:
+                if part.is_dummy:
+                    continue
+                if DSPARK_ONLY_KEY in part.meta:
+                    dspark_only = bool(part.meta.pop(DSPARK_ONLY_KEY))
+                break
+            else:
+                continue
+            break
+
         ps = get_parallel_state()
         sp_sharded = ps.sp_size > 1 and ps.skip_sp_gather_between_modules
+        if dspark_only:
+            self._conversation_carrier = conversation_list
+            shift_labels = self._build_decode_shift_labels(conversation_list, ps if sp_sharded else None).to(
+                device=self.device, non_blocking=True
+            )
+            packed: Dict[str, Any] = {
+                "hidden_states": None,
+                "shift_labels": shift_labels,
+                "return_logits": False,
+            }
+        else:
+            packed = super().decode_pre(conversation_list)
         dspark_hidden = self._pack_dspark_rows(conversation_list, "dspark_hidden", sp_sharded=sp_sharded)
         if dspark_hidden is not None:
             packed["dspark_hidden_states"] = dspark_hidden
@@ -229,6 +252,27 @@ class TrainingMixin(TrainingModuleMixin):
                         f"{tuple(hidden_states.shape[:-1])}. Scatter and decode must walk "
                         "the same non-dummy conversation parts."
                     )
+        if hidden_states is None:
+            if dspark_hidden_states is None:
+                return {"loss": None, "logits": None}
+            if dspark_markov_bias is None or mtp_labels is None:
+                raise RuntimeError(
+                    "DSpark hidden states reached decode without dspark_markov_bias / mtp_labels; "
+                    "the draft CE is only defined with the Markov residual on the draft-slot labels."
+                )
+            mtp_loss, mtp_loss_tokens = self._dspark_loss(
+                dspark_hidden_states,
+                dspark_markov_bias,
+                mtp_labels,
+                dspark_markov_head_weight,
+                detach_lm_head=dspark_detach_lm_head,
+            )
+            return {
+                "loss": None,
+                "logits": None,
+                "mtp_loss": mtp_loss,
+                "mtp_loss_tokens": mtp_loss_tokens,
+            }
         outputs = super().decode(hidden_states=hidden_states, labels=labels, shift_labels=shift_labels, **kwargs)
         if dspark_hidden_states is None or outputs.get("loss") is None:
             return outputs
