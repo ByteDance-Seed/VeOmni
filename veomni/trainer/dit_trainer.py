@@ -187,7 +187,12 @@ class DiTModelRuntime(VeOmniModelRuntime):
     def _build_model(self):
         logger.info_rank0("Build model")
         args: DiTModelArguments = self.args
-        dit_config = build_config(args.config_path, ops_implementation=args.ops_implementation, **args.model_config)
+        dit_config = build_config(
+            args.config_path,
+            ops_implementation=args.ops_implementation,
+            modeling_backend=args.modeling_backend,
+            **args.model_config,
+        )
         self.model_config = dit_config
         logger.info_rank0(f"Detected DiT model type: {dit_config.model_type}.")
         self._build_condition_model(dit_config.condition_model_type)
@@ -200,6 +205,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
                 init_device=args.accelerator.init_device,
                 ops_implementation=args.ops_implementation,
                 config_kwargs=args.model_config,
+                modeling_backend=args.modeling_backend,
             )
             self.model_config = getattr(self.model, "config", None)
         else:

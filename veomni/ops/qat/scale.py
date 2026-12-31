@@ -12,11 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared FP8 scale-storage pairing checks for QAT quantizers."""
+"""Shared FP8/FP4 scale constants and storage pairing checks for QAT quantizers."""
 
 from __future__ import annotations
 
 import torch
+
+
+FP4_MAX = 6.0
+FP8_MAX = 448.0
+
+#: Anti-cliff UE8M0 scale divisors used when quantizing FP32 master weights directly
+#: (without BF16 intermediate rounding).
+#:
+#: * MXFP4 (E2M1) representable magnitudes are ``{0, 0.5, 1, 1.5, 2, 3, 4, 6}``,
+#:   so every block in a published checkpoint sits at ``amax / scale in {3.0, 4.0, 6.0}``.
+#:   The exact midpoint between ``6.0`` (scale ``1``) and ``8.0 = 4.0 * 2`` (scale ``2``)
+#:   is ``7.0`` (equivalent to Even/RTNE E8M0 scale rounding): any value in ``(6.0, 7.0]``
+#:   would still round back to ``6.0`` even after doubling the scale, so keeping scale ``1``
+#:   up to ``7.0`` is strictly Pareto-optimal while keeping Step-0 checkpoints 100%
+#:   bit-identical and eliminating the ``6.0 * 2^k + eps`` scale-doubling cliff.
+#: * MXFP8 (E4M3) discrete magnitudes above ``224.0`` start at ``240.0``, so the exact
+#:   midpoint between ``448.0`` and ``480.0 = 240.0 * 2`` is ``464.0``, keeping Step-0
+#:   quantization 100% bit-identical while preventing ``448.0 * 2^k + eps`` scale flips.
+FP4_SHIFTED_SCALE_DIVISOR = 7.0
+FP8_SHIFTED_SCALE_DIVISOR = 464.0
+
+
+def resolve_fp4_scale_divisor(dtype: torch.dtype) -> float:
+    """Resolve the UE8M0 scale divisor for MXFP4 weight quantization."""
+    return FP4_SHIFTED_SCALE_DIVISOR if dtype == torch.float32 else FP4_MAX
+
+
+def resolve_fp8_scale_divisor(dtype: torch.dtype, scale_fmt: str | None) -> float:
+    """Resolve the scale divisor for blockwise FP8 weight quantization."""
+    if dtype == torch.float32 and scale_fmt == "ue8m0":
+        return FP8_SHIFTED_SCALE_DIVISOR
+    return FP8_MAX
 
 
 def validate_fp8_scale_pairing(scale_fmt: str | None, scale_dtype: torch.dtype) -> None:

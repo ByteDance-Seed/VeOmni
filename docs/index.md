@@ -24,6 +24,7 @@ get_started/installation/install_ascend_arm.md
 
 usage/arguments.md
 usage/ops.md
+usage/gdn_gated_rmsnorm_triton.md
 usage/parallelism.md
 usage/checkpoint.md
 usage/trainer.md
@@ -70,6 +71,7 @@ examples/ltx-2.3.md
 examples/qwen3_dpo.md
 examples/seed_oss.md
 examples/kimi_k3.md
+examples/plugins.md
 ```
 
 ```{toctree}

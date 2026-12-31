@@ -26,7 +26,6 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ..utils import logging
 from ..utils.device import IS_XPU_AVAILABLE
-from ..utils.env import get_env
 from .kernels.attention.mask.eager import eager_attention_mask_builder
 from .kernels.attention.mask.flash import flash_attention_mask_builder
 from .kernels.attention.mask.flex import flex_attention_mask_builder
@@ -237,12 +236,8 @@ def apply_veomni_attention_patch() -> None:
 def apply_ops_patch() -> None:
     """Install the process-wide integrations used by registered operations.
 
-    No-op when ``MODELING_BACKEND=hf``. Safe to call more than once.
+    Safe to call more than once.
     """
-    if get_env("MODELING_BACKEND") == "hf":
-        logger.info_rank0("Skip applying ops patch. Using huggingface transformers backend.")
-        return
-
     apply_veomni_attention_patch()
 
 

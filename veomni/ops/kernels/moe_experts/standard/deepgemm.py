@@ -18,19 +18,21 @@ from .....distributed.parallel_state import get_parallel_state
 from ..shared.activation import is_silu
 
 
-def _experts(x, counts, fc1, fc2, swiglu_limit, recompute_weights=(True, True), free_input=False, layout=None):
+def _experts(
+    x, counts, fc1, fc2, swiglu_limit, recompute_weights=(True, True), free_input=False, layout=None, block_size=128
+):
     from ..shared.deepgemm import GroupedLayout, GroupedLinear, RecomputedSwiGLU
 
     if layout is None:
         layout = GroupedLayout.from_counts(counts, x.device)
-    projected = GroupedLinear.apply(x, fc1, layout, recompute_weights[0], free_input)
+    projected = GroupedLinear.apply(x, fc1, layout, recompute_weights[0], free_input, block_size)
     del x
     return GroupedLinear.apply(
-        RecomputedSwiGLU.apply(projected, swiglu_limit), fc2, layout, recompute_weights[1], True
+        RecomputedSwiGLU.apply(projected, swiglu_limit), fc2, layout, recompute_weights[1], True, block_size
     )
 
 
-def _deepgemm_expert_math(tokens, cumsum, fc1, fc2, swiglu_limit, recompute_weights=(True, True)):
+def _deepgemm_expert_math(tokens, cumsum, fc1, fc2, swiglu_limit, recompute_weights=(True, True), block_size=128):
     """The per-rank FP8 expert GEMMs, in the shape ``dispatch_to_ep_class`` provides.
 
     ``dispatch_to_ep_class`` hands over a *cumulative* token count, while
@@ -47,7 +49,9 @@ def _deepgemm_expert_math(tokens, cumsum, fc1, fc2, swiglu_limit, recompute_weig
         )
     else:
         counts = cumsum_to_counts(cumsum)
-    return _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights)
+    if block_size == 128:
+        return _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights)
+    return _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights, block_size=block_size)
 
 
 def _ep_forward(
@@ -60,6 +64,7 @@ def _ep_forward(
     swiglu_limit,
     recompute_weights=(True, True),
     assume_distinct_experts=False,
+    block_size=128,
 ):
     """Dispatch tokens across EP ranks, run FP8 local experts, and combine outputs."""
     if assume_distinct_experts:
@@ -147,7 +152,17 @@ def _ep_forward(
         tokens = received.index_select(0, perm_idx)
         del received, perm_idx
 
-        outputs = _experts(tokens, counts, fc1, fc2, swiglu_limit, recompute_weights, free_input=True, layout=layout)
+        outputs = _experts(
+            tokens,
+            counts,
+            fc1,
+            fc2,
+            swiglu_limit,
+            recompute_weights,
+            free_input=True,
+            layout=layout,
+            block_size=block_size,
+        )
         del tokens, layout
 
         sorted_outputs = outputs.index_select(0, unperm_idx)
@@ -181,6 +196,7 @@ def _ep_forward(
         fc2,
         swiglu_limit,
         recompute_weights,
+        block_size,
     )
 
 
@@ -198,6 +214,7 @@ def wrapper(
     assume_distinct_experts: bool = False,
     # DeepGEMM currently implements FP8 only; any other dtype raises below.
     dtype: str = "fp8",
+    block_size: int | None = None,
     activation: str = "silu",
 ) -> Tensor:
     """Run FP8 expert GEMMs with BF16 inputs, outputs and first-order gradients.
@@ -211,6 +228,8 @@ def wrapper(
     """
     if dtype != "fp8":
         raise ValueError(f"moe_implementation='deepgemm' currently supports dtype='fp8' only, got {dtype!r}.")
+    if block_size is not None and (type(block_size) is not int or block_size not in (32, 128)):
+        raise ValueError(f"moe_implementation='deepgemm' supports block_size in (32, 128), got {block_size!r}.")
     if not is_silu(activation):
         # Refused here, before any of the FP8 math, because this is where the
         # quantization is decided. ``RecomputedSwiGLU`` computes SiLU inside the
@@ -245,26 +264,38 @@ def wrapper(
         raise ValueError("Expert indices must be int64 and routing weights must be floating point.")
     if selected_experts.device != hidden_states.device or routing_weights.device != hidden_states.device:
         raise ValueError("Routing tensors must be on the same device as hidden_states.")
+    from .....distributed.fsdp2.low_precision_weight import unwrap_gathered_weight
+    from ..shared.deepgemm import validate_deepgemm_block_size
+
+    width = validate_deepgemm_block_size(block_size, hidden_states.device)
     merged = fc1_1_2_weight.numel() != 0
     split = fc1_1_weight.numel() != 0 or fc1_2_weight.numel() != 0
     if merged == split or (split and (fc1_1_weight.numel() == 0 or fc1_2_weight.numel() == 0)):
         raise ValueError("Provide either both split fc1 weights or merged fc1 weights, not both or neither.")
-    fc1 = fc1_1_2_weight if merged else torch.cat((fc1_1_weight, fc1_2_weight), dim=1)
-    if fc1.ndim != 3 or fc2_weight.ndim != 3:
+    fc1_src = (
+        unwrap_gathered_weight(fc1_1_2_weight)
+        if merged
+        else torch.cat((unwrap_gathered_weight(fc1_1_weight), unwrap_gathered_weight(fc1_2_weight)), dim=1)
+    )
+    fc2_src = unwrap_gathered_weight(fc2_weight)
+    if fc1_src.ndim != 3 or fc2_src.ndim != 3:
         raise ValueError("Expert weights must have shapes [E,2*I,H] and [E,H,I].")
-    e, h, intermediate = fc2_weight.shape
-    if fc1.shape != (e, 2 * intermediate, h) or hidden_states.shape[1] != h:
+    e, h, intermediate = fc2_src.shape
+    if fc1_src.shape != (e, 2 * intermediate, h) or hidden_states.shape[1] != h:
         raise ValueError("Incompatible expert weights or hidden dimension.")
-    if min(e, h, intermediate) == 0 or h % 128 or intermediate % 128:
-        raise ValueError("FP8 MoE requires positive dimensions and hidden/intermediate multiples of 128.")
-    for weight in (fc1, fc2_weight):
-        if weight.dtype != torch.bfloat16 or weight.device != hidden_states.device:
-            raise ValueError("FP8 MoE weights must be BF16 and on the same device as hidden_states.")
+    if min(e, h, intermediate) == 0 or h % width or intermediate % width:
+        raise ValueError(f"FP8 MoE requires positive dimensions and hidden/intermediate multiples of {width}.")
+    for weight in (fc1_src, fc2_src):
+        if weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != hidden_states.device:
+            raise ValueError("FP8 MoE weights must be BF16 or FP32 and on the same device as hidden_states.")
     # Reuse only parameter storage: casts, QAT, concat and contiguous copies
     # can otherwise keep a larger BF16 temporary alive than the FP8 cache.
     # FSDP2 repopulates its unsharded Parameter before the backward hook.
-    recompute_weights = tuple(isinstance(w, torch.nn.Parameter) and w.is_contiguous() for w in (fc1, fc2_weight))
-    fc1, fc2 = fc1.contiguous(), fc2_weight.contiguous()
+    recompute_weights = (
+        merged and isinstance(fc1_1_2_weight, torch.nn.Parameter) and fc1_src.is_contiguous(),
+        isinstance(fc2_weight, torch.nn.Parameter) and fc2_src.is_contiguous(),
+    )
+    fc1, fc2 = fc1_src.contiguous(), fc2_src.contiguous()
     if get_parallel_state().ep_enabled:
         if e * get_parallel_state().ep_size != num_experts:
             raise ValueError("The EP-local expert weight count does not match num_experts / ep_size.")
@@ -278,6 +309,7 @@ def wrapper(
             swiglu_limit,
             recompute_weights,
             assume_distinct_experts,
+            block_size=width,
         )
     if e != num_experts:
         raise ValueError("Expert weights must contain num_experts experts when EP is disabled.")
@@ -289,7 +321,7 @@ def wrapper(
     if counts.numel() != num_experts:
         raise ValueError("Expert indices must be less than num_experts.")
     x = hidden_states.index_select(0, token_indices)
-    y = _experts(x, counts, fc1, fc2, swiglu_limit, recompute_weights)
+    y = _experts(x, counts, fc1, fc2, swiglu_limit, recompute_weights, block_size=width)
     weights = routing_weights.reshape(-1).index_select(0, order)
     weighted = (y * weights[:, None]).to(hidden_states.dtype)
     return torch.zeros_like(hidden_states).index_add(0, token_indices, weighted)
@@ -306,20 +338,38 @@ def all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op):
     if dtype != "fp8":
         return None
 
-    from .....distributed.fsdp2.low_precision_all_gather import build_deepgemm_fp8_expert_hook
+    from .....distributed.fsdp2.low_precision_all_gather import (
+        build_deepgemm_fp8_expert_hook,
+        build_fp32_all_gather_hook,
+    )
     from ....registry import AllGatherSpec
 
+    params = [(name, p) for name, p in owner.named_parameters(recurse=False) if p.ndim == 3 and p.is_floating_point()]
+    if len(params) == 3:
+        # Split fc1_1 / fc1_2 / fc2 experts concatenate fc1 before quantizing, so transport raw FP32.
+        prefix = f"{path}." if path else ""
+        targets = tuple((f"{prefix}{param_name}", param) for param_name, param in params)
+        return AllGatherSpec(
+            dtype="fp32",
+            collect_targets=lambda: targets,
+            build_hook=build_fp32_all_gather_hook,
+            key=("deepgemm_moe", "fp32"),
+        )
+
+    from functools import partial
+
+    block_size = op.kwargs.get("block_size") or 128
+
     def collect_targets():
-        params = list(owner.named_parameters(recurse=False))
-        if len(params) != 2 or any(p.ndim != 3 for _, p in params):
+        all_params = list(owner.named_parameters(recurse=False))
+        if len(all_params) != 2 or any(p.ndim != 3 for _, p in all_params):
             raise ValueError(f"FP8 all-gather requires two merged expert weights: {path}.")
         prefix = f"{path}." if path else ""
-        return tuple((f"{prefix}{param_name}", param) for param_name, param in params)
+        return tuple((f"{prefix}{param_name}", param) for param_name, param in all_params)
 
     return AllGatherSpec(
         dtype="fp8",
         collect_targets=collect_targets,
-        build_hook=build_deepgemm_fp8_expert_hook,
-        key=("deepgemm_moe", "fp8"),
-        reject_unselected_aliases=True,
+        build_hook=partial(build_deepgemm_fp8_expert_hook, block_size=block_size),
+        key=("deepgemm_moe", "fp8", block_size),
     )

@@ -143,7 +143,7 @@ def test_gate_rejects_a_native_config_adapted_by_the_builder(monkeypatch):
     """The failure the direct tests miss: the adapted class has no model hook."""
     _enable_npu_cp(monkeypatch)
     load_model = Mock(return_value=torch.nn.Identity())
-    monkeypatch.setattr(auto_module, "get_loader", lambda config: SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(auto_module, "get_loader", lambda config, **_kw: SimpleNamespace(load_model=load_model))
     ops = _npu_ops_for_cp()
     ops["dsa_attention_implementation"] = "tilelang"
 
@@ -158,7 +158,7 @@ def test_gate_rejects_a_native_config_adapted_by_the_builder(monkeypatch):
 def test_gate_admits_a_native_config_adapted_by_the_builder(monkeypatch):
     _enable_npu_cp(monkeypatch)
     load_model = Mock(return_value=torch.nn.Identity())
-    monkeypatch.setattr(auto_module, "get_loader", lambda config: SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(auto_module, "get_loader", lambda config, **_kw: SimpleNamespace(load_model=load_model))
 
     model = auto_module.build_foundation_model(
         NativeDSV4Config(), init_device="cpu", ops_implementation=_installed_ops(_npu_ops_for_cp())
