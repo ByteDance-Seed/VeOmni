@@ -119,7 +119,10 @@ def get_checkpoint_path(output_dir, is_local_rank0: bool, ckpt_manager: str):
     else:  # OmniStore or BCP
         iteration = get_last_iteration(output_dir, is_local_rank0)
 
-    if not iteration:
+    # ``dcp_get_last_iteration`` returns ``None`` when no completed step exists and
+    # ``0`` for a complete ``global_step_0``; the legacy managers treat ``0`` as
+    # "no checkpoint".
+    if iteration is None or (ckpt_manager != "dcp" and iteration == 0):
         logger.warning_rank0("Failed to find latest checkpoint path, will start training from step 0...")
         return None
 
