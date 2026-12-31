@@ -48,14 +48,14 @@ _DEVICE_PEAK_FLOPS_TABLE: tuple[tuple[str, float], ...] = (
     ("L20", 119.5e12),
     ("RTX 5090", 209.5e12),
     ("RTX 4090", 165.2e12),
-    ("RTX 3070 Ti", 21.75e12),
-    # AMD ROCm Instinct
+    # AMD ROCm Instinct (per logical device / GCD)
     ("MI355X", 2500e12),
     ("MI350X", 2300e12),
     ("MI325X", 1307.4e12),
     ("MI300X", 1307.4e12),
     ("MI300A", 980.6e12),
-    ("MI250", 362.1e12),
+    ("MI250X", 191.5e12),
+    ("MI250", 181.05e12),
     # Huawei Ascend NPU
     ("910C", 750e12),
     ("910B", 354e12),

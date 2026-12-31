@@ -601,6 +601,9 @@ class BaseTrainer(Stateful, ABC):
             callback.on_train_begin(self.state)
 
     def on_train_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.finalize(self.state)
         for callback in self._callbacks:
             callback.on_train_end(self.state)
 
@@ -869,7 +872,9 @@ class BaseTrainer(Stateful, ABC):
 
             self.on_train_end()
         finally:
-            self.comm_audit_callback.cleanup()
+            comm_audit_cb = getattr(self, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
 
         if "data_iterator" in locals() and args.data.dataloader.use_background_prefetcher:
             self.data_iterator.stop()

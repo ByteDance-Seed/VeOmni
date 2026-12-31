@@ -194,7 +194,9 @@ class TextTrainer:
 
             self.on_train_end()
         finally:
-            self.base.comm_audit_callback.cleanup()
+            comm_audit_cb = getattr(self.base, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()

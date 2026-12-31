@@ -50,6 +50,7 @@ class CommAuditCallback(Callback):
         self.auditor = None
         self.steps = 0
         self._pending_metrics = None
+        self._last_completed_step: int | None = None
 
     def on_step_begin(self, state: TrainerState, **kwargs):
         if self.window is None:
@@ -111,6 +112,10 @@ class CommAuditCallback(Callback):
             output.mkdir(parents=True, exist_ok=True)
             (output / "comm_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
+    def finalize(self, state: TrainerState) -> None:
+        """Finalize an active audit window before train-end checkpoint/export callbacks run."""
+        self._finish(state)
+
     def cleanup(self) -> None:
         """Idempotently remove process-global hooks without cross-rank collectives."""
         if self.auditor is not None:
@@ -142,20 +147,22 @@ class CommAuditCallback(Callback):
         train = getattr(getattr(self.trainer, "args", None), "train", None)
         if train is None or getattr(train, "global_rank", 0) != 0:
             return
+        step = self._last_completed_step if self._last_completed_step is not None else state.global_step
         wandb_cfg = getattr(train, "wandb", None)
         if getattr(wandb_cfg, "enable", False):
             import wandb
 
-            wandb.log(metrics, step=state.global_step)
+            wandb.log(metrics, step=step)
         tb_cb = getattr(self.trainer, "tensorboard_callback", None) or getattr(
             getattr(self.trainer, "base", None), "tensorboard_callback", None
         )
         writer = getattr(tb_cb, "writer", None)
         if writer is not None:
             for key, value in metrics.items():
-                writer.add_scalar(key, float(value), state.global_step)
+                writer.add_scalar(key, float(value), step)
 
     def on_step_end(self, state: TrainerState, **kwargs):
+        self._last_completed_step = state.global_step
         if self.window is not None:
             final_step = self._final_planned_step()
             if state.global_step == self.window[1] - 1 or (final_step is not None and state.global_step >= final_step):

@@ -500,6 +500,9 @@ class OmniTrainer:
         self._run_callbacks("train_begin")
 
     def on_train_end(self):
+        comm_audit_cb = getattr(self, "comm_audit_callback", None)
+        if comm_audit_cb is not None:
+            comm_audit_cb.finalize(self.state)
         self._run_callbacks("train_end")
 
     def on_epoch_begin(self):
@@ -708,7 +711,9 @@ class OmniTrainer:
 
             self.on_train_end()
         finally:
-            self.comm_audit_callback.cleanup()
+            comm_audit_cb = getattr(self, "comm_audit_callback", None)
+            if comm_audit_cb is not None:
+                comm_audit_cb.cleanup()
         if self.offline_cache_writer is not None:
             self.offline_cache_writer.finalize()
 
