@@ -38,6 +38,24 @@ from ...linear.shared.deepinfer import (
 SUPPORTED_DTYPES = ("fp4",)
 
 
+def _triton_grouped_launch_config(
+    max_m: int,
+    n_out: int,
+    n_experts: int,
+    *,
+    n_tokens: int,
+    is_sm100: bool,
+) -> tuple[tuple[int, int], int, int]:
+    """Compute ``(grid, block_m, block_n)`` for ``_grouped_fp8_fp4_gemm_kernel`` without device sync."""
+    block_m = 16 if (max_m <= 16 or is_sm100) else (32 if max_m <= 32 else 64)
+    max_bn = 64 if n_tokens <= 64 else 128
+    next_pow2 = 1 << (n_out - 1).bit_length() if n_out > 0 else 1
+    block_n = min(max_bn, max(32, next_pow2))
+    m_tiles = (max_m + block_m - 1) // block_m
+    n_tiles = (n_out + block_n - 1) // block_n
+    return (m_tiles * n_tiles, n_experts), block_m, block_n
+
+
 class DeepInferEPExperts:
     """Local-expert FP4 GEMM execution for ``deepinfer`` (EP and non-EP).
 
@@ -58,18 +76,7 @@ class DeepInferEPExperts:
     ) -> Tensor:
         """Run ``[T_local, H]`` -> ``[T_local, H]`` grouped by local expert over FP4 slabs."""
         n_tokens = permute_tokens.shape[0]
-        alloc_fn = torch.zeros if n_tokens <= 64 else torch.empty
-        outputs = alloc_fn(
-            n_tokens,
-            down.shape[1],
-            dtype=permute_tokens.dtype,
-            device=permute_tokens.device,
-        )
-        if n_tokens == 0:
-            return outputs
-
         triton_available = has_triton()
-        boundaries = getattr(cumsum, "_cpu_tolist", None)
         use_triton_grouped = (
             IS_CUDA_AVAILABLE
             and triton_available
@@ -78,8 +85,48 @@ class DeepInferEPExperts:
             and permute_tokens.shape[-1] % QUANT_BLOCK_SIZE == 0
             and down.shape[-1] % QUANT_BLOCK_SIZE == 0
         )
-        if boundaries is None and not (use_triton_grouped and n_tokens <= 64):
+
+        deep_gemm = None
+        grouped_layout_cls = None
+        if (
+            n_tokens > 64
+            and IS_CUDA_AVAILABLE
+            and permute_tokens.is_cuda
+            and permute_tokens.dtype == torch.bfloat16
+            and get_gpu_compute_capability(permute_tokens.device) == 100
+            and permute_tokens.shape[-1] >= 128
+            and permute_tokens.shape[-1] % 128 == 0
+            and down.shape[-1] >= 128
+            and down.shape[-1] % 128 == 0
+        ):
+            try:
+                import deep_gemm as _deep_gemm
+
+                from ..shared.deepgemm import GroupedLayout as _GroupedLayout
+
+                if hasattr(_deep_gemm, "m_grouped_fp8_fp4_gemm_nt_contiguous"):
+                    deep_gemm = _deep_gemm
+                    grouped_layout_cls = _GroupedLayout
+            except ImportError:
+                pass
+
+        # Only materialize host expert boundaries when a backend actually needs them
+        # (SM100 DeepGEMM GroupedLayout or the per-expert TileLang fallback); the
+        # Triton grouped kernel reads ``cumsum`` directly on device with zero D2H sync.
+        boundaries = getattr(cumsum, "_cpu_tolist", None)
+        needs_host_boundaries = deep_gemm is not None or not use_triton_grouped
+        if boundaries is None and needs_host_boundaries and n_tokens > 0:
             boundaries = cumsum.tolist()
+
+        alloc_fn = torch.zeros if (boundaries is None or n_tokens <= 64) else torch.empty
+        outputs = alloc_fn(
+            n_tokens,
+            down.shape[1],
+            dtype=permute_tokens.dtype,
+            device=permute_tokens.device,
+        )
+        if n_tokens == 0:
+            return outputs
 
         active_slices: list[tuple[int, int, int]] = []
         if boundaries is not None:
@@ -92,61 +139,43 @@ class DeepInferEPExperts:
             if not active_slices:
                 return outputs
 
-        if (
-            IS_CUDA_AVAILABLE
-            and permute_tokens.is_cuda
-            and n_tokens > 64
-            and permute_tokens.dtype == torch.bfloat16
-            and get_gpu_compute_capability(permute_tokens.device) == 100
-            and permute_tokens.shape[-1] >= 128
-            and permute_tokens.shape[-1] % 128 == 0
-            and down.shape[-1] >= 128
-            and down.shape[-1] % 128 == 0
-        ):
-            try:
-                import deep_gemm
-
-                from ..shared.deepgemm import GroupedLayout
-            except ImportError:
-                deep_gemm = None
-
-            if deep_gemm is not None and hasattr(deep_gemm, "m_grouped_fp8_fp4_gemm_nt_contiguous"):
-                counts = [0] * gate_up.shape[0]
-                for local_expert, start, end in active_slices:
-                    counts[local_expert] = end - start
-                layout = GroupedLayout.from_counts(torch.tensor(counts, dtype=torch.int64), permute_tokens.device)
-                p = layout.rows.numel()
-                if p > 0:
-                    valid = (layout.rows >= 0).unsqueeze(-1)
-                    safe_rows = layout.rows.clamp_min(0).to(torch.int64)
-                    zero = torch.zeros(1, dtype=permute_tokens.dtype, device=permute_tokens.device)
-                    padded_in = torch.where(valid, permute_tokens.index_select(0, safe_rows), zero)
-                    q_in, s_in = act_quant_ue8m0(padded_in)
-                    gate_up_padded = permute_tokens.new_empty(p, gate_up.shape[1])
-                    with get_torch_device().device(permute_tokens.device):
-                        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
-                            (q_in, ue8m0_to_fp32(s_in)),
-                            (gate_up.view(torch.int8), ue8m0_to_fp32(gate_up_scale)),
-                            gate_up_padded,
-                            layout.groups,
-                            recipe_a=(1, QUANT_BLOCK_SIZE),
-                            recipe_b=(1, QUANT_BLOCK_SIZE),
-                        )
-                    unpadded_gu = gate_up_padded.index_select(0, layout.unpad)
-                    gated = apply_gate(unpadded_gu)
-                    padded_gated = torch.where(valid, gated.index_select(0, safe_rows), zero)
-                    q_gated, s_gated = act_quant_ue8m0(padded_gated)
-                    down_padded = permute_tokens.new_empty(p, down.shape[1])
-                    with get_torch_device().device(permute_tokens.device):
-                        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
-                            (q_gated, ue8m0_to_fp32(s_gated)),
-                            (down.view(torch.int8), ue8m0_to_fp32(down_scale)),
-                            down_padded,
-                            layout.groups,
-                            recipe_a=(1, QUANT_BLOCK_SIZE),
-                            recipe_b=(1, QUANT_BLOCK_SIZE),
-                        )
-                    return down_padded.index_select(0, layout.unpad)
+        if deep_gemm is not None and grouped_layout_cls is not None:
+            counts = [0] * gate_up.shape[0]
+            for local_expert, start, end in active_slices:
+                counts[local_expert] = end - start
+            layout = grouped_layout_cls.from_counts(torch.tensor(counts, dtype=torch.int64), permute_tokens.device)
+            p = layout.rows.numel()
+            if p > 0:
+                valid = (layout.rows >= 0).unsqueeze(-1)
+                safe_rows = layout.rows.clamp_min(0).to(torch.int64)
+                zero = torch.zeros(1, dtype=permute_tokens.dtype, device=permute_tokens.device)
+                padded_in = torch.where(valid, permute_tokens.index_select(0, safe_rows), zero)
+                q_in, s_in = act_quant_ue8m0(padded_in)
+                gate_up_padded = permute_tokens.new_empty(p, gate_up.shape[1])
+                with get_torch_device().device(permute_tokens.device):
+                    deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                        (q_in, ue8m0_to_fp32(s_in)),
+                        (gate_up.view(torch.int8), ue8m0_to_fp32(gate_up_scale)),
+                        gate_up_padded,
+                        layout.groups,
+                        recipe_a=(1, QUANT_BLOCK_SIZE),
+                        recipe_b=(1, QUANT_BLOCK_SIZE),
+                    )
+                unpadded_gu = gate_up_padded.index_select(0, layout.unpad)
+                gated = apply_gate(unpadded_gu)
+                padded_gated = torch.where(valid, gated.index_select(0, safe_rows), zero)
+                q_gated, s_gated = act_quant_ue8m0(padded_gated)
+                down_padded = permute_tokens.new_empty(p, down.shape[1])
+                with get_torch_device().device(permute_tokens.device):
+                    deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                        (q_gated, ue8m0_to_fp32(s_gated)),
+                        (down.view(torch.int8), ue8m0_to_fp32(down_scale)),
+                        down_padded,
+                        layout.groups,
+                        recipe_a=(1, QUANT_BLOCK_SIZE),
+                        recipe_b=(1, QUANT_BLOCK_SIZE),
+                    )
+                return down_padded.index_select(0, layout.unpad)
 
         q_tokens, s_tokens = act_quant_ue8m0(permute_tokens)
         gate_up_out = alloc_fn(
@@ -156,19 +185,16 @@ class DeepInferEPExperts:
             device=permute_tokens.device,
         )
         if use_triton_grouped:
-            import triton
-
             from ...linear.shared._deepinfer_triton import _grouped_fp8_fp4_gemm_kernel
 
             max_m = max(end - start for _, start, end in active_slices) if active_slices else n_tokens
             is_sm100 = get_gpu_compute_capability(permute_tokens.device) == 100
-            block_m = 16 if (max_m <= 16 or is_sm100) else (32 if max_m <= 32 else 64)
-            max_bn = 64 if n_tokens <= 64 else 128
             n_experts = gate_up.shape[0]
             n1 = gate_up.shape[1]
             k1 = permute_tokens.shape[-1]
-            block_n1 = min(max_bn, max(32, triton.next_power_of_2(n1)))
-            grid1 = (triton.cdiv(max_m, block_m) * triton.cdiv(n1, block_n1), n_experts)
+            grid1, block_m, block_n1 = _triton_grouped_launch_config(
+                max_m, n1, n_experts, n_tokens=n_tokens, is_sm100=is_sm100
+            )
             cumsum_i64 = cumsum.to(torch.int64).contiguous()
             with get_torch_device().device(permute_tokens.device):
                 _grouped_fp8_fp4_gemm_kernel[grid1](
@@ -189,8 +215,9 @@ class DeepInferEPExperts:
             q_gated, s_gated = act_quant_ue8m0(gated)
             n2 = down.shape[1]
             k2 = gated.shape[-1]
-            block_n2 = min(max_bn, max(32, triton.next_power_of_2(n2)))
-            grid2 = (triton.cdiv(max_m, block_m) * triton.cdiv(n2, block_n2), n_experts)
+            grid2, _, block_n2 = _triton_grouped_launch_config(
+                max_m, n2, n_experts, n_tokens=n_tokens, is_sm100=is_sm100
+            )
             with get_torch_device().device(permute_tokens.device):
                 _grouped_fp8_fp4_gemm_kernel[grid2](
                     q_gated,

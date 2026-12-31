@@ -26,6 +26,8 @@ from .helper import select_topk_from_scores
 
 
 _HAS_TRITON = is_package_available("triton")
+_SUPPORTED_N_HEADS = (16, 32, 64)
+_SUPPORTED_HEAD_DIMS = (64, 128)
 
 
 def wrapper(
@@ -46,35 +48,42 @@ def wrapper(
     op_label = "dsa_indexer/deepseek_v41/deepinfer"
     if torch.is_grad_enabled() and (query.requires_grad or index_k.requires_grad or weights.requires_grad):
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
+    if return_scores:
+        raise ValueError(f"{op_label} does not support return_scores=True; select 'tilelang' or 'eager'.")
 
     batch, seq_len, n_heads, head_dim = query.shape
     num_keys = int(index_k.shape[1])
     topk = min(index_topk, num_keys)
 
-    if (
-        return_scores
-        or not IS_CUDA_AVAILABLE
-        or not _HAS_TRITON
-        or not query.is_cuda
-        or query.dtype != torch.bfloat16
-        or index_k.dtype != torch.bfloat16
-        or num_keys <= 0
-        or topk <= 0
-        or n_heads not in (16, 32, 64)
-        or head_dim not in (64, 128)
-    ):
-        return eager.wrapper(
-            query,
-            index_k,
-            weights,
-            range_starts,
-            range_ends,
-            index_topk,
-            return_scores=return_scores,
-            candidate_block_size=candidate_block_size,
-            candidate_topk_blocks=candidate_topk_blocks,
-            is_candidate_source=is_candidate_source,
-            candidates=candidates,
+    if seq_len == 0 or num_keys <= 0 or topk <= 0:
+        topk_width = 0 if num_keys <= 0 or topk <= 0 else topk
+        topk_idxs = torch.empty((batch, seq_len, topk_width), dtype=torch.int32, device=query.device)
+        if is_candidate_source:
+            num_blocks = (
+                0
+                if num_keys <= 0 or topk <= 0 or candidate_block_size <= 0
+                else (num_keys + candidate_block_size - 1) // candidate_block_size
+            )
+            emitted = torch.empty((batch, seq_len, num_blocks), dtype=torch.bool, device=query.device)
+        else:
+            emitted = None
+        return topk_idxs, None, emitted
+
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not query.is_cuda or not index_k.is_cuda:
+        raise ValueError(
+            f"{op_label} requires CUDA tensors; got query={query.device}, index_k={index_k.device}. Use 'eager'."
+        )
+    if query.dtype != torch.bfloat16 or index_k.dtype != torch.bfloat16:
+        raise ValueError(
+            f"{op_label} requires bfloat16 query/index_k, got query={query.dtype}, index_k={index_k.dtype}. "
+            "Select 'eager' for other dtypes."
+        )
+    if n_heads not in _SUPPORTED_N_HEADS or head_dim not in _SUPPORTED_HEAD_DIMS:
+        raise ValueError(
+            f"{op_label} supports n_heads in {_SUPPORTED_N_HEADS} and head_dim in {_SUPPORTED_HEAD_DIMS}, "
+            f"got n_heads={n_heads}, head_dim={head_dim}. Select 'eager' for other geometries."
         )
 
     import triton

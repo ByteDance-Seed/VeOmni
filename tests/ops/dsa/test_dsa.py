@@ -1664,3 +1664,90 @@ def test_dsa_deepseek_v41_npu_device_smoke():
     )
     assert torch.allclose(out_npu.cpu(), out_cpu, atol=1e-4, rtol=1e-4)
     assert torch.allclose(lse_npu.cpu(), lse_cpu, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="deepinfer DSA Triton kernels require CUDA")
+def test_dsa_deepinfer_attention_and_indexer_parity_and_contracts():
+    """``deepinfer`` DSA attention (two-buffer KV) and indexer match eager and reject unsupported inputs."""
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    attn_e = resolve_op("dsa_attention", "deepseek_v4", "eager").wrapper
+    attn_d = resolve_op("dsa_attention", "deepseek_v4", "deepinfer").wrapper
+    idx_e = resolve_op("dsa_indexer", "deepseek_v41", "eager").wrapper
+    idx_d = resolve_op("dsa_indexer", "deepseek_v41", "deepinfer").wrapper
+
+    b, s, h, d = 2, 4, 8, 64
+    q = torch.randn(b, s, h, d, device="cuda", dtype=torch.bfloat16)
+    ori_kv = torch.randn(b, 5, d, device="cuda", dtype=torch.bfloat16)
+    cmp_kv = torch.randn(b, 6, d, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(h, device="cuda", dtype=torch.float32) * 0.2
+    pos = torch.arange(s, device="cuda", dtype=torch.long).unsqueeze(0).expand(b, -1)
+    topk_idxs = (
+        torch.tensor([[0, 2, 5, 8, -1, 10]] * s, device="cuda", dtype=torch.int32).unsqueeze(0).expand(b, -1, -1)
+    )
+
+    with torch.no_grad():
+        out_e, lse_e = attn_e(
+            q,
+            torch.cat([ori_kv, cmp_kv], dim=1),
+            None,
+            sink,
+            pos,
+            sliding_window=5,
+            compress_ratio=2,
+            topk_idxs=topk_idxs,
+            return_lse=True,
+        )
+        out_d, lse_d = attn_d(
+            q,
+            ori_kv,
+            cmp_kv,
+            sink,
+            pos,
+            sliding_window=5,
+            compress_ratio=2,
+            topk_idxs=topk_idxs,
+            return_lse=True,
+        )
+        torch.testing.assert_close(out_d, out_e, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse_d, lse_e, atol=2e-2, rtol=2e-2)
+
+        qi = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
+        ki = torch.randn(1, 12, 64, device="cuda", dtype=torch.bfloat16)
+        wi = torch.randn(1, 4, 16, device="cuda", dtype=torch.bfloat16)
+        rs = torch.zeros(4, device="cuda", dtype=torch.int32)
+        re = torch.tensor([3, 6, 9, 12], device="cuda", dtype=torch.int32)
+        got_idx, _, got_cand = idx_d(
+            qi, ki, wi, rs, re, 4, candidate_block_size=4, candidate_topk_blocks=2, is_candidate_source=True
+        )
+        ref_idx, _, ref_cand = idx_e(
+            qi, ki, wi, rs, re, 4, candidate_block_size=4, candidate_topk_blocks=2, is_candidate_source=True
+        )
+        assert torch.equal(got_idx, ref_idx)
+        assert got_cand is not None and ref_cand is not None and torch.equal(got_cand, ref_cand)
+
+    # Explicit failure on unsupported dtype, head_dim, return_scores, and autograd (no silent eager fallback).
+    with pytest.raises(ValueError, match="bfloat16"):
+        attn_d(q.half(), ori_kv.half(), None, sink, pos, sliding_window=5, compress_ratio=0, topk_idxs=topk_idxs)
+    with pytest.raises(ValueError, match="head_dim"):
+        attn_d(q[..., :48], ori_kv[..., :48], None, sink, pos, sliding_window=5, compress_ratio=0, topk_idxs=topk_idxs)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        attn_d(
+            q.detach().clone().requires_grad_(True),
+            ori_kv,
+            None,
+            sink,
+            pos,
+            sliding_window=5,
+            compress_ratio=0,
+            topk_idxs=topk_idxs,
+        )
+    with pytest.raises(ValueError, match="return_scores"):
+        idx_d(qi, ki, wi, rs, re, 4, return_scores=True)
+    with pytest.raises(ValueError, match="bfloat16"):
+        idx_d(qi.half(), ki.half(), wi.half(), rs, re, 4)
+    with pytest.raises(ValueError, match="n_heads"):
+        idx_d(qi[:, :, :8, :], ki, wi[:, :, :8], rs, re, 4)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        idx_d(qi.detach().clone().requires_grad_(True), ki, wi, rs, re, 4)

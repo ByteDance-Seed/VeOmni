@@ -639,3 +639,66 @@ def test_linear_deepinfer_fail_fast_contracts():
     )
     with pytest.raises(RuntimeError, match="inference-only"):
         standard_deepinfer.wrapper(quant_with_grad_bias, x)
+
+
+def _deepinfer_gemm_requires_sm90() -> None:
+    from veomni.utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability
+    from veomni.utils.import_utils import is_package_available
+
+    if (
+        not IS_CUDA_AVAILABLE
+        or torch.version.hip is not None
+        or get_gpu_compute_capability() < 90
+        or not is_package_available("tilelang")
+    ):
+        pytest.skip("DeepInfer TileLang GEMMs require tilelang on an SM90+ NVIDIA GPU")
+
+
+def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("block_size", [32, 128])
+def test_deepinfer_fp8_and_fp4_gemm_match_dequantized_operands(block_size: int):
+    """TileLang ``fp8_gemm`` and ``fp4_gemm`` match dequantized float32 operands and respect ``out_dtype``."""
+    _deepinfer_gemm_requires_sm90()
+    from veomni.ops.kernels.linear.shared.deepinfer import SCALE_DTYPE, fp4_gemm, fp8_gemm
+    from veomni.ops.qat import act_quant, fp4_act_quant, fp8_weight_quant
+    from veomni.utils.device import get_device_type
+
+    device = get_device_type()
+    torch.manual_seed(0)
+    x = torch.randn(64, 512, dtype=torch.bfloat16, device=device)
+    w = torch.randn(256, 512, dtype=torch.bfloat16, device=device) * 0.1
+
+    a, a_s = act_quant(x, block_size, "ue8m0", SCALE_DTYPE)
+    a_ref = act_quant(x, block_size, "ue8m0", SCALE_DTYPE, dequant=True).float()
+
+    b8, b8_s = fp8_weight_quant(w, block_size, "ue8m0", SCALE_DTYPE)
+    b8_ref = fp8_weight_quant(w, block_size, "ue8m0", SCALE_DTYPE, dequant=True).float()
+    expected8 = a_ref @ b8_ref.T
+    exact8 = fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=block_size, out_dtype=torch.float32)
+    rounded8 = fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=block_size)
+    assert exact8.dtype == torch.float32 and rounded8.dtype == torch.bfloat16
+    assert _rel_err(exact8, expected8) < 1e-6
+    assert _rel_err(rounded8, expected8) <= _rel_err(expected8.bfloat16(), expected8) * 1.05
+
+    b4, b4_s = fp4_act_quant(w, 32)
+    b4_ref = fp4_act_quant(w, 32, dequant=True).float()
+    expected4 = a_ref @ b4_ref.T
+    exact4 = fp4_gemm(a, a_s, b4, b4_s, scale_dtype=SCALE_DTYPE, act_block_size=block_size, out_dtype=torch.float32)
+    rounded4 = fp4_gemm(a, a_s, b4, b4_s, scale_dtype=SCALE_DTYPE, act_block_size=block_size)
+    assert exact4.dtype == torch.float32 and rounded4.dtype == torch.bfloat16
+    assert _rel_err(exact4, expected4) < 1e-6
+    assert _rel_err(rounded4, expected4) <= _rel_err(expected4.bfloat16(), expected4) * 1.05
+
+    if block_size == 128:
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float32)
+        try:
+            assert fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=128).dtype == torch.bfloat16
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        with pytest.raises(ValueError, match="out_dtype"):
+            fp8_gemm(a, a_s, b8, b8_s, scale_dtype=SCALE_DTYPE, block_size=128, out_dtype=torch.float16)

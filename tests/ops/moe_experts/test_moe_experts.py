@@ -3117,80 +3117,38 @@ def test_moe_experts_deepinfer_ep_always_dispatches_via_all_to_all(monkeypatch):
     assert calls == [(num_experts, 4), (num_experts, 4)]
 
 
-@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton grouped FP4 MoE test")
-def test_moe_experts_deepinfer_small_batch_triton_grid_covers_all_tokens(monkeypatch):
-    """No-host-sync Triton grouped path (n_tokens <= 64) launches enough M-tiles for >16 rows per expert."""
-    from veomni.ops.kernels.linear.shared import _deepinfer_triton
-    from veomni.ops.kernels.linear.shared.deepinfer import has_triton
-    from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("max_m", "n_tokens", "is_sm100"),
+    [(64, 64, False), (256, 256, False), (256, 256, True)],
+)
+def test_moe_experts_deepinfer_triton_grouped_launch_config_covers_all_tokens(max_m, n_tokens, is_sm100):
+    """Device-driven Triton grouped grid launches enough M-tiles for every routed token without host sync."""
+    from veomni.ops.kernels.moe_experts.standard.deepinfer import _triton_grouped_launch_config
 
-    if not has_triton():
-        pytest.skip("Triton required for grouped FP4 MoE kernel")
-
-    device = torch.device(get_device_type())
-    hidden, intermediate, experts = 64, 64, 2
-    n_tokens = 64  # <= 64 skips cumsum.tolist(); experts receive [32, 32] tokens (> 16).
-    x = torch.randn(n_tokens, hidden, device=device, dtype=torch.bfloat16)
-    cumsum = torch.tensor([32, 64], device=device, dtype=torch.int64)
-    w1 = torch.zeros(experts, 2 * intermediate, hidden // 2, device=device, dtype=torch.int8)
-    w2 = torch.zeros(experts, hidden, intermediate // 2, device=device, dtype=torch.int8)
-    s1 = torch.ones(experts, 2 * intermediate, hidden // 32, device=device, dtype=torch.float8_e8m0fnu)
-    s2 = torch.ones(experts, hidden, intermediate // 32, device=device, dtype=torch.float8_e8m0fnu)
-
-    launches: list[tuple[tuple[int, int], int, int, int]] = []
-
-    class _GridSpy:
-        def __getitem__(self, grid):
-            def _run(*args, N, K, BLOCK_M, BLOCK_N, **kwargs):
-                launches.append((grid, N, BLOCK_M, BLOCK_N))
-
-            return _run
-
-    # Bypass SM89+ fp8e4nv compilation in act_quant_ue8m0 on SM80 hosts while testing exact launch geometry.
-    monkeypatch.setattr(
-        moe_deepinfer,
-        "act_quant_ue8m0",
-        lambda rows: (
-            torch.zeros(rows.shape, dtype=torch.float8_e4m3fn, device=rows.device),
-            torch.ones(rows.shape[0], rows.shape[1] // 32, dtype=torch.float8_e8m0fnu, device=rows.device),
-        ),
+    experts, n_out = 4, 128
+    (grid_mn, grid_e), block_m, block_n = _triton_grouped_launch_config(
+        max_m, n_out, experts, n_tokens=n_tokens, is_sm100=is_sm100
     )
-    monkeypatch.setattr(_deepinfer_triton, "_grouped_fp8_fp4_gemm_kernel", _GridSpy())
-
-    with torch.inference_mode():
-        moe_deepinfer.DeepInferEPExperts.apply(
-            x,
-            cumsum,
-            w1,
-            s1,
-            w2,
-            s2,
-            lambda gu: gu[:, :intermediate],
-        )
-
-    assert len(launches) == 2
-    for (grid_mn, grid_e), n_out, block_m, block_n in launches:
-        assert grid_e == experts
-        num_n_tiles = (n_out + block_n - 1) // block_n
-        assert grid_mn % num_n_tiles == 0
-        num_m_tiles = grid_mn // num_n_tiles
-        assert num_m_tiles * block_m >= n_tokens
+    assert grid_e == experts
+    num_n_tiles = (n_out + block_n - 1) // block_n
+    assert grid_mn % num_n_tiles == 0
+    num_m_tiles = grid_mn // num_n_tiles
+    assert num_m_tiles * block_m >= max_m
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton grouped FP4 MoE test")
 def test_moe_experts_deepinfer_small_batch_over_16_per_expert_triton():
-    """No-host-sync Triton grouped path (n_tokens <= 64) computes all rows when an expert receives >16 tokens."""
+    """No-host-sync Triton grouped path computes all rows when an expert receives >16 tokens."""
+    pytest.importorskip("triton")
     from veomni.ops.kernels.linear.shared.deepinfer import (
         act_quant_ue8m0,
         clamped_swiglu,
-        has_triton,
         quantized_matmul_from_quantized_act,
     )
     from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
     from veomni.utils.device import get_gpu_compute_capability
 
-    if not has_triton():
-        pytest.skip("Triton required for grouped FP4 MoE kernel")
     device = torch.device(get_device_type())
     if torch.version.hip is not None or get_gpu_compute_capability(device) < 90:
         pytest.skip("Triton fp8e4nv grouped FP4 kernel requires NVIDIA SM90+")

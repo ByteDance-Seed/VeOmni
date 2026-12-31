@@ -16,16 +16,18 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
 
 from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.import_utils import is_package_available
 from ...sparse_indices import CompressedCandidates, build_sparse_attention_indices
-from . import eager as _eager
 
 
 _HAS_TRITON = is_package_available("triton")
+_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512)
 
 
 def wrapper(
@@ -94,84 +96,89 @@ def wrapper(
     s_kv2 = cmp_kv.shape[1] if has_kv2 else 0
     s_kv_total = s_kv1 + s_kv2
 
-    if (
-        IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and q.is_cuda
-        and q.dtype == torch.bfloat16
-        and ori_kv.dtype == torch.bfloat16
-        and (not has_kv2 or cmp_kv.dtype == torch.bfloat16)
-        and q.shape[-1] in (64, 128, 256, 512)
-        and s_kv_total > 0
-    ):
-        import triton
+    b, s, h, d = q.shape
+    if b * s == 0 or s_kv_total == 0:
+        out = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+        if not return_lse:
+            return out
+        lse = (attn_sink.float() / math.log(2.0)).view(1, 1, h).expand(b, s, h).contiguous()
+        return out, lse
 
-        from ._deepinfer_triton import _triton_sparse_mqa_fwd_kernel
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not q.is_cuda or not ori_kv.is_cuda or (has_kv2 and not cmp_kv.is_cuda):
+        raise ValueError(f"{op_label} requires CUDA tensors; got q={q.device}, ori_kv={ori_kv.device}. Use 'eager'.")
+    if q.dtype != torch.bfloat16 or ori_kv.dtype != torch.bfloat16 or (has_kv2 and cmp_kv.dtype != torch.bfloat16):
+        raise ValueError(
+            f"{op_label} requires bfloat16 q/ori_kv/cmp_kv, got q={q.dtype}, ori_kv={ori_kv.dtype}, "
+            f"cmp_kv={None if not has_kv2 else cmp_kv.dtype}. Select 'eager' for other dtypes."
+        )
+    if d not in _SUPPORTED_HEAD_DIMS:
+        raise ValueError(
+            f"{op_label} supports head_dim in {_SUPPORTED_HEAD_DIMS}, got {d}. Select 'eager' for other geometries."
+        )
 
-        b, s, h, d = q.shape
-        k = topk_idxs.shape[2]
-        can_strided_q = q.stride(-1) == 1 and q.stride(-2) == d and (b == 1 or q.is_contiguous())
-        q_c = q if can_strided_q else q.contiguous()
-        if b > 1 and s == 1:
-            q_stride_bs = q_c.stride(0)
-        elif s > 1:
-            q_stride_bs = q_c.stride(1)
-        else:
-            q_stride_bs = h * d
-        kv_c = ori_kv if (ori_kv.stride(-1) == 1 and ori_kv.stride(-2) == d) else ori_kv.contiguous()
-        kv2_c = (
-            (cmp_kv if (cmp_kv.stride(-1) == 1 and cmp_kv.stride(-2) == d) else cmp_kv.contiguous())
-            if has_kv2
-            else kv_c
-        )
-        sink_c = (
-            attn_sink
-            if (attn_sink.dtype == torch.float32 and attn_sink.is_contiguous())
-            else attn_sink.float().contiguous()
-        )
-        idxs_c = (
-            topk_idxs
-            if (topk_idxs.dtype == torch.int32 and topk_idxs.is_contiguous())
-            else topk_idxs.to(torch.int32).contiguous()
-        )
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        lse = torch.empty((b, s, h), dtype=torch.float32, device=q.device) if return_lse else out
-        if b * s > 0:
-            block_h = 16
-            if d >= 512:
-                block_k = 32
-                num_stages = 1 if has_kv2 else 2
-            else:
-                block_k = 64
-                num_stages = 2
-            grid = (b * s, triton.cdiv(h, block_h))
-            with get_torch_device().device(q.device):
-                _triton_sparse_mqa_fwd_kernel[grid](
-                    q_c,
-                    kv_c,
-                    kv2_c,
-                    sink_c,
-                    idxs_c,
-                    out,
-                    lse,
-                    s,
-                    q_stride_bs,
-                    s_kv1,
-                    s_kv_total,
-                    kv_c.stride(0),
-                    kv2_c.stride(0),
-                    k,
-                    float(sm_scale),
-                    H=h,
-                    D=d,
-                    BLOCK_H=block_h,
-                    BLOCK_K=block_k,
-                    HAS_KV2=has_kv2,
-                    WRITE_LSE=return_lse,
-                    num_warps=4,
-                    num_stages=num_stages,
-                )
-        return (out, lse) if return_lse else out
+    import triton
 
-    kv = ori_kv if not has_kv2 else torch.cat([ori_kv, cmp_kv], dim=1)
-    return _eager.dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale, return_lse=return_lse)
+    from ._deepinfer_triton import _triton_sparse_mqa_fwd_kernel
+
+    k = topk_idxs.shape[2]
+    can_strided_q = q.stride(-1) == 1 and q.stride(-2) == d and (b == 1 or q.is_contiguous())
+    q_c = q if can_strided_q else q.contiguous()
+    if b > 1 and s == 1:
+        q_stride_bs = q_c.stride(0)
+    elif s > 1:
+        q_stride_bs = q_c.stride(1)
+    else:
+        q_stride_bs = h * d
+    kv_c = ori_kv if (ori_kv.stride(-1) == 1 and ori_kv.stride(-2) == d) else ori_kv.contiguous()
+    kv2_c = (
+        (cmp_kv if (cmp_kv.stride(-1) == 1 and cmp_kv.stride(-2) == d) else cmp_kv.contiguous()) if has_kv2 else kv_c
+    )
+    sink_c = (
+        attn_sink
+        if (attn_sink.dtype == torch.float32 and attn_sink.is_contiguous())
+        else attn_sink.float().contiguous()
+    )
+    idxs_c = (
+        topk_idxs
+        if (topk_idxs.dtype == torch.int32 and topk_idxs.is_contiguous())
+        else topk_idxs.to(torch.int32).contiguous()
+    )
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    lse = torch.empty((b, s, h), dtype=torch.float32, device=q.device) if return_lse else out
+    block_h = 16
+    if d >= 512:
+        block_k = 32
+        num_stages = 1 if has_kv2 else 2
+    else:
+        block_k = 64
+        num_stages = 2
+    grid = (b * s, triton.cdiv(h, block_h))
+    with get_torch_device().device(q.device):
+        _triton_sparse_mqa_fwd_kernel[grid](
+            q_c,
+            kv_c,
+            kv2_c,
+            sink_c,
+            idxs_c,
+            out,
+            lse,
+            s,
+            q_stride_bs,
+            s_kv1,
+            s_kv_total,
+            kv_c.stride(0),
+            kv2_c.stride(0),
+            k,
+            float(sm_scale),
+            H=h,
+            D=d,
+            BLOCK_H=block_h,
+            BLOCK_K=block_k,
+            HAS_KV2=has_kv2,
+            WRITE_LSE=return_lse,
+            num_warps=4,
+            num_stages=num_stages,
+        )
+    return (out, lse) if return_lse else out

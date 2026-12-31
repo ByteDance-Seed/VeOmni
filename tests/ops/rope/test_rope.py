@@ -1232,3 +1232,33 @@ def test_wan_npu_real_pair_matches_eager():
     out_p.backward(grad_output.to("npu"))
     torch.testing.assert_close(out_p, out_o, rtol=0, atol=0)
     torch.testing.assert_close(x_p.grad, x_o.grad, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="deepinfer RoPE Triton kernel requires CUDA")
+def test_deepseek_v4_rope_deepinfer_matches_eager_and_rejects_grad():
+    """``deepinfer`` DeepSeek-V4 RoPE matches eager across layouts, inplace/conjugate, and refuses autograd."""
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    x = torch.randn(2, 6, 4, 64, device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn(2, 6, 16, device="cuda", dtype=torch.float32)
+    cos, sin = angles.cos(), angles.sin()
+    rope_e = resolve_op("rope", "deepseek_v4", "eager").wrapper
+    rope_d = resolve_op("rope", "deepseek_v4", "deepinfer").wrapper
+
+    with torch.no_grad():
+        ref_fwd = rope_e(x.transpose(1, 2), cos, sin, unsqueeze_dim=1).transpose(1, 2)
+        ref_inv = rope_e(x.transpose(1, 2), cos, -sin, unsqueeze_dim=1).transpose(1, 2)
+        torch.testing.assert_close(rope_d(x, cos, sin, unsqueeze_dim=2), ref_fwd, atol=1e-2, rtol=1e-2)
+        x_in = x.clone()
+        out_in = rope_d(x_in, cos, sin, unsqueeze_dim=2, inplace=True, conjugate=True)
+        assert out_in.data_ptr() == x_in.data_ptr()
+        torch.testing.assert_close(out_in, ref_inv, atol=1e-2, rtol=1e-2)
+        # Non-disjoint broadcast view must not mutate aliased storage in place.
+        shared = torch.randn(1, 6, 4, 64, device="cuda", dtype=torch.bfloat16)
+        out_aliased = rope_d(shared.expand(2, 6, 4, 64), cos, sin, unsqueeze_dim=2, inplace=True)
+        ref_aliased = rope_e(shared.expand(2, 6, 4, 64).transpose(1, 2), cos, sin, unsqueeze_dim=1).transpose(1, 2)
+        torch.testing.assert_close(out_aliased, ref_aliased, atol=1e-2, rtol=1e-2)
+
+    with pytest.raises(RuntimeError, match="inference-only"):
+        rope_d(x.detach().clone().requires_grad_(True), cos, sin, unsqueeze_dim=2)

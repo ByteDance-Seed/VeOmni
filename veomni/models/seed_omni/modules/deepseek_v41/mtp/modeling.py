@@ -881,49 +881,51 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
 
         spec_hiddens: torch.Tensor | None = None
         if self.model.mtp:
-            if not verified_block:
-                spec_hiddens = self._run_spec(tail, start_pos=position - 1)
-                if draft_hiddens:
-                    self._dspark_main = self.model.project_main([h[:, -1:] for h in draft_hiddens]).detach()
-                self._dspark_ready = True
-            else:
-                if draft_hiddens:
-                    if self._dspark_main is not None and position - 1 > self._dspark_last_seeded_pos:
-                        prev_pos = torch.full(
-                            (self._dspark_main.shape[0], 1),
-                            position - 1,
-                            device=self._dspark_main.device,
-                            dtype=torch.long,
+            main_accepted = (
+                self.model.project_main([h[:, :accepted] for h in draft_hiddens]).detach() if draft_hiddens else None
+            )
+            if verified_block and accepted > 1 and main_accepted is not None:
+                if self._dspark_main is not None and position - 1 > self._dspark_last_seeded_pos:
+                    prev_pos = torch.full(
+                        (self._dspark_main.shape[0], 1),
+                        position - 1,
+                        device=self._dspark_main.device,
+                        dtype=torch.long,
+                    )
+                    for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
+                        stage(
+                            self._dspark_main,
+                            position_ids=prev_pos,
+                            rotary_emb=self.model.rotary_emb,
+                            _infer_op="seed_window",
+                            cache=dspark_cache,
                         )
-                        for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
+                    self._dspark_last_seeded_pos = position - 1
+                if accepted > 2:
+                    pos_prefix = (
+                        position + torch.arange(accepted - 2, device=main_accepted.device, dtype=torch.long)
+                    ).unsqueeze(0)
+                    for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
+                        for idx in range(accepted - 2):
                             stage(
-                                self._dspark_main,
-                                position_ids=prev_pos,
+                                main_accepted[:, idx : idx + 1],
+                                position_ids=pos_prefix[:, idx : idx + 1],
                                 rotary_emb=self.model.rotary_emb,
                                 _infer_op="seed_window",
                                 cache=dspark_cache,
                             )
-                        self._dspark_last_seeded_pos = position - 1
-                    if accepted > 1:
-                        pos_prefix = (
-                            position + torch.arange(accepted - 1, device=draft_hiddens[0].device, dtype=torch.long)
-                        ).unsqueeze(0)
-                        main_prefix = self.model.project_main([h[:, : accepted - 1] for h in draft_hiddens]).detach()
-                        for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
-                            for idx in range(accepted - 1):
-                                stage(
-                                    main_prefix[:, idx : idx + 1],
-                                    position_ids=pos_prefix[:, idx : idx + 1],
-                                    rotary_emb=self.model.rotary_emb,
-                                    _infer_op="seed_window",
-                                    cache=dspark_cache,
-                                )
-                        self._dspark_last_seeded_pos = position + accepted - 2
-                    self._dspark_main = self.model.project_main(
-                        [h[:, accepted - 1 : accepted] for h in draft_hiddens]
-                    ).detach()
+                    self._dspark_last_seeded_pos = position + accepted - 3
+                self._dspark_main = main_accepted[:, accepted - 2 : accepted - 1]
                 self._dspark_ready = True
-                spec_hiddens = self._run_spec(tail, start_pos=position + accepted - 1)
+
+            # Both single-token and verified-block steps keep the same invariant:
+            # ``tail.meta["dspark_embeds"][0]`` holds the last verified token at
+            # ``last_pos = position + accepted - 1``, so ``_run_spec`` seeds main KV
+            # up to ``last_pos - 1`` and assigns rotary positions starting at ``last_pos``.
+            spec_hiddens = self._run_spec(tail, start_pos=position + accepted - 2)
+            if main_accepted is not None:
+                self._dspark_main = main_accepted[:, accepted - 1 : accepted]
+            self._dspark_ready = True
 
         return {
             "conversation_list": conversation_list,
