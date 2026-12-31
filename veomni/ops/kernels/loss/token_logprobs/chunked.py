@@ -14,8 +14,9 @@
 
 """Chunked fused linear log-probs and top-k distillation tensor kernels.
 
-Contains the tensor-level ``_ChunkedLinearLogProbs`` and
-``_ChunkedLinearTopkDistill`` custom ``torch.autograd.Function`` kernels.
+Contains the tensor-level ``_ChunkedLinearLogProbs``,
+``_ChunkedLinearTopkLogProbs``, and ``_ChunkedLinearTopkDistill`` custom
+``torch.autograd.Function`` kernels.
 Per-token log-probability computation dispatches through the ``token_logprobs``
 operation family on ``OP_REGISTRY`` so device-specific kernels (GPU
 ``flash_attn`` Triton cross-entropy, Ascend NPU ``torch_npu`` cross-entropy,
@@ -243,6 +244,154 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             dhidden = dhidden.view(ctx.orig_hidden_shape)
 
         return dhidden, dweight, None, None, None, None, None
+
+
+class _ChunkedLinearTopkLogProbs(torch.autograd.Function):
+    """Chunked linear projection + log-softmax + gather + entropy + top-k log-probs.
+
+    Same skeleton as ``_ChunkedLinearLogProbs``, extended to also gather
+    full-vocabulary-normalized ``log_softmax(logits)`` at caller-supplied
+    ``topk_ids`` and return a fixed 3-tuple ``(log_probs, entropy, topk_log_probs)``.
+    The ``log_probs``, ``entropy``, and ``topk_log_probs`` gradient paths in
+    backward are only walked when the caller actually backprops through them.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: Tensor,
+        weight: Tensor,
+        labels: Tensor,
+        topk_ids: Tensor,
+        temperature: float,
+        chunk_size: int,
+        ignore_index: int,
+        token_logprobs_fn: Callable[..., Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Stream the lm_head projection chunk-by-chunk to compute log-probs, entropy, and top-k log-probs."""
+        ctx.set_materialize_grads(False)
+        if token_logprobs_fn is None:
+            token_logprobs_fn = resolve_token_logprobs_fn(device_type=hidden_states.device.type)
+
+        orig_shape = labels.shape
+        orig_hidden_shape = hidden_states.shape
+        K = topk_ids.shape[-1]
+
+        out_requires_grad = hidden_states.requires_grad or weight.requires_grad
+        h_2d = hidden_states.reshape(-1, hidden_states.size(-1))
+        l_1d = labels.reshape(-1)
+        T = l_1d.shape[0]
+        ids_2d = topk_ids.reshape(T, K).to(device=h_2d.device, dtype=torch.int64)
+
+        log_probs = torch.zeros(T, device=h_2d.device, dtype=torch.float32, requires_grad=out_requires_grad)
+        entropy = torch.zeros(T, device=h_2d.device, dtype=torch.float32, requires_grad=out_requires_grad)
+        topk_log_probs = torch.zeros((T, K), device=h_2d.device, dtype=torch.float32, requires_grad=out_requires_grad)
+
+        for chunk_start in range(0, T, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, T)
+            h_chunk = h_2d[chunk_start:chunk_end]
+            l_chunk = l_1d[chunk_start:chunk_end]
+            ids_chunk = ids_2d[chunk_start:chunk_end]
+
+            # Op order mirrors ``_ChunkedLinearLogProbs`` exactly so the shared
+            # ``(log_probs, entropy)`` outputs hit the same fp32 rounding boundary.
+            logits = h_chunk @ weight.t()
+            if temperature != 1.0:
+                logits = logits / temperature
+            logits = logits.float()
+
+            log_probs[chunk_start:chunk_end] = token_logprobs_fn(logits, l_chunk, ignore_index=ignore_index)
+            chunk_entropy = token_entropy_from_logits(logits)
+            mask = l_chunk != ignore_index
+            entropy[chunk_start:chunk_end] = torch.where(mask, chunk_entropy, torch.zeros_like(chunk_entropy))
+
+            mask_2d = mask.unsqueeze(-1)
+            safe_ids = torch.where(mask_2d, ids_chunk, 0)
+            chunk_topk_lp = logits.gather(dim=-1, index=safe_ids) - torch.logsumexp(logits, dim=-1, keepdim=True)
+            topk_log_probs[chunk_start:chunk_end] = torch.where(
+                mask_2d, chunk_topk_lp, torch.zeros_like(chunk_topk_lp)
+            )
+
+        ctx.save_for_backward(h_2d, weight, l_1d, ids_2d)
+        ctx.temperature = temperature
+        ctx.chunk_size = chunk_size
+        ctx.ignore_index = ignore_index
+        ctx.orig_hidden_shape = orig_hidden_shape
+
+        return log_probs.view(orig_shape), entropy.view(orig_shape), topk_log_probs.view(*orig_shape, K)
+
+    @staticmethod
+    def backward(ctx, dlog_probs: Tensor | None, dentropy: Tensor | None, dtopk_log_probs: Tensor | None):
+        """Recompute chunked logits and accumulate gradients into ``hidden_states`` and ``weight``."""
+        if dlog_probs is None and dentropy is None and dtopk_log_probs is None:
+            return None, None, None, None, None, None, None, None
+
+        h_2d, weight, l_1d, ids_2d = ctx.saved_tensors
+        T = l_1d.shape[0]
+        K = ids_2d.shape[-1]
+        dlog_probs_1d = dlog_probs.reshape(T).float() if dlog_probs is not None else None
+        dentropy_1d = dentropy.reshape(T).float() if dentropy is not None else None
+        dtopk_2d = dtopk_log_probs.reshape(T, K).float() if dtopk_log_probs is not None else None
+
+        dhidden = torch.zeros_like(h_2d) if ctx.needs_input_grad[0] else None
+        dweight = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+
+        for chunk_start in range(0, T, ctx.chunk_size):
+            chunk_end = min(chunk_start + ctx.chunk_size, T)
+            h_chunk = h_2d[chunk_start:chunk_end]
+            l_chunk = l_1d[chunk_start:chunk_end]
+            dlp_chunk = dlog_probs_1d[chunk_start:chunk_end] if dlog_probs_1d is not None else None
+            dent_chunk = dentropy_1d[chunk_start:chunk_end] if dentropy_1d is not None else None
+            dtopk_chunk = dtopk_2d[chunk_start:chunk_end] if dtopk_2d is not None else None
+
+            logits = h_chunk @ weight.t()
+            if ctx.temperature != 1.0:
+                logits = logits / ctx.temperature
+            logits = logits.float()
+
+            probs = logits.softmax(dim=-1)
+            mask = l_chunk != ctx.ignore_index
+
+            dlogits = torch.zeros_like(probs)
+
+            # ── log_probs gradient path ──────────────────────────────────
+            if dlp_chunk is not None:
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
+                one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
+                masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
+                dlogits = dlogits + masked_dlp * (one_hot - probs)
+
+            # ── entropy gradient path ────────────────────────────────────
+            if dent_chunk is not None:
+                log_probs_full = logits.log_softmax(dim=-1)
+                entropy_full = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
+                masked_dent = (dent_chunk * mask).unsqueeze(-1)
+                dlogits = dlogits + probs * (log_probs_full + entropy_full.unsqueeze(-1)) * (-masked_dent)
+
+            # ── topk_log_probs gradient path ─────────────────────────────
+            # ∂(gather(log_softmax(logits), topk_ids)[k]) / ∂logits[v] =
+            #     δ(v == topk_ids[k]) - softmax(logits)[v]
+            if dtopk_chunk is not None:
+                ids_chunk = ids_2d[chunk_start:chunk_end]
+                mask_2d = mask.unsqueeze(-1)
+                safe_ids = torch.where(mask_2d, ids_chunk, 0)
+                masked_dtopk = torch.where(mask_2d, dtopk_chunk, torch.zeros_like(dtopk_chunk))
+                dlogits = dlogits - probs * masked_dtopk.sum(dim=-1, keepdim=True)
+                dlogits.scatter_add_(-1, safe_ids, masked_dtopk)
+
+            dlogits = dlogits.to(h_chunk.dtype)
+            if ctx.temperature != 1.0:
+                dlogits = dlogits / ctx.temperature
+
+            if dhidden is not None:
+                dhidden[chunk_start:chunk_end] = dlogits @ weight
+            if dweight is not None:
+                dweight += dlogits.t() @ h_chunk
+
+        if dhidden is not None:
+            dhidden = dhidden.view(ctx.orig_hidden_shape)
+
+        return dhidden, dweight, None, None, None, None, None, None
 
 
 class _ChunkedLinearTopkDistill(torch.autograd.Function):
@@ -493,12 +642,33 @@ def chunk_linear_logprobs(
     chunk_size: int = 1024,
     ignore_index: int = -100,
     token_logprobs_fn: Callable[..., Tensor] | None = None,
-) -> tuple[Tensor, Tensor]:
+    topk_ids: Tensor | None = None,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
     """Run the tensor-level chunked linear log-probs and entropy autograd Function.
 
-    Assumes ``hidden_states`` and ``labels`` are already aligned along the
-    sequence dimension (no causal shift or trailing padding is applied here).
+    Assumes ``hidden_states``, ``labels``, and optional ``topk_ids`` are already
+    aligned along the sequence dimension (no causal shift or trailing padding is
+    applied here).
     """
+    if topk_ids is not None:
+        if topk_ids.is_floating_point() or topk_ids.is_complex() or topk_ids.dtype == torch.bool:
+            raise ValueError(f"topk_ids must be an integer tensor, got dtype={topk_ids.dtype}.")
+        if topk_ids.ndim != labels.ndim + 1 or topk_ids.shape[:-1] != labels.shape:
+            raise ValueError(
+                f"topk_ids leading shape {tuple(topk_ids.shape[:-1])} must match labels shape {tuple(labels.shape)}."
+            )
+        if topk_ids.shape[-1] <= 0:
+            raise ValueError(f"topk_ids last dim K must be positive, got {topk_ids.shape[-1]}.")
+        return _ChunkedLinearTopkLogProbs.apply(
+            hidden_states,
+            weights,
+            labels,
+            topk_ids,
+            float(temperature),
+            int(chunk_size),
+            int(ignore_index),
+            token_logprobs_fn,
+        )
     return _ChunkedLinearLogProbs.apply(
         hidden_states,
         weights,
