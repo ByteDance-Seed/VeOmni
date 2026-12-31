@@ -733,9 +733,8 @@ def group_gemm_same_mn_td_kernel(
 
 
 #: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
-#: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
-#: it compiles. The first time compilation reports that error, block pointers are marked removed for the process and
-#: the fallback kernel chosen by ``_fallback_kernel`` takes over.
+#: symbol still exists, so ``hasattr`` cannot detect it). The first time compilation reports that error, block pointers
+#: are marked removed for the process and the pointer-arithmetic kernel replaces the block-pointer one.
 _BLOCK_PTR_REMOVED = False
 
 
@@ -748,29 +747,28 @@ def _descriptor_compatible(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, M:
     return all(t.data_ptr() % 16 == 0 for t in (a, b, c)) and all(r % 16 == 0 for r in row_bytes)
 
 
-def _fallback_kernel(a, b, c, M, N, transpose_a, transpose_b):
-    """Fallback kernel for one call: tensor-descriptor on Intel XPU, pointer arithmetic on every other device.
+def _use_descriptor_kernel(a, b, c, M, N, transpose_a, transpose_b) -> bool:
+    """Whether this call takes the tensor-descriptor kernel: Intel XPU only, whether or not Triton has block pointers.
 
-    The kernel choice is static, so every rank launches the same kernel (the descriptor kernel then autotunes only
-    ``num_warps``, where 4 is several times slower than 8 on some Intel GPUs). The descriptor kernel needs the
-    ``transpose_a=True, transpose_b=False`` layout, ``tl.make_tensor_descriptor`` and aligned operands; any call that
-    cannot use it takes the pointer kernel, which serves every layout.
+    On Arc Pro B60 it is about 7x faster than both the block-pointer and the pointer-arithmetic kernel. The choice is
+    static, so every rank launches the same kernel (which autotunes only ``num_warps``). It needs the
+    ``transpose_a=True, transpose_b=False`` layout, ``tl.make_tensor_descriptor`` and aligned operands.
     """
-    if (
+    return (
         a.device.type == "xpu"
-        and hasattr(tl, "make_tensor_descriptor")
         and transpose_a
         and not transpose_b
+        and hasattr(tl, "make_tensor_descriptor")
         and _descriptor_compatible(a, b, c, M, N)
-    ):
-        return group_gemm_same_mn_td_kernel
-    return group_gemm_same_mn_ptr_kernel
+    )
 
 
 def _mark_block_ptr_removed() -> None:
     global _BLOCK_PTR_REMOVED
     _BLOCK_PTR_REMOVED = True
-    logger.warning_rank0("MoE grouped GEMM: this Triton build has no block pointers; using the fallback kernels.")
+    logger.warning_rank0(
+        "MoE grouped GEMM: this Triton build has no block pointers; using the pointer-arithmetic kernel."
+    )
 
 
 def _block_ptr_removed(exc: Exception) -> bool:
@@ -830,8 +828,8 @@ def group_gemm_same_mn(
 ):
     """Python launch for ``group_gemm_same_mn_kernel``.
 
-    Uses the block-pointer kernel while Triton compiles it; after the one-time "Block pointers have been removed"
-    error it uses ``_fallback_kernel``.
+    Intel XPU takes the tensor-descriptor kernel where it applies. Every other call uses the block-pointer kernel while
+    Triton compiles it, and the pointer-arithmetic kernel after the one-time "Block pointers have been removed" error.
     """
     G, M, N = c.shape
 
@@ -847,6 +845,9 @@ def group_gemm_same_mn(
     assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous(), "Not implemented: Noncontiguous input."
 
     with get_torch_device().device(a.device):
+        if _use_descriptor_kernel(a, b, c, M, N, transpose_a, transpose_b):
+            _launch_same_mn(group_gemm_same_mn_td_kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
+            return
         if not _BLOCK_PTR_REMOVED:
             try:
                 _launch_same_mn(group_gemm_same_mn_kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
@@ -856,5 +857,4 @@ def group_gemm_same_mn(
                 if not _block_ptr_removed(exc):
                     raise
                 _mark_block_ptr_removed()
-        kernel = _fallback_kernel(a, b, c, M, N, transpose_a, transpose_b)
-        _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
+        _launch_same_mn(group_gemm_same_mn_ptr_kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)

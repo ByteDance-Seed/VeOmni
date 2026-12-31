@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MoE wgrad grouped GEMM: kernel fallback order and numerics once Triton drops block pointers."""
+"""MoE wgrad grouped GEMM: kernel choice, and numerics with and without Triton block pointers."""
 
 import pytest
 import torch
@@ -36,14 +36,13 @@ def fresh_fallback_state(monkeypatch):
     return gemm
 
 
-def test_the_fallback_kernel_follows_device_layout_and_alignment(fresh_fallback_state):
-    """Only Intel XPU takes the descriptor kernel; every other device, a misaligned or an unusual layout takes pointers."""
+def test_the_descriptor_kernel_follows_device_layout_and_alignment(fresh_fallback_state):
+    """Only Intel XPU takes the descriptor kernel, and only for the MoE layout with aligned operands."""
     gemm = fresh_fallback_state
     a, b = torch.empty(64, 256, dtype=torch.bfloat16), torch.empty(64, 192, dtype=torch.bfloat16)
     c = torch.empty(4, 256, 192, dtype=torch.bfloat16)
     for transpose_a, transpose_b in ((True, False), (False, False), (True, True)):
-        kernel = gemm._fallback_kernel(a, b, c, 256, 192, transpose_a, transpose_b)
-        assert kernel is gemm.group_gemm_same_mn_ptr_kernel  # a CPU tensor is not on XPU
+        assert not gemm._use_descriptor_kernel(a, b, c, 256, 192, transpose_a, transpose_b)  # not an XPU tensor
 
     assert gemm._descriptor_compatible(a, b, c, 256, 192)
     assert not gemm._descriptor_compatible(a, b, c, 256, 4)  # rank-4 bf16: 8-byte row stride
@@ -115,24 +114,24 @@ def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state):
 
 
 @ACCELERATOR
-def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback_state, monkeypatch):
-    """A 'Block pointers have been removed' compile error marks them removed and picks a working fallback."""
+@pytest.mark.parametrize("rank", [None, 4])
+def test_kernel_choice_without_block_pointers_stays_correct(rank, fresh_fallback_state, monkeypatch):
+    """XPU never tries block pointers for aligned operands; other calls switch to pointers on the removal error."""
     _require_triton_gpu()
     gemm = fresh_fallback_state
-
     monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, max_k = _inputs(device)
+    if rank is not None:  # a rank-4 bf16 projection: 8-byte row stride, which descriptors cannot serve
+        n, b = rank, b[:, :rank].contiguous()
     reference = _reference(a, b, cumsum_k, g, m, n)
     for _ in range(2):  # the second call skips the failing block-pointer launch
         c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
         gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
         assert _rel_err(c, reference) < 1e-2
 
-    assert gemm._BLOCK_PTR_REMOVED
-    expected = gemm.group_gemm_same_mn_td_kernel if IS_XPU_AVAILABLE else gemm.group_gemm_same_mn_ptr_kernel
-    assert gemm._fallback_kernel(a, b, c, m, n, True, False) is expected
+    assert gemm._BLOCK_PTR_REMOVED is not (IS_XPU_AVAILABLE and rank is None)
 
 
 @ACCELERATOR
