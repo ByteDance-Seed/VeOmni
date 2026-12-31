@@ -84,6 +84,8 @@ _BUILTIN_ENTRIES = (
     ("async_ulysses_o", "standard", "eager", "any", _ANY, ()),
     ("async_ulysses_o", "dit", "eager", "any", _ANY, ()),
     ("async_ulysses_o", "bagel", "eager", "any", _ANY, ()),
+    ("attention", "bidirectional_sink", "eager", "any", _ANY, ()),
+    ("attention", "bidirectional_sink", "torch_npu", "npu", _NPU, ()),
     ("attention", "standard", "eager", "any", _ANY, ()),
     ("attention", "standard", "sdpa", "any", _ANY, ()),
     ("attention", "standard", "flash_attention_2", "cuda", _GPU_SM80, ("flash_attn",)),

@@ -14,7 +14,7 @@
 
 """Attention family.
 
-Triplet rows forward to ``ALL_ATTENTION_FUNCTIONS``. ``veomni_*`` adapters
+Standard rows forward to ``ALL_ATTENTION_FUNCTIONS``. ``veomni_*`` adapters
 are registered on that dict by ``apply_ops_patch``.
 Mask builders live under ``mask/`` and are not kernel rows.
 """
@@ -38,6 +38,7 @@ from ...platform import (
     XpuKernelRequirement,
 )
 from ...registry import register_op
+from .bidirectional_sink import eager_attention_with_sinks, npu_attention_with_sinks
 from .helper import (
     ensure_npu_host_cu_seqlens,
     extract_packed_varlen_cu_seqlens,
@@ -277,3 +278,20 @@ _register_attention(
     rows=_SAGE_ROWS,
 )
 _register_attention("veomni_sdpa", "VeOmni scaled dot-product attention adapter through Transformers")
+
+# A single unpadded TND sequence, without the HF mask or packed-batch interface.
+register_op(
+    "attention",
+    "bidirectional_sink",
+    "eager",
+    description="Bidirectional grouped-query attention with trainable sink logits",
+    wrapper=eager_attention_with_sinks,
+)
+register_op(
+    "attention",
+    "bidirectional_sink",
+    "torch_npu",
+    description="Ascend fused bidirectional grouped-query attention with trainable sink logits",
+    wrapper=npu_attention_with_sinks,
+    requirement=NpuKernelRequirement(),
+)
