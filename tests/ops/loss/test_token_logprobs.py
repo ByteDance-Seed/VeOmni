@@ -442,6 +442,53 @@ def test_chunk_logprobs_topk_edge_contracts_and_pytree(monkeypatch):
             topk_ids=topk_ids.unsqueeze(0),
         )
 
+    # 4. DeepseekV41ForCausalLM CP shard alignment for full-length labels + topk_ids.
+    from veomni.models.transformers.deepseek_v41.modeling_deepseek_v41 import (
+        DeepseekV41ForCausalLM,
+        DeepseekV41ModelOutput,
+        SequenceShard,
+    )
+
+    monkeypatch.setattr(cl, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True))
+    B_cp, L_cp = 1, 7
+    cp_shard = SequenceShard(group=None, rank=1, size=2, position_ids=torch.arange(8).unsqueeze(0), valid_len=L_cp)
+    S_start, S_end = cp_shard.start, cp_shard.end
+    cp_hidden_full = torch.randn(B_cp, L_cp, H, dtype=torch.float32)
+    cp_hidden_padded = F.pad(cp_hidden_full, (0, 0, 0, cp_shard.full_len - L_cp))
+    cp_hidden_local = cp_hidden_padded[:, S_start:S_end, :].contiguous()
+    cp_labels_full = torch.randint(0, V, (B_cp, L_cp), dtype=torch.int64)
+    cp_topk_full = torch.randint(0, V, (B_cp, L_cp, K), dtype=torch.int64)
+    fake_lm = SimpleNamespace(
+        model=lambda **_: DeepseekV41ModelOutput(last_hidden_state=cp_hidden_local, _cp_shard=cp_shard),
+        lm_head=SimpleNamespace(weight=weight.detach()),
+        vocab_size=V,
+        loss_function=ForCausalLMLoss,
+    )
+    cp_out = DeepseekV41ForCausalLM.forward(
+        fake_lm,
+        input_ids=torch.zeros(B_cp, L_cp, dtype=torch.int64),
+        labels=cp_labels_full,
+        return_log_probs=True,
+        topk_ids=cp_topk_full,
+    )
+    assert cp_out.topk_log_probs is not None and cp_out.topk_log_probs.shape == (B_cp, S_end - S_start, K)
+    # Local positions 0, 1 correspond to global indices 4, 5 (predicting tokens 5, 6);
+    # global index 6 (trailing) and 7 (CP pad) are IGNORE_INDEX -> 0.0.
+    cp_logp_full = (cp_hidden_full @ weight.detach().t()).log_softmax(dim=-1)
+    expected_valid = cp_logp_full[:, 4:6, :].gather(-1, cp_topk_full[:, 5:7, :])
+    torch.testing.assert_close(cp_out.topk_log_probs[:, :2, :], expected_valid, rtol=1e-5, atol=1e-5)
+    assert torch.all(cp_out.topk_log_probs[:, 2:, :] == 0.0)
+
+    # Pre-sliced topk_ids paired with full-length labels must fail loudly instead of misaligning.
+    with pytest.raises(ValueError, match="before CP sharding"):
+        DeepseekV41ForCausalLM.forward(
+            fake_lm,
+            input_ids=torch.zeros(B_cp, L_cp, dtype=torch.int64),
+            labels=cp_labels_full,
+            return_log_probs=True,
+            topk_ids=cp_topk_full[:, : S_end - S_start, :],
+        )
+
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend NPU required")
 def test_npu_token_logprobs_matches_eager():

@@ -530,6 +530,18 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     shifted = F.pad(shifted, (0, pad), value=IGNORE_INDEX)
                 loss_labels = shifted[..., shard.start : shard.end].contiguous()
 
+                topk_ids = kwargs.get("topk_ids")
+                if topk_ids is not None:
+                    if topk_ids.ndim != labels.ndim + 1 or topk_ids.shape[:-1] != labels.shape:
+                        raise ValueError(
+                            f"topk_ids leading shape {tuple(topk_ids.shape[:-1])} must match labels shape "
+                            f"{tuple(labels.shape)} before CP sharding."
+                        )
+                    shifted_topk = F.pad(topk_ids[..., 1:, :], (0, 0, 0, 1), value=0)
+                    if pad > 0:
+                        shifted_topk = F.pad(shifted_topk, (0, 0, 0, pad), value=0)
+                    kwargs = {**kwargs, "topk_ids": shifted_topk[..., shard.start : shard.end, :].contiguous()}
+
             loss, logits, fused_linear_aux = self.loss_function(
                 labels=loss_labels,
                 hidden_states=hidden_states,
