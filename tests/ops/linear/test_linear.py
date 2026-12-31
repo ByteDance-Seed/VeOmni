@@ -640,6 +640,25 @@ def test_linear_deepinfer_fail_fast_contracts():
     with pytest.raises(RuntimeError, match="inference-only"):
         standard_deepinfer.wrapper(quant_with_grad_bias, x)
 
+    class _LoraDelegatingWrapper(nn.Module):
+        def __init__(self, base: nn.Linear) -> None:
+            super().__init__()
+            self.base_layer = base
+
+        def __getattr__(self, name: str):
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.base_layer, name)
+
+    wrapped = _LoraDelegatingWrapper(quant)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        standard_deepinfer.wrapper(wrapped, x)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        standard_deepinfer.paired_wrapper(wrapped, quant, x)
+    with pytest.raises(ValueError, match="wrapped projection"):
+        grouped_deepinfer.wrapper(wrapped, x)
+
 
 def _deepinfer_gemm_requires_sm90() -> None:
     from veomni.utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability

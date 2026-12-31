@@ -33,20 +33,21 @@ def wrapper(x: Tensor, *, eps: float, group_size: int | None = None) -> Tensor:
     if torch.is_grad_enabled() and x.requires_grad:
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
 
-    if (
-        group_size is not None
-        or not IS_CUDA_AVAILABLE
-        or not _HAS_TRITON
-        or not x.is_cuda
-        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-        or not (0 < x.shape[-1] <= 32768)
-    ):
+    if x.numel() == 0:
         return eager.forward(x, eps=eps, group_size=group_size)[0]
 
+    if group_size is not None:
+        raise ValueError(f"{op_label} does not support group_size={group_size}; select 'eager' for grouped RMSNorm.")
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not x.is_cuda:
+        raise ValueError(f"{op_label} requires CUDA tensors, got {x.device}. Select 'eager'.")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{op_label} supports bf16/fp16/fp32, got {x.dtype}. Select 'eager'.")
     d = x.shape[-1]
+    if not (0 < d <= 32768):
+        raise ValueError(f"{op_label} supports 0 < hidden_size <= 32768, got {d}. Select 'eager'.")
     m = x.numel() // d
-    if m <= 0:
-        return eager.forward(x, eps=eps, group_size=group_size)[0]
 
     import triton
 

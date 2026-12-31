@@ -97,15 +97,24 @@ def require_quantized_linear(module: nn.Module, op_label: str) -> tuple[Tensor, 
     """Validate and return ``(weight, weight_scale)`` for an FP8 ``deepinfer`` projection.
 
     Raises:
-        ValueError: when ``module`` lacks a pre-quantized FP8 ``weight`` and
+        ValueError: when ``module`` is a wrapped/adapter projection (such as LoRA)
+            or lacks directly owned pre-quantized FP8 ``weight`` and
             ``SCALE_DTYPE`` ``weight_scale`` with matching 32x32 block shape.
         RuntimeError: when ``weight`` or ``weight_scale`` is a sharded ``DTensor``.
     """
-    weight = getattr(module, "weight", None)
-    scale = getattr(module, "weight_scale", None)
+    if not isinstance(module, nn.Linear) or hasattr(module, "base_layer"):
+        raise ValueError(
+            f"{op_label} cannot run on wrapped projection {type(module).__name__!r}: "
+            "deepinfer reads the pre-quantized weight directly and would bypass adapter/wrapper "
+            "forward logic (for example LoRA). Set linear_implementation='eager' for wrapped projections."
+        )
+    weight = module._parameters.get("weight")
+    scale = module._parameters.get("weight_scale")
+    if scale is None:
+        scale = module._buffers.get("weight_scale")
     if not isinstance(weight, Tensor) or not isinstance(scale, Tensor):
         raise ValueError(
-            f"{op_label} requires a pre-quantized projection with `weight` and `weight_scale` "
+            f"{op_label} requires a pre-quantized projection directly owning `weight` and `weight_scale` "
             f"(got {type(module).__name__!r}). For BF16 weights, select 'eager', 'qat', "
             "'torchao', or 'deepgemm' instead."
         )

@@ -1262,3 +1262,5 @@ def test_deepseek_v4_rope_deepinfer_matches_eager_and_rejects_grad():
 
     with pytest.raises(RuntimeError, match="inference-only"):
         rope_d(x.detach().clone().requires_grad_(True), cos, sin, unsqueeze_dim=2)
+    with pytest.raises(ValueError, match="power-of-two"):
+        rope_d(x, cos[..., :12], sin[..., :12], unsqueeze_dim=2)

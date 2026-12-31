@@ -1168,3 +1168,7 @@ def test_deepseek_v4_and_unweighted_rms_norm_deepinfer():
         w_di(x_grad, w, eps=1e-6)
     with pytest.raises(RuntimeError, match="inference-only"):
         u_di(x_grad, eps=1e-6)
+    with pytest.raises(ValueError, match="group_size"):
+        w_di(x, w, eps=1e-6, group_size=4)
+    with pytest.raises(ValueError, match="group_size"):
+        u_di(x, eps=1e-6, group_size=4)

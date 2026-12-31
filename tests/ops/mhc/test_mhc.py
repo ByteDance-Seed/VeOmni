@@ -1085,3 +1085,9 @@ def test_mhc_deepinfer_matches_eager_and_rejects_grad():
         col_d(x_grad, pre_mix)
     with pytest.raises(RuntimeError, match="inference-only"):
         post_d(out, x_grad, outs_e[1], outs_e[2])
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        pre_d(x[:, :, :2, :], fn, scale, base, 1e-6, 2, 4, 1e-6, collapse=False)
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        col_d(x[:, :, :2, :], pre_mix[:, :, :2])
+    with pytest.raises(ValueError, match="hc_mult=4"):
+        post_d(out, x[:, :, :2, :], outs_e[1][:, :, :2], outs_e[2][:, :, :2, :2])

@@ -35,29 +35,32 @@ def wrapper(output: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Ten
     ):
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
 
+    if residual.ndim != 4:
+        raise ValueError(f"{op_label} requires 4D residual [B, S, 4, D], got shape {tuple(residual.shape)}.")
+    b, s, hc, d = residual.shape
+    m = b * s
+    if m == 0 or d == 0:
+        return eager.wrapper(output, residual, post, comb)
+
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
     if (
-        not IS_CUDA_AVAILABLE
-        or not _HAS_TRITON
-        or not residual.is_cuda
+        not residual.is_cuda
         or not output.is_cuda
         or not post.is_cuda
         or not comb.is_cuda
         or output.device != residual.device
         or post.device != residual.device
         or comb.device != residual.device
-        or residual.ndim != 4
-        or residual.shape[2] != 4
-        or output.shape != (residual.shape[0], residual.shape[1], residual.shape[3])
-        or post.shape != (residual.shape[0], residual.shape[1], 4)
-        or comb.shape != (residual.shape[0], residual.shape[1], 4, 4)
-        or residual.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return eager.wrapper(output, residual, post, comb)
-
-    b, s, _, d = residual.shape
-    m = b * s
-    if m <= 0:
-        return eager.wrapper(output, residual, post, comb)
+        raise ValueError(f"{op_label} requires all inputs on the same CUDA device. Select 'eager'.")
+    if hc != 4 or output.shape != (b, s, d) or post.shape != (b, s, 4) or comb.shape != (b, s, 4, 4):
+        raise ValueError(
+            f"{op_label} requires hc_mult=4 with matching shapes, got residual={tuple(residual.shape)}, "
+            f"output={tuple(output.shape)}, post={tuple(post.shape)}, comb={tuple(comb.shape)}. Select 'eager'."
+        )
+    if residual.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{op_label} supports bf16/fp16/fp32, got {residual.dtype}. Select 'eager'.")
 
     import triton
 

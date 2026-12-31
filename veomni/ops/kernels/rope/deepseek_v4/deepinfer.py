@@ -21,7 +21,6 @@ from torch import Tensor
 
 from .....utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from .....utils.import_utils import is_package_available
-from . import eager
 
 
 _HAS_TRITON = is_package_available("triton")
@@ -69,81 +68,74 @@ def wrapper(
     is_hf_4d = x.ndim == 4 and unsqueeze_dim == 1
     x_view = x.transpose(1, 2) if is_hf_4d else x
 
-    if (
-        IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and x_view.is_cuda
-        and x_view.ndim in (2, 3, 4)
-        and x_view.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        r_half = cos.shape[-1]
-        d = x_view.shape[-1]
-        if r_half > 0 and (r_half & (r_half - 1)) == 0 and 2 * r_half <= d:
-            if x_view.ndim == 4:
-                b, seq, h, _ = x_view.shape
-                m = b * seq
-            elif x_view.ndim == 3:
-                b, seq, _ = x_view.shape
-                h = 1
-                m = b * seq
-            else:
-                b = 1
-                seq = x_view.shape[0]
-                h = 1
-                m = seq
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not x_view.is_cuda or not cos.is_cuda or not sin.is_cuda:
+        raise ValueError(
+            f"{op_label} requires CUDA tensors, got x={x_view.device}, cos={cos.device}, sin={sin.device}. "
+            "Select 'eager'."
+        )
+    if x_view.ndim not in (2, 3, 4):
+        raise ValueError(f"{op_label} requires 2D/3D/4D x, got shape {tuple(x_view.shape)}. Select 'eager'.")
+    if x_view.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{op_label} supports bf16/fp16/fp32, got {x_view.dtype}. Select 'eager'.")
 
-            if m > 0 and h > 0 and cos.numel() == m * r_half and sin.numel() == m * r_half:
-                from ._deepinfer_triton import _triton_interleaved_rope_inplace_kernel
+    r_half = cos.shape[-1]
+    d = x_view.shape[-1]
+    if r_half <= 0 or (r_half & (r_half - 1)) != 0 or 2 * r_half > d:
+        raise ValueError(
+            f"{op_label} requires power-of-two rope_dim/2 with 0 < 2*r_half <= head_dim, "
+            f"got r_half={r_half}, head_dim={d}. Select 'eager'."
+        )
+    if x_view.ndim == 4:
+        b, seq, h, _ = x_view.shape
+        m = b * seq
+    elif x_view.ndim == 3:
+        b, seq, _ = x_view.shape
+        h = 1
+        m = b * seq
+    else:
+        b = 1
+        seq = x_view.shape[0]
+        h = 1
+        m = seq
+    if cos.numel() != m * r_half or sin.numel() != m * r_half:
+        raise ValueError(
+            f"{op_label} requires cos/sin with {m * r_half} elements for [B={b}, S={seq}, r_half={r_half}], "
+            f"got cos={tuple(cos.shape)}, sin={tuple(sin.shape)}. Select 'eager'."
+        )
 
-                can_inplace = inplace and _has_disjoint_rows(x_view)
-                out = x_view if can_inplace else x_view.contiguous().clone()
-                if out.ndim == 4:
-                    stride_b = out.stride(0) if b > 1 else 0
-                    stride_s = out.stride(1) if seq > 1 else 0
-                    stride_h = out.stride(2) if h > 1 else 0
-                elif out.ndim == 3:
-                    stride_b = out.stride(0) if b > 1 else 0
-                    stride_s = out.stride(1) if seq > 1 else 0
-                    stride_h = 0
-                else:
-                    stride_b = 0
-                    stride_s = out.stride(0) if seq > 1 else 0
-                    stride_h = 0
-                with get_torch_device().device(out.device):
-                    _triton_interleaved_rope_inplace_kernel[(m, h)](
-                        out,
-                        cos if cos.is_contiguous() else cos.contiguous(),
-                        sin if sin.is_contiguous() else sin.contiguous(),
-                        seq,
-                        stride_b,
-                        stride_s,
-                        stride_h,
-                        D=d,
-                        ROPE_HALF=r_half,
-                        CONJUGATE=conjugate,
-                        num_warps=1,
-                        enable_fp_fusion=False,
-                    )
-                if is_hf_4d:
-                    return x if can_inplace else out.transpose(1, 2)
-                return out
+    from ._deepinfer_triton import _triton_interleaved_rope_inplace_kernel
 
-    s = -sin if conjugate else sin
-    if x.ndim == 4:
-        c3 = cos.squeeze(-2) if cos.ndim == 4 else cos
-        s3 = s.squeeze(-2) if s.ndim == 4 else s
-        if is_hf_4d:
-            return eager.forward(x, c3, s3, unsqueeze_dim=1)[0]
-        return eager.forward(x.transpose(1, 2), c3, s3, unsqueeze_dim=1)[0].transpose(1, 2)
-    if x.ndim == 3:
-        c3 = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
-        s3 = s.unsqueeze(0).expand(x.shape[0], -1, -1) if s.ndim == 2 else s
-        return eager.forward(x.unsqueeze(1), c3, s3, unsqueeze_dim=1)[0].squeeze(1)
-    cos_r = cos.repeat_interleave(2, dim=-1)
-    sin_r = s.repeat_interleave(2, dim=-1)
-    rope_dim = cos_r.shape[-1]
-    nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
-    even, odd = rope[..., 0::2], rope[..., 1::2]
-    rot_half = torch.stack((-odd, even), dim=-1).flatten(-2)
-    rotated = (rope.float() * cos_r + rot_half.float() * sin_r).to(x.dtype)
-    return torch.cat([nope, rotated], dim=-1)
+    can_inplace = inplace and _has_disjoint_rows(x_view)
+    out = x_view if can_inplace else x_view.contiguous().clone()
+    if out.ndim == 4:
+        stride_b = out.stride(0) if b > 1 else 0
+        stride_s = out.stride(1) if seq > 1 else 0
+        stride_h = out.stride(2) if h > 1 else 0
+    elif out.ndim == 3:
+        stride_b = out.stride(0) if b > 1 else 0
+        stride_s = out.stride(1) if seq > 1 else 0
+        stride_h = 0
+    else:
+        stride_b = 0
+        stride_s = out.stride(0) if seq > 1 else 0
+        stride_h = 0
+    with get_torch_device().device(out.device):
+        _triton_interleaved_rope_inplace_kernel[(m, h)](
+            out,
+            cos if cos.is_contiguous() else cos.contiguous(),
+            sin if sin.is_contiguous() else sin.contiguous(),
+            seq,
+            stride_b,
+            stride_s,
+            stride_h,
+            D=d,
+            ROPE_HALF=r_half,
+            CONJUGATE=conjugate,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+    if is_hf_4d:
+        return x if can_inplace else out.transpose(1, 2)
+    return out

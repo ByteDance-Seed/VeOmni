@@ -54,13 +54,14 @@ def wrapper(
     ):
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
 
-    if (
-        not IS_CUDA_AVAILABLE
-        or not _HAS_TRITON
-        or not hidden_streams.is_cuda
-        or hc_mult != 4
-        or hidden_streams.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-    ):
+    if hidden_streams.ndim != 4:
+        raise ValueError(
+            f"{op_label} requires 4D hidden_streams [B, S, hc, D], got shape {tuple(hidden_streams.shape)}."
+        )
+    b, s, hc, d = hidden_streams.shape
+    m = b * s
+    hd = hc * d
+    if m == 0 or d == 0:
         return eager.wrapper(
             hidden_streams,
             fn,
@@ -74,22 +75,18 @@ def wrapper(
             pre_mix=pre_mix,
         )
 
-    b, s, hc, d = hidden_streams.shape
-    m = b * s
-    hd = hc * d
-    if m <= 0 or hd > 32768:
-        return eager.wrapper(
-            hidden_streams,
-            fn,
-            scale,
-            base,
-            norm_eps,
-            hc_mult,
-            sinkhorn_iters,
-            hc_eps,
-            collapse=collapse,
-            pre_mix=pre_mix,
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not hidden_streams.is_cuda:
+        raise ValueError(f"{op_label} requires CUDA tensors, got {hidden_streams.device}. Select 'eager'.")
+    if hc_mult != 4 or hc != 4:
+        raise ValueError(
+            f"{op_label} supports only hc_mult=4, got hc_mult={hc_mult} (shape dim={hc}). Select 'eager'."
         )
+    if hidden_streams.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{op_label} supports bf16/fp16/fp32, got {hidden_streams.dtype}. Select 'eager'.")
+    if hd > 32768:
+        raise ValueError(f"{op_label} supports hc_mult * hidden_size <= 32768, got {hd}. Select 'eager'.")
 
     import triton
 

@@ -33,23 +33,26 @@ def wrapper(hidden_streams: Tensor, pre: Tensor) -> Tensor:
     if torch.is_grad_enabled() and (hidden_streams.requires_grad or pre.requires_grad):
         raise RuntimeError(f"{op_label} is an inference-only op and does not support autograd.")
 
-    if (
-        not IS_CUDA_AVAILABLE
-        or not _HAS_TRITON
-        or not hidden_streams.is_cuda
-        or not pre.is_cuda
-        or pre.device != hidden_streams.device
-        or hidden_streams.ndim != 4
-        or hidden_streams.shape[2] != 4
-        or pre.shape != (hidden_streams.shape[0], hidden_streams.shape[1], 4)
-        or hidden_streams.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-    ):
+    if hidden_streams.ndim != 4:
+        raise ValueError(
+            f"{op_label} requires 4D hidden_streams [B, S, 4, D], got shape {tuple(hidden_streams.shape)}."
+        )
+    b, s, hc, d = hidden_streams.shape
+    m = b * s
+    if m == 0 or d == 0:
         return eager.wrapper(hidden_streams, pre)
 
-    b, s, _, d = hidden_streams.shape
-    m = b * s
-    if m <= 0:
-        return eager.wrapper(hidden_streams, pre)
+    if not IS_CUDA_AVAILABLE or not _HAS_TRITON:
+        raise RuntimeError(f"{op_label} requires CUDA and Triton; select 'eager' when unavailable.")
+    if not hidden_streams.is_cuda or not pre.is_cuda or pre.device != hidden_streams.device:
+        raise ValueError(f"{op_label} requires hidden_streams and pre on the same CUDA device. Select 'eager'.")
+    if hc != 4 or pre.shape != (b, s, 4):
+        raise ValueError(
+            f"{op_label} requires hc_mult=4 with matching shapes, got hidden_streams={tuple(hidden_streams.shape)}, "
+            f"pre={tuple(pre.shape)}. Select 'eager'."
+        )
+    if hidden_streams.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"{op_label} supports bf16/fp16/fp32, got {hidden_streams.dtype}. Select 'eager'.")
 
     import triton
 

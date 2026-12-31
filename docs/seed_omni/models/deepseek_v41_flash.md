@@ -210,10 +210,12 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   `deepinfer` kernels:
 
   ```bash
-  torchrun --nproc_per_node=8 tasks/omni/infer_omni.py \
+  torchrun --nnodes=1 --nproc-per-node=8 --standalone tasks/omni/infer_omni.py \
     configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/base.yaml \
     --model.model_path /abs/path/to/DeepSeek-V4.1-Flash \
-    --model.model_config.modules configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/modules_infer_fsdp.yaml
+    --model.model_config.modules configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/modules_infer_fsdp.yaml \
+    --infer.prompt "Describe this image." \
+    --infer.images /abs/path/to/image.jpg
   ```
 
   Use `infer/modules_infer_eager.yaml` for single-rank eager runs without FSDP2.
