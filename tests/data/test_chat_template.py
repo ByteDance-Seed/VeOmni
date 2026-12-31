@@ -841,3 +841,53 @@ def test_encode_messages_does_not_consume_the_caller_token_counts(template_name)
     template.encode_messages([("user", ("image", None))], num_tokens)
 
     assert num_tokens == {"image": [4]}
+
+
+def test_qwen_omni_transform_treats_null_conversations_as_absent(monkeypatch):
+    from veomni.data import multimodal
+    from veomni.data.data_transform import process_sample_qwen_omni
+
+    seen = {}
+
+    def fake_conv_preprocess(source, conversations, **kwargs):
+        seen["source"] = source
+        seen["conversations"] = conversations
+        return []
+
+    class _Tokenizer:
+        unk_token_id = -1
+
+        def convert_tokens_to_ids(self, token):
+            return {
+                "<|image_pad|>": 10,
+                "<|video_pad|>": 11,
+                "<|audio_pad|>": 12,
+                "user": 13,
+                "assistant": 14,
+            }[token]
+
+    class _Processor:
+        tokenizer = _Tokenizer()
+
+        def apply_chat_template(self, conversations, tokenize=False):
+            return "prompt"
+
+        def __call__(self, **_kwargs):
+            return SimpleNamespace(
+                data={
+                    "input_ids": torch.tensor([[13, 3, 14, 4]], dtype=torch.long),
+                    "attention_mask": torch.ones(1, 4, dtype=torch.long),
+                }
+            )
+
+    def position_id_func(**_kwargs):
+        return {"position_ids": torch.zeros(1, 4, dtype=torch.long)}
+
+    monkeypatch.setattr(multimodal, "conv_preprocess", fake_conv_preprocess)
+    sample = {"source_name": "tulu-3-sft-mixture", "conversations": None, "messages": []}
+
+    result = process_sample_qwen_omni(sample, processor=_Processor(), position_id_func=position_id_func)[0]
+
+    assert seen["source"] == "tulu-3-sft-mixture"
+    assert seen["conversations"] is sample
+    assert result["input_ids"].tolist() == [13, 3, 14, 4]
