@@ -12,7 +12,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
 | Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_hyper_megamoe`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_hyper_megamoe`, `fused_hyper_megamoe_hot_replica`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -21,6 +21,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DSA (DeepSeek-V4 / GLM-5.3) & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
+| DeepSeek-V4.1 router & mHC (Ascend) | `moe_router_implementation`, `mhc_implementation` | `fused_hyper_megagate`, `fused_hyper_megamhc` | `eager` |
 | DeepSeek-V4.1 KV compressor | `compressor_implementation` | `eager`, `cann` (Ascend NPU; training needs CANN 9.3.0-beta.2 or newer, the 9.2.1 kernel rejects `grad_enabled=true`; no context parallelism) | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
@@ -56,7 +57,7 @@ needs a `cann_ops_transformer` build with the pre-mix kernel (validated on CANN
 9.3.0-beta.2); older builds such as the CANN 9.2.1 image keep the eager pre
 transform while `mhc_post` still runs on CANN.
 
-## Hyper MegaMoE
+## HyperMulticore
 
 When using PyTorch 2.10.0, use `torch-npu==2.10.0.post7` for MegaMoE.
 
@@ -81,6 +82,8 @@ source /path/to/cann/set_env.sh
 source "$(command -v hyper_multicore_set_env.bash)"
 ```
 
+### MegaMoE
+
 For expert parallel training (EP > 1), select MegaMoE in the training YAML.
 
 ```yaml
@@ -89,7 +92,26 @@ model:
     moe_implementation: fused_hyper_megamoe
 ```
 
-This backend supports BF16 SwiGLU experts with merged gate/up weights and no clamping.
+MegaMoE requires BF16 and merged gate/up weights. It automatically applies
+Clamped SwiGLU when the model passes `swiglu_limit`.
+
+On Ascend A3, set `moe_implementation` to `fused_hyper_megamoe_hot_replica`
+to enable adaptive expert replication for load balancing.
+
+### MegaGate and MegaMHC
+
+In the SeedOmni DeepSeek-V4.1 LLM configuration, enable either kernel or both.
+
+```yaml
+ops_implementation:
+  moe_router_implementation: fused_hyper_megagate
+  mhc_implementation: fused_hyper_megamhc
+```
+
+- **MegaGate** requires `sqrtsoftplus` and normalized routing weights for Top-K > 1.
+- **MegaMHC** requires `cann_ops_transformer`, BF16, `hc_mult=4`,
+  `hc_sinkhorn_iters=20` and `hidden_size` divisible by 128 and at most 5760.
+  Training requires at least `max(40, AIV core count)` tokens per rank.
 
 ## Quantization-Aware Training & Low-Precision Kernels
 

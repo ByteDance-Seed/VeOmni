@@ -111,6 +111,12 @@ def resolve_module_op_impl(config: Any, field: str, *, variant: str | None = Non
     return None
 
 
+def _unfused_mhc_impl(config):
+    """MegaMHC only replaces the attention-to-FFN boundary. Keep CANN for other mHC sites."""
+    impl = resolve_module_op_impl(config, "mhc_implementation")
+    return "cann" if impl == "fused_hyper_megamhc" else impl
+
+
 class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
     """RMS norm with VeOmni's fused-kernel dispatch, respecting module-level ``config.ops_implementation``."""
 
@@ -569,7 +575,7 @@ class DeepseekV41HyperConnection(nn.Module):
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps, config=config)
-        mhc_impl = resolve_module_op_impl(config, "mhc_implementation")
+        mhc_impl = _unfused_mhc_impl(config)
         self.veomni_mhc_pre = VeomniOp("mhc", "pre", mhc_impl)
         self.veomni_mhc_post = VeomniOp("mhc", "post", mhc_impl)
         mix = (2 + self.hc_mult) * self.hc_mult
@@ -1672,6 +1678,20 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         self.ffn_hc = DeepseekV41HyperConnection(config)
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
+        impl = resolve_module_op_impl(config, "mhc_implementation")
+        self.veomni_boundary = None
+        if impl == "fused_hyper_megamhc":
+            if (
+                config.hc_mult != 4
+                or config.hc_sinkhorn_iters != 20
+                or config.hidden_size % 128
+                or config.hidden_size > 5760
+            ):
+                raise ValueError(
+                    "MegaMHC requires four streams, 20 Sinkhorn iterations and hidden size divisible by 128 up to 5760."
+                )
+            self.veomni_boundary = VeomniOp("mhc", "shifted", impl)
+
     def forward(
         self,
         hidden_streams: torch.Tensor,
@@ -1711,11 +1731,26 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             plans,
             shard=shard,
         )
-        hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
-
-        residual = hidden_streams
-        ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(hidden_streams, attn_pre)
-        mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
+        if self.veomni_boundary is None:
+            residual = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
+            ffn_pre, ffn_post, ffn_comb, collapsed = self.ffn_hc(residual, attn_pre)
+            ffn_input = self.post_attention_layernorm(collapsed)
+        else:
+            hc = self.ffn_hc
+            residual, ffn_pre, ffn_post, ffn_comb, ffn_input = self.veomni_boundary(
+                attn_out,
+                residual,
+                attn_pre,
+                attn_post,
+                attn_comb,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                self.post_attention_layernorm.weight,
+                hc_eps=hc.hc_eps,
+                norm_eps=self.post_attention_layernorm.variance_epsilon,
+            )
+        mlp_out, router_logits = self.mlp(ffn_input, image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 
         return hidden_streams, ffn_pre, router_logits, indexer_loss, draft_input, shared
@@ -1736,7 +1771,7 @@ class DeepseekV41Backbone(nn.Module):
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
-        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", _unfused_mhc_impl(config))
 
     @property
     def _backbone_config(self) -> DeepseekV41LlmConfig:

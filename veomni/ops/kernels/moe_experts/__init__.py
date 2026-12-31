@@ -258,6 +258,16 @@ register_op(
 
 register_op(
     "moe_experts",
+    "standard",
+    "fused_hyper_megamoe_hot_replica",
+    description="Hyper MegaMoE BF16 SwiGLU with A3 HotReplica (experimental)",
+    wrapper=standard_hyper_megamoe.hot_replica_wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("hyper_multicore",),
+)
+
+register_op(
+    "moe_experts",
     "gpt_oss",
     "eager",
     description="PyTorch GPT-OSS MoE experts with interleaved gate/up weights and bias",

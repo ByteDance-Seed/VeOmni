@@ -23,9 +23,9 @@ from .....distributed.parallel_state import get_parallel_state
 
 
 @lru_cache(maxsize=None)
-def _executor(hidden, intermediate, experts, top_k, ep_group, split):
-    from hyper_multicore import MegaMoeExperts
-    from hyper_multicore.experimental import MegaMoeTuningOptions
+def _executor(hidden, intermediate, experts, top_k, ep_group, split, swiglu_limit, hot_replica):
+    from hyper_multicore import MegaMoeExperts, SwiGLUParameters
+    from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 
     return MegaMoeExperts(
         hidden_size=hidden,
@@ -33,7 +33,13 @@ def _executor(hidden, intermediate, experts, top_k, ep_group, split):
         num_experts=experts,
         top_k=top_k,
         ep_group=ep_group,
-        tuning_options=MegaMoeTuningOptions(dispatch_mode="push", dispatch_split=split, combine_split=split),
+        activation=SwiGLUParameters(clamp_limit=swiglu_limit),
+        tuning_options=MegaMoeTuningOptions(
+            dispatch_mode="push",
+            dispatch_split=split,
+            combine_split=split,
+            expert_placement=HotReplicaPlanner() if hot_replica else None,
+        ),
     )
 
 
@@ -52,10 +58,11 @@ def wrapper(
     assume_distinct_experts=False,
     block_size=None,
     dtype=None,
+    hot_replica=False,
 ):
     """Run merged BF16 SwiGLU experts using current model-owned local weights."""
-    if activation not in ("silu", "swish") or swiglu_limit is not None:
-        raise ValueError("Hyper MegaMoE currently supports unclamped SwiGLU experts.")
+    if activation not in ("silu", "swish"):
+        raise ValueError("Hyper MegaMoE currently supports SwiGLU experts.")
     if fc1_1_weight.numel() or fc1_2_weight.numel() or not fc1_1_2_weight.numel():
         raise ValueError("Hyper MegaMoE currently requires merged gate/up weights.")
     state = get_parallel_state()
@@ -74,7 +81,14 @@ def wrapper(
         selected_experts.shape[-1],
         ep_group,
         int(os.getenv("VEOMNI_MEGAMOE_SPLIT", "128")),
+        swiglu_limit,
+        hot_replica,
     )
     # Preserve VeOmni fused-NPU routing-weight rounding before MegaMoE conversion.
     probabilities = routing_weights.to(hidden_states.dtype).float().contiguous()
     return experts(hidden_states, selected_experts, probabilities, expert_weights=weights)
+
+
+def hot_replica_wrapper(*args, **kwargs):
+    """Run BF16 MegaMoE with adaptive expert replication on Ascend A3."""
+    return wrapper(*args, **kwargs, hot_replica=True)

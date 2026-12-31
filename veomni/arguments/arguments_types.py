@@ -1626,9 +1626,9 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "kv_round_implementation": frozenset({"none", "triton"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
-    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "qat"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "fused_hyper_megamoe_hot_replica", "qat"}),
     "engram_implementation": frozenset({"tilelang"}),
-    "moe_router_implementation": frozenset({"tilelang"}),
+    "moe_router_implementation": frozenset({"tilelang", "fused_hyper_megagate"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
@@ -1638,7 +1638,8 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe"}),
+    "moe_implementation": frozenset({"fused_npu", "fused_hyper_megamoe", "fused_hyper_megamoe_hot_replica"}),
+    "moe_router_implementation": frozenset({"fused_hyper_megagate"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
 
@@ -1769,7 +1770,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
-            "'fused_hyper_megamoe' (NPU, EP > 1, megamoe extra) | "
+            "'fused_hyper_megamoe' (NPU) or 'fused_hyper_megamoe_hot_replica' (A3), both require EP > 1 and the megamoe extra | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
             "and 'fused_triton' otherwise."
@@ -1974,10 +1975,12 @@ class OpsImplementationConfig:
             "9.3.0-beta.2 or newer); it does not support context parallelism. 'eager' uses PyTorch."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "fused_hyper_megamhc"] = field(
         default="eager",
         metadata={
-            "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
+            "help": "Manifold-constrained Hyper-Connection implementation. 'fused_hyper_megamhc' fuses the SeedOmni "
+            "DeepSeek-V4.1 LLM attention-to-FFN boundary on Ascend and uses CANN elsewhere. "
+            "'tilelang' enables the "
             "DeepSeek V4/V4.1 TileKernels forward/backward path on NVIDIA SM90+ and Ascend NPU; "
             "'triton' enables DeepSeek V4 forward/backward kernels on AMD ROCm and does not support "
             "V4.1 staggered mHC; 'cann' enables the Ascend CANN fused pre/post path "
@@ -1994,10 +1997,10 @@ class OpsImplementationConfig:
             "TileKernels fused Engram gate on Ascend NPU; 'eager' uses PyTorch."
         },
     )
-    moe_router_implementation: Literal["eager", "tilelang"] = field(
+    moe_router_implementation: Literal["eager", "tilelang", "fused_hyper_megagate"] = field(
         default="eager",
         metadata={
-            "help": "DeepSeek-V4.1 MoE top-k router implementation. 'tilelang' uses TileKernels "
+            "help": "DeepSeek-V4.1 MoE top-k router implementation. 'fused_hyper_megagate' uses HyperMulticore. 'tilelang' uses TileKernels "
             "fused sqrtsoftplus top-k routing on Ascend NPU; 'eager' uses PyTorch."
         },
     )
@@ -2237,6 +2240,11 @@ class OpsImplementationConfig:
                 f"compressor_implementation={self.compressor_implementation!r} is invalid; "
                 "expected one of ['eager', 'cann']."
             )
+
+        if self.mhc_implementation == "fused_hyper_megamhc" and not on_npu:
+            raise ValueError("mhc_implementation='fused_hyper_megamhc' requires Ascend NPU but none is available.")
+        if self.moe_router_implementation not in ("eager", "tilelang", "fused_hyper_megagate"):
+            raise ValueError(f"Invalid moe_router_implementation={self.moe_router_implementation!r}.")
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):

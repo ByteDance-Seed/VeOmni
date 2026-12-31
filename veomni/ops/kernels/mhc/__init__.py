@@ -30,6 +30,7 @@ eager pre transform.
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from . import shifted
 from .collapse import eager as collapse_eager
 from .collapse import tilelang as collapse_tilelang
 from .head import eager as head_eager
@@ -229,4 +230,14 @@ register_op(
     description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds",
     wrapper=collapse_eager.wrapper,
     requirement=_CANN,
+)
+
+register_op(
+    "mhc",
+    "shifted",
+    "fused_hyper_megamhc",
+    description="HyperMulticore four-stream attention-to-FFN boundary for DeepSeek-V4.1",
+    wrapper=shifted.wrapper,
+    requirement=_CANN,
+    requires=("hyper_multicore",),
 )
