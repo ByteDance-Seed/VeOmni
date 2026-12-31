@@ -24,6 +24,10 @@ GEN_THINK_SYSTEM_PROMPT = (
     "<think> planning process here </think> image here"
 )
 
+# Set on the infer_gen think start token. The text encoder stops the planning
+# span early enough that commit and denoise still fit in ``max_new_tokens``.
+BAGEL_DENOISE_FOLLOWS = "_bagel_denoise_follows"
+
 
 @dataclass(frozen=True)
 class BagelChatMarkers(ChatMarkers):
@@ -133,12 +137,15 @@ class BagelChatTemplate(TextEncoderChatTemplate):
         if infer_type != "infer_und" and not _infer_gen_think(generation_kwargs):
             return sample
         out = list(sample)
+        meta: dict[str, Any] = {"loss_mask": 0, BAGEL_PHASE_KEY: BAGEL_START_TOKEN}
+        if _infer_gen_think(generation_kwargs):
+            meta[BAGEL_DENOISE_FOLLOWS] = True
         out.append(
             ConversationItem(
                 type="text",
                 value=self.chat_markers.bos_token,
                 role="assistant",
-                meta={"loss_mask": 0, BAGEL_PHASE_KEY: BAGEL_START_TOKEN},
+                meta=meta,
             )
         )
         return out

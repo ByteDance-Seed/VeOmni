@@ -314,7 +314,10 @@ python tasks/omni/infer_omni.py \
 `--infer.generation_kwargs.think true` to insert the official GEN_THINK prompt
 and an assistant `<|im_start|>`. Prefill then emits `think`, the graph samples
 text until `text_done`, writes that closing token into the KV cache, and enters
-this same loop. Without `think`, prefill goes straight to denoising.
+this same loop. `max_new_tokens` is still the whole graph step budget. The
+planning span stops early enough that committing the text and the
+`num_timesteps` denoise steps fit in what remains. Without `think`, prefill
+goes straight to denoising.
 
 `infer_gen` denoise loop:
 

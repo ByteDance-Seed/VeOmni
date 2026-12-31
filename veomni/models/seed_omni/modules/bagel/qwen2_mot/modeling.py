@@ -52,7 +52,7 @@ from .masking import (
     build_mot_sdpa_mask,
     pad_mot_attention_metadata,
 )
-from .processing import PackedConversation, preprocess_mot_inputs
+from .processing import PackedConversation, PackedSpan, preprocess_mot_inputs
 
 
 # Emitted when prompt prefill ends on an assistant start token. infer_gen uses it
@@ -311,7 +311,7 @@ class InferenceMixin:
         # marker tokens belonging to image triplets are not treated as text.
         cfg_img_items = []
         if use_cfg_img:
-            cfg_img_items = [item for span in main_packed.spans if span.item.type == "text" for item in span.items]
+            cfg_img_items = [item for span in main_packed.spans if self._is_cfg_text_span(span) for item in span.items]
 
         # Pack main and cfg_img as independent logical documents. The attention
         # metadata prevents cross-document attention inside the Flex kernel.
@@ -457,12 +457,22 @@ class InferenceMixin:
         for span in packed.spans:
             span_end = span.start + span.length
             if span.item.type == "text":
+                # The assistant ``<|im_start|>`` opens the planning span. Official
+                # text CFG is snapshotted before the user caption, so this token
+                # must not pull the boundary forward onto that caption.
+                if not self._is_cfg_text_span(span):
+                    continue
                 prefix_end = span.start
                 next_position_id = packed.packed_position_ids[span.start].reshape(1)
             elif span.item.type == "image":
                 prefix_end = span_end
                 next_position_id = self._next_position_id(packed.packed_position_ids[:span_end])
         return slice(0, prefix_end), next_position_id
+
+    @staticmethod
+    def _is_cfg_text_span(span: PackedSpan) -> bool:
+        """Text that participates in CFG. The generation start token does not."""
+        return span.item.type == "text" and bagel_phase(span.item) != BAGEL_START_TOKEN
 
     def _slice_prefill_cache(self, packed_cache: Any, rows: slice, *, clone: bool) -> Any:
         """Extract a row slice from ``packed_cache`` into a standalone ``NaiveCache``."""
