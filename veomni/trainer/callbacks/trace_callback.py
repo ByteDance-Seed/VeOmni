@@ -351,6 +351,7 @@ class EnvironMeterCallback(Callback):
         aux_metrics: Dict[str, float] = None,
         **kwargs,
     ) -> None:
+        """Reduce training metrics in a consistent group order and publish step statistics."""
         delta_time = time.time() - self.start_time
         step_env_metrics = self.trainer.environ_meter.step(
             delta_time,
@@ -371,9 +372,14 @@ class EnvironMeterCallback(Callback):
         step_train_metrics.update(aux_metrics or {})
         step_train_metrics["grad_norm"] = grad_norm
 
-        # gather training_step_info from all ranks in a single collective
-        keys = list(step_train_metrics)
-        values = [v.item() if isinstance(v, torch.Tensor) else v for v in step_train_metrics.values()]
+        # Producers must emit the same metric names on every FSDP rank. Sorting
+        # aligns the single-collective reduction when insertion order differs
+        # without an extra per-step collective or device-to-host synchronization.
+        keys = sorted(step_train_metrics)
+        values = [
+            step_train_metrics[k].item() if isinstance(step_train_metrics[k], torch.Tensor) else step_train_metrics[k]
+            for k in keys
+        ]
         reduced = all_reduce(values, group=self.parallel_state.fsdp_group)
         if not isinstance(reduced, list):
             reduced = [reduced]
