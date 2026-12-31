@@ -103,6 +103,7 @@ def chunk_logprobs_function(
     ignore_index: int = -100,
     shift_labels: torch.Tensor | None = None,
     temperature: float = 1.0,
+    sampling_mask: torch.Tensor | None = None,
     *,
     op: Callable[..., torch.Tensor] | None = None,
     impl: str | None = None,
@@ -132,6 +133,11 @@ def chunk_logprobs_function(
             matches the input ``labels``.
         temperature: divides logits before log_softmax (PPO actor
             path). Defaults to 1.0 (no-op).
+        sampling_mask: optional boolean tensor with shape ``labels.shape + (V,)``
+            indicating allowed vocabulary tokens per position (e.g. constrained
+            or structured decoding). Disallowed entries are masked to ``-inf``
+            before ``log_softmax`` inside each chunk. All-``False`` rows and
+            ``ignore_index`` positions output ``0.0`` with zero gradient.
         op: optional ``VeomniOp("token_logprobs", "standard", ...)`` handle
             owned by the consuming model.
         impl: optional ``token_logprobs`` implementation name override
@@ -152,7 +158,7 @@ def chunk_logprobs_function(
         Sign conventions match HF / verl — no negation needed at the
         call site.
     """
-    hidden_states, labels_shifted, _, needs_trailing_pad = _prepare_causal_chunk_inputs(
+    hidden_states, labels_shifted, _aligned_out, needs_trailing_pad = _prepare_causal_chunk_inputs(
         hidden_states,
         labels,
         shift_labels,
@@ -170,6 +176,8 @@ def chunk_logprobs_function(
         chunk_size=chunk_size,
         ignore_index=ignore_index,
         token_logprobs_fn=token_logprobs_fn,
+        sampling_mask=sampling_mask,
+        sampling_mask_causal_shift=needs_trailing_pad,
     )
 
     log_probs, entropy = _pad_causal_chunk_outputs(
