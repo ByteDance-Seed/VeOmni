@@ -425,3 +425,84 @@ def test_qwen2_5_omni_thinker_cached_decode_without_cache_position():
         )
     assert decode.logits.shape == (1, 1, config.text_config.vocab_size)
     assert torch.isfinite(decode.logits).all()
+
+
+def _omni_cpu_ops():
+    from veomni.arguments import OpsImplementationConfig
+
+    return OpsImplementationConfig(
+        attn_implementation="veomni_sdpa",
+        rms_norm_implementation="eager",
+        rotary_pos_emb_vision_implementation="eager",
+        gated_mlp_implementation="eager",
+        cross_entropy_loss_implementation="eager",
+    )
+
+
+@torch.no_grad()
+def _check_omni_sp_eval(rank, endpoint):
+    import torch.distributed as dist
+
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+    from veomni.distributed.sequence_parallel.data import sp_pad_and_slice
+
+    torch.manual_seed(0)
+    config = _tiny_thinker_config()
+    model = _build_ours(config, _omni_cpu_ops()).eval()
+    vision = config.vision_config
+    grid = torch.tensor([[1, 2, 6]])
+    pixels = torch.randn(12, vision.in_channels * vision.temporal_patch_size * vision.patch_size**2)
+    audio = torch.randn(8, config.audio_config.num_mel_bins)
+    ids = torch.tensor(
+        [[3] + [config.image_token_id] * 3 + [config.audio_token_id] * 2 + [config.video_token_id] * 3 + [4]]
+    )
+    positions = torch.arange(ids.size(1)).unsqueeze(0)
+
+    def logits(local_pixels):
+        # The collator shards tokens and features but keeps the placeholder masks global.
+        return model(
+            input_ids=sp_pad_and_slice(ids),
+            position_ids=sp_pad_and_slice(positions),
+            pixel_values=local_pixels,
+            image_grid_thw=grid,
+            pixel_values_videos=-local_pixels,
+            video_grid_thw=grid,
+            input_features=sp_pad_and_slice(audio, dim=0),
+            audio_feature_lengths=torch.tensor([audio.size(0)]),
+            image_mask=ids == config.image_token_id,
+            video_mask=ids == config.video_token_id,
+            audio_mask=ids == config.audio_token_id,
+            use_cache=False,
+        ).logits
+
+    expected_vision = model.model.visual(pixels, grid_thw=grid).pooler_output
+    expected_logits = logits(pixels)
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2)
+    try:
+        _init_parallel_state(dp_shard_size=1, ulysses_size=2, device_type="cpu")
+        local_pixels = sp_pad_and_slice(pixels, dim=0, pad_scale=vision.spatial_merge_size**2)
+        # Twelve patches become sixteen, leaving one zero row after 2x2 merging.
+        actual_vision = model.model.visual(local_pixels, grid_thw=grid).pooler_output
+        torch.testing.assert_close(
+            actual_vision, torch.nn.functional.pad(expected_vision, (0, 0, 0, 1)).chunk(2)[rank]
+        )
+        torch.testing.assert_close(logits(local_pixels), expected_logits.chunk(2, dim=1)[rank])
+    finally:
+        dist.destroy_process_group()
+        clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu", nproc=2))
+def test_qwen2_5_omni_ulysses_padded_vision_and_eval_logits():
+    from tests.tools.launch_utils import spawn_with_rendezvous
+
+    spawn_with_rendezvous(_check_omni_sp_eval, nprocs=2)
+
+
+def test_qwen2_5_omni_vision_dummy_forward_uses_configured_patch_size():
+    from veomni.models.transformers.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniVisionEncoder
+
+    config = _tiny_thinker_config().vision_config
+    config._set_ops_implementation(_omni_cpu_ops())
+    output = Qwen2_5OmniVisionEncoder(config).dummy_forward()
+    assert output.pooler_output.shape == (1, config.out_hidden_size)
