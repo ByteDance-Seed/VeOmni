@@ -66,26 +66,10 @@ def _pack(padded: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     return padded.reshape(-1, *padded.shape[2:]).index_select(0, indices)
 
 
-def _expand_selected_blocks(
-    selected: torch.Tensor,
-    *,
-    block_size: int,
-    seq_len: int,
-    via_bfloat16: bool,
-) -> torch.Tensor:
-    """Expand ``[B, G, S, num_key_blocks]`` block flags to a ``[B, G, S, S]`` token-level keep mask."""
-    if via_bfloat16:
-        # Boolean ``repeat_interleave`` along the key axis is very slow on NPU; 0/1 are
-        # exact in bfloat16, so expanding there and casting back gives the same mask.
-        return selected.to(torch.bfloat16).repeat_interleave(block_size, dim=-1)[..., :seq_len].bool()
-    return selected.repeat_interleave(block_size, dim=-1)[..., :seq_len]
-
-
 def _block_causal_keep(
     block_indices: torch.Tensor,
     padding: torch.Tensor,
     *,
-    via_bfloat16: bool,
     block_size: int,
 ) -> torch.Tensor:
     """Expand ``[B, G, S, K]`` block indices into a ``[B, G, S, S]`` keep mask with padding and causality."""
@@ -98,21 +82,17 @@ def _block_causal_keep(
         (batch, num_groups, seq_len, num_key_blocks + 1), dtype=torch.bool, device=block_indices.device
     )
     selected.scatter_(-1, safe, True)
-    block_keep = _expand_selected_blocks(
-        selected[..., :num_key_blocks],
-        block_size=block_size,
-        seq_len=seq_len,
-        via_bfloat16=via_bfloat16,
-    )
-
-    positions = torch.arange(seq_len, device=block_indices.device)
-    causal_keep = positions[None, :] <= positions[:, None]
-    keep = block_keep & ~padding[:, None, None, :] & causal_keep[None, None]
+    # Broadcast the selected blocks against causality directly. This avoids
+    # a token-sized repeat_interleave (and its bfloat16 copy on Ascend).
+    positions = torch.arange(num_key_blocks * block_size, device=block_indices.device)
+    causal = (positions[None, :] <= positions[:seq_len, None]).view(seq_len, num_key_blocks, block_size)
+    keep = (selected[..., :num_key_blocks, None] & causal).flatten(-2)[..., :seq_len].contiguous()
+    keep.logical_and_(~padding[:, None, None, :])
     # Padded query rows select no block. Left fully masked, the dtype-min mask
     # overflows to -inf when the float32 softmax runs on float64 inputs, and the
     # resulting NaN rows leak into K/V gradients through a zero upstream grad.
     # Let them attend everywhere instead: `_pack` drops their outputs.
-    return keep | padding[:, None, :, None]
+    return keep.logical_or_(padding[:, None, :, None])
 
 
 def _run_padded_attention(
@@ -124,7 +104,6 @@ def _run_padded_attention(
     max_seqlen: int,
     *,
     attend: Callable,
-    via_bfloat16: bool,
     block_size: int,
     scale: float,
     dropout_p: float = 0.0,
@@ -143,7 +122,6 @@ def _run_padded_attention(
     keep = _block_causal_keep(
         padded_block_indices,
         padding,
-        via_bfloat16=via_bfloat16,
         block_size=block_size,
     )
 
