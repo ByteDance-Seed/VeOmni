@@ -34,6 +34,7 @@ from veomni.models.checkpoint.convert import (
     get_checkpoint_tensor_converter,
     get_fqn_to_index_mapping_converter,
     maybe_convert_checkpoint_tensor,
+    shard_index_from_filename,
     split_moe_params,
 )
 from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
@@ -2839,6 +2840,28 @@ class TestMiniMaxM3VLExport:
     def test_unknown_weight_fails(self, export):
         with pytest.raises(ValueError, match="unsupported parameter"):
             list(export({"new.weight": torch.zeros(1)}))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("model-00003-of-00014.safetensors", 3),
+        ("model-00001-extra.safetensors", 1),
+        ("model-00002-extra.safetensors", 2),
+        ("part-00001.safetensors", 1),
+        ("weights/part-00012.safetensors", 12),
+        ("model.safetensors", 0),
+        ("encoder.safetensors", ValueError),
+        ("decoder.safetensors", ValueError),
+    ],
+)
+def test_shard_index_from_filename_accepts_non_hf_shard_prefixes(filename: str, expected):
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Unrecognized safetensors shard"):
+            shard_index_from_filename(filename)
+    else:
+        assert shard_index_from_filename(filename) == expected
 
 
 @pytest.mark.parametrize(

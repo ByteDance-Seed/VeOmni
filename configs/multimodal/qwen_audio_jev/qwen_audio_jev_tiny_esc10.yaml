@@ -1,0 +1,39 @@
+model:
+  model_path: Qwen-Audio-3.1-Jev-Tiny
+  optimizer:
+    lr: 2.0e-5
+    lr_decay_style: cosine
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        # Keep FP32 Score/Noul targets intact; encode_audio casts audio features itself.
+        cast_forward_inputs: false
+
+data:
+  train_path: data/esc10/train.jsonl
+  data_type: conversation
+  max_seq_len: 512
+  # ESC-10 train split (240 clips, ~32k prompt+audio tokens).
+  train_size: 32000
+  dyn_bsz_buffer_size: 32
+  dataloader:
+    num_workers: 2
+  mm_configs:
+    # Relative audio paths in train.jsonl resolve against this directory.
+    audio_root: data/esc10
+
+train:
+  wandb:
+    enable: false
+  num_train_epochs: 2
+  micro_batch_size: 1
+  global_batch_size: 4
+  checkpoint:
+    output_dir: outputs/qwen_audio_jev_tiny_esc10
+    manager: dcp
+    save_steps: 0
+    save_epochs: 1
+    hf_save_steps: 0
