@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 import yaml
 
 from scripts.ci.accelerator.launch_plan import runner_device_count
@@ -25,6 +26,7 @@ except Exception as _:
     from checkpoint_verification_utils import verify_dcp_to_hf_conversion
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, from_parameter
+from scripts.merge_dcp_to_hf import save_lora_adapter_weights
 from tests.checkpoints.utils import get_checkpoint_test_nproc
 from veomni.arguments import parse_args
 from veomni.checkpoint.layout import weights_dir
@@ -38,6 +40,7 @@ from veomni.utils import helper
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CI_LAUNCH = LaunchSpec(nproc=2)
 
 
@@ -296,6 +299,47 @@ def _run_trainer_saveload_and_verify(
     )
 
     shutil.rmtree(get_output_dir(model_name, ep_size, dp_replicate_size, nproc=nproc))
+
+
+@pytest.mark.parametrize("already_stripped", [False, True])
+def test_merge_dcp_to_hf_lora_roundtrip(tmp_path, already_stripped):
+    from safetensors.torch import load_file
+    from transformers import Qwen3MoeModel
+
+    from tests.models.tiny_configs import tiny_qwen3_moe_config
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+    from veomni.lora.state_dict import get_lora_state_dict
+    from veomni.lora.weight_loading import load_lora_weights
+
+    config = VeOmniLoraConfig.from_yaml(
+        {
+            "lora_modules": ["q_proj"],
+            "target_parameters": ["layers.*.mlp.experts.gate_up_proj", "layers.*.mlp.experts.down_proj"],
+            "share_expert_lora": False,
+        }
+    )
+    model = VeOmniLoraModel(Qwen3MoeModel(tiny_qwen3_moe_config()), config)
+    expected = get_lora_state_dict(model)
+    with torch.no_grad():
+        for weight in expected.values():
+            weight.normal_()
+    checkpoint, output = tmp_path / "dcp", tmp_path / "adapter"
+    dcp.save({"model": expected if already_stripped else model.state_dict()}, checkpoint_id=checkpoint)
+    save_lora_adapter_weights(output, checkpoint, save_dtype=None)
+    torch.testing.assert_close(load_file(output / "adapter_model.safetensors"), expected, rtol=0, atol=0)
+
+    restored = VeOmniLoraModel(Qwen3MoeModel(tiny_qwen3_moe_config()), config)
+    load_lora_weights(restored, str(output), init_device="cpu")
+    torch.testing.assert_close(get_lora_state_dict(restored), expected, rtol=0, atol=0)
+
+
+def test_merge_dcp_to_hf_rejects_colliding_lora_keys(tmp_path):
+    live = "base_model.model.q_proj.lora_A.default.weight"
+    stripped = "base_model.model.q_proj.lora_A.weight"
+    dcp.save({"model": {live: torch.ones(1), stripped: torch.zeros(1)}}, checkpoint_id=tmp_path)
+    with pytest.raises(ValueError) as exc:
+        save_lora_adapter_weights(tmp_path / "adapter", tmp_path)
+    assert live in str(exc.value) and stripped in str(exc.value)
 
 
 def _exceeds_checkpoint_capacity(nproc: int) -> bool:

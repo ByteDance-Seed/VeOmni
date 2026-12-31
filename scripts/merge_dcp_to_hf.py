@@ -49,12 +49,15 @@ def save_lora_adapter_weights(
 ) -> None:
     """Convert a DCP checkpoint that contains a PEFT LoRA adapter to ``adapter_model.safetensors``.
 
-    Only ``*.lora_A.*`` / ``*.lora_B.*`` keys are exported, mirroring what
+    LoRA keys are exported without the default adapter name, mirroring what
     ``veomni.utils.save_safetensor_utils.save_lora_adapter_with_dcp`` writes during
     training. The base model weights present in the DCP (frozen during LoRA fine-tuning)
     are intentionally dropped: at inference time they must come from the original
     base model path the LoRA was trained against.
     """
+    from veomni.lora import DEFAULT_ADAPTER
+    from veomni.lora.state_dict import strip_adapter_name
+
     config_dest = os.path.join(output_dir, "adapter_config.json")
     if adapter_config_path is not None:
         adapter_config_path = str(adapter_config_path)
@@ -76,6 +79,13 @@ def save_lora_adapter_weights(
 
     logger.info(f"Found {len(lora_keys)} LoRA tensors; loading and re-saving as adapter_model.safetensors")
     processed_dict = _process_shard(lora_keys, checkpoint_path, save_dtype)
+    source_keys = {}
+    for hf_key in processed_dict:
+        export_key = strip_adapter_name(hf_key, DEFAULT_ADAPTER)
+        if export_key in source_keys:
+            raise ValueError(f"LoRA keys {source_keys[export_key]!r} and {hf_key!r} both map to {export_key!r}")
+        source_keys[export_key] = hf_key
+    processed_dict = {key: processed_dict[source] for key, source in source_keys.items()}
 
     os.makedirs(output_dir, exist_ok=True)
     logger.info(f"Saving LoRA adapter to {output_dir}")
