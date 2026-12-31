@@ -305,6 +305,7 @@ def _find_submodule(module: "nn.Module", name: str) -> Tuple["nn.Module", str]:
     return module, pieces[-1]
 
 
+@torch.no_grad()
 def _dispatch_parameter(
     module: "nn.Module",
     name: str,
@@ -321,7 +322,9 @@ def _dispatch_parameter(
     """
     full_param_name = name
     module, local_name = _find_submodule(module, name)
-    orig_tensor = module._parameters[local_name].data
+    # Keep the FSDP parameter and its local storage intact. A legacy .data
+    # alias can fail when native CPU offload pins a DTensor's local shard.
+    orig_tensor = module._parameters[local_name]
 
     # Handle parameter slicing according to parallel_plan, now only ExtraParallel-aware
     if parallel_plan is not None:
@@ -352,14 +355,14 @@ def _dispatch_parameter(
             sharded_tensor = dtensor_factory(tensor.to(dtype=orig_tensor.dtype), device_mesh, placements)
         if dtensor_to_cpu:
             sharded_tensor = sharded_tensor.to("cpu")
-        module._parameters[local_name].data.copy_(sharded_tensor)
+        orig_tensor.copy_(sharded_tensor)
     else:  # not dtensor
         tensor = tensor.to(orig_tensor)
         if tuple(tensor.shape) != tuple(orig_tensor.shape):
             raise RuntimeError(
                 f"Shape mismatch for {full_param_name}: loaded {tuple(tensor.shape)}, expected {tuple(orig_tensor.shape)}."
             )
-        module._parameters[local_name].data.copy_(tensor)
+        orig_tensor.copy_(tensor)
 
 
 def _dispatch_buffer(
