@@ -1300,6 +1300,16 @@ class CheckpointConfig:
             )
         },
     )
+    dcp_writer_thread_count: int = field(
+        default=16,
+        metadata={
+            "help": (
+                "Number of writer threads passed to PyTorch DCP FileSystemWriter. "
+                "Defaults to 16; lower values (e.g. 1) avoid concurrent seek/flush contention "
+                "on FUSE-backed filesystems such as HDFS-FUSE."
+            )
+        },
+    )
     load_path: Optional[str] = field(
         default=None,
         metadata={"help": "Path to checkpoint to resume from."},
@@ -1336,6 +1346,10 @@ class CheckpointConfig:
             raise ValueError(
                 "stage_dir cannot be combined with save_async: the staged copy is dropped when the save "
                 "returns, which an in-flight write would then be reading from."
+            )
+        if type(self.dcp_writer_thread_count) is not int or self.dcp_writer_thread_count < 1:
+            raise ValueError(
+                f"dcp_writer_thread_count must be a positive integer, got {self.dcp_writer_thread_count!r}"
             )
 
         if self.save_timeout_seconds is None:

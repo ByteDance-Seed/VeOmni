@@ -3050,3 +3050,51 @@ def _extra_parallel_only_dcp_worker(rank: int, world_size: int, ckpt_dir: str, e
 def test_unwrapped_extra_parallel_slices_survive_save_and_load(tmp_path):
     """Under ``extra_parallel_only``, plain per-rank slices round-trip via DCP on the ExtraParallel dim."""
     spawn_with_rendezvous(_extra_parallel_only_dcp_worker, args=(4, str(tmp_path / "ckpt")), nprocs=4)
+
+
+def test_checkpoint_config_validates_dcp_writer_thread_count():
+    from veomni.arguments.arguments_types import CheckpointConfig
+
+    assert CheckpointConfig().dcp_writer_thread_count == 16
+    assert CheckpointConfig(dcp_writer_thread_count=1).dcp_writer_thread_count == 1
+    for bad in (0, -2, True, False, 1.5, "1"):
+        with pytest.raises(ValueError, match="dcp_writer_thread_count"):
+            CheckpointConfig(dcp_writer_thread_count=bad)
+
+
+def test_dcp_storage_writer_thread_count_configuration(tmp_path, monkeypatch):
+    from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+    default_writer = DistributedCheckpointer._create_storage_writer(str(tmp_path / "default"))
+    assert default_writer.thread_count == 16
+    custom_writer = DistributedCheckpointer._create_storage_writer(str(tmp_path / "custom"), thread_count=1)
+    assert custom_writer.thread_count == 1
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="thread_count"):
+            DistributedCheckpointer._create_storage_writer(str(tmp_path / "bad"), thread_count=bad)
+
+    observed = []
+    real_create = DistributedCheckpointer._create_storage_writer
+
+    def spy_create(checkpoint_dir, thread_count=None):
+        writer = real_create(checkpoint_dir, thread_count=thread_count)
+        observed.append((os.path.basename(checkpoint_dir), writer.thread_count))
+        return writer
+
+    monkeypatch.setattr(DistributedCheckpointer, "_create_storage_writer", staticmethod(spy_create))
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
+    model(torch.randn(2, 4)).sum().backward()
+    optimizer.step()
+    optimizer.zero_grad()
+
+    with pytest.raises(ValueError, match="writer_thread_count"):
+        DistributedCheckpointer.save(str(tmp_path / "bad_save"), {"model": model}, writer_thread_count=0)
+
+    DistributedCheckpointer.save(
+        str(tmp_path / "run"),
+        {"model": model, "optimizer": optimizer},
+        global_steps=1,
+        writer_thread_count=2,
+    )
+    assert observed == [("ckpt", 2), ("optimizer", 2)]
