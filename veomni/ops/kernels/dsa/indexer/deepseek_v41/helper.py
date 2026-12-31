@@ -59,7 +59,7 @@ def select_candidate_blocks(
         # reduced block scores so TopKV2 never sees non-finite inputs on NPU.
         block_scores = block_scores.clamp_min(mask_value)
     pin_value = float(torch.finfo(scores.dtype).max) if on_npu else torch.inf
-    block_scores = block_scores.masked_fill(block_ids == last.unsqueeze(-1), pin_value)
+    block_scores = block_scores.masked_fill((block_ids == last.unsqueeze(-1)) & (block_scores > mask_value), pin_value)
 
     if on_npu:
         # Ascend TopKV2 can raise 507035 at the right-hand masked boundary on
