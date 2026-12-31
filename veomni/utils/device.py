@@ -35,6 +35,8 @@ IS_NPU_AVAILABLE = is_torch_npu_available() and hasattr(torch, "npu")
 IS_MLU_AVAILABLE = is_torch_mlu_available()
 # Intel GPU support ships in stock PyTorch, so no package check is needed.
 IS_XPU_AVAILABLE = hasattr(torch, "xpu") and torch.xpu.is_available()
+# torch_musa registers its namespace through PyTorch backend autoload.
+IS_MUSA_AVAILABLE = hasattr(torch, "musa") and torch.musa.is_available()
 
 if IS_NPU_AVAILABLE:
     torch.npu.config.allow_internal_format = False
@@ -48,7 +50,7 @@ STREAM_DEVICE_TYPES = ("cuda", "npu", "xpu")
 
 
 def get_device_type() -> str:
-    """Get device type based on current machine, currently only support CPU, CUDA, NPU, MLU, XPU."""
+    """Get device type based on current machine, including MUSA when torch_musa is loaded."""
     if IS_CUDA_AVAILABLE:
         device = "cuda"
     elif IS_NPU_AVAILABLE:
@@ -57,6 +59,8 @@ def get_device_type() -> str:
         device = "mlu"
     elif IS_XPU_AVAILABLE:
         device = "xpu"
+    elif IS_MUSA_AVAILABLE:
+        device = "musa"
     else:
         device = "cpu"
 
@@ -138,6 +142,8 @@ def get_dist_comm_backend() -> str:
         return "cncl"
     elif IS_XPU_AVAILABLE:
         return "xccl"
+    elif IS_MUSA_AVAILABLE:
+        return "mccl"
     else:
         raise RuntimeError(f"No available distributed communication backend found on device type {get_device_type()}.")
 
@@ -157,6 +163,8 @@ def stream_synchronize() -> None:
         torch.mlu.current_stream().synchronize()
     elif IS_XPU_AVAILABLE:
         torch.xpu.current_stream().synchronize()
+    elif IS_MUSA_AVAILABLE:
+        torch.musa.current_stream().synchronize()
     else:
         synchronize()
 
@@ -303,6 +311,8 @@ def get_compute_units():
 
     # Use match/case for device-specific logic (Python 3.10+)
     match device_type:
+        case "musa" if torch.accelerator.is_available():
+            NUM_SMS = torch.musa.get_device_properties(torch.musa.current_device()).multi_processor_count
         case "cuda" | "npu":
             # An NPU publishes the same counter as CUDA: one entry per AI core.
             device_properties = getattr(torch, device_type).get_device_properties(0)
@@ -314,7 +324,7 @@ def get_compute_units():
             device_properties = torch.mlu.get_device_properties(0)
             NUM_SMS = device_properties.multi_processor_count
         case _:
-            print("No CUDA, NPU, XPU, or MLU device available. Using CPU.")
+            print("No CUDA, NPU, XPU, MLU, or MUSA device available. Using CPU.")
             # For CPU, you might want to use the number of CPU cores
             NUM_SMS = torch.get_num_threads()
 

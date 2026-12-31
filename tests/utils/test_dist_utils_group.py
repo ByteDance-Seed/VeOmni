@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_capabilities
 from tests.tools.launch_utils import spawn_with_rendezvous
+from veomni.utils import device
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
 from veomni.utils.dist_utils import any_rank_failed, raise_if_any_rank_failed
 
@@ -73,3 +74,19 @@ def _require_two_accelerators():
 def test_default_accelerator_group_failure_propagation():
     _require_two_accelerators()
     spawn_with_rendezvous(_accelerator_group_worker, args=(2,), nprocs=2)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_musa_selection_and_fallback(monkeypatch):
+    for name in ("CUDA", "NPU", "MLU", "XPU", "MUSA"):
+        monkeypatch.setattr(device, f"IS_{name}_AVAILABLE", False)
+    assert get_device_type() == "cpu"
+    with pytest.raises(RuntimeError, match="No available distributed communication backend"):
+        get_dist_comm_backend()
+
+    monkeypatch.setattr(device, "IS_MUSA_AVAILABLE", True)
+    assert (get_device_type(), get_dist_comm_backend()) == ("musa", "mccl")
+    # Existing accelerators keep priority on hosts with multiple runtimes.
+    for name, backend in (("xpu", "xccl"), ("mlu", "cncl"), ("npu", "hccl"), ("cuda", "nccl")):
+        monkeypatch.setattr(device, f"IS_{name.upper()}_AVAILABLE", True)
+        assert (get_device_type(), get_dist_comm_backend()) == (name, backend)

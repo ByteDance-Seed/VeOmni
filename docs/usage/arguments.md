@@ -72,7 +72,7 @@ for the CANN requirements, packed QSA mask options, and tiled cross-entropy.
 ```yaml
 model:
   accelerator:
-    init_device: cuda # the accelerator device (cuda, npu, mlu or xpu)
+    init_device: cuda # the accelerator device (cuda, npu, mlu, xpu or musa)
     fsdp_config:
       fsdp_mode: ddp
       mixed_precision:

@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -512,6 +513,31 @@ def _build_state_offload_optimizer(
         )
 
 
+def _build_adamw(
+    groups: Sequence[Dict[str, Any]],
+    lr: float,
+    betas: Tuple[float, float],
+    eps: float,
+    weight_decay: float,
+    fused: bool,
+) -> Optimizer:
+    # Older torch_musa builds register the ATen kernel but raise at the first step.
+    # Use the parameter device because compatibility layers may expose CUDA APIs.
+    if os.getenv("VEOMNI_MUSA_LEGACY_ADAMW") == "1":
+        legacy = {
+            p.device.type == "musa" and bool(group.get("fused", fused)) for group in groups for p in group["params"]
+        }
+        if True in legacy:
+            if False in legacy or any(group.get("foreach", not fused) for group in groups):
+                raise ValueError(
+                    "VEOMNI_MUSA_LEGACY_ADAMW requires all groups to use fused MUSA parameters without foreach."
+                )
+            from torch_musa.optim import FusedAdamW
+
+            return FusedAdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+    return AdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=fused, foreach=not fused)
+
+
 def build_optimizer(
     model: "nn.Module",
     lr: float = 1e-3,
@@ -641,9 +667,7 @@ def build_optimizer(
         )
 
     if optimizer_type == "adamw":
-        foreach = not fused
-        fused = fused
-        optim = AdamW(param_groups, lr, betas, eps, weight_decay, fused=fused, foreach=foreach)
+        optim = _build_adamw(param_groups, lr, betas, eps, weight_decay, fused)
     elif optimizer_type == "adafactor":
         optim = _build_adafactor(param_groups, lr=lr, weight_decay=weight_decay, model=model)
     elif optimizer_type == "anyprecision_adamw":
@@ -883,8 +907,7 @@ def _build_muon_with_adamw(
                 ),
                 pin_memory=state_offload_pin_memory,
             )
-        foreach = not fused
-        return AdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=fused, foreach=foreach)
+        return _build_adamw(groups, lr, betas, eps, weight_decay, fused)
 
     optimizer_dict: Dict[str, Optimizer] = {}
     if extra_parallel_aware:
@@ -1071,10 +1094,7 @@ def build_extra_parallel_fsdp2_optimizer(
                 optimizer_config=optimizer_config,
             )
         if optimizer_type == "adamw":
-            nonlocal fused
-            foreach = not fused
-            _fused = fused
-            return AdamW(groups, lr, betas, eps, weight_decay, fused=_fused, foreach=foreach)
+            return _build_adamw(groups, lr, betas, eps, weight_decay, fused)
         elif optimizer_type == "adafactor":
             return _build_adafactor(groups, lr=lr, weight_decay=weight_decay, model=model)
         elif optimizer_type == "anyprecision_adamw":

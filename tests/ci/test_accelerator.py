@@ -80,7 +80,7 @@ def test_device_pool_does_not_dispatch_after_failure():
     assert seen == ["bad"]
 
 
-@pytest.mark.parametrize("backend,count", [("cpu", 0), ("cuda", 1), ("npu", 1), ("xpu", 1)])
+@pytest.mark.parametrize("backend,count", [("cpu", 0), ("cuda", 1), ("npu", 1), ("xpu", 1), ("musa", 1)])
 def test_launch_plan_default_and_sequential_concurrent_peaks(backend, count):
     from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec, RunnerCapabilities, default_plan
 
@@ -244,6 +244,45 @@ def test_npu_adapter_preserves_owned_host_slice_and_resets_ranks():
     slices = list(run_jobs(jobs, list(caps.devices), execute).values())
     assert set.union(*slices) == set(caps.devices)
     assert sum(map(len, slices)) == len(set.union(*slices))  # No device is leased twice.
+
+
+def test_musa_device_visibility_and_launch_validation(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec, ResourcePlanError, RunnerCapabilities
+    from scripts.ci.accelerator.pytest_plugin import validate_launch
+    from scripts.ci.accelerator.runtime.devices import child_environment, probe
+    from veomni.utils import device
+
+    monkeypatch.setenv("MUSA_VISIBLE_DEVICES", "2,5")
+    monkeypatch.setattr(device, "get_device_type", lambda: "musa")
+    monkeypatch.setattr(
+        device, "get_torch_device", lambda: SimpleNamespace(is_available=lambda: True, device_count=lambda: 2)
+    )
+    output = tmp_path / "capabilities.json"
+    probe(str(output))
+    assert json.loads(output.read_text()) == {"backend": "musa", "devices": ["2", "5"]}
+    caps = RunnerCapabilities("musa", ("2", "5"))
+    worker = child_environment(caps, ["5"])
+    assert worker["MUSA_VISIBLE_DEVICES"] == "5"
+    monkeypatch.setenv("VEOMNI_CI_CAPABILITIES", str(output))
+    monkeypatch.setenv("VEOMNI_CI_ACTIVE_PLAN", json.dumps(CasePlan.sequential(LaunchSpec()).to_dict()))
+    monkeypatch.setenv("VEOMNI_CI_LEASE", json.dumps(["5"]))
+    validate_launch(1, env=worker)
+    with pytest.raises(ResourcePlanError, match="cannot run on lease"):
+        validate_launch(1, env={"MUSA_VISIBLE_DEVICES": "2"})
+    for mask in ("5,5", "5,", ",5", "5,,5"):
+        with pytest.raises(ResourcePlanError):
+            validate_launch(1, env={"MUSA_VISIBLE_DEVICES": mask})
+    cpu = child_environment(caps, [], cpu=True)
+    assert cpu["MUSA_VISIBLE_DEVICES"] == ""
+    monkeypatch.setenv("VEOMNI_CI_ACTIVE_PLAN", json.dumps(CasePlan.sequential(LaunchSpec(device="cpu")).to_dict()))
+    validate_launch(1, env=cpu)
+    with pytest.raises(ResourcePlanError):
+        validate_launch(1, env={"MUSA_VISIBLE_DEVICES": ",,"})
+    with pytest.raises(ResourcePlanError, match="MUSA_VISIBLE_DEVICES"):
+        validate_launch(1, env={})
 
 
 def test_xpu_adapter_masks_worker_and_cpu_visibility_and_probes_owned_slice(monkeypatch, tmp_path):

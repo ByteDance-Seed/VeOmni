@@ -41,7 +41,13 @@ from veomni.ops.kernels.attention import ulysses as ulysses_backend
 from veomni.ops.kernels.attention.mask import sdpa as sdpa_mask
 from veomni.ops.kernels.attention.standard import sdpa as sdpa_backend
 from veomni.ops.mask import causal_mask, packed_causal_mask, sliding_window_mask
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_MUSA_AVAILABLE,
+    IS_NPU_AVAILABLE,
+    get_device_type,
+    get_torch_device,
+)
 
 
 class _FakeAttentionModule(nn.Module):
@@ -777,8 +783,8 @@ def test_sdpa_attention_matches_math_reference(mask_case, entrypoint):
 
 
 @pytest.mark.skipif(
-    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
-    reason="SDPA numerical comparison requires a visible CUDA or NPU device",
+    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MUSA_AVAILABLE) and get_torch_device().is_available()),
+    reason="SDPA numerical comparison requires a visible CUDA, NPU or MUSA device",
 )
 @pytest.mark.parametrize("mask_case", ("causal", "2d_mask"))
 def test_sdpa_attention_matches_math_reference_on_accelerator(mask_case):
