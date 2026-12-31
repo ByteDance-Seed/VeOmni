@@ -239,13 +239,11 @@ class _StepStageTimer:
             device_api = get_torch_device()
             self._fwd_start = device_api.Event(enable_timing=True)
             self._fwd_end = device_api.Event(enable_timing=True)
-            self._optim_start: Any = None
             self._optim_end = device_api.Event(enable_timing=True)
             self._fwd_start.record()
         else:
             self._fwd_start_t = time.perf_counter()
             self._fwd_end_t = self._fwd_start_t
-            self._optim_start_t: float | None = None
             self._optim_end_t = self._fwd_start_t
 
     def mark_fwd_bwd_end(self) -> None:
@@ -253,13 +251,6 @@ class _StepStageTimer:
             self._fwd_end.record()
         else:
             self._fwd_end_t = time.perf_counter()
-
-    def mark_optim_start(self) -> None:
-        if self._use_events:
-            self._optim_start = get_torch_device().Event(enable_timing=True)
-            self._optim_start.record()
-        else:
-            self._optim_start_t = time.perf_counter()
 
     def mark_optim_end(self) -> None:
         self._has_optim = True
@@ -273,12 +264,10 @@ class _StepStageTimer:
             end_event = self._optim_end if self._has_optim else self._fwd_end
             end_event.synchronize()
             fwd_bwd_s = max(0.0, float(self._fwd_start.elapsed_time(self._fwd_end)) / 1000.0)
-            optim_start = self._optim_start if self._optim_start is not None else self._fwd_end
-            optim_s = max(0.0, float(optim_start.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
+            optim_s = max(0.0, float(self._fwd_end.elapsed_time(self._optim_end)) / 1000.0) if self._has_optim else 0.0
             return fwd_bwd_s, optim_s
         fwd_bwd_s = max(0.0, self._fwd_end_t - self._fwd_start_t)
-        optim_start_t = self._optim_start_t if self._optim_start_t is not None else self._fwd_end_t
-        optim_s = max(0.0, self._optim_end_t - optim_start_t) if self._has_optim else 0.0
+        optim_s = max(0.0, self._optim_end_t - self._fwd_end_t) if self._has_optim else 0.0
         return fwd_bwd_s, optim_s
 
 
@@ -1016,17 +1005,16 @@ class BaseTrainer(Stateful, ABC):
                 for k, v in aux_metrics.items():
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        stage_timer.mark_fwd_bwd_end()
         total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
             total_loss_acc,
             total_loss_dict_acc,
             total_aux_acc,
             zero_token_error_flags=self._zero_token_nonzero_loss,
         )
+        stage_timer.mark_fwd_bwd_end()
 
         # Gradient clipping and optimizer/scheduler step
         self.state.phase = "optimizer"
-        stage_timer.mark_optim_start()
         with torch.profiler.record_function("veomni/clip_grad_norm"):
             grad_norm = self.model.clip_grad_norm()
 

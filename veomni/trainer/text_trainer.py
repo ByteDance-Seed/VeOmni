@@ -154,17 +154,16 @@ class TextTrainer:
                 for k, v in aux_metrics.items():
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        stage_timer.mark_fwd_bwd_end()
         total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
             total_loss_acc,
             total_loss_dict_acc,
             total_aux_acc,
             zero_token_error_flags=self.base._zero_token_nonzero_loss,
         )
+        stage_timer.mark_fwd_bwd_end()
 
         # Gradient clipping and optimizer/scheduler step
         self.base.state.phase = "optimizer"
-        stage_timer.mark_optim_start()
         with torch.profiler.record_function("veomni/clip_grad_norm"):
             grad_norm = self.base.model.clip_grad_norm()
 
