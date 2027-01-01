@@ -290,6 +290,27 @@ def test_aiter_override_is_refused_before_config_load(
     build_config.assert_not_called()
 
 
+@pytest.mark.parametrize("entry", ("ops", "override", "config_ops"))
+def test_hf_backend_build_never_hands_a_veomni_attention_to_the_loader(monkeypatch: pytest.MonkeyPatch, entry: str):
+    _host(monkeypatch, on_npu=False, modeling_backend="hf")
+    monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=False, global_rank=0))
+    load_model = _stub_loader(monkeypatch)
+    config = PretrainedConfig()
+    selected = OpsImplementationConfig(attn_implementation="veomni_sdpa")
+    kwargs = {}
+    if entry == "ops":
+        kwargs["ops_implementation"] = selected
+    elif entry == "override":
+        kwargs.update(ops_implementation=eager_ops_config(), attn_implementation="veomni_sdpa")
+    else:
+        as_veomni_config(config, validate=False)._set_ops_implementation(selected)
+
+    auto.build_foundation_model(config, init_device="cpu", modeling_backend="hf", **kwargs)
+
+    built = load_model.call_args.kwargs["init_kwargs"]["config"]
+    assert (built._attn_implementation, built.ops_config.attn_implementation) == ("sdpa", "sdpa")
+
+
 # --- Model-declared prerequisites ----------------------------------------------------
 
 

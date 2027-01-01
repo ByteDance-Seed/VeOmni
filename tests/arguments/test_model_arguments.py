@@ -41,6 +41,15 @@ class TestWhereTheLoaderReadsTheConfigFrom:
         assert ModelArguments(model_path="weights", config_path="cfg").tokenizer_path == "cfg"
 
 
+def test_an_hf_backend_unit_leaves_a_shared_ops_config_alone():
+    # Two trainable units (say a policy and its reference) may share one ops config.
+    veomni = ModelArguments(model_path="weights")
+    hf = ModelArguments(model_path="weights", modeling_backend="hf", ops_implementation=veomni.ops_implementation)
+
+    assert hf.ops_implementation.attn_implementation == "flash_attention_2"
+    assert veomni.ops_implementation.attn_implementation == "veomni_flash_attention_2"
+
+
 def test_state_offload_device_memory_fraction_is_coerced_and_ranged():
     # YAML resolves an exponent literal without a decimal point to a string; it
     # must be coerced before the range check instead of raising TypeError.

@@ -44,7 +44,9 @@ def _stub_runtime(name, *, processor=None, tokenizer=None):
         chat_template=None,
         model_config=object(),
         model_assets=None,
-        args=SimpleNamespace(tokenizer_path="tok", processor_config=None, chat_template=name),
+        args=SimpleNamespace(
+            tokenizer_path="tok", processor_config=None, chat_template=name, modeling_backend="veomni"
+        ),
     )
 
 
