@@ -47,7 +47,11 @@ def all_reduce(
     if not dist.is_initialized():
         raise RuntimeError("Distributed environment is not initialized.")
 
-    if not isinstance(data, torch.Tensor):
+    if isinstance(data, torch.Tensor):
+        data = data.detach().clone().contiguous()
+        if op == "mean" and not (data.is_floating_point() or data.is_complex()):
+            data = data.float()
+    else:
         data = torch.tensor(data, dtype=torch.float, device=get_device_type())
 
     reduce_ops = {
