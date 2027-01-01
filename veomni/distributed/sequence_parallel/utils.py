@@ -64,6 +64,10 @@ def pad_tensor(x: Tensor, dim: int, padding_size: int, padding_value: int = 0) -
 
 
 def unpad_tensor(x: Tensor, dim: int, padding_size: int) -> Tensor:
+    if padding_size == 0:
+        return x
+    if padding_size < 0 or padding_size > x.shape[dim]:
+        raise ValueError(f"Invalid padding_size={padding_size} for tensor dimension {dim} of size {x.shape[dim]}.")
     slc = [slice(None)] * len(x.shape)
     slc[dim] = slice(0, -padding_size)
     return x[tuple(slc)]
@@ -75,13 +79,10 @@ def remove_last_rank_padding(x: Tensor, dim: int, unpad_dim_size: int, group: Pr
         return x
     sp_rank = get_ulysses_sequence_parallel_rank(group)
     sp_world = get_ulysses_sequence_parallel_world_size(group)
-    if unpad_dim_size % sp_world == 0 and sp_rank + 1 != sp_world:
+    if sp_world <= 1 or unpad_dim_size <= 0 or unpad_dim_size % sp_world == 0 or sp_rank + 1 != sp_world:
         return x
     pad = sp_world - (unpad_dim_size % sp_world)
-    assert (pad + x.shape[dim]) % sp_world == 0
-    slc = [slice(None)] * len(x.shape)
-    slc[dim] = slice(0, -pad)
-    return x[tuple(slc)]
+    return unpad_tensor(x, dim=dim, padding_size=pad)
 
 
 def has_overlap(x1, x2, y1, y2) -> Tuple[bool, int]:
