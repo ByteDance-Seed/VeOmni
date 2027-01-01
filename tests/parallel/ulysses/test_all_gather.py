@@ -8,6 +8,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
+from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.distributed.sequence_parallel.data import gather_outputs, slice_input_tensor
 from veomni.distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from veomni.distributed.sequence_parallel.ulysses import _all_gather, _Gather
@@ -231,6 +232,54 @@ def test_gather_backward_scales_only_local_storage(rank, shape, dim, sizes):
     torch.testing.assert_close(result, original.split(sizes, dim=dim)[rank] * 2, rtol=0, atol=0)
     torch.testing.assert_close(upstream, original, rtol=0, atol=0)
     assert result.untyped_storage().nbytes() == result.numel() * result.element_size()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_unpad_tensor_zero_padding_preserves_input():
+    from veomni.distributed.sequence_parallel.utils import unpad_tensor
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    result = unpad_tensor(x, dim=0, padding_size=0)
+    torch.testing.assert_close(result, x, rtol=0, atol=0)
+
+
+def _check_remove_last_rank_padding_worker(rank: int, world_size: int, endpoint) -> None:
+    from veomni.distributed.sequence_parallel.utils import remove_last_rank_padding
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    try:
+        group = dist.group.WORLD
+        is_last_rank = rank == world_size - 1
+
+        # Case 1: unpad_dim_size divisible by sp_world (16 / 4 = 4 tokens/rank) -> no padding on any rank.
+        x_div = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3) + rank * 100
+        out_div = remove_last_rank_padding(x_div, dim=0, unpad_dim_size=16, group=group)
+        torch.testing.assert_close(out_div, x_div, rtol=0, atol=0)
+
+        # Case 2: non-divisible unpad_dim_size (10 across 4 ranks -> padded length 12, 3/rank, 2 trailing pads).
+        x_nondiv = torch.arange(36, dtype=torch.float32).reshape(3, 4, 3) + rank * 100
+        out_nondiv = remove_last_rank_padding(x_nondiv, dim=0, unpad_dim_size=10, group=group)
+        if is_last_rank:
+            torch.testing.assert_close(out_nondiv, x_nondiv[:-2], rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(out_nondiv, x_nondiv, rtol=0, atol=0)
+
+        # Case 3: non-zero dim (dim=1) with both divisible and non-divisible sizes.
+        x_dim1_div = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3) + rank * 100
+        out_dim1_div = remove_last_rank_padding(x_dim1_div, dim=1, unpad_dim_size=16, group=group)
+        torch.testing.assert_close(out_dim1_div, x_dim1_div, rtol=0, atol=0)
+
+        x_dim1_nondiv = torch.arange(36, dtype=torch.float32).reshape(2, 3, 6) + rank * 100
+        out_dim1_nondiv = remove_last_rank_padding(x_dim1_nondiv, dim=1, unpad_dim_size=10, group=group)
+        expected_dim1 = x_dim1_nondiv[:, :-2, :] if is_last_rank else x_dim1_nondiv
+        torch.testing.assert_close(out_dim1_nondiv, expected_dim1, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=4, device="cpu"))
+def test_remove_last_rank_padding_preserves_valid_tokens():
+    spawn_with_rendezvous(_check_remove_last_rank_padding_worker, args=(4,), nprocs=4)
 
 
 if __name__ == "__main__":
