@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 import torch
 from torch import Tensor
@@ -24,6 +26,7 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import (
     load_balancing_loss_func as hf_load_balancing_loss,
 )
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     EAGER_ATOL,
     EAGER_GRAD_ATOL,
@@ -34,6 +37,7 @@ from tests.ops.tol import (
     LB_FUSED_GRAD_RTOL,
     LB_FUSED_RTOL,
 )
+from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.ops import resolve_op
 from veomni.utils.device import IS_CUDA_AVAILABLE
 
@@ -281,3 +285,56 @@ def test_triton_is_deterministic(num_experts, top_k, num_layers, batch_size, seq
 
     for output in outputs[1:]:
         assert torch.equal(outputs[0], output)
+
+
+def _sp_balance_worker(rank, world_size, padded_len, use_mask, endpoint):
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
+    from veomni.models.loss_utils import load_balancing_loss
+
+    torch.distributed.init_process_group(
+        "gloo", store=endpoint.connect(), rank=rank, world_size=world_size, timeout=timedelta(seconds=60)
+    )
+    try:
+        op = resolve_op("load_balancing_loss", "standard", "eager").wrapper
+        torch.manual_seed(0)
+        seq_len, hidden, num_experts, top_k = 7, 8, 4, 2  # 7 real tokens, the rest is tail pad
+        tokens = torch.randn(seq_len, hidden)
+        reference_router = torch.randn(hidden, num_experts, requires_grad=True)
+        reference = load_balancing_loss((tokens @ reference_router,) * 2, num_experts, top_k, op=op)
+        reference.backward()
+
+        pad = padded_len - seq_len  # the collator's whole tail pad (pad_to_length and SP pad)
+        chunk = padded_len // world_size
+        local = torch.cat([tokens, tokens.new_zeros(pad, hidden)])[rank * chunk : (rank + 1) * chunk]
+        router = reference_router.detach().clone().requires_grad_(True)
+        mask = (torch.arange(padded_len) < seq_len).long()[None] if use_mask else None
+        state = _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type="cpu", name="lb_sp")
+        with use_parallel_state(state):
+            loss = load_balancing_loss(
+                (local @ router,) * 2,
+                num_experts,
+                top_k,
+                mask,
+                op=op,
+                gather_sequence_parallel=True,
+                tail_padding_length=pad,
+            )
+        loss.backward()
+        torch.distributed.all_reduce(router.grad)
+        router.grad /= world_size  # FSDP2 averages over the SP ranks
+        torch.testing.assert_close(loss, reference.detach(), rtol=EAGER_RTOL, atol=EAGER_ATOL)
+        torch.testing.assert_close(router.grad, reference_router.grad, rtol=EAGER_GRAD_RTOL, atol=EAGER_GRAD_ATOL)
+        torch.distributed.barrier()
+    finally:
+        torch.distributed.destroy_process_group()
+        clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu", nproc=2))
+@pytest.mark.parametrize(
+    "padded_len,use_mask",
+    [(8, False), (14, True)],  # SP pad only; pad_to_length padding longer than the SP size, with a full mask
+)
+def test_ulysses_sp_matches_full_sequence(padded_len, use_mask):
+    """The balancing term multiplies two batch-level means, so every SP rank must see the whole sequence."""
+    spawn_with_rendezvous(_sp_balance_worker, args=(2, padded_len, use_mask), nprocs=2)

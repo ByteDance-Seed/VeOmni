@@ -2494,6 +2494,8 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
                     self.num_experts,
                     self.num_experts_per_tok,
                     attention_mask,
+                    gather_sequence_parallel=True,
+                    tail_padding_length=kwargs.get("tail_padding_length_host", 0),
                 )
             if mtp_router_logits:
                 mtp_num_experts = getattr(self.config, "dspark_n_routed_experts", None) or self.num_experts
@@ -2503,6 +2505,8 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
                     mtp_num_experts,
                     mtp_top_k,
                     attention_mask,
+                    gather_sequence_parallel=True,
+                    tail_padding_length=kwargs.get("tail_padding_length_host", 0),
                 )
                 aux_loss = mtp_aux_loss if aux_loss is None else aux_loss + mtp_aux_loss
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
