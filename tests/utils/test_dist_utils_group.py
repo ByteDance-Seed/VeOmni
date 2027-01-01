@@ -4,12 +4,13 @@ import os
 from unittest.mock import patch
 
 import pytest
+import torch
 import torch.distributed as dist
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_capabilities
 from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
-from veomni.utils.dist_utils import any_rank_failed, raise_if_any_rank_failed
+from veomni.utils.dist_utils import all_reduce, any_rank_failed, raise_if_any_rank_failed
 
 
 def _default_gloo_worker(rank, world_size, endpoint):
@@ -40,6 +41,39 @@ def test_default_gloo_group_uses_cpu_even_when_accelerator_is_available():
 def test_any_rank_failed_without_process_group():
     assert any_rank_failed(True)
     assert not any_rank_failed(False)
+
+
+def _all_reduce_tensor_worker(rank, world_size, endpoint):
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    try:
+        int_tensor = torch.tensor([rank + 2, rank + 4], dtype=torch.int64)
+        int_snapshot = int_tensor.clone()
+        assert all_reduce(int_tensor, op="mean") == pytest.approx([2.5, 4.5])
+        torch.testing.assert_close(int_tensor, int_snapshot, rtol=0, atol=0)
+
+        assert all_reduce(int_tensor, op="sum") == [5, 9]
+        torch.testing.assert_close(int_tensor, int_snapshot, rtol=0, atol=0)
+
+        scalar_int = torch.tensor(rank + 3, dtype=torch.int64)
+        assert all_reduce(scalar_int, op="mean") == pytest.approx(3.5)
+        assert scalar_int.item() == rank + 3
+
+        base = torch.tensor([[float(rank + 1), float(rank + 3)], [float(rank + 5), float(rank + 7)]])
+        base_snapshot = base.clone()
+        non_contig = base.t()
+        assert not non_contig.is_contiguous()
+        torch.testing.assert_close(
+            torch.tensor(all_reduce(non_contig, op="mean"), dtype=torch.float32),
+            torch.tensor([[1.5, 5.5], [3.5, 7.5]], dtype=torch.float32),
+        )
+        torch.testing.assert_close(base, base_snapshot, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_all_reduce_handles_integer_and_non_contiguous_tensors_without_mutation():
+    spawn_with_rendezvous(_all_reduce_tensor_worker, args=(2,), nprocs=2)
 
 
 def _accelerator_group_worker(rank, world_size, endpoint):
