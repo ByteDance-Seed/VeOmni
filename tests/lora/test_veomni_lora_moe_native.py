@@ -52,7 +52,7 @@ from veomni.lora.moe_layers import (
     is_lora_shared_experts,
 )
 from veomni.lora.state_dict import get_lora_state_dict, load_adapter_state_dict
-from veomni.lora.weight_loading import init_lora_parameter, load_lora_weights
+from veomni.lora.weight_loading import init_lora_parameter, load_lora_weights, rank0_load_and_broadcast_lora_weights
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -397,6 +397,37 @@ def test_init_lora_parameter_raises_on_partial_missing(mode):
     missing = {lora_names[0]}
     with pytest.raises(RuntimeError, match="only partially loaded"):
         init_lora_parameter(model, lora_names[0], parameter_names_left=missing)
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared"])
+def test_rank0_load_and_broadcast_lora_weights_discards_loaded_keys(tmp_path, mode):
+    """Non-distributed ``rank0_load_and_broadcast_lora_weights`` must discard loaded keys from ``parameter_names_to_load``."""
+    save_dir = tmp_path / "adapter"
+    src = VeOmniLoraModel(ToyMoE(), _moe_config(mode))
+    with torch.no_grad():
+        for name, p in src.named_parameters():
+            if ".lora_" in name:
+                p.fill_(0.25)
+    src.save_pretrained(str(save_dir))
+
+    dst = VeOmniLoraModel(ToyMoE(), _moe_config(mode))
+    lora_names = {n for n, _ in dst.named_parameters() if ".lora_" in n}
+    assert lora_names
+    missing = set(dst.state_dict().keys())
+
+    rank0_load_and_broadcast_lora_weights(
+        dst,
+        str(save_dir),
+        init_device="cpu",
+        parameter_names_to_load=missing,
+    )
+
+    assert not (lora_names & missing), (
+        f"Loaded LoRA keys left in parameter_names_to_load: {sorted(lora_names & missing)}"
+    )
+    for name, p in dst.named_parameters():
+        if name in lora_names:
+            torch.testing.assert_close(p, torch.full_like(p, 0.25), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -173,6 +173,8 @@ def rank0_load_and_broadcast_lora_weights(
     if not dist.is_available() or not dist.is_initialized():
         for name, tensor in adapter_sd.items():
             _dispatch_parameter(model, name, tensor, dtensor_factory, parallel_plan=parallel_plan)
+            if parameter_names_to_load is not None:
+                parameter_names_to_load.discard(name)
         return
 
     global_rank = get_parallel_state().global_rank
