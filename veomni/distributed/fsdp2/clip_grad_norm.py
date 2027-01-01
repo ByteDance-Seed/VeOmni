@@ -1,4 +1,3 @@
-import itertools
 import math
 from typing import List
 
@@ -134,7 +133,6 @@ def extra_parallel_fsdp2_clip_grad_norm(
       • non-ExtraParallel: all-reduce over FSDP group.
       • ExtraParallel: all-reduce over Para-FSDP (e.g. ep_fsdp, emb_fsdp) group, then over Para (e.g. ep, emb) group.
       • persistent 2D ExtraParallel: all-reduce once over the flattened Para-FSDP × Para mesh.
-    - For inf-norm: take elementwise MAX with the same reduction groups (MAX).
     - Use a single global clip coefficient for both groups.
     """
     ps = get_parallel_state()
@@ -262,30 +260,13 @@ def extra_parallel_fsdp2_clip_grad_norm(
             persistent_extra_parallel_total[para] = para_total
             logger.debug_rank0(f"{para} persistent 2D total grad norm: {para_total}")
 
-    if math.isinf(norm_type):
-        # ``torch.maximum`` is a 2-arg elementwise op, not variadic. Unpacking
-        # ``*extra_parallel_total.values(), *extra_parallel_replicated_total.values()``
-        # silently worked only when the combined dict size was 1 (single
-        # ``extra_parallel_names`` entry + only one of the two buckets
-        # populated). Reduce iteratively so the path holds for any number
-        # of parallelism axes (``ep`` + ``emb`` + ...) and for the Mode-2
-        # shared-LoRA case where both ``extra_parallel_total["ep"]`` and
-        # ``extra_parallel_replicated_total["ep"]`` are populated.
-        total_norm = non_extra_parallel_total
-        for t in itertools.chain(
-            extra_parallel_total.values(),
-            extra_parallel_replicated_total.values(),
-            persistent_extra_parallel_total.values(),
-        ):
-            total_norm = torch.maximum(total_norm, t)
-    else:
-        total_norm = _finalize_total_norm(
-            non_extra_parallel_total
-            + sum(extra_parallel_total.values())
-            + sum(extra_parallel_replicated_total.values())
-            + sum(persistent_extra_parallel_total.values()),
-            norm_type,
-        )
+    total_norm = _finalize_total_norm(
+        non_extra_parallel_total
+        + sum(extra_parallel_total.values())
+        + sum(extra_parallel_replicated_total.values())
+        + sum(persistent_extra_parallel_total.values()),
+        norm_type,
+    )
 
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
 
@@ -306,8 +287,6 @@ def extra_parallel_fsdp2_clip_grad_norm(
 
 
 def _finalize_total_norm(total_norm_or_pth_sum: torch.Tensor, norm_type: float) -> torch.Tensor:
-    if math.isinf(norm_type):
-        return total_norm_or_pth_sum
     return total_norm_or_pth_sum ** (1.0 / float(norm_type))
 
 
@@ -339,14 +318,7 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
             # ``dtype`` controls accumulation inside the reduction kernel. In
             # contrast, ``g.to(float32)`` creates a full-size temporary, which
             # can exceed the remaining VRAM for multi-billion-element experts.
-            if g.dtype in (torch.float16, torch.bfloat16, torch.float32):
-                fast_grads.append(g)
-            else:
-                # Preserve the previous implementation's behavior for wider
-                # or uncommon dtypes. The memory-sensitive training dtypes
-                # above use in-kernel FP32 accumulation without this copy.
-                norm = torch.linalg.vector_norm(g.to(torch.float32), ord=p)
-                res = res + norm.pow(p).to(device=reduce_device, dtype=torch.float32)
+            fast_grads.append(g)
         if fast_grads:
             # Grouped by device as well as dtype: a group can mix a CPU-resident
             # offloaded table with accelerator parameters of the same dtype, and
@@ -362,26 +334,6 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
     return res
 
 
-def _local_max(params: List[torch.nn.Parameter]) -> torch.Tensor:
-    reduce_device = torch.device(get_device_type())
-    mx = None
-    for q in params:
-        g = q.grad
-        if g is None:
-            continue
-        if isinstance(g, DTensor):
-            g_local = g.to_local()
-        else:
-            g_local = g
-        if mx is None:
-            mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
-        gn = torch.max(torch.abs(g_local.detach().to(torch.float32)))
-        mx = torch.maximum(mx, gn.to(reduce_device))
-    if mx is None:
-        mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
-    return mx
-
-
 def _fsdp2_reduce_group(
     params: List[torch.nn.Parameter],
     norm_type: float,
@@ -390,14 +342,9 @@ def _fsdp2_reduce_group(
     """Compute local group statistic and reduce over provided groups.
 
     For finite p, returns the globally-reduced sum of p-th powers (not the final norm).
-    For inf, returns the globally-reduced max.
     """
     if math.isinf(norm_type):
-        val = _local_max(params)
-        for _, group in reduce_groups:
-            if group is not None:
-                dist.all_reduce(val, op=dist.ReduceOp.MAX, group=group)
-        return val
+        raise ValueError(f"Unsupported norm_type={norm_type}: VeOmni gradient clipping uses finite p-norms.")
     else:
         p = float(norm_type)
         val = _local_pth_sum(params, p)

@@ -30,7 +30,7 @@ SUPPORTED_DTYPES = ("fp8",)
 #: weight's scale by the same block counter as the activation's.
 _BLOCK = 128
 #: The activations :class:`RecomputedSwiGLU` implements, in both directions.
-_FUSED_ACTIVATIONS = frozenset({"silu", "swish"})
+_FUSED_ACTIVATIONS = frozenset({"silu"})
 
 
 def wrapper(

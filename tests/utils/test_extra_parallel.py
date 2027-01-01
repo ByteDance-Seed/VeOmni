@@ -22,7 +22,7 @@ Covers four layers in one file:
 - 2-accelerator PEFT MoE-LoRA stream load (``LaunchSpec(nproc=2)``): bit-identical
   streaming vs broadcast load for independent and shared MoE-LoRA adapters.
 - ExtraParallel gradient-norm clipping: 4-accelerator FSDP2 and 8-accelerator HSDP
-  grad-norm parity (including ``extra_parallel_only``) plus CPU inf-norm/reduction tests.
+  grad-norm parity (including ``extra_parallel_only``) plus CPU reduction tests.
 """
 
 from __future__ import annotations
@@ -1633,62 +1633,6 @@ def _param_with_grad(grad: torch.Tensor) -> nn.Parameter:
     p = nn.Parameter(torch.zeros_like(grad), requires_grad=True)
     p.grad = grad.clone()
     return p
-
-
-@pytest.mark.parametrize("extra_names", [["ep"], ["ep", "emb"]])
-def test_inf_norm_with_replicated_bucket_does_not_crash(extra_names):
-    """``norm_type=inf`` with both EP and EP-replicated buckets populated."""
-    p_non = _param_with_grad(torch.tensor([1.0, -2.0, 0.5]))
-    fake_ps = _FakeParallelState(
-        extra_parallel_names=list(extra_names),
-        extra_parallel_fsdp_device_mesh=dict.fromkeys(extra_names),
-    )
-    grads_seen = [p_non.grad.abs().max()]
-
-    param_groups: dict[str, list[nn.Parameter]] = {"non_extra_parallel": [p_non]}
-    replicated_ids: set = set()
-    for i, name in enumerate(extra_names):
-        p_ep = _param_with_grad(torch.tensor([3.0 + i, -1.0, 0.0]))
-        p_ep_rep = _param_with_grad(torch.tensor([-(7.0 + i), 0.1, 4.0]))
-        param_groups[name] = [p_ep, p_ep_rep]
-        replicated_ids.add(id(p_ep_rep))
-        grads_seen.append(p_ep.grad.abs().max())
-        grads_seen.append(p_ep_rep.grad.abs().max())
-
-    model = _make_model(param_groups, replicated_ids)
-    expected = torch.stack(grads_seen).max().to(torch.float32)
-    with (
-        mock.patch.object(cgn_mod, "get_parallel_state", return_value=fake_ps),
-        mock.patch.object(cgn_mod, "get_device_type", return_value="cpu"),
-    ):
-        total = extra_parallel_fsdp2_clip_grad_norm(
-            model, max_norm=1e9, norm_type=math.inf, error_if_nonfinite=False, foreach=False
-        )
-
-    assert total.item() == pytest.approx(expected.item(), abs=1e-6), (
-        f"inf-norm mismatch with {extra_names=}: got {total.item()}, expected {expected.item()}"
-    )
-
-
-def test_inf_norm_single_axis_no_replicated_still_works():
-    """Sanity: the legacy K1+K2==1 happy path still passes."""
-    p_non = _param_with_grad(torch.tensor([0.25]))
-    p_ep = _param_with_grad(torch.tensor([5.0, -6.0]))
-    fake_ps = _FakeParallelState(
-        extra_parallel_names=["ep"],
-        extra_parallel_fsdp_device_mesh={"ep": None},
-    )
-    model = _make_model({"non_extra_parallel": [p_non], "ep": [p_ep]}, replicated_ids=set())
-
-    with (
-        mock.patch.object(cgn_mod, "get_parallel_state", return_value=fake_ps),
-        mock.patch.object(cgn_mod, "get_device_type", return_value="cpu"),
-    ):
-        total = extra_parallel_fsdp2_clip_grad_norm(
-            model, max_norm=1e9, norm_type=math.inf, error_if_nonfinite=False, foreach=False
-        )
-
-    assert total.item() == pytest.approx(6.0, abs=1e-6)
 
 
 def test_persistent_extra_parallel_norm_reduces_once_over_flat_mesh():

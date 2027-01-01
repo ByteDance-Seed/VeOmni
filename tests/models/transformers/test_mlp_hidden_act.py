@@ -31,6 +31,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Exper
 from transformers.models.qwen2.modeling_qwen2 import Qwen2MLP as HFQwen2MLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts as HFQwen3MoeExperts
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_module_forward_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import (
     tiny_deepseek_v4_config,
@@ -39,7 +40,8 @@ from tests.models.tiny_configs import (
 )
 
 
-HIDDEN_ACTS = ("silu", "swish", "gelu")
+HIDDEN_ACTS = ("silu", "gelu")
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 class _CallCounter:
