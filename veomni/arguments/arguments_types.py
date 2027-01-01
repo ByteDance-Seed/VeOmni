@@ -2118,6 +2118,8 @@ class OpsImplementationConfig:
             "flash_attention_2_hub": "veomni_flash_attention_2_hub",
             "flash_attention_3_hub": "veomni_flash_attention_3_hub",
         }.get(implementation, implementation)
+        if modeling_backend == "hf":
+            return OpsImplementationConfig._HF_ATTENTION_NAMES.get(implementation, implementation)
         if veomni_names and modeling_backend == "veomni":
             return OpsImplementationConfig._VEOMNI_ATTENTION_NAMES.get(implementation, implementation)
         return implementation
@@ -2413,11 +2415,8 @@ class BaseModelArguments:
         if self.modeling_backend not in ("veomni", "hf"):
             raise ValueError(f"Unsupported modeling_backend {self.modeling_backend!r}; expected 'veomni' or 'hf'.")
         if self.modeling_backend == "hf":
-            attn = self.ops_implementation.attn_implementation
-            attn = OpsImplementationConfig._HF_ATTENTION_NAMES.get(attn, attn)
-            self.ops_implementation.attn_implementation = OpsImplementationConfig.resolve_attention_backend(
-                attn, modeling_backend="hf"
-            )
+            # Rebuild rather than rewrite: the caller may share this ops config with another unit.
+            self.ops_implementation = replace(self.ops_implementation, modeling_backend="hf")
 
     def _safetensor_idx_path(self) -> Optional[str]:
         """Honour an explicit index path, else the one under ``model_path``."""

@@ -328,7 +328,9 @@ class VeOmniModelRuntime:
 
         path = self.args.tokenizer_path
         try:
-            loaded = build_processor(path, **(self.args.processor_config or {}))
+            loaded = build_processor(
+                path, modeling_backend=self.args.modeling_backend, **(self.args.processor_config or {})
+            )
         except OSError as e:
             # A local snapshot that simply has no preprocessor is fine (toy
             # configs, diffusion). A typo'd path or a hub/network failure is

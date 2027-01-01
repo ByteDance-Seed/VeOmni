@@ -223,7 +223,7 @@ class TestHowAJobOverridesItsPreprocessor:
 
     @staticmethod
     def _record_loader(monkeypatch, seen):
-        def fake_build_processor(path, **kwargs):
+        def fake_build_processor(path, modeling_backend, **kwargs):
             seen["path"] = path
             seen["kwargs"] = kwargs
             return object()
@@ -248,6 +248,16 @@ class TestHowAJobOverridesItsPreprocessor:
         runtime._build_model_assets()
 
         assert seen["kwargs"] == {}
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_an_hf_backend_run_loads_the_upstream_processor(self, monkeypatch):
+        loader = Mock(return_value=object())
+        monkeypatch.setattr("veomni.models.auto.get_model_processor", loader)
+        runtime = unbuilt_runtime(ModelArguments(model_path="somewhere", modeling_backend="hf"))
+
+        runtime._build_model_assets()
+
+        assert loader.call_args.kwargs["modeling_backend"] == "hf"
 
 
 class TestWhatTheRuntimeAsksTheModel:
