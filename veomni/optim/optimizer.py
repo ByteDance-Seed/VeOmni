@@ -91,7 +91,7 @@ def _collect_ep_replicated_lora_param_ids(model: "nn.Module") -> set[int]:
         # would silently skip every wrapper post-FSDP.
         if any(b.__name__ == "LoraSharedExperts" for b in type(mod).__mro__):
             for n, p in mod.named_parameters(recurse=True):
-                if not p.requires_grad:
+                if not p.requires_grad or "base_layer" in n.split("."):
                     continue
                 # A plain ``nn.Parameter`` here used to mean "build_optimizer ran
                 # before build_parallelize_model" -- a real misuse, because the
@@ -928,6 +928,7 @@ def _build_muon_with_adamw(
             para: list(muon_per_para[para]) + list(adamw_per_para[para]) for para in extra_parallel_names
         }
         model._extra_parallel_param_groups["non_extra_parallel"] = list(muon_non_para) + list(adamw_non_para)
+        model._ep_replicated_lora_param_ids = _collect_ep_replicated_lora_param_ids(model)
 
     return MultiOptimizer(model, optimizer_dict, key_names=list(optimizer_dict.keys()))
 

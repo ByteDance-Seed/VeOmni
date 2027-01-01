@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,8 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import Partial, Replicate, Shard
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.tools.launch_utils import spawn_with_rendezvous
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
 from veomni.optim import muon as muon_impl
@@ -1777,3 +1780,128 @@ def test_state_offload_does_not_make_a_save_run_a_step(monkeypatch):
     # Exported checkpoint carries only standard Muon keys.
     for state in opt.state_dict()["state"].values():
         assert set(state.keys()) == {"momentum_buffer"}
+
+
+def _check_muon_ep_shared_lora_grad_clip_worker(rank: int, world_size: int, endpoint) -> None:
+    import importlib
+
+    import torch.distributed as dist
+    from torch.distributed.fsdp import fully_shard
+
+    from veomni.distributed.parallel_state import _init_parallel_state
+    from veomni.lora.moe_layers import LoraSharedExperts
+    from veomni.optim.optimizer import build_optimizer
+
+    clip_grad_norm = importlib.import_module("veomni.distributed.fsdp2.clip_grad_norm").clip_grad_norm
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    try:
+        ps = _init_parallel_state(
+            dp_size=world_size,
+            dp_mode="fsdp2",
+            extra_parallel_sizes=(2,),
+            extra_parallel_placement_innermost=(False,),
+            extra_parallel_names=("ep",),
+            device_type="cpu",
+        )
+
+        class _DummyExperts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_experts = 4
+                self.hidden_dim = 6
+                self.intermediate_dim = 4
+                self.act_fn = nn.SiLU()
+                self.gate_up_proj = nn.Parameter(torch.randn(2, 8, 6))
+                self.down_proj = nn.Parameter(torch.randn(2, 6, 4))
+
+        class _TinyMoE(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dense = nn.Linear(6, 6, bias=False)
+                self.experts = LoraSharedExperts(
+                    _DummyExperts(),
+                    r=2,
+                    lora_alpha=4,
+                    use_rslora=False,
+                    adapter_name="default",
+                )
+
+        def _build_wrapped_model() -> nn.Module:
+            from veomni.distributed.parallel_plan import SpecInfo
+
+            m = _TinyMoE()
+            for name, p in m.named_parameters():
+                if "lora_" not in name:
+                    p.requires_grad_(True)
+                if name.endswith("base_layer.weight"):
+                    p.spec_info = SpecInfo(
+                        para_name="ep",
+                        placement=Shard(0),
+                        fqn=name,
+                        para_fsdp_mesh=ps.extra_parallel_fsdp_device_mesh["ep"]["ep_fsdp"],
+                        persistent_fsdp_shard_dim=1,
+                    )
+            ep_mesh = ps.extra_parallel_fsdp_device_mesh["ep"]["ep_fsdp"]
+            dp_mesh = ps.device_mesh
+            fully_shard(m.dense, mesh=dp_mesh)
+            fully_shard(
+                m.experts,
+                mesh=ep_mesh,
+                shard_placement_fn=lambda p: (
+                    Shard(p.spec_info.persistent_fsdp_shard_dim)
+                    if getattr(getattr(p, "spec_info", None), "persistent_fsdp_shard_dim", None) is not None
+                    else None
+                ),
+            )
+            fully_shard(m, mesh=dp_mesh)
+            for name, p in m.named_parameters():
+                val = 3.0 if "dense" in name else (2.0 if "lora_" in name else 1.0)
+                p.grad = torch.full_like(p, val)
+            return m
+
+        def _grad_val(name: str) -> float:
+            return 3.0 if "dense" in name else (2.0 if "lora_" in name else 1.0)
+
+        adamw_model = _build_wrapped_model()
+        muon_model = _build_wrapped_model()
+
+        # Global element count across (ep=2, ep_fsdp=2): persistent base experts are sharded on dim 1
+        # across ep_fsdp and dim 0 across ep (global rows = 4 = ep_size * local_shape[0]).
+        def _global_numel(name: str, p: torch.Tensor) -> int:
+            if name.endswith("base_layer.weight"):
+                shape = list(p.shape)
+                shape[0] *= 2
+                return math.prod(shape)
+            return math.prod(p.shape)
+
+        expected_norm = math.sqrt(
+            sum(_global_numel(name, p) * (_grad_val(name) ** 2) for name, p in adamw_model.named_parameters())
+        )
+
+        # Reference: AdamW builder records only EP-replicated shared LoRA params in ``_ep_replicated_lora_param_ids``.
+        build_optimizer(adamw_model, optimizer_type="adamw")
+        adamw_lora_ids = {id(p) for name, p in adamw_model.named_parameters() if "lora_" in name}
+        assert getattr(adamw_model, "_ep_replicated_lora_param_ids", None) == adamw_lora_ids
+        adamw_norm = clip_grad_norm(adamw_model, max_norm=1.0)
+        assert adamw_norm == pytest.approx(expected_norm, rel=1e-5)
+
+        # Muon builder must record ``_ep_replicated_lora_param_ids`` too so clip_grad_norm matches EP=1 parity.
+        build_optimizer(muon_model, optimizer_type="muon")
+        muon_lora_params = [p for name, p in muon_model.named_parameters() if "lora_" in name]
+        assert getattr(muon_model, "_ep_replicated_lora_param_ids", None) == {id(p) for p in muon_lora_params}
+
+        muon_norm = clip_grad_norm(muon_model, max_norm=1.0)
+        assert muon_norm == pytest.approx(expected_norm, rel=1e-5)
+        assert muon_norm == pytest.approx(adamw_norm, rel=1e-5)
+        for (_, p_adamw), p_muon in zip(adamw_model.named_parameters(), muon_model.parameters(), strict=True):
+            torch.testing.assert_close(p_muon.grad.full_tensor(), p_adamw.grad.full_tensor())
+        assert muon_lora_params
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=4, device="cpu"))
+def test_build_optimizer_ep_replicated_lora_param_ids_for_grad_clip():
+    """Both AdamW and Muon builders must record only EP-replicated shared LoRA param IDs for FSDP2+EP clipping."""
+    spawn_with_rendezvous(_check_muon_ep_shared_lora_grad_clip_worker, args=(4,), nprocs=4)
