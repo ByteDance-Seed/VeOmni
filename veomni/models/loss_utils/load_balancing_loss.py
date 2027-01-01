@@ -22,7 +22,7 @@ import torch
 from torch import Tensor
 
 from ...distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
-from ...distributed.sequence_parallel import gather_outputs
+from ...distributed.sequence_parallel.data import _GatherConcatSP
 
 
 GateLogits = Tensor | tuple[Tensor, ...] | None
@@ -35,21 +35,27 @@ def _full_sequence(
 
     The balancing term is a product of two batch-level means, so averaging its
     per-rank values does not give its value over the whole sequence: every rank
-    gathers the full rows first and drops the SP pad tail, as the SeedOmni
-    ``qwen3omni`` LLM module does. The mask may cover the full sequence or only
-    this rank's shard.
+    gathers the full rows first and drops the whole tail pad, as the SeedOmni
+    ``qwen3omni`` LLM module does. ``tail_padding_length`` is the collator's total
+    tail pad (``pad_to_length`` padding plus the SP pad), so the tail is sliced
+    off after the gather rather than removed modulo the SP size. The collator
+    gives every rank a shard of the same length, so the gather has a fixed shape
+    and reads nothing back to the host. The mask may cover the full sequence or
+    only this rank's shard.
     """
     if not is_parallel_state_initialized() or not get_parallel_state().sp_enabled:
         return gate_logits, attention_mask
     group = get_parallel_state().sp_group
+    sp_size = get_parallel_state().sp_size
     batch = attention_mask.shape[0] if attention_mask is not None and attention_mask.ndim == 2 else 1
     layers = tuple(layer.reshape(batch, -1, layer.shape[-1]) for layer in gate_logits)
-    if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[-1] == layers[0].shape[1]:
-        attention_mask = gather_outputs(attention_mask, gather_dim=1, group=group)
-    full_len = layers[0].shape[1] * get_parallel_state().sp_size - tail_padding_length
-    layers = tuple(
-        gather_outputs(layer, gather_dim=1, padding_dim=1, unpad_dim_size=full_len, group=group) for layer in layers
-    )
+    shard_len = layers[0].shape[1]
+    full_len = shard_len * sp_size - tail_padding_length
+    lengths = (shard_len,) * sp_size
+    if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[-1] == shard_len:
+        attention_mask = _GatherConcatSP.apply(group, attention_mask, 1, lengths)
+    # Backward sums the gradient over the SP group, as gather_outputs does.
+    layers = tuple(_GatherConcatSP.apply(group, layer, 1, lengths)[:, :full_len] for layer in layers)
     if attention_mask is not None and attention_mask.ndim == 2:
         attention_mask = attention_mask[:, :full_len]
     return tuple(layer.reshape(-1, layer.shape[-1]) for layer in layers), attention_mask
@@ -73,7 +79,7 @@ def load_balancing_loss(
     ``op``. Backend selection stays on the instance-local ``op`` handle.
     Callers that pass this rank's Ulysses shard set ``gather_sequence_parallel``
     so the logits are gathered over the SP group first; ``tail_padding_length``
-    is the collator's SP pad (``tail_padding_length_host``).
+    is the collator's total tail pad (``tail_padding_length_host``).
     """
     if gate_logits is None or not isinstance(gate_logits, tuple):
         return 0

@@ -287,7 +287,7 @@ def test_triton_is_deterministic(num_experts, top_k, num_layers, batch_size, seq
         assert torch.equal(outputs[0], output)
 
 
-def _sp_balance_worker(rank, world_size, endpoint):
+def _sp_balance_worker(rank, world_size, padded_len, use_mask, endpoint):
     from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
     from veomni.models.loss_utils import load_balancing_loss
 
@@ -297,22 +297,24 @@ def _sp_balance_worker(rank, world_size, endpoint):
     try:
         op = resolve_op("load_balancing_loss", "standard", "eager").wrapper
         torch.manual_seed(0)
-        seq_len, hidden, num_experts, top_k = 7, 8, 4, 2  # 7 tokens: one SP pad token at the tail
+        seq_len, hidden, num_experts, top_k = 7, 8, 4, 2  # 7 real tokens, the rest is tail pad
         tokens = torch.randn(seq_len, hidden)
         reference_router = torch.randn(hidden, num_experts, requires_grad=True)
         reference = load_balancing_loss((tokens @ reference_router,) * 2, num_experts, top_k, op=op)
         reference.backward()
 
-        pad = -seq_len % world_size
-        chunk = (seq_len + pad) // world_size
+        pad = padded_len - seq_len  # the collator's whole tail pad (pad_to_length and SP pad)
+        chunk = padded_len // world_size
         local = torch.cat([tokens, tokens.new_zeros(pad, hidden)])[rank * chunk : (rank + 1) * chunk]
         router = reference_router.detach().clone().requires_grad_(True)
+        mask = (torch.arange(padded_len) < seq_len).long()[None] if use_mask else None
         state = _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type="cpu", name="lb_sp")
         with use_parallel_state(state):
             loss = load_balancing_loss(
                 (local @ router,) * 2,
                 num_experts,
                 top_k,
+                mask,
                 op=op,
                 gather_sequence_parallel=True,
                 tail_padding_length=pad,
@@ -329,6 +331,10 @@ def _sp_balance_worker(rank, world_size, endpoint):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu", nproc=2))
-def test_ulysses_sp_matches_full_sequence():
+@pytest.mark.parametrize(
+    "padded_len,use_mask",
+    [(8, False), (14, True)],  # SP pad only; pad_to_length padding longer than the SP size, with a full mask
+)
+def test_ulysses_sp_matches_full_sequence(padded_len, use_mask):
     """The balancing term multiplies two batch-level means, so every SP rank must see the whole sequence."""
-    spawn_with_rendezvous(_sp_balance_worker, args=(2,), nprocs=2)
+    spawn_with_rendezvous(_sp_balance_worker, args=(2, padded_len, use_mask), nprocs=2)
