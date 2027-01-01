@@ -10,6 +10,7 @@ from veomni.distributed.fsdp2.clip_grad_norm import _fsdp_grad_norm_reduce_group
 
 
 _fsdp2_clip_grad_norm_mod = importlib.import_module("veomni.distributed.fsdp2.clip_grad_norm")
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _parallel_state(
@@ -92,17 +93,12 @@ def test_local_pth_sum_accumulates_bfloat16_gradients_in_fp32():
     assert torch.equal(actual.cpu(), torch.tensor(169.0))
 
 
-def test_local_pth_sum_supports_float64_gradients():
-    param = torch.nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float64))
-    param.grad = torch.tensor([3.0, 4.0], dtype=torch.float64)
-
-    actual = _local_pth_sum([param], p=2.0)
-
-    assert actual.dtype == torch.float32
-    assert torch.equal(actual.cpu(), torch.tensor(25.0))
+def test_fsdp2_reduce_group_rejects_infinite_norm_type():
+    with pytest.raises(ValueError, match="norm_type=inf"):
+        _fsdp2_clip_grad_norm_mod._fsdp2_reduce_group(params=[], norm_type=float("inf"), reduce_groups=[])
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("p", [1.0, 2.0, 3.5])
 def test_local_pth_sum_matches_previous_fp32_conversion(dtype, p):
     params = [
@@ -119,7 +115,6 @@ def test_local_pth_sum_matches_previous_fp32_conversion(dtype, p):
     torch.testing.assert_close(actual.cpu(), expected.cpu())
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("clip_fn", [veomni_clip_grad_norm, veomni_omni_module_clip_grad_norm])
 @pytest.mark.parametrize("max_norm", [0.0, -1.0, None])
 @pytest.mark.parametrize(

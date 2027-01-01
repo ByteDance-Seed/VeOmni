@@ -885,7 +885,7 @@ def test_every_row_reaches_the_projection_gradients(variant, impl):
 
 @_cpu
 def test_the_supported_set_is_the_bounded_whitelist():
-    """Five names, chosen for what the repository runs plus the ones worth pinning.
+    """Three names, chosen for what the repository runs plus the ones worth pinning.
 
     The set is explicit rather than derived from ``ACT2FN`` on purpose: deriving
     means every activation transformers ships becomes a capability claimed here,
@@ -898,7 +898,7 @@ def test_the_supported_set_is_the_bounded_whitelist():
     """
     from veomni.ops.activation import SUPPORTED_ACTIVATIONS, normalize_activation, supports
 
-    assert set(SUPPORTED_ACTIVATIONS) == {"silu", "swish", "gelu", "gelu_pytorch_tanh"}
+    assert set(SUPPORTED_ACTIVATIONS) == {"silu", "gelu", "gelu_pytorch_tanh"}
 
     for name in SUPPORTED_ACTIVATIONS:
         assert supports(name)
@@ -954,17 +954,15 @@ def test_render_routes_each_row_by_shape_and_activation():
 
     The decision lives in ``gated_mlp._module.render`` rather than in modeling, so a
     model's MLP forward is one handle call with no branch. What it decides has to
-    hold for each row: ``swish`` is HF's alias of the SiLU a row implements (so it
-    takes the weights path, not the fallback), and any activation a row does not
-    implement -- or any projection it cannot read -- takes the projection modules.
+    hold for each row: any activation a row does not implement -- or any projection it
+    cannot read -- takes the projection modules.
     """
     from veomni.ops.kernels.gated_mlp._module import render
 
     mlp = _tiny_qwen3_mlp()
 
     for impl in ("eager", "qat", "torchao", "liger_kernel"):
-        for activation in ("silu", "swish"):
-            assert render(mlp, impl=impl, activation=activation).projections is None, (impl, activation)
+        assert render(mlp, impl=impl, activation="silu").projections is None, impl
 
     # Liger's swiglu kernels are SiLU only, and ``render`` is the only place that
     # knows it: a ``gelu`` model never enters the row, so there is no second guard
@@ -1377,19 +1375,6 @@ def test_the_deepgemm_row_is_registered_on_sm90_or_sm100():
     assert {(p.min_cc, p.max_cc) for p in entry.requirement.platforms} == {(90, 90), (100, 100)}
 
 
-def test_the_deepgemm_row_declares_the_activations_its_kernel_fuses():
-    """``RecomputedSwiGLU`` fuses ``aten.silu``, so the row cannot serve another activation.
-
-    ``render`` consults ``ROW_ACTIVATIONS`` before the call, so a ``gelu`` model is
-    routed to its projection fallback. Declaring the set here is what makes that
-    routing right rather than accidental -- an entry missing from the map falls back
-    to ``eager``'s behaviour, which would claim the row can compute anything.
-    """
-    from veomni.ops.kernels.gated_mlp._module import ROW_ACTIVATIONS
-
-    assert ROW_ACTIVATIONS["deepgemm"] == frozenset({"silu", "swish"})
-
-
 def test_the_deepgemm_row_refuses_a_block_size_it_cannot_honor():
     from veomni.ops.kernels.gated_mlp.standard import deepgemm
 
@@ -1482,9 +1467,7 @@ def test_the_row_states_which_activations_it_serves():
 
     declared = ROW_ACTIVATIONS["deepgemm"]
     assert declared == _FUSED_ACTIVATIONS
-    # ``swish`` is ``ACT2FN``'s alias for SiLU, so a SiLU kernel serves it; a set
-    # without it would send those models down the unquantized path for nothing.
-    assert declared == frozenset({"silu", "swish"})
+    assert declared == frozenset({"silu"})
 
 
 def test_the_deepgemm_row_accepts_a_str_enum_activation():

@@ -46,7 +46,7 @@ A name outside the set is a different story. ``moe_experts`` owns hand-written
 differentiate an arbitrary transformers callable there is a fresh
 ``requires_grad_(True)`` leaf under ``enable_grad``. Dynamo rejects that flip, so
 **a name outside :data:`SUPPORTED_ACTIVATIONS` runs but does not compile under
-``fullgraph=True``**. The four served names use ATen backward ops and do compile.
+``fullgraph=True``**. The three served names use ATen backward ops and do compile.
 No model in this repository configures a name outside the set.
 
 A Triton elementwise kernel was considered and rejected. The activation sits
@@ -100,9 +100,6 @@ __all__ = [
 #:
 #: What is kept beyond that, and why:
 #:
-#: * ``swish`` -- HF's own alias (``ACT2FN["swish"] is ACT2FN["silu"]``), used in
-#:   the repository's own configs; refusing it would reject a value that is
-#:   bit-for-bit the row's default.
 #: * ``gelu`` -- the exact-erf form, the most likely hand-edited value.
 #: * ``gelu_pytorch_tanh`` -- the tanh approximation Gemma uses; distinct from
 #:   ``gelu``, and the only GELU form ``aten.gelu_backward`` reproduces bit for bit.
@@ -128,7 +125,6 @@ __all__ = [
 #: anything else, whether or not the name is in this set.
 SUPPORTED_ACTIVATIONS: tuple[str, ...] = (
     "silu",
-    "swish",
     "gelu",
     "gelu_pytorch_tanh",
 )
@@ -145,10 +141,6 @@ def _resolver(name: str):
     """
     from transformers.activations import ACT2FN
 
-    if name == "swish":
-        # HF aliases this to SiLU, and naming it explicitly keeps the lookup from
-        # depending on whether that alias survives a transformers upgrade.
-        name = "silu"
     if name not in ACT2FN:
         return None
     # Subscript, not ``.get``: ``ACT2FN`` is a ``ClassInstantier`` whose ``__getitem__``
@@ -184,8 +176,6 @@ def normalize_activation(activation: str) -> str:
             it exactly, for any activation.
     """
     name = activation.value if hasattr(activation, "value") else activation
-    if name == "swish":
-        name = "silu"
     if name not in supported_activations():
         raise ValueError(
             f"Unsupported MLP activation {name!r}. The gated-MLP rows evaluate "
@@ -237,7 +227,7 @@ def apply_activation_backward(grad_output: Tensor, hidden: Tensor, activation: s
     runs under ``no_grad``, so autograd never differentiates it. The ``gated_mlp``
     rows do not use this -- they are opaque wrappers, and autograd handles them.
 
-    Four names, one branch each, and no fallback: each is an ATen backward op rather
+    Three names, one branch each, and no fallback: each is an ATen backward op rather
     than a restated formula, so the gradient is bit-exact against ``ACT2FN``'s
     autograd in bf16 and fp32. A name outside :data:`SUPPORTED_ACTIVATIONS` raises
     here rather than differentiating as whichever branch happened to come last.
@@ -252,10 +242,6 @@ def apply_activation_backward(grad_output: Tensor, hidden: Tensor, activation: s
     """
     name = activation.value if hasattr(activation, "value") else activation
     if name == "silu":
-        return torch.ops.aten.silu_backward(grad_output, hidden)
-    if name == "swish":
-        # HF aliases ``swish`` to SiLU, and naming it here keeps the second supported
-        # spelling visible rather than hidden inside a normalization step.
         return torch.ops.aten.silu_backward(grad_output, hidden)
     if name == "gelu":
         return torch.ops.aten.gelu_backward(grad_output, hidden, approximate="none")

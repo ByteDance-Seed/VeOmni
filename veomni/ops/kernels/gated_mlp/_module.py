@@ -75,9 +75,9 @@ ROW_ACTIVATIONS: dict[str, frozenset[str] | None] = {
     "torchao": None,
     # Its Triton kernel fuses ``aten.silu`` into the grouped GEMM in both
     # directions, so it cannot evaluate another activation.
-    "deepgemm": frozenset({"silu", "swish"}),
+    "deepgemm": frozenset({"silu"}),
     "liger_kernel": frozenset({"silu"}),
-    "tilelang": frozenset({"silu", "swish"}),
+    "tilelang": frozenset({"silu"}),
 }
 
 
@@ -126,9 +126,6 @@ def render(mlp: nn.Module, *, impl: str | None, activation: str) -> Rendered:
     from ...activation import normalize_activation
 
     try:
-        # Canonical spelling first: ``swish`` is ``ACT2FN``'s alias for SiLU, so a
-        # row that implements ``silu`` implements it too. Comparing raw config
-        # strings would send those models down the projection path for nothing.
         name = normalize_activation(activation)
     except ValueError:
         # An activation nothing here evaluates; a row cannot serve it either.
