@@ -13,6 +13,7 @@ from . import (  # noqa: F401
     imagenet1k,
     insight_doc,
     llava_video,
+    reasongen_r1,
     seed_edit,
     sharegpt4v,
     tulu_3_sft_mixture,
@@ -29,6 +30,7 @@ from .cosmos3_droid import cosmos3_droid_preprocess
 from .imagenet1k import imagenet1k_preprocess
 from .insight_doc import insight_doc_preprocess
 from .llava_video import llava_video_preprocess
+from .reasongen_r1 import reasongen_r1_preprocess
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY, conv_preprocess
 from .seed_edit import seed_edit_p23_multi_turn_preprocess
 from .sharegpt4v import sharegpt4v_cap_preprocess
@@ -52,6 +54,7 @@ __all__ = [
     "imagenet1k_preprocess",
     "insight_doc_preprocess",
     "llava_video_preprocess",
+    "reasongen_r1_preprocess",
     "seed_edit_p23_multi_turn_preprocess",
     "sharegpt4v_cap_preprocess",
     "tulu_3_sft_mixture_preprocess",

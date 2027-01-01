@@ -31,7 +31,7 @@ inference block maps each scenario to a separate generation graph.
 | `infer/modules_infer_fsdp.yaml` | Distributed inference: every module uses FSDP2; MoT uses FlexAttention. |
 | `train/graph_train.yaml` | Training DAG. |
 | `infer/graph_infer_und.yaml` | Image/text understanding to text. |
-| `infer/graph_infer_gen.yaml` | Text to image generation. |
+| `infer/graph_infer_gen.yaml` | Text to image generation. `think=true` samples a planning span before the same denoise loop. |
 | `infer/graph_infer_edit.yaml` | Text+image to image edit. |
 | `data.yaml` | Weighted multisource data list. |
 
@@ -310,7 +310,16 @@ python tasks/omni/infer_omni.py \
   --infer.generation_kwargs.timestep_shift 3.0
 ```
 
-`infer_gen` runs prompt prefill, then loops:
+`infer_gen` runs prompt prefill, then loops the denoise steps below. Pass
+`--infer.generation_kwargs.think true` to insert the official GEN_THINK prompt
+and an assistant `<|im_start|>`. Prefill then emits `think`, the graph samples
+text until `text_done`, writes that closing token into the KV cache, and enters
+this same loop. `max_new_tokens` is still the whole graph step budget. The
+planning span stops early enough that committing the text and the
+`num_timesteps` denoise steps fit in what remains. Without `think`, prefill
+goes straight to denoising.
+
+`infer_gen` denoise loop:
 
 ```text
 flow_connector.prepare_denoise_query

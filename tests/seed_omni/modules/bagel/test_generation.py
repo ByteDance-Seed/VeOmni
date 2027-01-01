@@ -20,6 +20,7 @@ from tests.seed_omni.modules.bagel.helpers import (
 )
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.processing import preprocess_mot_inputs
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import (
     BagelSiglipNavitPreprocessor,
     BagelSiglipNavitProcessor,
@@ -176,6 +177,65 @@ def test_bagel_e2e_generation_across_und_gen_and_edit_scenarios(tmp_path: Path) 
         },
     )
     assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in gen_generated)
+    assert "text_ar" in gen_model.generation_graph.state_names
+
+    # think=true samples one assistant token, commits it, then runs the same denoise loop.
+    think_model, think_processor = _build_tiny_bagel_omni_model_and_processor("infer/graph_infer_gen.yaml")
+    text_encoder = think_model.modules_dict["bagel_text_encoder"]
+    eos_id = text_encoder._chat_template.eos_token_id
+    text_encoder._sample_token = lambda *args, **kwargs: eos_id
+    think_request = think_processor(text="draw", think=True)
+    assert think_request["conversation_list"][-1].meta.get(BAGEL_PHASE_KEY) == BAGEL_START_TOKEN
+    assert "planning process" in text_encoder._tokenizer.decode(
+        think_request["conversation_list"][0].meta["input_ids"].tolist()
+    )
+    think_model.reset()
+    think_generated = think_model.generate(
+        think_request,
+        generation_kwargs={
+            "num_timesteps": 2,
+            "image_height": 4,
+            "image_width": 4,
+            "latent_downsample": 2,
+            "cfg_text_scale": 2.0,
+            "cfg_img_scale": 1.0,
+            "do_sample": False,
+        },
+    )
+    assert any(item["type"] == "text" for item in think_generated)
+    assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in think_generated)
+    assert think_model.generation_graph.is_done()
+
+    # max_new_tokens counts every FSM pass. num_timesteps=2 needs commit plus
+    # query, velocity, and decode (4 passes), so 6 leaves 2 sampled text tokens.
+    capped_model, capped_processor = _build_tiny_bagel_omni_model_and_processor("infer/graph_infer_gen.yaml")
+    capped_encoder = capped_model.modules_dict["bagel_text_encoder"]
+    sampled = {"n": 0}
+
+    def _keep_sampling(*args, **kwargs):
+        del args, kwargs
+        sampled["n"] += 1
+        return 1
+
+    capped_encoder._sample_token = _keep_sampling
+    capped_model.reset()
+    capped_generated = capped_model.generate(
+        capped_processor(text="draw", think=True),
+        generation_kwargs={
+            "max_new_tokens": 6,
+            "num_timesteps": 2,
+            "image_height": 4,
+            "image_width": 4,
+            "latent_downsample": 2,
+            "cfg_text_scale": 2.0,
+            "cfg_img_scale": 1.0,
+            "do_sample": False,
+        },
+    )
+    assert sampled["n"] == 2
+    assert any(item["type"] == "text" for item in capped_generated)
+    assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in capped_generated)
+    assert capped_model.generation_graph.is_done()
 
     # 3. infer_edit: routes user image to both VAE and SigLIP context -> 3-branch CFG denoise -> decoded PIL image
     edit_model, edit_processor = _build_tiny_bagel_omni_model_and_processor("infer/graph_infer_edit.yaml")
@@ -197,6 +257,51 @@ def test_bagel_e2e_generation_across_und_gen_and_edit_scenarios(tmp_path: Path) 
         },
     )
     assert any(item["type"] == "image" and isinstance(item["value"], Image.Image) for item in edit_generated)
+
+
+def _embedded_text(rows: int, hidden: int, *, role: str = "user", phase: str | None = None) -> ConversationItem:
+    meta = {} if phase is None else {BAGEL_PHASE_KEY: phase}
+    return ConversationItem(type="text", value=torch.ones(rows, hidden), role=role, meta=meta)
+
+
+def test_cfg_text_prefix_skips_the_generation_start_token() -> None:
+    """Think CFG text is GEN_THINK only. The start token must not keep the caption."""
+    model = BagelQwen2MoT(config_cls("bagel_qwen2_mot")(**tiny_bagel_qwen2_cfg()))
+    hidden = int(model.config.hidden_size)
+    think = _embedded_text(4, hidden)
+    caption = _embedded_text(2, hidden)
+    start = _embedded_text(1, hidden, role="assistant", phase=BAGEL_START_TOKEN)
+    image = ConversationItem(type="image", value=torch.ones(3, hidden), role="user")
+    packed = preprocess_mot_inputs(
+        [[think, caption, start]],
+        device=model.device,
+        dtype=model.dtype,
+        hidden_size=hidden,
+    )
+    assert packed is not None
+    prefix, _ = model._cfg_text_prefix_slice(packed)
+    assert prefix == slice(0, 4)
+    assert [span.length for span in packed.spans if model._is_cfg_text_span(span)] == [4, 2]
+
+    caption_only = preprocess_mot_inputs(
+        [[caption]],
+        device=model.device,
+        dtype=model.dtype,
+        hidden_size=hidden,
+    )
+    assert caption_only is not None
+    prefix, _ = model._cfg_text_prefix_slice(caption_only)
+    assert prefix == slice(0, 0)
+
+    edited = preprocess_mot_inputs(
+        [[image, caption, start]],
+        device=model.device,
+        dtype=model.dtype,
+        hidden_size=hidden,
+    )
+    assert edited is not None
+    prefix, _ = model._cfg_text_prefix_slice(edited)
+    assert prefix == slice(0, 3)
 
 
 def test_bagel_qwen2_mot_accelerated_denoise_branch_packs_cfg_branches(monkeypatch: pytest.MonkeyPatch) -> None:

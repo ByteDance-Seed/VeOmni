@@ -14,13 +14,37 @@ from ....mixins.training_module_mixin import post_forward
 from ....utils.conversation import ConversationItem, iter_desired_items, maybe_merge_outputs
 from ...text_encoder.modeling import TextEncoder
 from ..sources import BAGEL_FLOW_QUERY, BAGEL_PHASE_KEY
-from .chat_template import BagelChatTemplate
+from .chat_template import BAGEL_DENOISE_FOLLOWS, BagelChatTemplate
 from .configuration import BagelTextEncoderConfig
 from .processing import BagelTextEncoderPreprocessor, apply_image_marker
 
 
 SIGNAL_START_IMAGE_GEN = "start_image_gen"
 SIGNAL_TEXT_DONE = "text_done"
+
+
+def _text_token_limit(
+    generation_kwargs: Optional[Dict[str, Any]],
+    conversation_list: List[ConversationItem],
+) -> int:
+    """Return how many text tokens this request may sample.
+
+    ``max_new_tokens`` is the shared FSM step cap. ``infer_gen`` think still has
+    to commit the text and run the denoise steps inside that cap, so the
+    planning span stops early by that many passes. Understanding decode uses
+    the full cap.
+    """
+    limit = 2048
+    if generation_kwargs is not None and generation_kwargs.get("max_new_tokens") is not None:
+        limit = int(generation_kwargs["max_new_tokens"])
+    if not any(item.meta.get(BAGEL_DENOISE_FOLLOWS) for item in conversation_list):
+        return limit
+    raw_steps = 50 if generation_kwargs is None else generation_kwargs.get("num_timesteps", 50)
+    denoise_steps = int(raw_steps) if raw_steps is not None else 50
+    # commit_text, one query/velocity pair per Euler interval, then VAE decode.
+    reserve = max(denoise_steps, 0) * 2
+    return max(limit - reserve, 1)
+
 
 # Sentinel written by BagelTextEncoderPreprocessor onto every text item so
 # encode_pre can skip tokenizer work already completed by a DataLoader worker.
@@ -127,7 +151,11 @@ class BagelTextEncoder(TextEncoder):
             tail.value = inputs_embeds.to(device=self.device, dtype=self.dtype)
             tail.meta["input_ids"] = input_ids.reshape(-1).detach()
             maybe_merge_outputs(batched[0])
-            if output_token_id == self._chat_template.eos_token_id:
+            # Ending the span here, including on the text cap, lets commit and
+            # denoise run before the shared FSM step budget is exhausted.
+            if output_token_id == self._chat_template.eos_token_id or len(self._text_token_cache) >= _text_token_limit(
+                generation_kwargs, batched[0]
+            ):
                 outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
                 outputs["generated"] = self._flush_text_generated(batched[0])
             return outputs

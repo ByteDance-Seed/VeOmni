@@ -34,7 +34,11 @@ from veomni.models.seed_omni.modules.bagel.sources import (
     BAGEL_START_TOKEN,
     BAGEL_VAE_CONTEXT,
 )
-from veomni.models.seed_omni.modules.bagel.text_encoder.processing import BagelTextEncoderPreprocessor
+from veomni.models.seed_omni.modules.bagel.text_encoder.chat_template import GEN_THINK_SYSTEM_PROMPT
+from veomni.models.seed_omni.modules.bagel.text_encoder.processing import (
+    BagelTextEncoderPreprocessor,
+    is_bagel_vision_marker,
+)
 from veomni.models.seed_omni.modules.bagel.vae.processing import (
     BAGEL_VAE_PIXEL_SHAPE,
     BAGEL_VAE_POSTERIOR,
@@ -342,3 +346,109 @@ def test_bagel_vae_standalone_encode_skips_parallel_state(monkeypatch: pytest.Mo
     assert out_tensor.shape == (1, 2, 4, 4)
     out_list = vae.encode(pixel_values=[torch.randn(3, 8, 8)])["latents"]
     assert len(out_list) == 1 and out_list[0].shape == (2, 4, 4)
+
+
+def _plain_text(sample: list[ConversationItem]) -> list[str]:
+    markers = {"<|vision_start|>", "<|vision_end|>"}
+    return [item.value for item in sample if item.type == "text" and item.value not in markers]
+
+
+def test_bagel_chat_template_wraps_only_gen_cot() -> None:
+    """Assistant text beside a gen image becomes a supervised think span. Other shapes stay bare."""
+    template = bagel_template()
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+
+    cot = template.apply_chat_template(
+        [
+            ConversationItem(type="text", value="A red bike on a dock.", role="user"),
+            ConversationItem(type="text", value="First, paint the bike.", role="assistant"),
+            ConversationItem(
+                type="image",
+                value=image,
+                role="assistant",
+                meta={_IMG_TAG_KEY: "gen", BAGEL_CONTEXT_KEY: BAGEL_VAE_CONTEXT},
+            ),
+        ]
+    )
+    assert _plain_text(cot) == [
+        f"<|im_start|>{GEN_THINK_SYSTEM_PROMPT}<|im_end|>",
+        "<|im_start|>A red bike on a dock.<|im_end|>",
+        "<|im_start|><think>First, paint the bike.</think><|im_end|>",
+    ]
+    tokenized = template.tokenize_conversation(
+        [
+            ConversationItem(type="text", value="a red bike", role="user"),
+            ConversationItem(type="text", value="First, paint.", role="assistant"),
+            ConversationItem(
+                type="image",
+                value=image.clone(),
+                role="assistant",
+                meta={_IMG_TAG_KEY: "gen", BAGEL_CONTEXT_KEY: BAGEL_VAE_CONTEXT},
+            ),
+        ]
+    )
+    texts = [item for item in tokenized if item.type == "text" and not is_bagel_vision_marker(item)]
+    assert torch.equal(texts[0].meta["labels"], torch.full_like(texts[0].meta["labels"], -100))
+    assert torch.equal(texts[1].meta["labels"], torch.full_like(texts[1].meta["labels"], -100))
+    decoded = template.tokenizer.decode(texts[2].meta["input_ids"].tolist())
+    assert "First, paint." in decoded
+    assert "The goal is" not in decoded
+    assert int((texts[2].meta["labels"] == -100).sum()) == 0
+
+    imagenet = template.apply_chat_template(
+        [
+            ConversationItem(type="text", value="cat", role="user"),
+            ConversationItem(type="image", value=image.clone(), role="assistant", meta={_IMG_TAG_KEY: "gen"}),
+        ]
+    )
+    assert _plain_text(imagenet) == ["<|im_start|>cat<|im_end|>"]
+
+    understood = template.apply_chat_template(
+        [
+            ConversationItem(type="image", value=image.clone(), role="user", meta={_IMG_TAG_KEY: "und"}),
+            ConversationItem(type="text", value="describe", role="user"),
+            ConversationItem(type="text", value="a cat", role="assistant"),
+        ]
+    )
+    assert _plain_text(understood) == ["<|im_start|>describe<|im_end|>", "<|im_start|>a cat<|im_end|>"]
+
+
+def test_bagel_infer_gen_think_opens_a_planning_span() -> None:
+    """``infer_gen`` with ``think`` inserts GEN_THINK and an assistant start token. Other requests do not."""
+    template = bagel_template()
+    caption = [ConversationItem(type="text", value="a red bike", role="user")]
+    think_kwargs = {"infer_type": "infer_gen", "think": True}
+
+    opened = template.apply_generation_prompt(
+        template.apply_chat_template(caption, inference=True, generation_kwargs=think_kwargs),
+        generation_kwargs=think_kwargs,
+    )
+    assert _plain_text(opened) == [
+        f"<|im_start|>{GEN_THINK_SYSTEM_PROMPT}<|im_end|>",
+        "<|im_start|>a red bike<|im_end|>",
+        "<|im_start|>",
+    ]
+    assert opened[-1].meta.get(BAGEL_PHASE_KEY) == BAGEL_START_TOKEN
+    assert opened[-1].meta.get("loss_mask") == 0
+
+    direct = template.apply_generation_prompt(
+        template.apply_chat_template(
+            [ConversationItem(type="text", value="a red bike", role="user")],
+            inference=True,
+            generation_kwargs={"infer_type": "infer_gen"},
+        ),
+        generation_kwargs={"infer_type": "infer_gen"},
+    )
+    assert _plain_text(direct) == ["<|im_start|>a red bike<|im_end|>"]
+    assert BAGEL_PHASE_KEY not in direct[-1].meta
+
+    understood = template.apply_generation_prompt(
+        template.apply_chat_template(
+            [ConversationItem(type="text", value="describe", role="user")],
+            inference=True,
+            generation_kwargs={"infer_type": "infer_und", "think": True},
+        ),
+        generation_kwargs={"infer_type": "infer_und", "think": True},
+    )
+    assert _plain_text(understood) == ["<|im_start|>describe<|im_end|>", "<|im_start|>"]
+    assert "planning process" not in understood[0].value

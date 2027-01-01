@@ -20,6 +20,7 @@ from veomni.ops import VeomniOp
 from veomni.ops.mask import MagiAttentionMask
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
+from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
@@ -51,7 +52,13 @@ from .masking import (
     build_mot_sdpa_mask,
     pad_mot_attention_metadata,
 )
-from .processing import PackedConversation, preprocess_mot_inputs
+from .processing import PackedConversation, PackedSpan, preprocess_mot_inputs
+
+
+# Emitted when prompt prefill ends on an assistant start token. infer_gen uses it
+# to sample a planning span before denoising. infer_und also prefills that token
+# and ignores this signal, falling through to its own text loop.
+SIGNAL_THINK = "think"
 
 
 _FLEX_ATTN_IMPLEMENTATIONS = frozenset({"flex_attention", "veomni_flex_attention"})
@@ -140,7 +147,10 @@ class InferenceMixin:
                     )
                 tail.type = "output"
                 tail.value = hidden_states[-1:].contiguous()
-            return {"conversation_list": conversation_list}
+            outputs = {"conversation_list": conversation_list}
+            if is_start_token:
+                outputs[FSM_SIGNAL_KEY] = SIGNAL_THINK
+            return outputs
 
         if is_start_token:
             tail.meta.pop(BAGEL_PHASE_KEY, None)
@@ -152,6 +162,32 @@ class InferenceMixin:
         if hidden_states.dim() != 2:
             raise ValueError(f"BAGEL Qwen2-MoT expected packed hidden states, got {tuple(hidden_states.shape)}.")
         tail.value = hidden_states[-1:].contiguous()
+        return {"conversation_list": conversation_list}
+
+    def commit_generated_text(
+        self,
+        conversation_list: list[ConversationItem] | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Append the finished assistant token embedding to the main KV cache.
+
+        Text sampling seals that token as ``text`` when it emits ``text_done``,
+        so the embed is not yet in the cache. Image denoising attends to this
+        cache, including the closing ``<|im_end|>``.
+        """
+        del generation_kwargs, kwargs
+        if not conversation_list:
+            raise ValueError("BAGEL Qwen2-MoT commit_generated_text requires conversation_list.")
+        tail = conversation_list[-1]
+        if not torch.is_tensor(tail.value):
+            raise ValueError("BAGEL Qwen2-MoT commit_generated_text expects the tail to hold a token embedding.")
+        sealed_type = tail.type
+        tail.type = "output"
+        try:
+            self._decode_next_token(conversation_list)
+        finally:
+            tail.type = sealed_type
         return {"conversation_list": conversation_list}
 
     def _prepare_denoise_query(
@@ -275,7 +311,7 @@ class InferenceMixin:
         # marker tokens belonging to image triplets are not treated as text.
         cfg_img_items = []
         if use_cfg_img:
-            cfg_img_items = [item for span in main_packed.spans if span.item.type == "text" for item in span.items]
+            cfg_img_items = [item for span in main_packed.spans if self._is_cfg_text_span(span) for item in span.items]
 
         # Pack main and cfg_img as independent logical documents. The attention
         # metadata prevents cross-document attention inside the Flex kernel.
@@ -421,12 +457,22 @@ class InferenceMixin:
         for span in packed.spans:
             span_end = span.start + span.length
             if span.item.type == "text":
+                # The assistant ``<|im_start|>`` opens the planning span. Official
+                # text CFG is snapshotted before the user caption, so this token
+                # must not pull the boundary forward onto that caption.
+                if not self._is_cfg_text_span(span):
+                    continue
                 prefix_end = span.start
                 next_position_id = packed.packed_position_ids[span.start].reshape(1)
             elif span.item.type == "image":
                 prefix_end = span_end
                 next_position_id = self._next_position_id(packed.packed_position_ids[:span_end])
         return slice(0, prefix_end), next_position_id
+
+    @staticmethod
+    def _is_cfg_text_span(span: PackedSpan) -> bool:
+        """Text that participates in CFG. The generation start token does not."""
+        return span.item.type == "text" and bagel_phase(span.item) != BAGEL_START_TOKEN
 
     def _slice_prefill_cache(self, packed_cache: Any, rows: slice, *, clone: bool) -> Any:
         """Extract a row slice from ``packed_cache`` into a standalone ``NaiveCache``."""
@@ -2111,4 +2157,5 @@ __all__ = [
     "BagelQwen2MoTCore",
     "InferenceMixin",
     "NaiveCache",
+    "SIGNAL_THINK",
 ]
