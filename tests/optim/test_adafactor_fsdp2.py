@@ -228,6 +228,50 @@ def test_closure_enables_grad_and_layout_mismatch_resets_step(tmp_path):
         torch.testing.assert_close(dst_model.weight, fresh_model.weight, rtol=0, atol=0)
 
 
+@pytest.mark.launch_plan(provider=_CI_CPU)
+def test_coalesced_multi_batch_and_mixed_dtypes_parity(monkeypatch):
+    import veomni.optim.adafactor as adafactor_mod
+
+    monkeypatch.setattr(adafactor_mod, "_COALESCE_MAX_LOCAL_NUMEL", 64)
+    torch.manual_seed(17)
+    specs = [
+        ((6, 8), torch.float32),
+        ((6, 8), torch.bfloat16),
+        ((10,), torch.float32),
+        ((3, 5, 4), torch.float32),
+        ((4, 4), torch.float32),
+        ((6, 8), torch.float32),
+    ]
+    ref_params = [nn.Parameter(torch.randn(shape, dtype=dtype)) for shape, dtype in specs]
+    got_params = [nn.Parameter(p.detach().clone()) for p in ref_params]
+    ref_opt = _optimizer(ref_params, Adafactor, scale_parameter=True, beta1=0.9)
+    got_opt = _optimizer(got_params, DistributedAdafactor, scale_parameter=True, beta1=0.9)
+
+    flush_calls = 0
+    orig_flush = got_opt._flush_coalesced_batch
+
+    def _counting_flush(batch):
+        nonlocal flush_calls
+        flush_calls += 1
+        return orig_flush(batch)
+
+    monkeypatch.setattr(got_opt, "_flush_coalesced_batch", _counting_flush)
+
+    for _ in range(3):
+        for rp, gp in zip(ref_params, got_params, strict=True):
+            grad = torch.randn_like(rp)
+            rp.grad = grad.clone()
+            gp.grad = grad.clone()
+        ref_opt.step()
+        got_opt.step()
+        for rp, gp, (_, dtype) in zip(ref_params, got_params, specs, strict=True):
+            tol = 2e-2 if dtype == torch.bfloat16 else 0.0
+            torch.testing.assert_close(gp, rp, rtol=tol, atol=tol)
+
+    # Total local elements = 48 + 48 + 10 + 60 + 16 + 48 = 230 with cap 64 -> 4 batches/step * 3 steps = 12.
+    assert flush_calls == 12
+
+
 class _ToyDenseModel(nn.Module):
     _no_split_modules = ["Linear"]
 
@@ -320,6 +364,58 @@ def _distributed_fsdp2_worker(ckpt_dir: str) -> None:
         resumed_parameter.grad = distribute_tensor(third_grad, mesh, [Shard(shard_dim)])
         resumed_optimizer.step()
         torch.testing.assert_close(resumed_parameter.full_tensor(), parameter.full_tensor(), rtol=2e-6, atol=2e-6)
+
+    # 1b. Coalesced step bounds all-reduce calls to O(1) across many sharded DTensor parameters
+    # with zero DTensor.redistribute calls while preserving HF Adafactor parity.
+    from unittest.mock import patch
+
+    torch.manual_seed(19)
+    param_specs = [
+        ((8, 12), Shard(0)),
+        ((8, 12), Shard(1)),
+        ((4, 8, 6), Shard(1)),
+        ((12,), Shard(0)),
+    ] * 6
+    ref_params = [nn.Parameter(torch.randn(shape, device=device)) for shape, _ in param_specs]
+    dt_params = [
+        nn.Parameter(distribute_tensor(rp.detach().clone(), mesh, [placement]))
+        for rp, (_, placement) in zip(ref_params, param_specs, strict=True)
+    ]
+    ref_multi_opt = _optimizer(ref_params, Adafactor, scale_parameter=True, beta1=0.9)
+    dt_multi_opt = _optimizer(dt_params, DistributedAdafactor, scale_parameter=True, beta1=0.9)
+
+    all_reduce_calls = 0
+    redistribute_calls = 0
+    orig_all_reduce = dist.all_reduce
+    orig_redistribute = DTensor.redistribute
+
+    def _counting_all_reduce(*args, **kwargs):
+        nonlocal all_reduce_calls
+        all_reduce_calls += 1
+        return orig_all_reduce(*args, **kwargs)
+
+    def _counting_redistribute(self, *args, **kwargs):
+        nonlocal redistribute_calls
+        redistribute_calls += 1
+        return orig_redistribute(self, *args, **kwargs)
+
+    for _ in range(2):
+        for rp, dp, (_, placement) in zip(ref_params, dt_params, param_specs, strict=True):
+            grad = torch.randn(rp.shape, device=device)
+            rp.grad = grad.clone()
+            dp.grad = distribute_tensor(grad, mesh, [placement])
+        ref_multi_opt.step()
+        with (
+            patch.object(dist, "all_reduce", side_effect=_counting_all_reduce),
+            patch.object(DTensor, "redistribute", _counting_redistribute),
+        ):
+            dt_multi_opt.step()
+
+    for rp, dp in zip(ref_params, dt_params, strict=True):
+        torch.testing.assert_close(dp.full_tensor(), rp, rtol=2e-6, atol=2e-6)
+    # 2 steps across 24 mixed 1D/2D/3D sharded DTensor parameters: <= 3 coalesced all-reduces per step, 0 redistributes.
+    assert all_reduce_calls <= 6, f"expected <= 6 coalesced all_reduce calls across 2 steps, got {all_reduce_calls}"
+    assert redistribute_calls == 0, f"expected 0 DTensor.redistribute calls, got {redistribute_calls}"
 
     # 2. ExtraParallel DCP placement helpers preserve both Shard(1) (row state) and Replicate() (col state).
     ep_mesh = init_device_mesh(device_type, (world_size, 1), mesh_dim_names=("ep_fsdp", "ep"))
