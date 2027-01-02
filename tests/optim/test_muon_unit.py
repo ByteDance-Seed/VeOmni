@@ -579,6 +579,55 @@ class TestBatchedNS:
         assert torch.isfinite(out).all()
         assert out.shape == tuple(shape)
 
+    def test_2d_tall_byte_parity_and_zero_steps(self):
+        x = _sample_2d(16, 8, dtype=torch.float32, seed=99)
+        out_upstream = upstream_ns(x.clone(), DEFAULT_NS_COEFFICIENTS, DEFAULT_NS_STEPS, eps=1e-7)
+        out_ours = batched_newton_schulz(
+            x.clone(),
+            ns_coefficients=DEFAULT_NS_COEFFICIENTS,
+            ns_steps=DEFAULT_NS_STEPS,
+            eps=1e-7,
+            compute_dtype=torch.bfloat16,
+        )
+        torch.testing.assert_close(out_ours.to(torch.bfloat16), out_upstream, atol=0.0, rtol=0.0)
+
+        out_zero = batched_newton_schulz(x.clone(), ns_steps=0, compute_dtype=torch.float32)
+        expected_zero = x / x.norm().clamp(min=1e-7)
+        torch.testing.assert_close(out_zero, expected_zero, atol=0.0, rtol=0.0)
+
+
+def _reference_gram_newton_schulz(
+    grad: torch.Tensor,
+    ns_coefficients,
+    ns_steps: int,
+    eps: float,
+    compute_dtype: torch.dtype,
+    reset_iterations,
+) -> torch.Tensor:
+    """Reference Gram-NS explicitly constructing ``eye`` per step."""
+    schedule = muon_impl._as_coeff_schedule(ns_coefficients, ns_steps)
+    reset_set = {int(i) for i in reset_iterations}
+    x, original_shape = muon_impl._flatten_matrix_batch(grad)
+    tall_skinny = x.size(-2) > x.size(-1)
+    x = x.to(torch.float32)
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + eps)
+    x = x.to(compute_dtype)
+    r = torch.bmm(x.transpose(1, 2), x) if tall_skinny else torch.bmm(x, x.transpose(1, 2))
+    eye = torch.eye(r.size(-1), device=x.device, dtype=x.dtype).unsqueeze(0).expand(r.size(0), -1, -1).contiguous()
+    q = None
+    for i, (a, b, c) in enumerate(schedule):
+        if i in reset_set and i != 0:
+            x = torch.bmm(x, q) if tall_skinny else torch.bmm(q, x)
+            r = torch.bmm(x.transpose(1, 2), x) if tall_skinny else torch.bmm(x, x.transpose(1, 2))
+            q = None
+        z = torch.baddbmm(r, r, r, beta=b, alpha=c)
+        q = z + a * eye if (i == 0 or i in reset_set) else torch.baddbmm(q, q, z, beta=a, alpha=1.0)
+        if i < len(schedule) - 1 and (i + 1) not in reset_set:
+            rz = torch.baddbmm(r, r, z, beta=a, alpha=1.0)
+            r = torch.baddbmm(rz, z, rz, beta=a, alpha=1.0)
+    x = torch.bmm(x, q) if tall_skinny else torch.bmm(q, x)
+    return x.to(grad.dtype).reshape(original_shape)
+
 
 class TestGramNewtonSchulz:
     """Gram-NS pure torch path + optional Dao-AILab package kernels."""
@@ -609,6 +658,39 @@ class TestGramNewtonSchulz:
         out = batched_gram_newton_schulz(x, reset_iterations=(2,), compute_dtype=torch.float32)
         assert out.shape == x.shape
         assert torch.isfinite(out).all()
+
+    @pytest.mark.parametrize("shape", [(4, 16, 64), (4, 64, 16)], ids=["wide", "tall"])
+    @pytest.mark.parametrize("reset_iterations", [(), (2,), (1, 3)], ids=["no-reset", "reset-2", "reset-1-3"])
+    def test_workspace_reuse_exact_parity_and_zero_eye_alloc(self, shape, reset_iterations):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        g = torch.Generator().manual_seed(17)
+        x = torch.randn(*shape, generator=g, dtype=torch.bfloat16)
+        expected = _reference_gram_newton_schulz(
+            x, DEFAULT_NS_COEFFICIENTS, DEFAULT_NS_STEPS, 1e-7, torch.float16, reset_iterations
+        )
+        gram_ptrs = []
+
+        class _AllocSpy(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if func in (torch.ops.aten.bmm.out, torch.ops.aten.baddbmm.out) and out.shape[-2] == out.shape[-1]:
+                    gram_ptrs.append(out.untyped_storage().data_ptr())
+                return out
+
+        with _AllocSpy():
+            actual = batched_gram_newton_schulz(
+                x,
+                ns_coefficients=DEFAULT_NS_COEFFICIENTS,
+                ns_steps=DEFAULT_NS_STEPS,
+                eps=1e-7,
+                compute_dtype=torch.float16,
+                reset_iterations=reset_iterations,
+            )
+        torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+        # All square [B, d, d] Gram-loop outputs reuse preallocated buffers (O(1) independent of ns_steps).
+        unique_gram_ptrs = set(gram_ptrs)
+        assert len(unique_gram_ptrs) <= 5, f"expected <= 5 reused Gram buffers, saw {len(unique_gram_ptrs)}"
 
     def test_run_dispatch_gram_torch(self):
         x = _sample_2d(16, 64, dtype=torch.float32, seed=1)

@@ -179,38 +179,66 @@ def batched_newton_schulz(
         raise ValueError(f"Input must have ndim >= 2, got shape {tuple(grad.shape)}")
 
     original_dtype = grad.dtype
-    ortho = grad.to(compute_dtype)
+    orig_shape = grad.shape
 
-    # Keep the Gram matrix on the smaller trailing dimension.
-    transposed = ortho.size(-2) > ortho.size(-1)
-    if transposed:
-        ortho = ortho.mT
+    # Keep the Gram matrix on the smaller trailing dimension. Transpose before casting
+    # so tall/wide inputs materialize only one contiguous [B, min(M,K), max(M,K)] buffer.
+    transposed = grad.size(-2) > grad.size(-1)
+    src = grad.mT if transposed else grad
+    if src.dtype == compute_dtype:
+        ortho = src.clone(memory_format=torch.contiguous_format)
+    else:
+        ortho = src.to(compute_dtype, memory_format=torch.contiguous_format)
 
     norm = ortho.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
-    ortho = ortho / norm
+    ortho.div_(norm)
 
-    # Keep the 2D path byte-compatible with upstream; use the batched form for 3D.
+    if not schedule:
+        if transposed:
+            ortho = ortho.mT.contiguous()
+        return ortho.to(original_dtype).reshape(orig_shape)
+
+    # Reuse ping-pong workspaces across all NS iterations (zero allocations inside the loop).
+    if ortho.ndim == 2:
+        d = ortho.size(0)
+        ortho_next = torch.empty_like(ortho)
+        A = torch.empty((d, d), dtype=compute_dtype, device=ortho.device)
+        gram_update = torch.empty((d, d), dtype=compute_dtype, device=ortho.device)
+        for a, b, c in schedule:
+            torch.mm(ortho, ortho.mT, out=A)
+            torch.addmm(A, A, A, beta=b, alpha=c, out=gram_update)
+            torch.addmm(ortho, gram_update, ortho, beta=a, out=ortho_next)
+            ortho, ortho_next = ortho_next, ortho
+        if transposed:
+            out_dst = torch.empty(orig_shape, dtype=original_dtype, device=ortho.device)
+            out_dst.copy_(ortho.mT)
+            return out_dst
+        out_2d = ortho if compute_dtype == original_dtype else ortho.to(original_dtype)
+        return out_2d.reshape(orig_shape)
+
+    batch_shape = ortho.shape[:-2]
+    d, k = ortho.size(-2), ortho.size(-1)
+    batch_size = 1
+    for dim_size in batch_shape:
+        batch_size *= dim_size
+    ortho_3d = ortho.reshape(batch_size, d, k)
+    ortho_next_3d = torch.empty_like(ortho_3d)
+    A_3d = torch.empty((batch_size, d, d), dtype=compute_dtype, device=ortho.device)
+    gram_update_3d = torch.empty((batch_size, d, d), dtype=compute_dtype, device=ortho.device)
     for a, b, c in schedule:
-        A = ortho @ ortho.mT
-        if A.ndim == 2:
-            gram_update = torch.addmm(A, A, A, beta=b, alpha=c)
-            ortho = torch.addmm(ortho, gram_update, ortho, beta=a)
-        else:
-            # ``baddbmm`` is strictly 3D; flatten any leading batch dims.
-            *batch, M_, K_ = ortho.shape
-            B_ = 1
-            for d in batch:
-                B_ *= d
-            A_3d = A.reshape(B_, M_, M_)
-            ortho_3d = ortho.reshape(B_, M_, K_)
-            gram_update = torch.baddbmm(A_3d, A_3d, A_3d, beta=b, alpha=c)
-            ortho = torch.baddbmm(ortho_3d, gram_update, ortho_3d, beta=a).reshape(*batch, M_, K_)
-        del A
+        torch.bmm(ortho_3d, ortho_3d.mT, out=A_3d)
+        torch.baddbmm(A_3d, A_3d, A_3d, beta=b, alpha=c, out=gram_update_3d)
+        torch.baddbmm(ortho_3d, gram_update_3d, ortho_3d, beta=a, out=ortho_next_3d)
+        ortho_3d, ortho_next_3d = ortho_next_3d, ortho_3d
 
+    out = ortho_3d.reshape(*batch_shape, d, k)
     if transposed:
-        ortho = ortho.mT
-
-    return ortho.to(original_dtype)
+        out_dst = torch.empty(orig_shape, dtype=original_dtype, device=out.device)
+        out_dst.copy_(out.mT)
+        return out_dst
+    if compute_dtype == original_dtype:
+        return out.reshape(orig_shape)
+    return out.to(original_dtype).reshape(orig_shape)
 
 
 @torch.no_grad()
@@ -244,55 +272,95 @@ def batched_gram_newton_schulz(
         )
         return out.to(original_dtype).reshape(original_shape)
 
+    if not schedule:
+        return X.to(original_dtype).reshape(original_shape)
+
     tall_skinny = X.size(-2) > X.size(-1)
-    # Match upstream package numerics: normalize in fp32, iterate in half.
-    X = X.to(torch.float32)
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + eps)
-    X = X.to(compute_dtype)
+    # Match upstream package numerics: compute Frobenius norm in fp32 without
+    # materializing a full [B, M, K] fp32 copy, then divide directly into compute_dtype.
+    norm = torch.linalg.vector_norm(X, dtype=torch.float32, dim=(-2, -1), keepdim=True).add_(eps)
+    X_work = torch.empty(X.shape, dtype=compute_dtype, device=X.device)
+    torch.div(X, norm, out=X_work)
+    X = X_work
 
+    batch, _, _ = X.shape
+    d = X.size(-1) if tall_skinny else X.size(-2)
+    R = torch.empty((batch, d, d), dtype=compute_dtype, device=X.device)
     if tall_skinny:
-        R = torch.bmm(X.transpose(1, 2), X)
+        torch.bmm(X.mT, X, out=R)
     else:
-        R = torch.bmm(X, X.transpose(1, 2))
+        torch.bmm(X, X.mT, out=R)
 
-    batch = R.size(0)
-    eye = torch.eye(R.size(-1), device=X.device, dtype=X.dtype).unsqueeze(0).expand(batch, -1, -1).contiguous()
-    Q: Optional[Tensor] = None
+    last_step = len(schedule) - 1
+    need_rz = any((i + 1) not in reset_set for i in range(last_step))
+    need_z_buf = any(i > 0 and i not in reset_set for i in range(len(schedule)))
+    need_q_alt = any(
+        i > 0 and i not in reset_set and i < last_step and (i + 1) not in reset_set for i in range(len(schedule))
+    )
+
+    # Preallocate reusable Gram and restart/output buffers once so the iteration loop
+    # performs zero [B, d, d] allocations, keeps every bmm/baddbmm output strictly disjoint
+    # from its inputs, and never constructs a [B, d, d] identity tensor.
+    X_scratch = torch.empty_like(X)
+    Q = torch.empty_like(R)
+    Q_alt = torch.empty_like(R) if need_q_alt else None
+    Z = torch.empty_like(R) if need_z_buf else None
+    RZ = torch.empty_like(R) if need_rz else None
 
     for i, (a, b, c) in enumerate(schedule):
+        need_next_r = i < last_step and (i + 1) not in reset_set
         if i in reset_set and i != 0:
-            if Q is None:
-                raise RuntimeError("Gram-NS restart requested before Q was initialized")
             if tall_skinny:
-                X = torch.bmm(X, Q)
-                R = torch.bmm(X.transpose(1, 2), X)
+                torch.bmm(X, Q, out=X_scratch)
+                X, X_scratch = X_scratch, X
+                torch.bmm(X.mT, X, out=R)
             else:
-                X = torch.bmm(Q, X)
-                R = torch.bmm(X, X.transpose(1, 2))
-            Q = None
+                torch.bmm(Q, X, out=X_scratch)
+                X, X_scratch = X_scratch, X
+                torch.bmm(X, X.mT, out=R)
+            # Compute Z_i in Q, advance R using Z_i, then add a*I to Q's diagonal in-place.
+            torch.baddbmm(R, R, R, beta=b, alpha=c, out=Q)
+            if need_next_r:
+                assert RZ is not None
+                torch.baddbmm(R, R, Q, beta=a, alpha=1.0, out=RZ)
+                torch.baddbmm(RZ, Q, RZ, beta=a, alpha=1.0, out=R)
+            Q.diagonal(dim1=-2, dim2=-1).add_(a)
+            continue
 
-        # Z = b R + c R @ R
-        Z = torch.baddbmm(R, R, R, beta=b, alpha=c)
-        if i == 0 or i in reset_set:
-            Q = Z + a * eye
+        if i == 0:
+            # Compute Z_0 in Q (no separate Z or eye needed), advance R, then add a*I in-place.
+            torch.baddbmm(R, R, R, beta=b, alpha=c, out=Q)
+            if need_next_r:
+                assert RZ is not None
+                torch.baddbmm(R, R, Q, beta=a, alpha=1.0, out=RZ)
+                torch.baddbmm(RZ, Q, RZ, beta=a, alpha=1.0, out=R)
+            Q.diagonal(dim1=-2, dim2=-1).add_(a)
+            continue
+
+        assert Z is not None
+        torch.baddbmm(R, R, R, beta=b, alpha=c, out=Z)
+        if need_next_r and Q_alt is not None:
+            torch.baddbmm(Q, Q, Z, beta=a, alpha=1.0, out=Q_alt)
+            Q, Q_alt = Q_alt, Q
+            assert RZ is not None
+            torch.baddbmm(R, R, Z, beta=a, alpha=1.0, out=RZ)
+            torch.baddbmm(RZ, Z, RZ, beta=a, alpha=1.0, out=R)
         else:
-            assert Q is not None
-            # Q = a Q + Q @ Z
-            Q = torch.baddbmm(Q, Q, Z, beta=a, alpha=1.0)
+            # R is no longer needed after Z was computed, so reuse R as the disjoint output for Q.
+            torch.baddbmm(Q, Q, Z, beta=a, alpha=1.0, out=R)
+            Q, R = R, Q
+            if need_next_r:
+                assert RZ is not None
+                torch.baddbmm(R, R, Z, beta=a, alpha=1.0, out=RZ)
+                torch.baddbmm(RZ, Z, RZ, beta=a, alpha=1.0, out=R)
 
-        # Skip Gram update before a restart or after the final step.
-        if i < len(schedule) - 1 and (i + 1) not in reset_set:
-            assert Q is not None
-            # RZ = a R + R @ Z ; R = a RZ + Z @ RZ
-            RZ = torch.baddbmm(R, R, Z, beta=a, alpha=1.0)
-            R = torch.baddbmm(RZ, Z, RZ, beta=a, alpha=1.0)
-
-    assert Q is not None
+    assert X_scratch is not None
     if tall_skinny:
-        X = torch.bmm(X, Q)
+        torch.bmm(X, Q, out=X_scratch)
     else:
-        X = torch.bmm(Q, X)
-    return X.to(original_dtype).reshape(original_shape)
+        torch.bmm(Q, X, out=X_scratch)
+    out = X_scratch if compute_dtype == original_dtype else X_scratch.to(original_dtype)
+    return out.reshape(original_shape)
 
 
 _PACKAGE_GRAM_NS_CACHE: Dict[Tuple[Any, ...], Any] = {}
