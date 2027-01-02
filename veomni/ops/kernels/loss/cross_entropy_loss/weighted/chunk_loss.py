@@ -17,33 +17,101 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 from .....registry import SavedState
-from ..standard.eager import _grad_and_value, _needs_input_grad
-from .eager import _Meta, flatten_weighted_tokens, weighted_cross_entropy_from_logits
+from ..standard.eager import _needs_input_grad
+from .eager import _Meta, flatten_weighted_tokens
 
 
-def _weighted_ce_chunk_func(
-    hidden_chunk: Tensor,
+def _compute_inv_num_samples(num_samples: int | Tensor | None, device: torch.device) -> float | Tensor | None:
+    if num_samples is None:
+        return None
+    if isinstance(num_samples, Tensor):
+        d = num_samples.to(dtype=torch.float32, device=device)
+        safe_d = torch.where(d <= 0, torch.ones_like(d), d)
+        return torch.where(d <= 0, torch.ones_like(d), 1.0 / safe_d)
+    return 1.0 if num_samples <= 0 else 1.0 / num_samples
+
+
+def _analytical_weighted_ce_chunk(
+    hidden_flat: Tensor,
     weight: Tensor,
-    label_chunk: Tensor,
+    labels_flat: Tensor,
     weight_chunk: Tensor,
+    inv_num_samples: float | Tensor | None,
     ignore_index: int,
     softcapping: float | None,
-    num_samples: int | Tensor | None,
+    *,
+    logits_buf: Tensor,
+    fp32_buf: Tensor,
+    tanh_buf: Tensor | None,
+    dlogits_buf: Tensor,
+    grad_hidden_chunk: Tensor | None,
+    grad_weight: Tensor | None,
 ) -> Tensor:
-    """Project one flattened token chunk with ``F.linear`` and compute weighted CE."""
-    logits = F.linear(hidden_chunk, weight)
-    return weighted_cross_entropy_from_logits(
-        logits,
-        label_chunk,
-        weight_chunk,
-        ignore_index=ignore_index,
-        softcapping=softcapping,
-        num_samples=num_samples,
-    )
+    """Compute chunk weighted CE loss and analytical gradients in-place using reusable scratch buffers."""
+    n = hidden_flat.size(0)
+    torch.mm(hidden_flat, weight.t(), out=logits_buf[:n])
+    if hidden_flat.dtype != torch.float32:
+        fp32_buf[:n].copy_(logits_buf[:n])
+        logits_f = fp32_buf[:n]
+    else:
+        logits_f = logits_buf[:n]
+
+    tanh_val: Tensor | None = None
+    if softcapping is not None:
+        if tanh_buf is not None:
+            tanh_val = tanh_buf[:n]
+            if hidden_flat.dtype == torch.float32:
+                logits_f = fp32_buf[:n]
+                logits_f.copy_(logits_buf[:n])
+            torch.div(logits_f, softcapping, out=tanh_val)
+            tanh_val.tanh_()
+            logits_f.copy_(tanh_val).mul_(softcapping)
+        else:
+            tanh_val = torch.tanh(logits_f / softcapping)
+            logits_f = tanh_val * softcapping
+
+    valid_mask = labels_flat != ignore_index
+    safe_labels = labels_flat.masked_fill(~valid_mask, 0)
+    target_idx = safe_labels.unsqueeze(-1)
+    target_logit = logits_f.gather(dim=-1, index=target_idx)
+
+    row_max = logits_f.max(dim=-1, keepdim=True).values
+    logits_f.sub_(row_max).exp_()
+    sum_exp = logits_f.sum(dim=-1, keepdim=True)
+    per_token_loss = (row_max + sum_exp.log() - target_logit).squeeze(-1).masked_fill(~valid_mask, 0.0)
+    weights_f = weight_chunk.to(dtype=torch.float32, device=logits_f.device).masked_fill(~valid_mask, 0.0)
+    chunk_loss = (per_token_loss * weights_f).sum()
+    if inv_num_samples is not None:
+        chunk_loss = chunk_loss * inv_num_samples
+
+    if grad_hidden_chunk is not None or grad_weight is not None:
+        token_scale = weights_f * inv_num_samples if inv_num_samples is not None else weights_f
+        row_scale = token_scale / sum_exp.squeeze(-1)
+        logits_f.mul_(row_scale.unsqueeze(-1))
+        logits_f.scatter_add_(dim=-1, index=target_idx, src=-token_scale.unsqueeze(-1))
+        if tanh_val is not None:
+            # d/dz [s * tanh(z / s)] = 1 - tanh^2(z / s).
+            tanh_val.mul_(tanh_val).neg_().add_(1.0)
+            logits_f.mul_(tanh_val)
+
+        if hidden_flat.dtype == torch.float32:
+            dlogits_lin = logits_f
+        else:
+            dlogits_lin = dlogits_buf[:n]
+            dlogits_lin.copy_(logits_f)
+
+        if grad_hidden_chunk is not None:
+            torch.mm(dlogits_lin, weight, out=grad_hidden_chunk)
+        if grad_weight is not None:
+            if grad_weight.dtype == dlogits_lin.dtype:
+                grad_weight.addmm_(dlogits_lin.t(), hidden_flat)
+            else:
+                grad_weight.add_(torch.mm(dlogits_lin.t(), hidden_flat))
+
+    return chunk_loss
 
 
 def forward(
@@ -61,9 +129,8 @@ def forward(
     """Chunked fused linear + per-token weighted CE. ``weight`` must be present.
 
     Flattens leading token axes, splits into slices of ``chunk_size`` tokens,
-    runs ``torch.func.grad_and_value`` (suspending outer saved-tensor hooks for
-    sync activation offload compatibility) on ``F.linear`` plus optional
-    ``softcapping`` and weighted CE, and accumulates loss and parameter
+    computes analytical fused linear + optional ``softcapping`` + weighted CE
+    forward and backward in-place per chunk, and accumulates parameter
     gradients without materializing full ``[T, V]`` logits.
     """
     if weight.numel() == 0:
@@ -93,19 +160,53 @@ def forward(
     hidden_chunks = hidden_flat.split(chunk_size, dim=0)
     label_chunks = labels_flat.split(chunk_size, dim=0)
     weight_chunks = weight_flat.split(chunk_size, dim=0)
+    inv_num_samples = _compute_inv_num_samples(num_samples, hidden.device)
 
+    max_rows = max(hc.size(0) for hc in hidden_chunks)
+    vocab_size = weight.size(0)
+    need_grads = hidden_needs_grad or weight_needs_grad
     accumulated_loss = torch.zeros((), device=hidden.device, dtype=torch.float32)
-    if not (hidden_needs_grad or weight_needs_grad):
+
+    # Allocate reusable per-chunk scratch buffers once so chunks avoid repeated
+    # large [C, V] allocations while bounding peak transient memory.
+    logits_buf = torch.empty((max_rows, vocab_size), dtype=hidden.dtype, device=hidden.device)
+    fp32_buf = (
+        logits_buf
+        if hidden.dtype == torch.float32 and softcapping is None
+        else torch.empty((max_rows, vocab_size), dtype=torch.float32, device=hidden.device)
+    )
+    tanh_buf = (
+        torch.empty((max_rows, vocab_size), dtype=torch.float32, device=hidden.device)
+        if softcapping is not None
+        else None
+    )
+    dlogits_buf = (
+        logits_buf if hidden.dtype == torch.float32 else (torch.empty_like(logits_buf) if need_grads else logits_buf)
+    )
+
+    if not need_grads:
         for hidden_chunk, label_chunk, weight_chunk in zip(hidden_chunks, label_chunks, weight_chunks, strict=True):
-            accumulated_loss = accumulated_loss + _weighted_ce_chunk_func(
-                hidden_chunk, weight, label_chunk, weight_chunk, ignore_index, softcapping, num_samples
+            accumulated_loss = accumulated_loss + _analytical_weighted_ce_chunk(
+                hidden_chunk,
+                weight,
+                label_chunk,
+                weight_chunk,
+                inv_num_samples,
+                ignore_index,
+                softcapping,
+                logits_buf=logits_buf,
+                fp32_buf=fp32_buf,
+                tanh_buf=tanh_buf,
+                dlogits_buf=dlogits_buf,
+                grad_hidden_chunk=None,
+                grad_weight=None,
             )
+        del logits_buf, fp32_buf, tanh_buf, dlogits_buf
         return accumulated_loss, SavedState(
             (hidden.new_empty(0), weight.new_empty(0)),
             _Meta(True, False, False),
         )
 
-    argnums = tuple(idx for idx, flag in ((0, hidden_needs_grad), (1, weight_needs_grad)) if flag)
     grad_hidden_flat = torch.empty_like(hidden_flat) if hidden_needs_grad else None
     grad_weight_dtype = torch.float32 if weight.dtype in (torch.float16, torch.bfloat16) else weight.dtype
     grad_weight = (
@@ -118,24 +219,23 @@ def forward(
     for hidden_chunk, label_chunk, weight_chunk, grad_hidden_chunk in zip(
         hidden_chunks, label_chunks, weight_chunks, grad_hidden_chunks, strict=True
     ):
-        grads, chunk_loss = _grad_and_value(
-            _weighted_ce_chunk_func,
-            argnums,
+        accumulated_loss = accumulated_loss + _analytical_weighted_ce_chunk(
             hidden_chunk,
             weight,
             label_chunk,
             weight_chunk,
+            inv_num_samples,
             ignore_index,
             softcapping,
-            num_samples,
+            logits_buf=logits_buf,
+            fp32_buf=fp32_buf,
+            tanh_buf=tanh_buf,
+            dlogits_buf=dlogits_buf,
+            grad_hidden_chunk=grad_hidden_chunk,
+            grad_weight=grad_weight,
         )
-        accumulated_loss = accumulated_loss + chunk_loss
-        grad_iter = iter(grads)
-        if hidden_needs_grad and grad_hidden_chunk is not None:
-            grad_hidden_chunk.copy_(next(grad_iter))
-        if weight_needs_grad and grad_weight is not None:
-            grad_weight.add_(next(grad_iter))
 
+    del logits_buf, fp32_buf, tanh_buf, dlogits_buf
     grad_hidden = grad_hidden_flat.view_as(hidden) if grad_hidden_flat is not None else hidden.new_empty(0)
     return accumulated_loss, SavedState(
         (
