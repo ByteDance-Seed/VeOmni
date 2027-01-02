@@ -285,12 +285,22 @@ def test_real_handler_is_invariant_to_batch_partition(op_name):
 
 
 @pytest.mark.skipif(not (IS_CUDA_AVAILABLE and _TRITON_AVAILABLE), reason="mean_dim requires CUDA + Triton")
-@pytest.mark.parametrize("blocks", [(100.0,), (100.0, -100.0)])
-def test_mean_dim_avoids_fp16_block_overflow(blocks):
+@pytest.mark.parametrize("blocks", [(100.0,), (100.0, -100.0), (float("inf"), 100.0)])
+def test_mean_dim_fp16_block_sums(blocks):
     from veomni.ops.batch_invariant.triton import mean_dim
 
     values = torch.tensor(blocks, device="cuda", dtype=torch.float16).repeat_interleave(1024)
     torch.testing.assert_close(mean_dim(values, dim=0), values.mean(dim=0), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not (IS_CUDA_AVAILABLE and _TRITON_AVAILABLE), reason="mean_dim requires CUDA + Triton")
+def test_mean_dim_fp16_long_reduction():
+    from veomni.ops.batch_invariant.triton import mean_dim
+
+    # Rounding errors from 20,000 FP32 block sums can push the mean past the FP16 range.
+    limits = torch.tensor([65504.0, -65504.0], device="cuda", dtype=torch.float16)
+    values = limits[:, None].expand(-1, 20_480_000)
+    torch.testing.assert_close(mean_dim(values, dim=1), limits, rtol=0, atol=0)
 
 
 def test_mean_keep_fp32_until_divide_avoids_fp16_overflow():

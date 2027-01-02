@@ -328,6 +328,7 @@ def mean_kernel(
 
     # Accumulate sum across reduction dimension
     acc = 0.0
+    compensation = 0.0
     for n_start in range(0, N, BLOCK_SIZE):
         n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
         mask = n_offsets < N
@@ -336,10 +337,15 @@ def mean_kernel(
         input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
 
         vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        # An FP16 block sum can overflow before it reaches the FP32 accumulator.
         if vals.dtype == tl.float16:
-            vals = vals.to(tl.float32)
-        acc += tl.sum(vals)
+            # Sum in FP32 and use Kahan compensation across blocks to avoid FP16 overflow.
+            corrected = tl.sum(vals.to(tl.float32)) - compensation
+            updated = acc + corrected
+            # Avoid carrying inf - inf into the next block.
+            compensation = tl.where(tl.abs(updated) == float("inf"), 0.0, (updated - acc) - corrected)
+            acc = updated
+        else:
+            acc += tl.sum(vals)
 
     # Compute mean and store
     mean_val = acc / N
