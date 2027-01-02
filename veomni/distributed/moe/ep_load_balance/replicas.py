@@ -620,8 +620,7 @@ def _build_ep_balance_plan_from_counts(
         start = ep_rank * num_local_experts
         local_counts = counts[:, start : start + num_local_experts].clone()
         input_splits = tuple(
-            int(counts[ep_rank, rank * num_local_experts : (rank + 1) * num_local_experts].sum().item())
-            for rank in range(ep_size)
+            int(value) for value in counts[ep_rank].reshape(ep_size, num_local_experts).sum(dim=1).tolist()
         )
         output_splits = tuple(int(value) for value in local_counts.sum(dim=1).tolist())
         return EPBalancePlan(
@@ -654,22 +653,49 @@ def _build_ep_balance_plan_from_counts(
     )
 
     flat_logical = selected_experts.reshape(-1)
-    flat_logical_long = flat_logical.to(dtype=torch.long)
-    flat_physical = torch.div(flat_logical_long, num_local_experts, rounding_mode="floor") * stride + torch.remainder(
-        flat_logical_long, num_local_experts
+    flat_logical_long = (
+        flat_logical if flat_logical.dtype in (torch.int32, torch.int64) else flat_logical.to(dtype=torch.long)
     )
-    expert_offsets = [0] * num_experts
-    for replica, row_allocations in zip(replicas, allocations_by_replica, strict=True):
-        local_moved = row_allocations[ep_rank]
-        if local_moved == 0:
-            continue
-        positions = torch.nonzero(flat_logical == replica.source_expert, as_tuple=False).flatten()
-        start = expert_offsets[replica.source_expert]
-        end = start + local_moved
-        if end > positions.numel():
-            raise RuntimeError("Concrete local alias rewrite exceeded the selected expert occurrences.")
-        flat_physical[positions[start:end]] = replica.alias_expert
-        expert_offsets[replica.source_expert] = end
+    # Single L1-resident lookup table replaces four full-tensor div/mul/rem/add passes.
+    expert_ids = torch.arange(num_experts, dtype=torch.long, device=flat_logical.device)
+    logical_to_physical = torch.div(expert_ids, num_local_experts, rounding_mode="floor") * stride + torch.remainder(
+        expert_ids, num_local_experts
+    )
+    flat_physical = logical_to_physical[flat_logical_long]
+
+    if any(row_allocations[ep_rank] > 0 for row_allocations in allocations_by_replica):
+        # Single stable radix sort on the narrowest integer key covering [0, num_experts)
+        # groups all occurrences per expert in O(T * K) instead of O(R * T * K) full scans.
+        if num_experts <= 256:
+            sort_key = flat_logical if flat_logical.dtype == torch.uint8 else flat_logical.to(dtype=torch.uint8)
+        elif num_experts <= 32768:
+            sort_key = flat_logical if flat_logical.dtype == torch.int16 else flat_logical.to(dtype=torch.int16)
+        elif num_experts <= (1 << 31):
+            sort_key = flat_logical if flat_logical.dtype == torch.int32 else flat_logical.to(dtype=torch.int32)
+        else:
+            sort_key = flat_logical_long
+        sorted_positions = torch.argsort(sort_key, stable=True)
+
+        local_hist = counts[ep_rank].tolist()
+        expert_base_offsets = [0] * num_experts
+        running_offset = 0
+        for expert_id, count_val in enumerate(local_hist):
+            expert_base_offsets[expert_id] = running_offset
+            running_offset += count_val
+
+        expert_used = [0] * num_experts
+        for replica, row_allocations in zip(replicas, allocations_by_replica, strict=True):
+            local_moved = row_allocations[ep_rank]
+            if local_moved == 0:
+                continue
+            source_expert = replica.source_expert
+            base_offset = expert_base_offsets[source_expert]
+            start = expert_used[source_expert]
+            end = start + local_moved
+            if end > local_hist[source_expert]:
+                raise RuntimeError("Concrete local alias rewrite exceeded the selected expert occurrences.")
+            flat_physical[sorted_positions[base_offset + start : base_offset + end]] = replica.alias_expert
+            expert_used[source_expert] = end
     selected_physical_experts = flat_physical.reshape_as(selected_experts)
 
     physical_slots_per_rank = stride
@@ -691,11 +717,12 @@ def _build_ep_balance_plan_from_counts(
         raise RuntimeError("The planned input splits do not conserve local selected occurrences.")
     if int(local_physical_counts.sum().item()) != rank_loads_after[ep_rank]:
         raise RuntimeError("The local physical count matrix does not match the planned rank load.")
+    # Single O(T * K) bincount verifies all replica alias counts instead of R full-tensor scans.
+    physical_hist_list = torch.bincount(flat_physical, minlength=ep_size * stride).tolist()
     for replica, row_allocations in zip(replicas, allocations_by_replica, strict=True):
         if sum(row_allocations) != replica.moved_tokens:
             raise RuntimeError("Replica row allocations do not match moved_tokens metadata.")
-        local_alias_count = int((selected_physical_experts == replica.alias_expert).sum().item())
-        if local_alias_count != row_allocations[ep_rank]:
+        if physical_hist_list[replica.alias_expert] != row_allocations[ep_rank]:
             raise RuntimeError("The local alias rewrite does not match its deterministic row allocation.")
 
     return EPBalancePlan(
