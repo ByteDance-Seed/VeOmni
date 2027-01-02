@@ -124,14 +124,11 @@ def test_chunk_observer_failure_does_not_change_main_loss_or_gradients(monkeypat
     op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
     reference = op(reference_hidden, labels, reference_weight, chunk_size=2)
     reference.backward()
-    original = F.cross_entropy
 
     def fail_observer(*args, **kwargs):
-        if kwargs.get("reduction") == "none":
-            raise RuntimeError("injected observer failure")
-        return original(*args, **kwargs)
+        raise RuntimeError("injected observer failure")
 
-    monkeypatch.setattr(F, "cross_entropy", fail_observer)
+    monkeypatch.setattr(chunk_loss_impl, "_append_per_token_loss", fail_observer)
     capture = {}
     token = chunk_loss_impl._CAPTURE.set(capture)
     try:
@@ -337,11 +334,7 @@ def test_ce_rows_skip_unneeded_grads(
     weight = torch.randn(6, 8, device=device, dtype=dtype, requires_grad=weight_requires_grad)
     labels = torch.randint(0, 6, (2, 4), device=device)
     loss = resolve_op("cross_entropy_loss", "standard", impl).wrapper(hidden, labels, weight)
-    if impl != "liger_kernel":
-        if expected_argnums is None:
-            assert calls == []
-        else:
-            assert calls and all(call == expected_argnums for call in calls)
+    assert calls == []
     assert loss.requires_grad is (hidden_requires_grad or weight_requires_grad)
     if hidden_requires_grad or weight_requires_grad:
         loss.backward()
@@ -1141,3 +1134,103 @@ def test_npu_cce_checks_bounds_after_ignore_mask():
     for targets in ([0, 256, -100], [0, 256, 257]):
         with pytest.raises(IndexError, match="out of bounds"):
             impl(hidden, torch.tensor(targets, device="npu"), weight, ignore_index=256)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias_kind", [None, "full", "factored"])
+def test_standard_chunk_loss_analytical_avoids_vh_temporaries_and_matches_eager(dtype, bias_kind):
+    """Analytical standard chunk_loss matches eager and avoids materializing [V, H] mm temporaries."""
+    torch.manual_seed(29)
+    hidden = torch.randn(2, 9, 16, dtype=dtype)
+    weight = torch.randn(37, 16, dtype=dtype)
+    labels = torch.randint(0, 37, (2, 9))
+    labels[:, :2] = -100
+    bias_args = []
+    if bias_kind == "full":
+        bias_args = [torch.randn(2, 9, 37, dtype=dtype)]
+    elif bias_kind == "factored":
+        bias_args = [torch.randn(2, 9, 4, dtype=dtype), torch.randn(37, 4, dtype=dtype)]
+
+    eager_inputs = [t.detach().clone().requires_grad_(True) for t in (hidden, weight, *bias_args)]
+    chunk_inputs = [t.detach().clone().requires_grad_(True) for t in (hidden, weight, *bias_args)]
+
+    loss_e = resolve_op("cross_entropy_loss", "standard", "eager").wrapper(
+        eager_inputs[0], labels, eager_inputs[1], *eager_inputs[2:]
+    )
+    loss_e.backward()
+
+    vh_mm_count = 0
+
+    class _WeightGradTempCounter(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            nonlocal vh_mm_count
+            out = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.mm.default and isinstance(out, Tensor) and out.shape == weight.shape:
+                vh_mm_count += 1
+            return out
+
+    with _WeightGradTempCounter():
+        loss_c = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+            chunk_inputs[0], labels, chunk_inputs[1], *chunk_inputs[2:], chunk_size=4
+        )
+        loss_c.backward()
+
+    assert vh_mm_count == 0
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(loss_c, loss_e, rtol=tol, atol=tol)
+    for got_t, ref_t in zip(chunk_inputs, eager_inputs, strict=True):
+        torch.testing.assert_close(got_t.grad, ref_t.grad, rtol=tol, atol=tol)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("softcapping", [None, 30.0])
+@pytest.mark.parametrize("frozen", [None, "hidden", "weight"])
+def test_weighted_chunk_loss_analytical_matches_eager_and_avoids_fp32_vh_temps(dtype, softcapping, frozen):
+    """Analytical weighted chunk_loss matches weighted eager across dtypes, softcapping, and frozen inputs."""
+    torch.manual_seed(31)
+    hidden = torch.randn(2, 11, 16, dtype=dtype)
+    weight = torch.randn(41, 16, dtype=dtype)
+    labels = torch.randint(0, 41, (2, 11))
+    labels[:, :3] = -100
+    loss_weight = torch.rand(2, 11, dtype=torch.float32) + 0.2
+
+    h_e = hidden.detach().clone().requires_grad_(frozen != "hidden")
+    w_e = weight.detach().clone().requires_grad_(frozen != "weight")
+    h_c = hidden.detach().clone().requires_grad_(frozen != "hidden")
+    w_c = weight.detach().clone().requires_grad_(frozen != "weight")
+
+    loss_e = resolve_op("cross_entropy_loss", "weighted", "eager").wrapper(
+        h_e, labels, w_e, loss_weight, softcapping=softcapping, num_samples=3
+    )
+    loss_e.backward()
+
+    vh_mm_count = 0
+
+    class _WeightGradTempCounter(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            nonlocal vh_mm_count
+            out = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.mm.default and isinstance(out, Tensor) and out.shape == weight.shape:
+                vh_mm_count += 1
+            return out
+
+    with _WeightGradTempCounter():
+        loss_c = resolve_op("cross_entropy_loss", "weighted", "chunk_loss").wrapper(
+            h_c, labels, w_c, loss_weight, softcapping=softcapping, num_samples=3, chunk_size=4
+        )
+        loss_c.backward()
+
+    if dtype == torch.float32:
+        assert vh_mm_count == 0
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(loss_c, loss_e, rtol=tol, atol=tol)
+    if frozen != "hidden":
+        torch.testing.assert_close(h_c.grad, h_e.grad, rtol=tol, atol=tol)
+    else:
+        assert h_c.grad is None
+    if frozen != "weight":
+        torch.testing.assert_close(w_c.grad, w_e.grad, rtol=tol, atol=tol)
+    else:
+        assert w_c.grad is None
